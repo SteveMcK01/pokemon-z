@@ -518,9 +518,9 @@ public final class Game extends NativeActivity {
     private String storeScreenshot(android.graphics.Bitmap shot) {
         android.content.ContentResolver resolver=getContentResolver();
         android.content.ContentValues values=new android.content.ContentValues();
-        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,"Zakuroishi_"+new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.ROOT).format(new java.util.Date())+".png");
+        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,"PokemonZ_"+new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.ROOT).format(new java.util.Date())+".png");
         values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"image/png");
-        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_PICTURES+"/Zakuroishi");
+        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_PICTURES+"/PokemonZ");
         values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
         android.net.Uri uri=null;
         try {
@@ -530,7 +530,7 @@ public final class Game extends NativeActivity {
                 if(out==null || !shot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out)) throw new java.io.IOException("the picture could not be written");
             }
             values.clear(); values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0); resolver.update(uri,values,null,null);
-            return "Screenshot saved to Pictures/Zakuroishi";
+            return "Screenshot saved to Pictures/PokemonZ";
         } catch(Exception e) {
             if(uri!=null) try { resolver.delete(uri,null,null); } catch(RuntimeException ignored) {}
             return "Screenshot failed: "+e.getMessage();
@@ -581,6 +581,7 @@ public final class Game extends NativeActivity {
     }
     private AlertDialog errorDialog;
     @Override public void onCreate(Bundle state) {
+        Diagnostics.installCrashHandler(this);
         super.onCreate(state);
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

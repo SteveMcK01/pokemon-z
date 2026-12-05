@@ -20,11 +20,12 @@ import java.util.*;
 
 /** Native widgets retain touch, D-pad, font scaling and accessibility behavior. */
 public final class Launcher extends Activity {
-    private static final int IMPORT = 1, REPLACE_CODE = 2, REPLACE_TEXTURES = 3, IMPORT_DRIVER = 4, EXPORT_SAVE = 5, RESTORE_SAVE = 6, EXPORT_FRONTEND = 7, READ_IISU = 8, WRITE_IISU = 9, REPLACE_MODS = 10, IMPORT_LOSSLESS = 11, EXPORT_DIAGNOSTICS = 12, EXPORT_SETTINGS = 13, IMPORT_SETTINGS = 14, IMPORT_CHEATS = 15, IMPORT_ADDON = 16, IMPORT_CAMERA = 17;
+    private static final int IMPORT = 1, REPLACE_CODE = 2, REPLACE_TEXTURES = 3, IMPORT_DRIVER = 4, EXPORT_SAVE = 5, RESTORE_SAVE = 6, EXPORT_FRONTEND = 7, READ_IISU = 8, WRITE_IISU = 9, REPLACE_MODS = 10, IMPORT_LOSSLESS = 11, EXPORT_DIAGNOSTICS = 12, EXPORT_SETTINGS = 13, IMPORT_SETTINGS = 14, IMPORT_CHEATS = 15, IMPORT_ADDON = 16, IMPORT_CAMERA = 17, BUILD_ROM = 18;
     private String pendingSaveId;
     private Uri pendingIisu;
     private String pendingCodeId, pendingTextureId, pendingModId, pendingDriverId, pendingCheatId, pendingAddonId, pendingCameraId;
     private boolean pendingIncludeTextures;
+    private int pendingBuildJobs = 1;
     private LinearLayout list;
     private ScrollView library;
     private TextView status, count, details;
@@ -50,6 +51,7 @@ public final class Launcher extends Activity {
     Palette p;
 
     @Override public void onCreate(Bundle state) {
+        Diagnostics.installCrashHandler(this);
         boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         setTheme(dark ? android.R.style.Theme_Material_NoActionBar : android.R.style.Theme_Material_Light_NoActionBar);
         super.onCreate(state);
@@ -59,6 +61,7 @@ public final class Launcher extends Activity {
             pendingDriverId = state.getString("pendingDriverId");
             pendingSaveId = state.getString("pendingSaveId");
             pendingIncludeTextures = state.getBoolean("pendingIncludeTextures", false);
+            pendingBuildJobs = state.getInt("pendingBuildJobs", 1);
         }
         p = new Palette(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -76,7 +79,7 @@ public final class Launcher extends Activity {
         logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams logoSize = new LinearLayout.LayoutParams(dp(wide ? 40 : 64),dp(wide ? 40 : 64)); logoSize.setMargins(0,0,dp(12),0);
         identity.addView(logo,logoSize);
-        LinearLayout wordmark = column(); if (wide) { TextView mark = text("Zakuroishi", 22, p.accent); mark.setSingleLine(true); wordmark.addView(mark); } else { wordmark.addView(text("Zakuroishi", 16, p.accent)); wordmark.addView(text("Your library", 30, p.ink)); } identity.addView(wordmark);
+        LinearLayout wordmark = column(); if (wide) { TextView mark = text("Pokémon Z", 22, p.accent); mark.setSingleLine(true); wordmark.addView(mark); } else { wordmark.addView(text("Pokémon Z", 16, p.accent)); wordmark.addView(text("Your library", 30, p.ink)); } identity.addView(wordmark);
         search = new EditText(this); search.setId(0x1001); search.setSingleLine(true); search.setTextColor(p.ink); search.setHintTextColor(p.muted); search.setHint("Find a game");
         search.setTextSize(16); search.setMinHeight(dp(48)); search.setContentDescription("Find a game in your library");
         search.setBackground(p.row()); search.setPadding(dp(14), dp(8), dp(14), dp(8));
@@ -244,6 +247,8 @@ public final class Launcher extends Activity {
         }
         if (request == IMPORT && result == RESULT_OK && intent != null && intent.getData() != null)
             task.start(getApplicationContext(), intent.getData(), pendingIncludeTextures);
+        if (request == BUILD_ROM && result == RESULT_OK && intent != null && intent.getData() != null)
+            launchRomBuild(intent.getData());
         if (request == IMPORT_DRIVER) {
             String id = pendingDriverId; pendingDriverId = null;
             if (result == RESULT_OK && id != null && intent != null && intent.getData() != null)
@@ -298,6 +303,7 @@ public final class Launcher extends Activity {
         if (pendingAddonId != null) state.putString("pendingAddonId", pendingAddonId);
         if (pendingCameraId != null) state.putString("pendingCameraId", pendingCameraId);
         state.putBoolean("pendingIncludeTextures", pendingIncludeTextures);
+        state.putInt("pendingBuildJobs", pendingBuildJobs);
         super.onSaveInstanceState(state);
     }
     void importDriver(String id) {
@@ -329,17 +335,18 @@ public final class Launcher extends Activity {
     /** The header's Menu (also Start). */
     private void tools() {
         String[][] items = {
+            {"Build ROM on-device (.3ds / .cci)…", "Compile a decrypted Pokémon X or Pokémon Y ROM directly on your phone (no PC required)."},
             {"Sort: " + SORTS[sortOrder()], "Change the library order: last played, name, or play time."},
             {"Default settings…", "Settings every game starts with until you change them in that game's Settings."},
             {"Setup help", "What a game folder needs, and how to play."},
             {"Frontends…", "Export launch files so another game frontend can start your games."},
             {"Storage…", "See free space and delete old imports and backups you no longer need."},
-            {"Export diagnostics…", "Save a text file with app, device and log details to attach to a bug report. It contains no games, saves or textures."},
+            {"Export diagnostics…", "Save a text file with app, device, crash and builder log details to attach to a bug report."},
             {"Export settings…", "Save every game's settings and controller mapping to a file."},
             {"Import settings…", "Load a file saved with Export settings. If anything in it is invalid, nothing is changed."},
-            {"Check for updates…", "Look for a newer Zakuroishi on GitHub, and choose whether to check when the app opens."}};
-        chooser("Menu", GameImport.nightly(this) ? items : Arrays.copyOf(items, 8), // nightly build only: self-update not yet run on a device
-            new Runnable[]{this::nextSort, () -> SettingsDialog.show(this, GameSettings.DEFAULTS, null, "All games", false, this::showLibrary, null, null, null, null), () -> help(false), this::frontends, () -> StorageDialog.show(this), this::exportDiagnostics, this::exportSettings, this::importSettings, this::updates});
+            {"Check for updates…", "Look for a newer Pokémon Z on GitHub, and choose whether to check when the app opens."}};
+        chooser("Menu", GameImport.nightly(this) ? items : Arrays.copyOf(items, 9), // nightly build only: self-update not yet run on a device
+            new Runnable[]{this::startBuildRom, this::nextSort, () -> SettingsDialog.show(this, GameSettings.DEFAULTS, null, "All games", false, this::showLibrary, null, null, null, null), () -> help(false), this::frontends, () -> StorageDialog.show(this), this::exportDiagnostics, this::exportSettings, this::importSettings, this::updates});
     }
     /** Menu > Check for updates (nightly build only): the launch check switch and a check now. */
     private void updates() {
@@ -400,8 +407,8 @@ public final class Launcher extends Activity {
         try { startActivityForResult(intent, request); }
         catch (ActivityNotFoundException e) { Toast.makeText(this, "No document picker is available on this device.", Toast.LENGTH_LONG).show(); }
     }
-    private void exportDiagnostics() { pickDocument(true, "text/plain", "Zakuroishi-diagnostics", EXPORT_DIAGNOSTICS); }
-    private void exportSettings() { pickDocument(true, "application/json", "Zakuroishi-settings", EXPORT_SETTINGS); }
+    private void exportDiagnostics() { pickDocument(true, "text/plain", "PokemonZ-diagnostics", EXPORT_DIAGNOSTICS); }
+    private void exportSettings() { pickDocument(true, "application/json", "PokemonZ-settings", EXPORT_SETTINGS); }
     private void importSettings() { pickDocument(false, "*/*", null, IMPORT_SETTINGS); }
     void saves(String id) {
         if (busyNotice()) return;
@@ -422,7 +429,7 @@ public final class Launcher extends Activity {
         Intent intent = new Intent(restore ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE).setType(restore ? "*/*" : "application/zip");
         intent.addFlags(restore ? Intent.FLAG_GRANT_READ_URI_PERMISSION : Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-        if (!restore) intent.putExtra(Intent.EXTRA_TITLE, "Zakuroishi-" + id + "-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".zip");
+        if (!restore) intent.putExtra(Intent.EXTRA_TITLE, "PokemonZ-" + id + "-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".zip");
         pendingSaveId = id;
         try { startActivityForResult(intent, restore ? RESTORE_SAVE : EXPORT_SAVE); }
         catch (ActivityNotFoundException e) { pendingSaveId = null; Toast.makeText(this, "No document picker is available on this device.", Toast.LENGTH_LONG).show(); }
@@ -479,15 +486,120 @@ public final class Launcher extends Activity {
         String saved = settings().getString(id + ".name", "").trim(); if (!saved.isEmpty()) return saved;
         try { return GameMetadata.name(GameImport.active(this, id), id); } catch (Exception e) { return "Game " + id.substring(8); }
     }
+    private void startBuildRom() {
+        if (busyNotice()) return;
+        String verdict = Builder.judge();
+        String[] parts = verdict.split("\n", 3);
+        String tier = parts.length > 0 ? parts[0] : "warned";
+        int jobs = 1;
+        try { if (parts.length > 1) jobs = Math.max(1, Integer.parseInt(parts[1].trim())); } catch (NumberFormatException ignored) {}
+        String why = parts.length > 2 ? parts[2].trim() : "";
+        final int chosenJobs = jobs;
+        if ("fine".equals(tier)) {
+            pickRomToBuild(chosenJobs);
+            return;
+        }
+        String title = "blocked".equals(tier) ? "Device warning" : "ROM build notice";
+        String msg = (why.isEmpty() ? "Compiling a 3DS ROM takes a few minutes and a few GB of free storage." : why)
+                + "\n\nKeep the device plugged in or screen active until the notification finishes.";
+        controllerDialog(new AlertDialog.Builder(this, p.dialogTheme())
+                .setTitle(title)
+                .setMessage(msg)
+                .setPositiveButton("blocked".equals(tier) ? "Try anyway" : "Choose ROM…", (d, w) -> pickRomToBuild("blocked".equals(tier) ? 1 : chosenJobs))
+                .setNegativeButton("Cancel", null)
+                .create()).show();
+    }
+    private void pickRomToBuild(int jobs) {
+        pendingBuildJobs = Math.max(1, jobs);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 101);
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivityForResult(intent, BUILD_ROM); }
+        catch (ActivityNotFoundException e) { Toast.makeText(this, "No document picker is available on this device.", Toast.LENGTH_LONG).show(); }
+    }
+    private void launchRomBuild(Uri romUri) {
+        if (busyNotice()) return;
+        String pickedName = "game.3ds";
+        try (android.database.Cursor c = getContentResolver().query(romUri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) pickedName = c.getString(0);
+        } catch (Exception ignored) {}
+        final String lower = pickedName.toLowerCase(Locale.ROOT);
+        if (!lower.endsWith(".3ds") && !lower.endsWith(".cci")) {
+            controllerDialog(new AlertDialog.Builder(this, p.dialogTheme())
+                    .setTitle("Unsupported ROM file")
+                    .setMessage("Choose a decrypted .3ds or .cci ROM (such as Pokémon X or Pokémon Y).")
+                    .setPositiveButton("OK", null).create()).show();
+            return;
+        }
+        task.busy = true;
+        task.error = null;
+        task.errorTitle = "On-device ROM build failed";
+        task.message = "Starting on-device compiler for " + pickedName + "…";
+        progress.setIndeterminate(true);
+        update();
+
+        ResultReceiver receiver = new ResultReceiver(new Handler(Looper.getMainLooper())) {
+            @Override protected void onReceiveResult(int code, Bundle data) {
+                if (isFinishing()) return;
+                if (code == Builder.PROGRESS) {
+                    int done = data.getInt("done", 0), of = data.getInt("of", 0);
+                    String note = data.getString("note", "");
+                    task.message = note == null || note.isEmpty() ? "Building ROM…" : note;
+                    if (of > 0) {
+                        progress.setIndeterminate(false);
+                        progress.setMax(of);
+                        progress.setProgress(done);
+                    } else {
+                        progress.setIndeterminate(true);
+                    }
+                    update();
+                } else if (code == Builder.GAME_DONE) {
+                    String err = data.getString("error");
+                    String titleId = data.getString("titleId");
+                    if (err != null && !err.isEmpty()) {
+                        task.errorTitle = "On-device ROM build failed";
+                        task.error = err + "\n\nCheck Menu → Export diagnostics for the full compiler log.";
+                    } else if (titleId != null) {
+                        try {
+                            File codeFile = new File(GameImport.active(Launcher.this, titleId), "code/title.so");
+                            if (codeFile.isFile()) {
+                                task.errorTitle = "Game built on-device";
+                                task.error = GameImport.codeReport(codeFile);
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                } else if (code == Builder.FINISHED) {
+                    task.busy = false;
+                    progress.setIndeterminate(true);
+                    if (data.getInt("built", 0) > 0) {
+                        task.message = "Game built and added. You're ready to play.";
+                        showLibrary();
+                    } else {
+                        task.message = "ROM build failed. See details or Export diagnostics.";
+                    }
+                    update();
+                }
+            }
+        };
+
+        Intent svc = new Intent(this, Builder.class)
+                .putExtra("rom", romUri.toString())
+                .putExtra("name", pickedName)
+                .putExtra("jobs", pendingBuildJobs)
+                .putExtra("receiver", receiver);
+        startForegroundService(svc);
+    }
     private void help(boolean importing) {
         String folder = GameImport.nightly(this)
-                ? "Choose the folder with your decrypted game (.3ds, .cci or .cxi). A native code file (title.so) is optional. Without it the game runs more slowly; add it later from the game's settings."
-                : "Choose the folder with your decrypted game (.3ds, .cci or .cxi) and its Android ARM64 native code file (title.so). The native code file is required.";
+                ? "Choose a decrypted .3ds / .cci ROM to compile title.so directly on your device, or import an already-built game folder."
+                : "Choose Build from ROM (.3ds / .cci) to compile native game code directly on your phone (no PC needed), or import a prebuilt folder containing your ROM and matching title.so.";
         String body = importing ? folder + "\n\nOnly add games you trust. Setup help in Menu has the details."
                 : "1. " + folder + "\n\n"
                 + "2. Texture packs are optional. Leave Include texture pack off to add just the game. You can attach a pack later from the game's Settings.\n\n"
-                + "3. Add the folder, then select Play. Reimporting keeps this app's saves.\n\n"
-                + "Native game code must be built for Zakuroishi Android ABI 8 (ABI 4 to 7 code still runs; rebuilding it runs faster). If an older build cannot start, open its Settings and choose Replace native game code. Select the rebuilt title.so; this keeps the ROM, textures and saves. See the project's Android build documentation for building compatible code.\n\n"
+                + "3. Add or build the ROM, then select Play. Reimporting keeps this app's saves.\n\n"
+                + "Native game code must be built for Pokémon Z / Zakuroishi Android ABI 8 (ABI 4 to 7 code still runs; rebuilding it runs faster). If an older build cannot start, open its Settings and choose Replace native game code.\n\n"
                 + "Only add builds you trust: native game code can access this app's files and saves.\n\n"
                 + "Use the D-pad to move and your controller's confirm button to select. Hold the handheld still briefly after a game resumes to calibrate motion.\n\n"
                 + "Native library interface documentation:\nhttps://github.com/fearkov/3dsrecomp/blob/730fbac3b104a904d1a3d2faab8b3c903fad7a09/docs/interface.md";
@@ -495,14 +607,15 @@ public final class Launcher extends Activity {
         TextView instructions = text(body, 16, p.ink); // only real URLs: WEB_URLS took "title.so" for a domain
         android.text.util.Linkify.addLinks(instructions, java.util.regex.Pattern.compile("https://\\S+"), null);
         instructions.setMovementMethod(android.text.method.LinkMovementMethod.getInstance()); content.addView(instructions);
-        CheckBox include = new CheckBox(this); include.setText("Include texture pack (optional)"); include.setTextColor(p.ink); include.setMinHeight(dp(56));
+        CheckBox include = new CheckBox(this); include.setText("Include texture pack (optional, folder import)"); include.setTextColor(p.ink); include.setMinHeight(dp(56));
         include.setChecked(false); if (importing) content.addView(include);
         ScrollView scroll = new ScrollView(this); scroll.addView(content);
         AlertDialog.Builder dialog = new AlertDialog.Builder(this, p.dialogTheme()).setTitle(importing ? "Add a game" : "Getting started").setView(scroll);
-        if (importing) dialog.setPositiveButton("Choose folder", (d, which) -> {
-            pendingIncludeTextures = include.isChecked();
-            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE); intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION); startActivityForResult(intent, IMPORT);
-        }).setNegativeButton("Cancel", null); else dialog.setPositiveButton("Got it", null); controllerDialog(dialog.create()).show();
+        if (importing) dialog.setPositiveButton("Build from ROM…", (d, which) -> startBuildRom())
+                .setNeutralButton("Import folder…", (d, which) -> {
+                    pendingIncludeTextures = include.isChecked();
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE); intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION); startActivityForResult(intent, IMPORT);
+                }).setNegativeButton("Cancel", null); else dialog.setPositiveButton("Got it", null); controllerDialog(dialog.create()).show();
     }
     private void showLibrary() { scan(); render(); }
     private void scan() {
@@ -565,9 +678,15 @@ public final class Launcher extends Activity {
         count.setText(query.isEmpty() ? ids.size() + (ids.size() == 1 ? " game" : " games") : shown + " of " + ids.size() + " games");
         if (ids.isEmpty()) {
             LinearLayout empty = column(); empty.setPadding(dp(8), dp(28), dp(8), dp(20)); empty.addView(text("Add your first game", 24, p.ink));
-            TextView body = text("Choose Add game to import a game folder. Setup help in Menu explains what you'll need.", 17, p.muted); body.setPadding(0, dp(12), 0, dp(12)); empty.addView(body);
-            Button first = button("Add game", true, "empty.add"); first.setEnabled(add.isEnabled()); first.setFocusedByDefault(true); first.setOnClickListener(v -> help(true));
-            empty.addView(first, new LinearLayout.LayoutParams(-2, -2)); list.addView(empty);
+            TextView body = text("Build a decrypted Pokémon X or Pokémon Y ROM (.3ds / .cci) directly on your device, or import an already-built folder.", 17, p.muted); body.setPadding(0, dp(12), 0, dp(12)); empty.addView(body);
+            LinearLayout emptyActions = new LinearLayout(this); emptyActions.setGravity(Gravity.CENTER_VERTICAL);
+            Button buildBtn = button("Build ROM (.3ds / .cci)", true, "empty.build"); buildBtn.setEnabled(add.isEnabled()); buildBtn.setFocusedByDefault(true); buildBtn.setOnClickListener(v -> startBuildRom());
+            LinearLayout.LayoutParams buildLp = new LinearLayout.LayoutParams(-2, -2); buildLp.setMargins(0, 0, dp(10), 0);
+            emptyActions.addView(buildBtn, buildLp);
+            Button first = button("Import folder", false, "empty.add"); first.setEnabled(add.isEnabled()); first.setOnClickListener(v -> help(true));
+            emptyActions.addView(first, new LinearLayout.LayoutParams(-2, -2));
+            empty.addView(emptyActions, new LinearLayout.LayoutParams(-2, -2));
+            list.addView(empty);
         } else if (shown == 0) list.addView(text("No matching games. Try a different name.", 17, p.muted));
         if (search.length() == 0 && !imeShown()) search.setFocusableInTouchMode(false);
         View now = getCurrentFocus(), restore = focus == null ? null : list.findViewWithTag(focus);

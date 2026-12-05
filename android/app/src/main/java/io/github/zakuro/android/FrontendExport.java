@@ -11,9 +11,9 @@ import org.json.*;
 
 /** Explicit SAF export: small launch references only, with no ROM/code/save copies. */
 final class FrontendExport {
-    static final String COMPONENT="io.github.zakuro.android/.FrontendLaunch";
+    static final String COMPONENT="io.github.stevemck01.pokemonz/io.github.zakuro.android.FrontendLaunch";
     static final String HELP="Zakuro frontend library\n\n"
-        +"Scan the Games folder. Each .zkr file launches a game already installed in Zakuroishi, using its settings and saves. These files are not ROMs. Keep Zakuroishi installed. Re-export to add new games.\n\n"
+        +"Scan the Games folder. Each .zkr file launches a game already installed in Pokémon Z, using its settings and saves. These files are not ROMs. Keep Pokémon Z installed. Re-export to add new games.\n\n"
         +"Cocoon: configure a custom player using config/Cocoon-Zakuro.json (a platform definition following Cocoon's published JSON format). Accept .zkr, .3ds, .cci and .cxi. The launch arguments are:\n"
         +"-n "+COMPONENT+" -a android.intent.action.VIEW -d {file.uri} --grant-read-uri-permission\n\n"
         +"iiSU: select Nintendo 3DS, configure a custom launch command:\n"
@@ -69,16 +69,16 @@ final class FrontendExport {
     }
     static String cocoonConfig() throws JSONException {
         JSONObject platform=new JSONObject();
-        platform.put("name","Zakuroishi (Nintendo 3DS)").put("uniqueId","zakuro.n3ds").put("shortname","n3ds")
-            .put("description","Launch games already imported into Zakuroishi")
+        platform.put("name","Pokémon Z (Nintendo 3DS)").put("uniqueId","zakuro.n3ds").put("shortname","n3ds")
+            .put("description","Launch games already imported into Pokémon Z")
             .put("acceptedFilenameRegex","^(?!(?:\\._|\\.).*).*\\.(?:zkr|3ds|cci|cxi)$")
             .put("scraperSourceList",new JSONArray().put("LIBRETRO:Nintendo - Nintendo 3DS"))
             .put("boxArtAspectRatioId",0).put("useCustomBoxArtAspectRatio",true).put("customBoxArtAspectRatio","8:7")
             .put("screenAspectRatioId",0).put("useCustomScreenAspectRatio",false).put("customScreenAspectRatio",JSONObject.NULL)
             .put("retroAchievementsConsoleIdList",new JSONArray()).put("extra","");
         JSONObject player=new JSONObject();
-        player.put("name","Zakuroishi").put("uniqueId","3ds.io.github.zakuro.android")
-            .put("description","Launch an already imported Zakuroishi game from a .zkr reference or original decrypted ROM.")
+        player.put("name","Pokémon Z").put("uniqueId","3ds.io.github.stevemck01.pokemonz")
+            .put("description","Launch an already imported Pokémon Z game from a .zkr reference or original decrypted ROM.")
             .put("acceptedFilenameRegex","(?i)^.*\\.(?:zkr|3ds|cci|cxi)$")
             .put("amStartArguments","-n "+COMPONENT+"\n-a android.intent.action.VIEW\n-d {file.uri}\n--grant-read-uri-permission\n")
             .put("killPackageProcesses",false).put("killPackageProcessesWarning",true).put("extra","");
@@ -86,10 +86,10 @@ final class FrontendExport {
             .put("playerList",new JSONArray().put(player)).toString(2);
     }
     static String iisuEntry() throws JSONException {
-        JSONObject command=new JSONObject().put("description","Zakuroishi")
+        JSONObject command=new JSONObject().put("description","Pokémon Z")
             .put("command",COMPONENT+" -a android.intent.action.VIEW -d %ROM_URI% --grant-read-uri-permission");
-        return new JSONObject().put("id","ZAKURO_ANDROID").put("name","Zakuroishi").put("routeType","uri")
-            .put("commands",new JSONArray().put(command)).put("packages",new JSONArray().put("io.github.zakuro.android")).toString(2);
+        return new JSONObject().put("id","ZAKURO_ANDROID").put("name","Pokémon Z").put("routeType","uri")
+            .put("commands",new JSONArray().put(command)).put("packages",new JSONArray().put("io.github.stevemck01.pokemonz")).toString(2);
     }
     static byte[] patchIisu(byte[] original) throws IOException,JSONException {
         if(original.length>1024*1024) throw new IOException("iiSU catalog exceeds 1 MB");

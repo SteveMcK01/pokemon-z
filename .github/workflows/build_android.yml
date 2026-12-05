@@ -1,0 +1,198 @@
+name: build_android
+
+on:
+  push:
+    branches: [ android-handheld ]
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    branches: [ android-handheld ]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build_android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.95.0
+  NDK_VERSION: 27.2.12479018
+  LLVM_ZIP_SHA256: 081ace64ec1d34f510e39cac291d2a42f6bfe98e775d0bff76002d3d3b876614
+
+jobs:
+  build_android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout pokemon-z
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          (
+            sudo apt-get update -y
+            sudo apt-get install -y --no-install-recommends ninja-build cmake zip unzip
+          )
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust 1.95.0 (aarch64-linux-android)
+        run: rustup toolchain install 1.95.0 --profile minimal --target aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pokemon-z-android
+
+      - name: Install Android NDK and SDK platforms
+        run: |
+          (
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" "ndk;$NDK_VERSION" "build-tools;35.0.0" "platforms;android-35" "platforms;android-37.0"
+          )
+
+      - name: Cache LLVM 18.1.8 Android toolchain
+        id: cache_llvm
+        uses: actions/cache@v4
+        with:
+          path: .cache/llvm
+          key: llvm-18.1.8-android-v1
+
+      - name: Fetch and verify LLVM 18.1.8 Android toolchain
+        if: steps.cache_llvm.outputs.cache-hit != 'true'
+        run: |
+          (
+            mkdir -p .cache/llvm
+            curl -fSL "https://github.com/whovian64/pocket-native/releases/download/v0.6.6/pocket-native.apk" -o "$RUNNER_TEMP/pocket-native.apk"
+            unzip -p "$RUNNER_TEMP/pocket-native.apk" "assets/llvm-18.1.8-android.zip" > .cache/llvm/llvm-18.1.8-android.zip
+            rm -f "$RUNNER_TEMP/pocket-native.apk"
+            echo "$LLVM_ZIP_SHA256  .cache/llvm/llvm-18.1.8-android.zip" | sha256sum -c -
+          )
+
+      - name: Run Java host tests
+        run: |
+          (
+            pwsh -NoProfile -File android/app/settingshosttests/run.ps1
+            pwsh -NoProfile -File android/app/tests/run-save-archive-tests.ps1
+          )
+
+      - name: Build libadrenotools and zakuro-android (arm64-v8a)
+        run: |
+          (
+            set -o pipefail
+            ndk_home="$ANDROID_HOME/ndk/$NDK_VERSION"
+            ndk_bin="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            cmake -S android/third_party/libadrenotools -B build-adrenotools -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$ndk_home/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static \
+              -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384
+            cmake --build build-adrenotools --parallel 4
+
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android30-clang"
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+            export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android30-clang"
+            export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+            cargo +1.95.0 build --release --target aarch64-linux-android -p zakuro-android --lib --features zakuro-gpu/vulkan 2>&1 | tee build.log
+
+            mkdir -p dist
+            cp target/aarch64-linux-android/release/libzakuro_android.so dist/libzakuro_android.unstripped.so
+            "$ndk_bin/llvm-strip" -o dist/libzakuro_android.so dist/libzakuro_android.unstripped.so
+          )
+
+      - name: Package and sign arm64-v8a APK
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          (
+            set -o pipefail
+            echo "$LLVM_ZIP_SHA256  .cache/llvm/llvm-18.1.8-android.zip" | sha256sum -c -
+            export REPO_ROOT="$PWD"
+            export ADRENOTOOLS_DIR="$PWD/build-adrenotools"
+            export LLVM_ZIP="$PWD/.cache/llvm/llvm-18.1.8-android.zip"
+            export PACKAGE_NAME="io.github.stevemck01.pokemonz"
+            export NDK_BIN="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            export BUILD_TOOLS_BIN="$ANDROID_HOME/build-tools/35.0.0"
+            export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+            export VERSION_CODE=$((9300000 + RUN_NUMBER))
+            export VERSION_NAME="$(git rev-parse --short HEAD)"
+            echo "Packaging VERSION_CODE=$VERSION_CODE VERSION_NAME=$VERSION_NAME"
+
+            if [ -n "$KEYSTORE_B64" ]; then
+              echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+              export ZAKURO_KEYSTORE_PASSWORD="$KEYSTORE_PASS"
+              export ZAKURO_KEY_ALIAS="$KEY_ALIAS"
+              export ZAKURO_KEY_PASSWORD="${KEY_PASS:-$KEYSTORE_PASS}"
+              bash android/scripts/make_apk.sh dist/libzakuro_android.so dist/pokemon-z.apk "$RUNNER_TEMP/release.keystore"
+              rm -f "$RUNNER_TEMP/release.keystore"
+            else
+              echo "::warning::no ANDROID_KEYSTORE secret: building debug-signed APK"
+              bash android/scripts/make_apk.sh dist/libzakuro_android.so dist/pokemon-z.apk "$RUNNER_TEMP/debug.keystore"
+            fi
+            ls -lh dist/pokemon-z.apk
+          )
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokemon-z-android
+          path: dist/pokemon-z.apk
+          if-no-files-found: error
+
+      - name: Upload symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokemon-z-android-symbols
+          path: dist/libzakuro_android.unstripped.so
+          if-no-files-found: warn
+
+  publish_latest:
+    needs: build_android
+    if: github.repository_owner == 'SteveMcK01' && github.event_name != 'pull_request' && github.ref == 'refs/heads/android-handheld'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: pokemon-z-android
+
+      - name: Publish latest build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (
+            TAG="android-latest"
+            NOTES="Rolling arm64-v8a build of ${GITHUB_SHA::8} (run ${{ github.run_number }}), replaced on every push to android-handheld."
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true || true
+              gh release upload "$TAG" pokemon-z.apk --clobber
+              gh release edit "$TAG" \
+                --prerelease \
+                --title "Pokémon Z Android build (latest)" \
+                --notes "$NOTES"
+            else
+              gh release create "$TAG" pokemon-z.apk \
+                --prerelease \
+                --target "$GITHUB_SHA" \
+                --title "Pokémon Z Android build (latest)" \
+                --notes "$NOTES"
+            fi
+          )

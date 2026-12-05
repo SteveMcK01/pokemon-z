@@ -8,6 +8,10 @@ mod audio;
 mod audio_queue;
 #[cfg(target_os = "android")]
 mod bridge;
+#[cfg(target_os = "android")]
+mod builder;
+#[cfg(target_os = "android")]
+mod crash;
 #[cfg(any(target_os = "android", test))]
 mod driver;
 #[cfg(any(target_os = "android", test))]
@@ -41,6 +45,7 @@ mod transform;
 #[no_mangle]
 pub fn android_main(app: android_activity::AndroidApp) {
     platform::init_log();
+    crash::install();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::run(&app)));
     match result {
         Ok(Ok(())) => {}

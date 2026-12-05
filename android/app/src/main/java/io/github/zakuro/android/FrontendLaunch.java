@@ -28,11 +28,11 @@ public final class FrontendLaunch extends Activity {
                     if(descriptor==null) throw new IOException("Cannot open frontend reference");
                     try(FileInputStream in=new ParcelFileDescriptor.AutoCloseInputStream(descriptor)) { id=FrontendReference.read(in.getChannel()); }
                 }
-            } else throw new IOException("Use a content URI or Zakuroishi game link");
+            } else throw new IOException("Use a content URI or Pokémon Z game link");
             startActivity(GameLaunch.intent(this,id)); finish();
         } catch(Exception e) {
             new AlertDialog.Builder(this).setTitle("Couldn't launch this game")
-                .setMessage("Import this game into Zakuroishi first. Frontend references use the installed game's settings and saves.\n\n"+e.getMessage())
+                .setMessage("Import this game into Pokémon Z first. Frontend references use the installed game's settings and saves.\n\n"+e.getMessage())
                 .setPositiveButton("Open library",(d,w)->{ startActivity(new Intent(this,Launcher.class)); finish(); })
                 .setNegativeButton("Close",(d,w)->finish()).setOnCancelListener(d->finish()).show();
         }

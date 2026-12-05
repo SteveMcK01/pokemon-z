@@ -4,6 +4,17 @@
 Lossless.dll
 /build-transform-check.exe
 *.log
+*.apk
+*.idsig
+*.keystore
+*.p12
+*.3ds
+*.cci
+*.cia
+*.cxi
+title.so
+/.cache/
+/dist/
 /roms
 /dump
 /user/

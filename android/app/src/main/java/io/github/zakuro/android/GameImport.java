@@ -225,6 +225,66 @@ final class GameImport {
             return plan.titleId;
         } finally { if (!keepStage) remove(stage); }
     }
+    /** Install a ROM + title.so compiled on-device by Builder into the library using the same atomic activation contract. */
+    static String installBuilt(android.content.Context context, File romSource, File soSource, String pickedName) throws Exception {
+        if (!romSource.isFile() || !soSource.isFile()) throw new IOException("Built ROM or title.so is missing");
+        String id = title(romSource);
+        validId(id);
+        if (!arm64(soSource)) throw new IOException("Built title.so is not an Android ARM64 shared library");
+        try (SeekableByteChannel channel = Files.newByteChannel(soSource.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
+        File imports = new File(context.getFilesDir(), "imports");
+        File stage = new File(imports, UUID.randomUUID().toString());
+        long bytes = romSource.length() + soSource.length();
+        long available = new StatFs(context.getFilesDir().getAbsolutePath()).getAvailableBytes();
+        if (bytes > Math.max(0, available - margin(bytes)))
+            throw new IOException("Not enough free space to install the built game.");
+        mkdir(imports); Files.createDirectory(stage.toPath());
+        boolean keepStage = false;
+        try {
+            File romDest = new File(stage, "game/game.3ds"), soDest = new File(stage, "code/title.so");
+            mkdir(romDest.getParentFile()); mkdir(soDest.getParentFile());
+            copyLocalFile(romSource, romDest);
+            copyLocalFile(soSource, soDest);
+            if (!id.equals(title(romDest)) || !arm64(soDest)) throw new IOException("Staged game files changed during install");
+            try (SeekableByteChannel channel = Files.newByteChannel(soDest.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
+            if (!soDest.setReadOnly()) throw new IOException("Cannot secure title.so");
+            String name = GameMetadata.romTitle(romDest);
+            if (name.isEmpty()) name = GameMetadata.choose(pickedName, "", id);
+            GameMetadata.store(stage, name);
+            File data = new File(stage, "data"); mkdir(data);
+            File user = new File(context.getFilesDir(), "savedata/" + id + "/user"); mkdir(user);
+            Os.symlink(user.getAbsolutePath(), new File(data, "user").getAbsolutePath());
+            File before; try { before = cheatsFile(active(context, id), id); } catch (IOException none) { before = null; }
+            if (before != null && before.isFile() && before.length() <= CHEATS_MAX)
+                try { writeCheats(stage, id, Files.readAllBytes(before.toPath())); } catch (IOException ignored) { }
+            android.util.AtomicFile pointer = new android.util.AtomicFile(new File(imports, id + ".active"));
+            synchronized (POINTER_LOCK) {
+                FileOutputStream stream = null;
+                try {
+                    stream = pointer.startWrite();
+                    byte[] expected = stage.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    stream.write(expected);
+                    stream.getFD().sync();
+                    keepStage = true;
+                    pointer.finishWrite(stream);
+                    stream = null;
+                    try (InputStream saved = pointer.openRead()) {
+                        for (byte value : expected) if (saved.read() != (value & 255)) throw new IOException("Could not confirm game activation");
+                        if (saved.read() != -1) throw new IOException("Could not confirm game activation");
+                    }
+                } catch (Exception e) { if (stream != null) pointer.failWrite(stream); throw e; }
+            }
+            return id;
+        } finally { if (!keepStage) remove(stage); }
+    }
+    private static void copyLocalFile(File from, File to) throws IOException {
+        byte[] buffer = new byte[65536];
+        try (FileInputStream in = new FileInputStream(from); FileOutputStream out = new FileOutputStream(to)) {
+            int n;
+            while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+            out.getFD().sync();
+        }
+    }
     private static File componentStage(android.content.Context context, ImportPlan plan) throws IOException {
         return componentStage(context, plan, 0);
     }
