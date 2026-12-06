@@ -59,6 +59,9 @@ pub struct DexSpecies {
 }
 
 static SPECIES_GROWTH: RwLock<[u8; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
+static SPECIES_BASE_STATS: RwLock<[[u8; 6]; MAX_XY_SPECIES + 1]> =
+    RwLock::new([[50; 6]; MAX_XY_SPECIES + 1]);
+static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 /// Returns the cached Gen 6 EXP growth rate index (`0..=5`) for `species`, defaulting to Medium Fast (`0`).
 pub fn species_growth_rate(species: u16) -> u8 {
@@ -70,6 +73,39 @@ pub fn species_growth_rate(species: u16) -> u8 {
         .read()
         .map(|g| g[idx].min(5))
         .unwrap_or(0)
+}
+
+/// Returns the cached Gen 6 base stats `[HP, ATK, DEF, SPE, SPA, SPD]` for `species`.
+pub fn species_base_stats(species: u16) -> [u8; 6] {
+    let idx = species as usize;
+    if idx == 0 || idx > MAX_XY_SPECIES {
+        return [50; 6];
+    }
+    SPECIES_BASE_STATS
+        .read()
+        .map(|s| s[idx])
+        .unwrap_or([50; 6])
+}
+
+/// Returns cached Kalos zone names keyed by zone index.
+pub fn cached_zone_names() -> Vec<String> {
+    ZONE_NAMES
+        .read()
+        .map(|z| z.clone())
+        .unwrap_or_default()
+}
+
+/// Returns the highest level `1..=100` whose minimum EXP threshold does not exceed `exp`.
+pub fn level_for_exp(growth: u8, exp: u32) -> u8 {
+    let mut lv = 1u8;
+    for next in 2..=100u8 {
+        if min_exp_for_level(growth, next) <= exp {
+            lv = next;
+        } else {
+            break;
+        }
+    }
+    lv
 }
 
 /// Hardcore Nuzlocke Kalos Gym Ace + Champion level caps keyed by badge count (`0..=8`).
@@ -130,7 +166,7 @@ pub fn min_exp_for_level(growth: u8, level: u8) -> u32 {
     exp.max(0) as u32
 }
 
-fn populate_species_growth(species: &[DexSpecies]) {
+fn populate_species_cache(species: &[DexSpecies], zone_names: &[String]) {
     if let Ok(mut guard) = SPECIES_GROWTH.write() {
         for s in species {
             let idx = s.id as usize;
@@ -138,6 +174,17 @@ fn populate_species_growth(species: &[DexSpecies]) {
                 guard[idx] = s.exp_growth.min(5);
             }
         }
+    }
+    if let Ok(mut guard) = SPECIES_BASE_STATS.write() {
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) {
+                guard[idx] = s.stats;
+            }
+        }
+    }
+    if let Ok(mut guard) = ZONE_NAMES.write() {
+        *guard = zone_names.to_vec();
     }
 }
 
@@ -320,6 +367,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         id: u16,
         #[serde(default)]
         exp_growth: u8,
+        #[serde(default)]
+        stats: [u8; 6],
     }
     #[derive(Deserialize)]
     struct PartialCache {
@@ -327,6 +376,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         language: u8,
         trade_evo_fixes: bool,
         catch_em_all: bool,
+        #[serde(default)]
+        zone_names: Vec<String>,
         #[serde(default)]
         species: Vec<GrowthEntry>,
     }
@@ -345,6 +396,17 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
                     guard[idx] = s.exp_growth.min(5);
                 }
             }
+        }
+        if let Ok(mut guard) = SPECIES_BASE_STATS.write() {
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) && s.stats != [0; 6] {
+                    guard[idx] = s.stats;
+                }
+            }
+        }
+        if let Ok(mut guard) = ZONE_NAMES.write() {
+            *guard = c.zone_names;
         }
     }
     matches
@@ -588,7 +650,7 @@ pub fn extract_dex_cache_from_buffers(
         });
     }
 
-    populate_species_growth(&species_out);
+    populate_species_cache(&species_out, &zone_names);
 
     let _meta = MetaFlags {
         schema_version: DEX_CACHE_SCHEMA_VERSION,
@@ -803,5 +865,12 @@ mod tests {
 
         assert_eq!(min_exp_for_level(0, 12), 1728);
         assert_eq!(min_exp_for_level(3, 12), 973);
+
+        for g in 0..=5u8 {
+            for &lv in &[1u8, 5, 12, 37, 50, 99, 100] {
+                let exp = min_exp_for_level(g, lv);
+                assert_eq!(level_for_exp(g, exp), lv);
+            }
+        }
     }
 }

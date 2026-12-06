@@ -49,6 +49,12 @@ final class PokeZCompanion {
     private static native String nativeSortBag(String mainPath, int mode);
     static native void nativeApplyRepel(int itemId);
     static native void nativeDismissRepelPrompt();
+    static native String nativeZoneMapJson();
+    static native void nativeRequestZoneMap(int zoneId);
+    static native String nativeLivePcBoxJson();
+    static native void nativeRequestPcBox(int boxIndex);
+    static native void nativePcSwapParty(int partySlot, int boxIndex, int boxSlot);
+    static native void nativePcMoveSlot(int srcBox, int srcSlot, int dstBox, int dstSlot);
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;
@@ -98,27 +104,41 @@ final class PokeZCompanion {
     private final Set<Integer> caughtSet = new HashSet<>();
     private final Set<Integer> seenSet = new HashSet<>();
 
-    private int activeTab; // 0=Radar, 1=Pokédex, 2=Party/Egg, 3=Box/Bag
+    private int activeTab; // 0=Map, 1=Radar, 2=Pokédex, 3=Party, 4=PC/Bag
     private int selectedSpeciesId = -1;
     private String dexQuery = "";
     private int dexTypeFilter = -1;
     private String radarQuery = "";
     private boolean browseAllZones = false;
 
-    private final Button[] tabButtons = new Button[4];
+    private JSONObject liveHudObj;
+    private JSONObject zoneMapObj;
+    private boolean mapFilterExits = true, mapFilterTrainers = true, mapFilterItems = true, mapFilterNpcs = false;
+    private float mapWpX = -1f, mapWpY = -1f;
+    private String mapWpLabel = "";
+
+    private int activePcBox = 0;
+    private JSONObject pcBoxObj;
+    private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private final Button[] tabButtons = new Button[5];
     private LinearLayout bodyHost;
     private TextView headerSub;
 
-    private PokeZCompanion(Activity activity, Palette p, String titleId, boolean gameRunning) {
+    private PokeZCompanion(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab) {
         this.activity = activity;
         this.p = p;
         this.titleId = titleId == null ? "" : titleId.toUpperCase(Locale.ROOT);
         this.gameRunning = gameRunning;
-        this.activeTab = gameRunning ? 0 : 1;
+        this.activeTab = Math.max(0, Math.min(4, initialTab));
     }
 
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, Runnable onDismiss) {
-        new PokeZCompanion(activity, p, titleId, gameRunning).open(onDismiss);
+        show(activity, p, titleId, gameRunning, gameRunning ? 0 : 2, onDismiss);
+    }
+
+    static void show(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab, Runnable onDismiss) {
+        new PokeZCompanion(activity, p, titleId, gameRunning, initialTab).open(onDismiss);
     }
 
     private int dp(float v) {
@@ -154,22 +174,22 @@ final class PokeZCompanion {
         header.addView(headerSub);
         root.addView(header);
 
-        // 4-Tab Bar (Radar, Pokédex, Party/Egg, Box/Bag)
+        // 5-Tab Bar (Map, Radar, Pokédex, Party, PC/Bag)
         LinearLayout tabs = new LinearLayout(activity);
         tabs.setPadding(0, dp(10), 0, dp(8));
-        String[] names = {"Radar", "Pokédex", "Party/Egg", "Box/Bag"};
+        String[] names = {"Map", "Radar", "Pokédex", "Party", "PC/Bag"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             Button btn = new Button(activity);
             btn.setText(names[i]);
             btn.setAllCaps(false);
-            btn.setTextSize(13);
-            btn.setPadding(dp(6), dp(6), dp(6), dp(6));
+            btn.setTextSize(12);
+            btn.setPadding(dp(4), dp(6), dp(4), dp(6));
             btn.setMinimumHeight(dp(40));
             btn.setOnClickListener(v -> selectTab(idx));
             tabButtons[i] = btn;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-            if (i > 0) lp.setMarginStart(dp(4));
+            if (i > 0) lp.setMarginStart(dp(3));
             tabs.addView(btn, lp);
         }
         root.addView(tabs);
@@ -191,7 +211,7 @@ final class PokeZCompanion {
         });
         dialog.setOnKeyListener((d, code, event) -> {
             if (code == KeyEvent.KEYCODE_BUTTON_B && event.getAction() == KeyEvent.ACTION_UP) {
-                if (activeTab == 1 && selectedSpeciesId >= 0) {
+                if (activeTab == 2 && selectedSpeciesId >= 0) {
                     selectedSpeciesId = -1;
                     renderTab();
                 } else {
@@ -221,7 +241,7 @@ final class PokeZCompanion {
 
     private void selectTab(int idx) {
         activeTab = idx;
-        if (idx != 1) selectedSpeciesId = -1;
+        if (idx != 2) selectedSpeciesId = -1;
         styleTabs();
         renderTab();
     }
@@ -334,6 +354,7 @@ final class PokeZCompanion {
                 String liveRaw = nativeLiveHudJson();
                 if (liveRaw != null && !liveRaw.isEmpty()) {
                     JSONObject live = new JSONObject(liveRaw);
+                    liveHudObj = live;
                     JSONArray liveParty = live.optJSONArray("party");
                     if (liveParty != null && liveParty.length() > 0) {
                         if (saveSummary == null) saveSummary = new JSONObject();
@@ -372,11 +393,167 @@ final class PokeZCompanion {
         if (bodyHost == null) return;
         bodyHost.removeAllViews();
         switch (activeTab) {
-            case 0: renderRadarTab(); break;
-            case 1: renderDexTab(); break;
-            case 2: renderPartyAndDaycareTab(); break;
+            case 0: renderMapTab(); break;
+            case 1: renderRadarTab(); break;
+            case 2: renderDexTab(); break;
+            case 3: renderPartyAndDaycareTab(); break;
             default: renderToolsTab(); break;
         }
+    }
+
+    private void pollZoneMapAsync(int retries) {
+        if (!gameRunning || retries <= 0) return;
+        uiHandler.postDelayed(() -> {
+            if (bodyHost == null || activeTab != 0) return;
+            try {
+                JSONObject m = new JSONObject(nativeZoneMapJson());
+                if (m.optInt("zone_id", -1) >= 0) {
+                    zoneMapObj = m;
+                    renderTab();
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+            pollZoneMapAsync(retries - 1);
+        }, 180);
+    }
+
+    private void pollPcBoxAsync(int retries) {
+        if (!gameRunning || retries <= 0) return;
+        uiHandler.postDelayed(() -> {
+            if (bodyHost == null || activeTab != 4) return;
+            try {
+                String lr = nativeLiveHudJson();
+                if (lr != null && !lr.isEmpty()) liveHudObj = new JSONObject(lr);
+                loadSaveSummarySync();
+                JSONObject box = new JSONObject(nativeLivePcBoxJson());
+                if (box.optJSONArray("slots") != null && box.optJSONArray("slots").length() > 0
+                        && box.optInt("box_index", -1) == activePcBox) {
+                    pcBoxObj = box;
+                    renderTab();
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+            pollPcBoxAsync(retries - 1);
+        }, 180);
+    }
+
+    private void renderMapTab() {
+        if (!gameRunning) {
+            LinearLayout c = card();
+            c.addView(label("Kalos Overhead Cartography Map", 15, p.ink, true));
+            c.addView(label("Open Kalos Companion from the in-game Pause Menu while exploring Kalos to view live terrain contours, tall grass, ledges, trainers, warps, and hidden items.", 13, p.muted, false));
+            bodyHost.addView(c);
+            return;
+        }
+
+        int liveZone = nativeLiveZoneId();
+        try {
+            String lr = nativeLiveHudJson();
+            if (lr != null && !lr.isEmpty()) liveHudObj = new JSONObject(lr);
+            String mr = nativeZoneMapJson();
+            if (mr != null && !mr.isEmpty()) zoneMapObj = new JSONObject(mr);
+        } catch (Exception ignored) {
+        }
+        if (liveZone >= 0 && (zoneMapObj == null || zoneMapObj.optInt("zone_id", -1) != liveZone)) {
+            nativeRequestZoneMap(liveZone);
+            pollZoneMapAsync(6);
+        }
+
+        LinearLayout cardBox = card();
+        String zName = (zoneMapObj != null && zoneMapObj.optInt("zone_id", -1) >= 0)
+                ? zoneMapObj.optString("name", "Zone #" + liveZone)
+                : (liveZone >= 0 ? ("Zone #" + liveZone + " (loading map...)") : "Waiting for Kalos zone...");
+        cardBox.addView(label("Kalos Cartography · " + zName, 14, p.ink, true));
+
+        PokeZMapView mapView = new PokeZMapView(activity);
+        mapView.setBackgroundColor(0xff0b1324);
+        mapView.setFilters(mapFilterExits, mapFilterTrainers, mapFilterItems, mapFilterNpcs);
+        mapView.setMapData(zoneMapObj);
+        if (liveHudObj != null) {
+            mapView.updatePlayer(
+                    (float) liveHudObj.optDouble("player_tx"),
+                    (float) liveHudObj.optDouble("player_ty"),
+                    liveHudObj.optInt("player_rot"),
+                    liveHudObj.optInt("zone_id", -1) >= 0);
+        }
+        if (mapWpX >= 0f && mapWpY >= 0f) {
+            mapView.setWaypoint(mapWpX, mapWpY, mapWpLabel);
+        }
+        TextView wpStatus = label(mapWpX >= 0f
+                ? ("Tracking: " + mapWpLabel + String.format(Locale.ROOT, " @ (%.0f, %.0f)", mapWpX, mapWpY))
+                : "Tap an exit, trainer, or item on the map (or list below) to track", 11, KALOS_GOLD, false);
+        mapView.setOnPoiSelectedListener((kind, lbl, tx, ty) -> {
+            mapWpX = tx;
+            mapWpY = ty;
+            mapWpLabel = lbl;
+            wpStatus.setText("Tracking: " + lbl + String.format(Locale.ROOT, " @ (%.0f, %.0f)", tx, ty));
+        });
+        cardBox.addView(mapView, new LinearLayout.LayoutParams(-1, dp(250)));
+        cardBox.addView(wpStatus);
+
+        LinearLayout tools = new LinearLayout(activity);
+        tools.setPadding(0, dp(6), 0, 0);
+        String[] act = {"+", "−", "Center", mapFilterExits ? "Exits✓" : "Exits",
+                mapFilterTrainers ? "Foes✓" : "Foes", mapFilterItems ? "Items✓" : "Items"};
+        for (int i = 0; i < act.length; i++) {
+            final int idx = i;
+            Button b = new Button(activity);
+            b.setText(act[i]);
+            b.setAllCaps(false);
+            b.setTextSize(10);
+            b.setPadding(dp(4), dp(2), dp(4), dp(2));
+            b.setBackground(p.shape(KALOS_NAVY, KALOS_BLUE, 1, 6));
+            b.setTextColor(0xffffffff);
+            b.setOnClickListener(v -> {
+                switch (idx) {
+                    case 0: mapView.zoomBy(1.3f); break;
+                    case 1: mapView.zoomBy(0.77f); break;
+                    case 2: mapView.centerOnPlayer(); break;
+                    case 3: mapFilterExits = !mapFilterExits; renderTab(); break;
+                    case 4: mapFilterTrainers = !mapFilterTrainers; renderTab(); break;
+                    case 5: mapFilterItems = !mapFilterItems; renderTab(); break;
+                }
+            });
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+            if (i > 0) blp.setMarginStart(dp(3));
+            tools.addView(b, blp);
+        }
+        cardBox.addView(tools);
+        bodyHost.addView(cardBox);
+
+        if (zoneMapObj != null && zoneMapObj.optInt("zone_id", -1) >= 0) {
+            addMapPoiListCard("Exits & Warps", zoneMapObj.optJSONArray("warps"), true, mapView, wpStatus);
+            addMapPoiListCard("Items & Hidden Spots", zoneMapObj.optJSONArray("items"), false, mapView, wpStatus);
+        }
+    }
+
+    private void addMapPoiListCard(String title, JSONArray arr, boolean isWarp, PokeZMapView mapView, TextView wpStatus) {
+        if (arr == null || arr.length() == 0) return;
+        LinearLayout c = card();
+        c.addView(label(title + " (" + arr.length() + ")", 13, p.ink, true));
+        int limit = Math.min(arr.length(), 16);
+        for (int i = 0; i < limit; i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            float tx = (float) o.optDouble("x");
+            float ty = (float) o.optDouble("y");
+            String lbl = isWarp
+                    ? ("[" + o.optString("kind") + "] " + o.optString("dest_name"))
+                    : ("[" + o.optString("kind") + "] #" + o.optInt("script"));
+            TextView row = label(String.format(Locale.ROOT, "• %s  (%.0f, %.0f)", lbl, tx, ty), 12, KALOS_BLUE, false);
+            row.setPadding(0, dp(3), 0, dp(3));
+            row.setOnClickListener(v -> {
+                mapWpX = tx;
+                mapWpY = ty;
+                mapWpLabel = lbl;
+                mapView.setWaypoint(tx, ty, lbl);
+                wpStatus.setText("Tracking: " + lbl + String.format(Locale.ROOT, " @ (%.0f, %.0f)", tx, ty));
+            });
+            c.addView(row);
+        }
+        bodyHost.addView(c);
     }
 
     private LinearLayout card() {
@@ -598,7 +775,7 @@ final class PokeZCompanion {
             }
             row.setOnClickListener(v -> {
                 if (speciesById.get(spId) != null) {
-                    activeTab = 1;
+                    activeTab = 2;
                     selectedSpeciesId = spId;
                     styleTabs();
                     renderTab();
@@ -1030,6 +1207,10 @@ final class PokeZCompanion {
     }
 
     private void renderToolsTab() {
+        if (gameRunning) {
+            renderLivePcBoxCard();
+        }
+
         LinearLayout info = card();
         info.addView(label("PKForge-Safe PC Box & Bag Auto-Sorter", 15, p.ink, true));
         if (saveSummary != null && !saveSummary.has("error")) {
@@ -1054,8 +1235,8 @@ final class PokeZCompanion {
 
         if (gameRunning) {
             LinearLayout warn = card();
-            warn.addView(label("Paused In-Game — Read-Only Mode", 14, p.danger, true));
-            warn.addView(label("Save in-game and return to the Library → Saves → Kalos Companion to sort PC Boxes or Bag pouches safely without racing active RAM.", 13, p.muted, false));
+            warn.addView(label("Disk Auto-Sorter (Library Only)", 13, p.muted, true));
+            warn.addView(label("Save in-game and open Kalos Companion from the Library to bulk-sort saved disk Boxes/Bag.", 12, p.muted, false));
             bodyHost.addView(warn);
             return;
         }
@@ -1088,7 +1269,181 @@ final class PokeZCompanion {
             b.setOnClickListener(v -> runSaveMutation(false, mode));
             bagCard.addView(b);
         }
-        bodyHost.addView(bagCard);
+                bodyHost.addView(bagCard);
+    }
+
+    private void renderLivePcBoxCard() {
+        try {
+            String pr = nativeLivePcBoxJson();
+            if (pr != null && !pr.isEmpty()) pcBoxObj = new JSONObject(pr);
+        } catch (Exception ignored) {
+        }
+        if (pcBoxObj == null || pcBoxObj.optInt("box_index", -1) != activePcBox
+                || pcBoxObj.optJSONArray("slots") == null || pcBoxObj.optJSONArray("slots").length() == 0) {
+            nativeRequestPcBox(activePcBox);
+            pollPcBoxAsync(6);
+        }
+
+        LinearLayout pc = card();
+        pc.addView(label("PC Anywhere · Live Box Transfer", 15, KALOS_BLUE, true));
+
+        JSONArray counts = pcBoxObj != null ? pcBoxObj.optJSONArray("occupied_counts") : null;
+        int boxUsed = (counts != null && activePcBox < counts.length()) ? counts.optInt(activePcBox) : 0;
+
+        LinearLayout nav = new LinearLayout(activity);
+        nav.setGravity(Gravity.CENTER_VERTICAL);
+        nav.setPadding(0, dp(4), 0, dp(6));
+
+        Button prev = new Button(activity);
+        prev.setText("◀");
+        prev.setBackground(p.shape(KALOS_NAVY, KALOS_BLUE, 1, 8));
+        prev.setTextColor(0xffffffff);
+        prev.setOnClickListener(v -> {
+            activePcBox = (activePcBox + 30) % 31;
+            nativeRequestPcBox(activePcBox);
+            pollPcBoxAsync(6);
+            renderTab();
+        });
+        nav.addView(prev, new LinearLayout.LayoutParams(dp(48), dp(36)));
+
+        TextView boxTitle = label("Box " + (activePcBox + 1) + " / 31  (" + boxUsed + "/30)", 13, p.ink, true);
+        boxTitle.setGravity(Gravity.CENTER);
+        nav.addView(boxTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Button next = new Button(activity);
+        next.setText("▶");
+        next.setBackground(p.shape(KALOS_NAVY, KALOS_BLUE, 1, 8));
+        next.setTextColor(0xffffffff);
+        next.setOnClickListener(v -> {
+            activePcBox = (activePcBox + 1) % 31;
+            nativeRequestPcBox(activePcBox);
+            pollPcBoxAsync(6);
+            renderTab();
+        });
+        nav.addView(next, new LinearLayout.LayoutParams(dp(48), dp(36)));
+        pc.addView(nav);
+
+        boolean safeToEdit = pcBoxObj != null && pcBoxObj.optBoolean("safe_to_edit");
+        JSONArray slots = pcBoxObj != null ? pcBoxObj.optJSONArray("slots") : null;
+        if (slots == null || slots.length() == 0) {
+            pc.addView(label("Loading Box " + (activePcBox + 1) + " from live RAM...", 12, p.muted, false));
+            bodyHost.addView(pc);
+            return;
+        }
+        if (!safeToEdit) {
+            pc.addView(label("View-only during battles or title screen (swaps enable in overworld).", 12, p.danger, false));
+        }
+
+        int shown = 0;
+        for (int s = 0; s < slots.length(); s++) {
+            JSONObject mon = slots.optJSONObject(s);
+            if (mon == null) continue;
+            shown++;
+            int sp = mon.optInt("species");
+            JSONObject spObj = speciesById.get(sp);
+            String spName = spObj != null ? spObj.optString("name", "#" + sp) : "#" + sp;
+            String nick = mon.optString("nickname", "");
+            boolean shiny = mon.optBoolean("is_shiny");
+            boolean egg = mon.optBoolean("is_egg");
+            int lv = mon.optInt("level", 1);
+
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setBackground(p.shape(p.raised, p.border, 1, 8));
+            row.setPadding(dp(10), dp(6), dp(10), dp(6));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.setMargins(0, dp(3), 0, dp(3));
+
+            String title = String.format(Locale.ROOT, "#%02d %s%s (%s)%s",
+                    s + 1, shiny ? "★ " : "", nick.isEmpty() ? spName : nick, spName,
+                    egg ? " [Egg]" : (" Lv." + lv));
+            row.addView(label(title, 13, shiny ? KALOS_GOLD : p.ink, true));
+
+            if (safeToEdit) {
+                final int boxSlotIdx = s;
+                row.setOnClickListener(v -> showPcSlotDialog(boxSlotIdx, title, mon, slots));
+            }
+            pc.addView(row, rlp);
+        }
+        if (shown == 0) {
+            pc.addView(label("Box " + (activePcBox + 1) + " is empty.", 12, p.muted, false));
+        }
+        bodyHost.addView(pc);
+    }
+
+    private void showPcSlotDialog(int boxSlotIdx, String title, JSONObject mon, JSONArray curSlots) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(8));
+
+        JSONArray ivs = mon.optJSONArray("ivs");
+        if (ivs != null && ivs.length() == 6) {
+            int nIdx = mon.optInt("nature");
+            String nat = (nIdx >= 0 && nIdx < NATURES.length) ? NATURES[nIdx] : "?";
+            box.addView(label(String.format(Locale.ROOT, "Nature: %s  ·  IVs: %d/%d/%d/%d/%d/%d",
+                    nat, ivs.optInt(0), ivs.optInt(1), ivs.optInt(2),
+                    ivs.optInt(3), ivs.optInt(4), ivs.optInt(5)), 12, p.muted, false));
+        }
+        box.addView(label("Swap into active Party slot:", 13, p.ink, true));
+
+        AlertDialog[] holder = new AlertDialog[1];
+        JSONArray party = saveSummary != null ? saveSummary.optJSONArray("party") : null;
+        if (party != null) {
+            for (int i = 0; i < party.length(); i++) {
+                JSONObject pm = party.optJSONObject(i);
+                if (pm == null) continue;
+                int pSp = pm.optInt("species");
+                JSONObject pObj = speciesById.get(pSp);
+                String pName = pObj != null ? pObj.optString("name", "#" + pSp) : "#" + pSp;
+                final int partySlotIdx = i;
+                Button btn = new Button(activity);
+                btn.setText(String.format(Locale.ROOT, "Slot %d: %s (%s)",
+                        i + 1, pName, pm.optBoolean("is_egg") ? "Egg" : ("Lv." + pm.optInt("level"))));
+                btn.setAllCaps(false);
+                btn.setBackground(p.button(Palette.SECONDARY));
+                btn.setTextColor(p.label(p.ink));
+                btn.setOnClickListener(v -> {
+                    nativePcSwapParty(partySlotIdx, activePcBox, boxSlotIdx);
+                    if (holder[0] != null) holder[0].dismiss();
+                    pollPcBoxAsync(6);
+                });
+                box.addView(btn);
+            }
+        }
+
+        // Offer moving to first empty slot in current box if one exists
+        int firstEmpty = -1;
+        for (int k = 0; k < curSlots.length(); k++) {
+            if (curSlots.isNull(k)) {
+                firstEmpty = k;
+                break;
+            }
+        }
+        if (firstEmpty >= 0) {
+            final int dst = firstEmpty;
+            Button mv = new Button(activity);
+            mv.setText("Move to Empty Slot #" + (dst + 1) + " in Box " + (activePcBox + 1));
+            mv.setAllCaps(false);
+            mv.setBackground(p.button(Palette.SECONDARY));
+            mv.setTextColor(p.label(p.ink));
+            mv.setOnClickListener(v -> {
+                nativePcMoveSlot(activePcBox, boxSlotIdx, activePcBox, dst);
+                if (holder[0] != null) holder[0].dismiss();
+                pollPcBoxAsync(6);
+            });
+            box.addView(mv);
+        }
+
+        ScrollView sc = new ScrollView(activity);
+        sc.addView(box);
+        AlertDialog d = new AlertDialog.Builder(activity, p.dialogTheme())
+                .setTitle(title)
+                .setView(sc)
+                .setNegativeButton("Cancel", null)
+                .create();
+        holder[0] = d;
+        d.show();
+        p.dialog(d, false);
     }
 
     private void runSaveMutation(boolean isBoxes, int mode) {

@@ -1,0 +1,368 @@
+//! Live Portable PC Box Access ("PC Anywhere") over XY RAM (`0x08C861C8` v1.5 / `ram_delta` v1.0).
+//! Operates strictly on checksum-validated encrypted `PK6` records and recalculates `+0x158` live stats
+//! when swapping a Box Pokémon into an active Party slot.
+
+use crate::pokexy_dex::{species_base_stats, species_growth_rate};
+use crate::pokexy_live::{addr_with_delta, live_ram_delta, refresh_party_only, STRIDE_PARTY_RAM};
+use crate::pokexy_save::{
+    self, build_live_party_slot_from_stored, LIVE_PARTY_SLOT_LEN, SIZE_6STORED,
+};
+use serde::Serialize;
+use std::sync::{Mutex, RwLock};
+use zakuro_core::memory::Memory;
+
+pub const PC_BOXES_BASE_V15: u32 = 0x08C8_61C8;
+pub const PARTY_BASE_V15: u32 = 0x08CE_1CF8;
+pub const BOX_COUNT: usize = 31;
+pub const BOX_SLOTS: usize = 30;
+pub const BOX_STRIDE: usize = BOX_SLOTS * SIZE_6STORED; // 6960 bytes
+
+static LIVE_PC_BOX: RwLock<Option<PcBoxSnapshot>> = RwLock::new(None);
+static PENDING_CMD: Mutex<Option<PcCommand>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Copy)]
+enum PcCommand {
+    RefreshBox(usize),
+    SwapPartyWithBox {
+        party_slot: usize,
+        box_index: usize,
+        box_slot: usize,
+    },
+    MoveBoxSlot {
+        src_box: usize,
+        src_slot: usize,
+        dst_box: usize,
+        dst_slot: usize,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PcSlotSummary {
+    pub slot: usize,
+    pub species: u16,
+    pub nickname: String,
+    pub level: u8,
+    pub is_shiny: bool,
+    pub is_egg: bool,
+    pub nature: u8,
+    pub ivs: [u8; 6],
+    pub moves: [u16; 4],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PcBoxSnapshot {
+    pub box_index: usize,
+    pub box_count: usize,
+    pub in_battle: bool,
+    pub safe_to_edit: bool,
+    pub slots: Vec<Option<PcSlotSummary>>,
+    pub occupied_counts: Vec<u8>,
+}
+
+pub fn clear() {
+    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn live_pc_box_json() -> String {
+    let guard = LIVE_PC_BOX.read().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(snap) => serde_json::to_string(snap).unwrap_or_else(|_| "{}".to_owned()),
+        None => serde_json::json!({
+            "box_index": 0,
+            "box_count": BOX_COUNT,
+            "in_battle": false,
+            "safe_to_edit": false,
+            "slots": [],
+            "occupied_counts": [],
+        })
+        .to_string(),
+    }
+}
+
+pub fn request_box(box_index: usize) {
+    let clamped = box_index.min(BOX_COUNT - 1);
+    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::RefreshBox(clamped));
+}
+
+pub fn request_swap_party(party_slot: usize, box_index: usize, box_slot: usize) {
+    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::SwapPartyWithBox {
+        party_slot,
+        box_index,
+        box_slot,
+    });
+}
+
+pub fn request_move_slot(src_box: usize, src_slot: usize, dst_box: usize, dst_slot: usize) {
+    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::MoveBoxSlot {
+        src_box,
+        src_slot,
+        dst_box,
+        dst_slot,
+    });
+}
+
+fn summarize_box_slot(slot: usize, raw: &[u8]) -> Option<PcSlotSummary> {
+    let m = pokexy_save::parse_live_ram_party_slot(slot + 1, raw)?;
+    Some(PcSlotSummary {
+        slot,
+        species: m.species,
+        nickname: m.nickname,
+        level: m.level,
+        is_shiny: m.is_shiny,
+        is_egg: m.is_egg,
+        nature: m.nature,
+        ivs: m.ivs,
+        moves: m.moves,
+    })
+}
+
+/// Pure buffer-level swap between a `0x174`-byte live party slot and a `232`-byte box slot.
+pub fn swap_party_and_box_slot(
+    party_slots: &mut [Vec<u8>],
+    party_idx: usize,
+    box_slot_buf: &mut [u8],
+) -> Result<(String, String), String> {
+    if party_idx >= party_slots.len() || box_slot_buf.len() != SIZE_6STORED {
+        return Err("Invalid party or box slot index".to_owned());
+    }
+    let outgoing = pokexy_save::parse_live_ram_party_slot(party_idx + 1, &party_slots[party_idx])
+        .ok_or_else(|| "Selected party slot is empty or invalid".to_owned())?;
+    let incoming = pokexy_save::parse_live_ram_party_slot(1, box_slot_buf)
+        .ok_or_else(|| "Selected PC slot is empty or invalid".to_owned())?;
+
+    // Guardrail: never leave the active party without at least 1 conscious non-Egg Pokémon.
+    if !outgoing.is_egg && outgoing.hp > 0 && incoming.is_egg {
+        let mut other_conscious = 0usize;
+        for (i, slot_bytes) in party_slots.iter().enumerate() {
+            if i == party_idx {
+                continue;
+            }
+            if let Some(m) = pokexy_save::parse_live_ram_party_slot(i + 1, slot_bytes) {
+                if !m.is_egg && m.hp > 0 {
+                    other_conscious += 1;
+                }
+            }
+        }
+        if other_conscious == 0 {
+            return Err("Cannot swap out your last conscious Pokémon for an Egg".to_owned());
+        }
+    }
+
+    let mut out_stored = [0u8; SIZE_6STORED];
+    out_stored.copy_from_slice(&party_slots[party_idx][..SIZE_6STORED]);
+    let in_stored = box_slot_buf.to_vec();
+
+    let base_stats = species_base_stats(incoming.species);
+    let growth = species_growth_rate(incoming.species);
+    build_live_party_slot_from_stored(&in_stored, base_stats, growth, &mut party_slots[party_idx])?;
+    box_slot_buf.copy_from_slice(&out_stored);
+
+    Ok((outgoing.nickname, incoming.nickname))
+}
+
+fn read_box_snapshot(
+    mem: &mut Memory,
+    box_index: usize,
+    in_battle: bool,
+    zone_id: i32,
+) -> Option<PcBoxSnapshot> {
+    let delta = live_ram_delta();
+    let base = addr_with_delta(PC_BOXES_BASE_V15, delta);
+    let total_bytes = (BOX_COUNT * BOX_STRIDE) as u32;
+    if !mem.is_readable(base, total_bytes) {
+        return None;
+    }
+
+    let mut occupied_counts = Vec::with_capacity(BOX_COUNT);
+    let mut slot_buf = [0u8; SIZE_6STORED];
+    let mut slots = Vec::with_capacity(BOX_SLOTS);
+
+    for b in 0..BOX_COUNT {
+        let mut cnt = 0u8;
+        for s in 0..BOX_SLOTS {
+            let addr = base.wrapping_add((b * BOX_STRIDE + s * SIZE_6STORED) as u32);
+            mem.read_bytes(addr, &mut slot_buf);
+            let parsed = summarize_box_slot(s, &slot_buf);
+            if parsed.is_some() {
+                cnt += 1;
+            }
+            if b == box_index {
+                slots.push(parsed);
+            }
+        }
+        occupied_counts.push(cnt);
+    }
+
+    Some(PcBoxSnapshot {
+        box_index,
+        box_count: BOX_COUNT,
+        in_battle,
+        safe_to_edit: !in_battle && zone_id > 0,
+        slots,
+        occupied_counts,
+    })
+}
+
+/// Processes any queued PC Box inspection, party-box swap, or box-slot move in `runtime.rs`.
+pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> Option<String> {
+    let cmd = PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    match cmd {
+        PcCommand::RefreshBox(box_index) => {
+            if let Some(snap) = read_box_snapshot(mem, box_index, in_battle, zone_id) {
+                *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+            }
+            None
+        }
+        PcCommand::SwapPartyWithBox {
+            party_slot,
+            box_index,
+            box_slot,
+        } => {
+            if in_battle || zone_id <= 0 {
+                return Some("PC Anywhere is only available in the overworld".to_owned());
+            }
+            if party_slot >= 6 || box_index >= BOX_COUNT || box_slot >= BOX_SLOTS {
+                return Some("Invalid Party or PC Box slot".to_owned());
+            }
+            let delta = live_ram_delta();
+            let party_base = addr_with_delta(PARTY_BASE_V15, delta);
+            let box_addr = addr_with_delta(PC_BOXES_BASE_V15, delta)
+                .wrapping_add((box_index * BOX_STRIDE + box_slot * SIZE_6STORED) as u32);
+
+            let mut party_slots = Vec::with_capacity(6);
+            for i in 0..6usize {
+                let p_addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+                if !mem.is_readable(p_addr, LIVE_PARTY_SLOT_LEN as u32)
+                    || !mem.is_writable(p_addr, LIVE_PARTY_SLOT_LEN as u32)
+                {
+                    return Some("Party RAM unavailable".to_owned());
+                }
+                let mut buf = vec![0u8; LIVE_PARTY_SLOT_LEN];
+                mem.read_bytes(p_addr, &mut buf);
+                party_slots.push(buf);
+            }
+            if !mem.is_readable(box_addr, SIZE_6STORED as u32)
+                || !mem.is_writable(box_addr, SIZE_6STORED as u32)
+            {
+                return Some("PC Box RAM unavailable".to_owned());
+            }
+            let mut box_buf = vec![0u8; SIZE_6STORED];
+            mem.read_bytes(box_addr, &mut box_buf);
+
+            match swap_party_and_box_slot(&mut party_slots, party_slot, &mut box_buf) {
+                Ok((out_name, in_name)) => {
+                    let p_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+                    mem.write_bytes(p_addr, &party_slots[party_slot]);
+                    mem.write_bytes(box_addr, &box_buf);
+                    refresh_party_only(mem);
+                    if let Some(snap) = read_box_snapshot(mem, box_index, in_battle, zone_id) {
+                        *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                    }
+                    Some(format!(
+                        "Swapped {} ↔ {} (Box {})",
+                        out_name,
+                        in_name,
+                        box_index + 1
+                    ))
+                }
+                Err(msg) => Some(msg),
+            }
+        }
+        PcCommand::MoveBoxSlot {
+            src_box,
+            src_slot,
+            dst_box,
+            dst_slot,
+        } => {
+            if in_battle || zone_id <= 0 {
+                return Some("PC Anywhere is only available in the overworld".to_owned());
+            }
+            if src_box >= BOX_COUNT
+                || dst_box >= BOX_COUNT
+                || src_slot >= BOX_SLOTS
+                || dst_slot >= BOX_SLOTS
+            {
+                return Some("Invalid PC Box slot".to_owned());
+            }
+            if src_box == dst_box && src_slot == dst_slot {
+                return None;
+            }
+            let delta = live_ram_delta();
+            let base = addr_with_delta(PC_BOXES_BASE_V15, delta);
+            let src_addr = base.wrapping_add((src_box * BOX_STRIDE + src_slot * SIZE_6STORED) as u32);
+            let dst_addr = base.wrapping_add((dst_box * BOX_STRIDE + dst_slot * SIZE_6STORED) as u32);
+            if !mem.is_readable(src_addr, SIZE_6STORED as u32)
+                || !mem.is_writable(src_addr, SIZE_6STORED as u32)
+                || !mem.is_readable(dst_addr, SIZE_6STORED as u32)
+                || !mem.is_writable(dst_addr, SIZE_6STORED as u32)
+            {
+                return Some("PC Box RAM unavailable".to_owned());
+            }
+            let mut a = vec![0u8; SIZE_6STORED];
+            let mut b = vec![0u8; SIZE_6STORED];
+            mem.read_bytes(src_addr, &mut a);
+            mem.read_bytes(dst_addr, &mut b);
+            mem.write_bytes(src_addr, &b);
+            mem.write_bytes(dst_addr, &a);
+            if let Some(snap) = read_box_snapshot(mem, src_box, in_battle, zone_id) {
+                *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+            }
+            Some(format!("Moved PC slot -> Box {} #{}", dst_box + 1, dst_slot + 1))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_encrypted_mon(species: u16, exp: u32, egg: bool, nick: &str) -> Vec<u8> {
+        let mut p = vec![0u8; SIZE_6STORED];
+        let ec = 0x1020_3040u32 + (species as u32) * 0x2000;
+        p[0..4].copy_from_slice(&ec.to_le_bytes());
+        p[0x08..0x0A].copy_from_slice(&species.to_le_bytes());
+        p[0x10..0x14].copy_from_slice(&exp.to_le_bytes());
+        if egg {
+            p[0x74..0x78].copy_from_slice(&(1u32 << 30).to_le_bytes());
+            p[0xCA] = 10;
+        }
+        for (i, u) in nick.encode_utf16().enumerate() {
+            p[0x40 + i * 2..0x42 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let chk = pokexy_save::pk6_checksum(&p);
+        p[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pokexy_save::pk6_encrypt(&mut p);
+        p
+    }
+
+    #[test]
+    fn swaps_party_with_box_safely_and_guards_last_conscious_mon() {
+        let lead_stored = make_encrypted_mon(653, 125_000, false, "Fennekin");
+        let mut lead_live = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        build_live_party_slot_from_stored(&lead_stored, [40, 45, 40, 60, 62, 60], 0, &mut lead_live)
+            .unwrap();
+
+        let mut egg_box = make_encrypted_mon(133, 0, true, "Egg");
+        let mut mon_box = make_encrypted_mon(656, 8_000, false, "Froakie");
+
+        let mut party = vec![lead_live, vec![0u8; LIVE_PARTY_SLOT_LEN]];
+        // Swapping last conscious mon with an Egg must fail cleanly without mutation
+        let err = swap_party_and_box_slot(&mut party, 0, &mut egg_box).unwrap_err();
+        assert!(err.contains("last conscious"));
+
+        // Swapping with a non-Egg mon succeeds and sets valid +0x158 stats on new party slot
+        let (out_name, in_name) =
+            swap_party_and_box_slot(&mut party, 0, &mut mon_box).expect("valid swap");
+        assert_eq!(out_name, "Fennekin");
+        assert_eq!(in_name, "Froakie");
+
+        let new_party0 = pokexy_save::parse_live_ram_party_slot(1, &party[0]).unwrap();
+        assert_eq!(new_party0.species, 656);
+        assert_eq!(new_party0.level, 20);
+        assert!(new_party0.hp_max > 10);
+
+        let moved_to_box = pokexy_save::parse_live_ram_party_slot(1, &mon_box).unwrap();
+        assert_eq!(moved_to_box.species, 653);
+    }
+}

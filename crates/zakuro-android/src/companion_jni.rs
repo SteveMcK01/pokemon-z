@@ -1,6 +1,6 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
-use crate::{pokexy_live, pokexy_save, pokexy_types};
+use crate::{pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_types};
 use jni::{
     objects::{JObject, JString},
     sys::{jboolean, jfloat, jint, jstring},
@@ -162,4 +162,76 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeDismis
     _: JObject<'_>,
 ) {
     pokexy_live::dismiss_repel_prompt();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeZoneMapJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_map::zone_map_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRequestZoneMap(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    zone_id: jint,
+) {
+    pokexy_map::request_zone_map(zone_id);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLivePcBoxJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_pc::live_pc_box_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRequestPcBox(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    box_index: jint,
+) {
+    if let Ok(idx) = usize::try_from(box_index) {
+        pokexy_pc::request_box(idx);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcSwapParty(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    party_slot: jint,
+    box_index: jint,
+    box_slot: jint,
+) {
+    if let (Ok(ps), Ok(bi), Ok(bs)) = (
+        usize::try_from(party_slot),
+        usize::try_from(box_index),
+        usize::try_from(box_slot),
+    ) {
+        pokexy_pc::request_swap_party(ps, bi, bs);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcMoveSlot(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    src_box: jint,
+    src_slot: jint,
+    dst_box: jint,
+    dst_slot: jint,
+) {
+    if let (Ok(sb), Ok(ss), Ok(db), Ok(ds)) = (
+        usize::try_from(src_box),
+        usize::try_from(src_slot),
+        usize::try_from(dst_box),
+        usize::try_from(dst_slot),
+    ) {
+        pokexy_pc::request_move_slot(sb, ss, db, ds);
+    }
 }

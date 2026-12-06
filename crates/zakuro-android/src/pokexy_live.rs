@@ -11,6 +11,7 @@ use std::sync::RwLock;
 
 static LIVE_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static LIVE_ZONE_SOURCE: AtomicU8 = AtomicU8::new(0);
+static LIVE_RAM_DELTA: AtomicI32 = AtomicI32::new(0);
 static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
 static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
@@ -47,7 +48,7 @@ pub const ITEM_REPEL: u16 = 79;
 pub const ITEM_SUPER_REPEL: u16 = 76;
 pub const ITEM_MAX_REPEL: u16 = 77;
 
-const STRIDE_PARTY_RAM: u32 = 0x1E4;
+pub const STRIDE_PARTY_RAM: u32 = 0x1E4;
 const SIZE_6PARTY: usize = 0x104;
 const SIZE_6STORED: usize = 0xE8;
 const BTL_POKE_SIZE: usize = 0x160;
@@ -77,6 +78,10 @@ pub struct LivePlayerBattler {
 pub struct LiveHudSnapshot {
     pub zone_id: i32,
     pub zone_source: u8,
+    pub ram_delta: i32,
+    pub player_tx: f32,
+    pub player_ty: f32,
+    pub player_rot: u16,
     pub in_battle: bool,
     pub player_battler: Option<LivePlayerBattler>,
     pub enemy_battler: Option<PartyMonSummary>,
@@ -100,6 +105,24 @@ pub fn live_zone_id() -> i32 {
 
 pub fn live_zone_source() -> u8 {
     LIVE_ZONE_SOURCE.load(Ordering::Acquire)
+}
+
+pub fn live_ram_delta() -> i32 {
+    LIVE_RAM_DELTA.load(Ordering::Acquire)
+}
+
+/// Immediately updates the cached `LIVE_HUD` party vector from live RAM (used after paused PC swaps).
+pub fn refresh_party_only(mem: &mut zakuro_core::memory::Memory) {
+    let party = read_live_overworld_party(mem, live_ram_delta());
+    if let Ok(mut guard) = LIVE_HUD.write() {
+        if let Some(snap) = guard.as_mut() {
+            snap.party = party;
+        }
+    }
+}
+
+pub fn addr_with_delta(base: u32, delta: i32) -> u32 {
+    base.wrapping_add(delta as u32)
 }
 
 pub fn live_in_battle() -> bool {
@@ -200,6 +223,10 @@ pub fn live_hud_json() -> String {
         None => serde_json::json!({
             "zone_id": live_zone_id(),
             "zone_source": live_zone_source(),
+            "ram_delta": live_ram_delta(),
+            "player_tx": 0.0,
+            "player_ty": 0.0,
+            "player_rot": 0,
             "in_battle": false,
             "party": [],
             "daycare": [],
@@ -221,6 +248,7 @@ pub fn live_hud_json() -> String {
 pub fn clear_live_zone() {
     LIVE_ZONE_ID.store(-1, Ordering::Release);
     LIVE_ZONE_SOURCE.store(0, Ordering::Release);
+    LIVE_RAM_DELTA.store(0, Ordering::Release);
     LIVE_IN_BATTLE.store(false, Ordering::Release);
     PENDING_REPEL_ITEM.store(0, Ordering::Release);
     DISMISS_REPEL_FLAG.store(false, Ordering::Release);
@@ -254,8 +282,16 @@ fn read_u32(mem: &mut zakuro_core::memory::Memory, addr: u32) -> Option<u32> {
     Some(u32::from_le_bytes(b))
 }
 
-/// Validates a 0x100-byte `Situation6` slice where offsets match `PKHeX/Situation6.cs`.
-pub fn match_situation_slice(buf: &[u8]) -> Option<u16> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SituationPose {
+    pub zone_id: u16,
+    pub tile_x: f32,
+    pub tile_y: f32,
+    pub rot: u16,
+}
+
+/// Validates a 0x100-byte `Situation6` slice and extracts `(zone_id, tile_x, tile_y, rot)`.
+pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
     if buf.len() < 0xF8 {
         return None;
     }
@@ -273,14 +309,24 @@ pub fn match_situation_slice(buf: &[u8]) -> Option<u16> {
         return None;
     }
     let x = f32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]);
-    let y = f32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
-    if !x.is_finite() || !y.is_finite() || x.abs() > 20_000.0 || y.abs() > 20_000.0 {
+    let z = f32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
+    if !x.is_finite() || !z.is_finite() || x.abs() > 20_000.0 || z.abs() > 20_000.0 {
         return None;
     }
-    if x == 0.0 && y == 0.0 {
+    if x == 0.0 && z == 0.0 {
         return None;
     }
-    Some(m1)
+    Some(SituationPose {
+        zone_id: m1,
+        tile_x: (x - 9.0) / 18.0,
+        tile_y: (z - 9.0) / 18.0,
+        rot: r1,
+    })
+}
+
+/// Validates a 0x100-byte `Situation6` slice where offsets match `PKHeX/Situation6.cs`.
+pub fn match_situation_slice(buf: &[u8]) -> Option<u16> {
+    parse_situation_slice(buf).map(|p| p.zone_id)
 }
 
 /// Parses an active Gen 6 battle entity (`BtlPoke`) verifying species `1..=721` and sane HP/PP.
@@ -315,25 +361,69 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
     })
 }
 
-fn check_situation_addr(mem: &mut zakuro_core::memory::Memory, base: u32) -> Option<u16> {
+fn check_situation_addr(mem: &mut zakuro_core::memory::Memory, base: u32) -> Option<SituationPose> {
     if !mem.is_readable(base, 0xF8) {
         return None;
     }
     let mut buf = [0u8; 0xF8];
     mem.read_bytes(base, &mut buf);
-    match_situation_slice(&buf)
+    parse_situation_slice(&buf)
+}
+
+fn probe_party_slot0_valid(mem: &mut zakuro_core::memory::Memory, base: u32) -> bool {
+    if !mem.is_readable(base, pokexy_save::LIVE_PARTY_SLOT_LEN as u32) {
+        return false;
+    }
+    let mut buf = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+    mem.read_bytes(base, &mut buf);
+    pokexy_save::parse_live_ram_party_slot(1, &buf).is_some()
+}
+
+fn detect_ram_delta(mem: &mut zakuro_core::memory::Memory) -> i32 {
+    if probe_party_slot0_valid(mem, PARTY_BASE_ADDR) {
+        0
+    } else if probe_party_slot0_valid(mem, addr_with_delta(PARTY_BASE_ADDR, -0x10)) {
+        -0x10
+    } else {
+        live_ram_delta()
+    }
+}
+
+fn read_live_overworld_party(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Vec<PartyMonSummary> {
+    let base = addr_with_delta(PARTY_BASE_ADDR, delta);
+    let mut out = Vec::with_capacity(6);
+    let mut buf = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+    for i in 0..6u32 {
+        let addr = base.wrapping_add(i * STRIDE_PARTY_RAM);
+        if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32) {
+            break;
+        }
+        mem.read_bytes(addr, &mut buf);
+        if let Some(mon) = pokexy_save::parse_live_ram_party_slot((i + 1) as usize, &buf) {
+            out.push(mon);
+        }
+    }
+    out
 }
 
 fn read_party_array(mem: &mut zakuro_core::memory::Memory, base: u32) -> Vec<PartyMonSummary> {
     let mut out = Vec::with_capacity(6);
-    let mut buf = [0u8; SIZE_6PARTY];
+    let mut buf = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
     for i in 0..6u32 {
         let addr = base.wrapping_add(i * STRIDE_PARTY_RAM);
-        if !mem.is_readable(addr, SIZE_6PARTY as u32) {
-            break;
+        if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32) {
+            if !mem.is_readable(addr, SIZE_6PARTY as u32) {
+                break;
+            }
+            let mut small = [0u8; SIZE_6PARTY];
+            mem.read_bytes(addr, &mut small);
+            if let Some(mon) = pokexy_save::parse_pk6_summary((i + 1) as usize, &small, true) {
+                out.push(mon);
+            }
+            continue;
         }
         mem.read_bytes(addr, &mut buf);
-        if let Some(mon) = pokexy_save::parse_pk6_summary((i + 1) as usize, &buf, true) {
+        if let Some(mon) = pokexy_save::parse_live_ram_party_slot((i + 1) as usize, &buf) {
             out.push(mon);
         }
     }
@@ -377,53 +467,69 @@ pub struct LiveZoneTracker {
     frame_counter: u32,
     scan_cooldown: u32,
     last_logged_zone: i32,
+    last_logged_delta: i32,
+    last_pose: Option<SituationPose>,
     prev_repel_steps: u8,
     last_repel_item: u16,
     repel_prompt: bool,
     dismissed_repel_cycle: bool,
 }
 
-fn read_zukan_caught_live(mem: &mut zakuro_core::memory::Memory, species: u16) -> Option<bool> {
+fn read_zukan_caught_live(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    species: u16,
+) -> Option<bool> {
     if species == 0 || species > 721 {
         return None;
     }
-    let ptr = read_u32(mem, ZUKAN_PTR_ADDR)?;
-    if !(0x0800_0000..0x08DF_0000).contains(&ptr) {
-        return None;
-    }
+    let ptr = read_u32(mem, addr_with_delta(ZUKAN_PTR_ADDR, delta))
+        .filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
+        .or_else(|| {
+            read_u32(mem, ZUKAN_PTR_ADDR)
+                .filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
+        })?;
     let idx = (species - 1) as u32;
     let byte = read_u8(mem, ptr.wrapping_add(0x0C + (idx >> 3)))?;
     Some((byte & (1u8 << (idx & 7))) != 0)
 }
 
-fn apply_repel_from_ram(mem: &mut zakuro_core::memory::Memory, item_id: u16) -> Option<u16> {
+fn apply_repel_from_ram(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    item_id: u16,
+) -> Option<u16> {
     let steps = repel_steps_for_item(item_id)?;
-    if !mem.is_readable(ITEMS_POUCH_ADDR, ITEMS_POUCH_LEN as u32)
-        || !mem.is_writable(ITEMS_POUCH_ADDR, ITEMS_POUCH_LEN as u32)
-        || !mem.is_writable(ENCOUNT_REPEL_ITEM_ADDR, 3)
+    let pouch_addr = addr_with_delta(ITEMS_POUCH_ADDR, delta);
+    let repel_addr = addr_with_delta(ENCOUNT_REPEL_ITEM_ADDR, delta);
+    if !mem.is_readable(pouch_addr, ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(pouch_addr, ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(repel_addr, 3)
     {
         return None;
     }
     let mut raw = vec![0u8; ITEMS_POUCH_LEN];
-    mem.read_bytes(ITEMS_POUCH_ADDR, &mut raw);
+    mem.read_bytes(pouch_addr, &mut raw);
     parse_items_pouch(&raw)?;
     let rem = consume_item_from_pouch(&mut raw, item_id)?;
-    mem.write_bytes(ITEMS_POUCH_ADDR, &raw);
+    mem.write_bytes(pouch_addr, &raw);
     let mut header = [0u8; 3];
     header[0..2].copy_from_slice(&item_id.to_le_bytes());
     header[2] = steps;
-    mem.write_bytes(ENCOUNT_REPEL_ITEM_ADDR, &header);
+    mem.write_bytes(repel_addr, &header);
     Some(rem)
 }
 
 fn read_items_pouch_summary(
     mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
 ) -> ([u16; 3], Vec<LiveBagItem>, bool) {
-    if !mem.is_readable(ITEMS_POUCH_ADDR, ITEMS_POUCH_LEN as u32) {
+    let pouch_addr = addr_with_delta(ITEMS_POUCH_ADDR, delta);
+    if !mem.is_readable(pouch_addr, ITEMS_POUCH_LEN as u32) {
         return ([0, 0, 0], Vec::new(), false);
     }
     let mut raw = vec![0u8; ITEMS_POUCH_LEN];
-    mem.read_bytes(ITEMS_POUCH_ADDR, &mut raw);
+    mem.read_bytes(pouch_addr, &mut raw);
     let Some(items) = parse_items_pouch(&raw) else {
         return ([0, 0, 0], Vec::new(), false);
     };
@@ -462,8 +568,15 @@ impl LiveZoneTracker {
         let dismissed_now = DISMISS_REPEL_FLAG.swap(false, Ordering::AcqRel);
         let mut force_refresh = false;
 
+        let delta = detect_ram_delta(mem);
+        LIVE_RAM_DELTA.store(delta, Ordering::Release);
+        if delta != self.last_logged_delta {
+            self.last_logged_delta = delta;
+            log::info!("LiveRAM: calibrated XY save delta={delta}");
+        }
+
         if pending_item != 0 {
-            if let Some(rem) = apply_repel_from_ram(mem, pending_item) {
+            if let Some(rem) = apply_repel_from_ram(mem, delta, pending_item) {
                 self.last_repel_item = pending_item;
                 self.repel_prompt = false;
                 self.dismissed_repel_cycle = false;
@@ -488,8 +601,9 @@ impl LiveZoneTracker {
 
         // 1) Active Kalos zone update
         if let Some(base) = self.situation_base {
-            if let Some(zone) = check_situation_addr(mem, base) {
-                self.publish_zone(zone as i32, 1);
+            if let Some(pose) = check_situation_addr(mem, base) {
+                self.last_pose = Some(pose);
+                self.publish_zone(pose.zone_id as i32, 1);
             } else {
                 self.situation_base = None;
             }
@@ -497,10 +611,11 @@ impl LiveZoneTracker {
         if self.situation_base.is_none() {
             let mut found = false;
             for addr in KNOWN_SITUATION_ADDRS {
-                if let Some(zone) = check_situation_addr(mem, addr) {
+                if let Some(pose) = check_situation_addr(mem, addr) {
                     self.situation_base = Some(addr);
+                    self.last_pose = Some(pose);
                     log::info!("Radar: locked Situation6 zone tracker at 0x{addr:08X}");
-                    self.publish_zone(zone as i32, 1);
+                    self.publish_zone(pose.zone_id as i32, 1);
                     found = true;
                     break;
                 }
@@ -517,12 +632,14 @@ impl LiveZoneTracker {
                 if self.scan_cooldown == 0 {
                     let mut addr = SITUATION_SCAN_START;
                     while addr < SITUATION_SCAN_END {
-                        if let Some(zone) = check_situation_addr(mem, addr) {
+                        if let Some(pose) = check_situation_addr(mem, addr) {
                             self.situation_base = Some(addr);
+                            self.last_pose = Some(pose);
                             log::info!(
-                                "Radar: scanned Situation6 zone tracker -> 0x{addr:08X} (zone {zone})"
+                                "Radar: scanned Situation6 zone tracker -> 0x{addr:08X} (zone {})",
+                                pose.zone_id
                             );
-                            self.publish_zone(zone as i32, 1);
+                            self.publish_zone(pose.zone_id as i32, 1);
                             break;
                         }
                         addr = addr.wrapping_add(4);
@@ -560,27 +677,33 @@ impl LiveZoneTracker {
         }
         let enemy_caught = enemy_battler
             .as_ref()
-            .and_then(|e| read_zukan_caught_live(mem, e.species));
+            .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
 
-        let party = read_party_array(mem, PARTY_BASE_ADDR);
-        let dc0 = read_daycare_slot(mem, 1, DAYCARE_1_FLAG_ADDR, DAYCARE_1_PK6_ADDR);
-        let dc1 = read_daycare_slot(mem, 2, DAYCARE_2_FLAG_ADDR, DAYCARE_2_PK6_ADDR);
-        let egg_available = read_u8(mem, DAYCARE_EGG_READY_ADDR) == Some(1);
+        let party = read_live_overworld_party(mem, delta);
+        let dc0 = read_daycare_slot(
+            mem,
+            1,
+            addr_with_delta(DAYCARE_1_FLAG_ADDR, delta),
+            addr_with_delta(DAYCARE_1_PK6_ADDR, delta),
+        );
+        let dc1 = read_daycare_slot(
+            mem,
+            2,
+            addr_with_delta(DAYCARE_2_FLAG_ADDR, delta),
+            addr_with_delta(DAYCARE_2_PK6_ADDR, delta),
+        );
+        let egg_available = read_u8(mem, addr_with_delta(DAYCARE_EGG_READY_ADDR, delta)) == Some(1);
 
-        let badges = read_u8(mem, MISC_BADGES_ADDR)
+        let badges = read_u8(mem, addr_with_delta(MISC_BADGES_ADDR, delta))
             .map(|b| b.count_ones() as u8)
             .unwrap_or(0);
         let level_cap = kalos_level_cap_for_badges(badges);
 
-        let (mut repel_counts, pokeballs, bag_valid) = read_items_pouch_summary(mem);
-        let mut repel_item = read_u16(mem, ENCOUNT_REPEL_ITEM_ADDR)
+        let (mut repel_counts, pokeballs, bag_valid) = read_items_pouch_summary(mem, delta);
+        let mut repel_item = read_u16(mem, addr_with_delta(ENCOUNT_REPEL_ITEM_ADDR, delta))
             .filter(|&id| repel_steps_for_item(id).is_some())
             .unwrap_or(0);
-        let mut repel_steps = if cfg.no_random_encounters {
-            read_u8(mem, ENCOUNT_REPEL_STEPS_ADDR).unwrap_or(0)
-        } else {
-            read_u8(mem, ENCOUNT_REPEL_STEPS_ADDR).unwrap_or(0)
-        };
+        let mut repel_steps = read_u8(mem, addr_with_delta(ENCOUNT_REPEL_STEPS_ADDR, delta)).unwrap_or(0);
         if repel_item != 0 {
             self.last_repel_item = repel_item;
         }
@@ -611,7 +734,7 @@ impl LiveZoneTracker {
                     _ => false,
                 });
                 if let Some(chosen) = preferred {
-                    if let Some(rem) = apply_repel_from_ram(mem, chosen) {
+                    if let Some(rem) = apply_repel_from_ram(mem, delta, chosen) {
                         repel_item = chosen;
                         repel_steps = repel_steps_for_item(chosen).unwrap_or(100);
                         match chosen {
@@ -636,10 +759,20 @@ impl LiveZoneTracker {
             }
         }
         self.prev_repel_steps = repel_steps;
+        let pose = self.last_pose.unwrap_or(SituationPose {
+            zone_id: 0,
+            tile_x: 0.0,
+            tile_y: 0.0,
+            rot: 0,
+        });
 
         let snapshot = LiveHudSnapshot {
             zone_id,
             zone_source: live_zone_source(),
+            ram_delta: delta,
+            player_tx: pose.tile_x,
+            player_ty: pose.tile_y,
+            player_rot: pose.rot,
             in_battle,
             player_battler,
             enemy_battler,
@@ -690,6 +823,10 @@ mod tests {
         buf[0x10..0x14].copy_from_slice(&369.0f32.to_le_bytes());
         buf[0x18..0x1C].copy_from_slice(&495.0f32.to_le_bytes());
         assert_eq!(match_situation_slice(&buf), Some(37));
+        let pose = parse_situation_slice(&buf).expect("pose");
+        assert!((pose.tile_x - 20.0).abs() < 0.01);
+        assert!((pose.tile_y - 27.0).abs() < 0.01);
+        assert_eq!(pose.rot, 1);
 
         buf[0xF4] = 99;
         assert_eq!(match_situation_slice(&buf), None);

@@ -1,6 +1,7 @@
 //! PKForge-safe Gen 6 (`SAV6XY`, 415,232 bytes / 0x65600) parser, inspector,
 //! and atomic PC Box / Bag Auto-Sorter with exact BlockInfo6 CRC-16-CCITT recalculation.
 
+use crate::pokexy_dex::{level_for_exp, species_growth_rate};
 use serde::Serialize;
 
 pub const SAV6XY_SIZE: usize = 0x65600;
@@ -19,8 +20,11 @@ const DAYCARE_OFFSET: usize = 0x1B200;
 const BOX_OFFSET: usize = 0x22600;
 const BOX_LEN: usize = 0x34AD0; // 31 * 30 * 232
 
-const SIZE_6STORED: usize = 0xE8; // 232
+pub const SIZE_6STORED: usize = 0xE8; // 232
 const SIZE_6PARTY: usize = 0x104; // 260
+pub const LIVE_PARTY_SLOT_LEN: usize = 0x174;
+const LIVE_STATS_OFFSET: usize = 0x158;
+const LIVE_STATS_LEN: usize = 0x1C;
 const BOX_COUNT: usize = 31;
 const BOX_SLOTS: usize = 30;
 const TOTAL_BOX_SLOTS: usize = BOX_COUNT * BOX_SLOTS; // 930
@@ -261,6 +265,290 @@ pub fn clamp_party_pk6_exp(encrypted: &mut [u8], max_exp: u32, max_level: u8) ->
     }
     encrypted.copy_from_slice(&buf);
     true
+}
+
+fn nature_stat_mult(nature: u8, stat_idx_0_to_4: usize, val: u32) -> u16 {
+    let up = (nature / 5) as usize;
+    let down = (nature % 5) as usize;
+    if up == down {
+        return val as u16;
+    }
+    if stat_idx_0_to_4 == up {
+        ((val * 11) / 10) as u16
+    } else if stat_idx_0_to_4 == down {
+        ((val * 9) / 10) as u16
+    } else {
+        val as u16
+    }
+}
+
+fn calc_party_stat(base: u8, iv: u8, ev: u8, lv: u8) -> u32 {
+    (((2 * (base as u32) + (iv as u32) + ((ev as u32) / 4)) * (lv as u32)) / 100) + 5
+}
+
+fn calc_party_hp(species: u16, base: u8, iv: u8, ev: u8, lv: u8) -> u16 {
+    if species == 292 {
+        return 1;
+    }
+    ((((2 * (base as u32) + (iv as u32) + ((ev as u32) / 4)) * (lv as u32)) / 100)
+        + (lv as u32)
+        + 10) as u16
+}
+
+fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
+    if buf.len() < SIZE_6STORED {
+        return None;
+    }
+    let sanity = u16::from_le_bytes([buf[0x04], buf[0x05]]);
+    let species = u16::from_le_bytes([buf[0x08], buf[0x09]]);
+    if sanity != 0 || species == 0 || species > 721 {
+        return None;
+    }
+    let chk = u16::from_le_bytes([buf[0x06], buf[0x07]]);
+    if chk != pk6_checksum(buf) {
+        return None;
+    }
+
+    let held_item = u16::from_le_bytes([buf[0x0A], buf[0x0B]]);
+    let tid = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
+    let sid = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
+    let exp = u32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]);
+    let ability = buf[0x14];
+    let pid = u32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
+    let tsv = (tid ^ sid) >> 4;
+    let psv = (((pid >> 16) as u16) ^ (pid as u16)) >> 4;
+    let is_shiny = tsv == psv;
+    let nature = buf[0x1C];
+    let form = buf[0x1D] >> 3;
+    let evs = [buf[0x1E], buf[0x1F], buf[0x20], buf[0x21], buf[0x22], buf[0x23]];
+    let nickname = read_utf16_string(&buf[0x40..0x5A]);
+    let moves = [
+        u16::from_le_bytes([buf[0x5A], buf[0x5B]]),
+        u16::from_le_bytes([buf[0x5C], buf[0x5D]]),
+        u16::from_le_bytes([buf[0x5E], buf[0x5F]]),
+        u16::from_le_bytes([buf[0x60], buf[0x61]]),
+    ];
+    let iv32 = u32::from_le_bytes([buf[0x74], buf[0x75], buf[0x76], buf[0x77]]);
+    let ivs = [
+        (iv32 & 0x1F) as u8,
+        ((iv32 >> 5) & 0x1F) as u8,
+        ((iv32 >> 10) & 0x1F) as u8,
+        ((iv32 >> 15) & 0x1F) as u8,
+        ((iv32 >> 20) & 0x1F) as u8,
+        ((iv32 >> 25) & 0x1F) as u8,
+    ];
+    let is_egg = ((iv32 >> 30) & 1) == 1;
+    let handler = buf[0x93];
+    let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
+    let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
+    let egg_steps = (egg_cycles as u32) * 256;
+    let egg_steps_flame = (egg_cycles as u32) * 128;
+
+    let computed_level = if is_egg {
+        1
+    } else {
+        level_for_exp(species_growth_rate(species), exp)
+    };
+
+    Some(PartyMonSummary {
+        slot,
+        species,
+        form,
+        nickname,
+        level: computed_level,
+        exp,
+        hp: 0,
+        hp_max: 0,
+        held_item,
+        ability,
+        nature,
+        moves,
+        ivs,
+        evs,
+        is_shiny,
+        is_egg,
+        egg_cycles,
+        egg_steps,
+        egg_steps_flame,
+    })
+}
+
+fn decrypt_tail_if_valid(tail_enc: &[u8], pv: u32) -> Option<(u8, u16, u16)> {
+    if tail_enc.len() < LIVE_STATS_LEN {
+        return None;
+    }
+    let mut tail = tail_enc[..LIVE_STATS_LEN].to_vec();
+    if pk6_is_encrypted_tail_likely(&tail) {
+        crypt_array(&mut tail, pv);
+    }
+    let lv = tail[4];
+    let hp = u16::from_le_bytes([tail[8], tail[9]]);
+    let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
+    if (1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max {
+        Some((lv, hp, hp_max))
+    } else {
+        None
+    }
+}
+
+fn pk6_is_encrypted_tail_likely(tail: &[u8]) -> bool {
+    let lv = tail[4];
+    let hp = u16::from_le_bytes([tail[8], tail[9]]);
+    let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
+    !((1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max && tail[22..28] == [0; 6])
+}
+
+/// Parses a live RAM party slot (`0x174` bytes, with stats at `+0x158` in XY/ORAS RAM, falling back to `+0xE8` or EXP).
+pub(crate) fn parse_live_ram_party_slot(slot: usize, raw_slot: &[u8]) -> Option<PartyMonSummary> {
+    if raw_slot.len() < SIZE_6STORED || raw_slot[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut stored = raw_slot[..SIZE_6STORED].to_vec();
+    let encrypted = pk6_is_encrypted(&stored);
+    pk6_decrypt_if_needed(&mut stored);
+    let mut mon = parse_decrypted_stored(slot, &stored)?;
+    let pv = u32::from_le_bytes([stored[0], stored[1], stored[2], stored[3]]);
+
+    let live_tail = if raw_slot.len() >= LIVE_PARTY_SLOT_LEN {
+        let mut t = raw_slot[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].to_vec();
+        if encrypted {
+            crypt_array(&mut t, pv);
+        }
+        let lv = t[4];
+        let hp = u16::from_le_bytes([t[8], t[9]]);
+        let hp_max = u16::from_le_bytes([t[10], t[11]]);
+        if (1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max {
+            Some((lv, hp, hp_max))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((lv, hp, hp_max)) = live_tail.or_else(|| {
+        if raw_slot.len() >= SIZE_6PARTY {
+            decrypt_tail_if_valid(&raw_slot[SIZE_6STORED..SIZE_6PARTY], pv)
+        } else {
+            None
+        }
+    }) {
+        mon.level = lv;
+        mon.hp = hp;
+        mon.hp_max = hp_max;
+    }
+    Some(mon)
+}
+
+/// Clamps live RAM party slot (`0x174` bytes) EXP & level in both stored block and `+0x158`/`+0xE8` stats tails.
+pub fn clamp_live_ram_party_slot_exp(raw_slot: &mut [u8], max_exp: u32, max_level: u8) -> bool {
+    if raw_slot.len() < LIVE_PARTY_SLOT_LEN || raw_slot[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return false;
+    }
+    let was_encrypted = pk6_is_encrypted(&raw_slot[..SIZE_6STORED]);
+    let mut stored = raw_slot[..SIZE_6STORED].to_vec();
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut stored);
+    }
+    let sanity = u16::from_le_bytes([stored[0x04], stored[0x05]]);
+    let species = u16::from_le_bytes([stored[0x08], stored[0x09]]);
+    let chk = u16::from_le_bytes([stored[0x06], stored[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&stored) {
+        return false;
+    }
+    let iv32 = u32::from_le_bytes([stored[0x74], stored[0x75], stored[0x76], stored[0x77]]);
+    if ((iv32 >> 30) & 1) == 1 {
+        return false;
+    }
+    let pv = u32::from_le_bytes([stored[0], stored[1], stored[2], stored[3]]);
+    let mut changed = false;
+
+    let exp = u32::from_le_bytes([stored[0x10], stored[0x11], stored[0x12], stored[0x13]]);
+    if exp > max_exp {
+        stored[0x10..0x14].copy_from_slice(&max_exp.to_le_bytes());
+        let new_chk = pk6_checksum(&stored);
+        stored[0x06..0x08].copy_from_slice(&new_chk.to_le_bytes());
+        if was_encrypted {
+            pk6_encrypt(&mut stored);
+        }
+        raw_slot[..SIZE_6STORED].copy_from_slice(&stored);
+        changed = true;
+    }
+
+    for tail_off in [LIVE_STATS_OFFSET, SIZE_6STORED] {
+        let mut tail = raw_slot[tail_off..tail_off + LIVE_STATS_LEN].to_vec();
+        if was_encrypted {
+            crypt_array(&mut tail, pv);
+        }
+        let lv = tail[4];
+        let hp = u16::from_le_bytes([tail[8], tail[9]]);
+        let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
+        if (1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max && lv > max_level
+        {
+            tail[4] = max_level;
+            if was_encrypted {
+                crypt_array(&mut tail, pv);
+            }
+            raw_slot[tail_off..tail_off + LIVE_STATS_LEN].copy_from_slice(&tail);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Converts a 232-byte encrypted stored `PK6` into a full `0x174`-byte live RAM party slot.
+pub fn build_live_party_slot_from_stored(
+    stored_pk6: &[u8],
+    base_stats: [u8; 6],
+    growth: u8,
+    out_slot: &mut [u8],
+) -> Result<(), String> {
+    if stored_pk6.len() < SIZE_6STORED {
+        return Err("stored PK6 slice too small".to_owned());
+    }
+    if out_slot.len() < LIVE_PARTY_SLOT_LEN {
+        return Err("target live party slot buffer too small".to_owned());
+    }
+    let mut plain = stored_pk6[..SIZE_6STORED].to_vec();
+    let was_encrypted = pk6_is_encrypted(&plain);
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut plain);
+    }
+    let mon = parse_decrypted_stored(1, &plain)
+        .ok_or_else(|| "invalid or corrupted stored PK6 checksum".to_owned())?;
+    let pv = u32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+    let lv = if mon.is_egg {
+        1
+    } else {
+        level_for_exp(growth, mon.exp)
+    };
+    let hp_max = calc_party_hp(mon.species, base_stats[0], mon.ivs[0], mon.evs[0], lv);
+    let atk = nature_stat_mult(mon.nature, 0, calc_party_stat(base_stats[1], mon.ivs[1], mon.evs[1], lv));
+    let def = nature_stat_mult(mon.nature, 1, calc_party_stat(base_stats[2], mon.ivs[2], mon.evs[2], lv));
+    let spe = nature_stat_mult(mon.nature, 2, calc_party_stat(base_stats[3], mon.ivs[3], mon.evs[3], lv));
+    let spa = nature_stat_mult(mon.nature, 3, calc_party_stat(base_stats[4], mon.ivs[4], mon.evs[4], lv));
+    let spd = nature_stat_mult(mon.nature, 4, calc_party_stat(base_stats[5], mon.ivs[5], mon.evs[5], lv));
+
+    let mut enc_tail = [0u8; LIVE_STATS_LEN];
+    enc_tail[4] = lv;
+    enc_tail[8..10].copy_from_slice(&hp_max.to_le_bytes());
+    enc_tail[10..12].copy_from_slice(&hp_max.to_le_bytes());
+    enc_tail[12..14].copy_from_slice(&atk.to_le_bytes());
+    enc_tail[14..16].copy_from_slice(&def.to_le_bytes());
+    enc_tail[16..18].copy_from_slice(&spe.to_le_bytes());
+    enc_tail[18..20].copy_from_slice(&spa.to_le_bytes());
+    enc_tail[20..22].copy_from_slice(&spd.to_le_bytes());
+    crypt_array(&mut enc_tail, pv);
+
+    if was_encrypted {
+        out_slot[..SIZE_6STORED].copy_from_slice(&stored_pk6[..SIZE_6STORED]);
+    } else {
+        pk6_encrypt(&mut plain);
+        out_slot[..SIZE_6STORED].copy_from_slice(&plain);
+    }
+    out_slot[SIZE_6STORED..LIVE_STATS_OFFSET].fill(0);
+    out_slot[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].copy_from_slice(&enc_tail);
+    Ok(())
 }
 
 pub fn pk6_checksum(data: &[u8]) -> u16 {
@@ -857,5 +1145,34 @@ mod tests {
         let mut egg = make_pk6(133, 5000, 0x1122, 1, Some(5));
         egg.resize(SIZE_6PARTY, 0);
         assert!(!clamp_party_pk6_exp(&mut egg, 1000, 12));
+    }
+
+    #[test]
+    fn builds_and_parses_live_ram_party_slot_at_0x158() {
+        let mut stored = make_pk6(292, 125_000, 0x1234, 0xCAFE_BABE, None); // Shedinja (Lv 50 MedFast)
+        let mut plain = stored.clone();
+        pk6_decrypt_if_needed(&mut plain);
+        plain[0x1C] = 3; // Adamant (+Atk, -SpA)
+        let chk = pk6_checksum(&plain);
+        plain[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pk6_encrypt(&mut plain);
+        stored.copy_from_slice(&plain);
+
+        let mut live_slot = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        let base = [1, 90, 45, 40, 30, 30];
+        build_live_party_slot_from_stored(&stored, base, 0, &mut live_slot)
+            .expect("build live slot");
+
+        let parsed = parse_live_ram_party_slot(2, &live_slot).expect("parse live slot");
+        assert_eq!(parsed.slot, 2);
+        assert_eq!(parsed.species, 292);
+        assert_eq!(parsed.level, 50);
+        assert_eq!((parsed.hp, parsed.hp_max), (1, 1)); // Shedinja always 1 HP
+
+        // Verify live EXP clamping updates both +0x158 level and checksummed stored block
+        assert!(clamp_live_ram_party_slot_exp(&mut live_slot, 1728, 12));
+        let clamped = parse_live_ram_party_slot(2, &live_slot).expect("clamped live slot");
+        assert_eq!(clamped.level, 12);
+        assert_eq!(clamped.exp, 1728);
     }
 }

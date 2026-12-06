@@ -9,7 +9,9 @@ use crate::{
     platform,
     pokexy_config::{self, PokeZConfig},
     pokexy_live,
+    pokexy_map,
     pokexy_patches::PokeZPatcher,
+    pokexy_pc,
     sensors::Sensors,
     settings::{Advanced, Binding, Layout, RightStick},
     touch_controls::TouchController,
@@ -975,6 +977,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     aspect_patcher.reset();
                     zone_tracker.reset();
                     patcher.reset();
+                    pokexy_map::clear();
+                    pokexy_pc::clear();
                     active_aspect = None;
                     last_display_key = None;
                     touch_ctrl.clear();
@@ -1120,6 +1124,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         if destroy {
             break;
+        }
+        if let Some(sys) = system.as_mut() {
+            if let Some(title) = sys.title.as_ref() {
+                pokexy_map::sync_zone_map(title, pokexy_live::live_zone_id());
+            }
+            if let Some(msg) = pokexy_pc::process_pc_commands(
+                &mut sys.memory,
+                pokexy_live::live_in_battle(),
+                pokexy_live::live_zone_id(),
+            ) {
+                platform::message(app, &msg);
+            }
         }
         if !(resumed && focused && !paused && surface.is_some()) {
             continue;

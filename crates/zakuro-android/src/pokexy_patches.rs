@@ -5,14 +5,16 @@
 
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{kalos_level_cap_for_badges, min_exp_for_level, species_growth_rate};
-use crate::pokexy_save::{self, clamp_party_pk6_exp};
+use crate::pokexy_live::{addr_with_delta, live_ram_delta};
+use crate::pokexy_save::{
+    self, clamp_live_ram_party_slot_exp, LIVE_PARTY_SLOT_LEN,
+};
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const PAGE_SIZE: u32 = 0x1000;
 const PARTY_BASE_ADDR: u32 = 0x08CE_1CF8;
 const STRIDE_PARTY_RAM: u32 = 0x1E4;
-const SIZE_6PARTY: usize = 0x104;
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
 const ENCOUNT_REPEL_STEPS_ADDR: u32 = 0x08C7_D23A;
 
@@ -221,23 +223,26 @@ impl PokeZPatcher {
 
     fn read_party_levels(mem: &mut Memory) -> ([u8; 6], u8, bool) {
         let mut levels = [0u8; 6];
-        let badges = if mem.is_readable(MISC_BADGES_ADDR, 1) {
+        let delta = live_ram_delta();
+        let badges_addr = addr_with_delta(MISC_BADGES_ADDR, delta);
+        let badges = if mem.is_readable(badges_addr, 1) {
             let mut b = [0u8; 1];
-            mem.read_bytes(MISC_BADGES_ADDR, &mut b);
+            mem.read_bytes(badges_addr, &mut b);
             b[0].count_ones() as u8
         } else {
             0
         };
         let badge_cap = kalos_level_cap_for_badges(badges);
-        let mut buf = [0u8; SIZE_6PARTY];
+        let mut buf = [0u8; LIVE_PARTY_SLOT_LEN];
         let mut any_non_egg = false;
+        let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
         for i in 0..6usize {
-            let addr = PARTY_BASE_ADDR.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
-            if !mem.is_readable(addr, SIZE_6PARTY as u32) {
+            let addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32) {
                 break;
             }
             mem.read_bytes(addr, &mut buf);
-            if let Some(mon) = pokexy_save::parse_pk6_summary(i + 1, &buf, true) {
+            if let Some(mon) = pokexy_save::parse_live_ram_party_slot(i + 1, &buf) {
                 if !mon.is_egg {
                     any_non_egg = true;
                     levels[i] = mon.level;
@@ -266,16 +271,17 @@ impl PokeZPatcher {
         dirty |= self.no_encounters.sync(&mut system.memory, want_no_enc);
 
         // Fallback if `.text` No-Encounters offset didn't match (e.g. non-1.5 build): sustain Repel.
+        let repel_addr = addr_with_delta(ENCOUNT_REPEL_STEPS_ADDR, live_ram_delta());
         if self.no_encounters.site.is_none()
-            && system.memory.is_writable(ENCOUNT_REPEL_STEPS_ADDR, 1)
+            && system.memory.is_writable(repel_addr, 1)
         {
             if cfg.no_random_encounters && !in_battle {
                 if self.frame_counter.is_multiple_of(15) {
-                    system.memory.write_bytes(ENCOUNT_REPEL_STEPS_ADDR, &[250]);
+                    system.memory.write_bytes(repel_addr, &[250]);
                     self.repel_fallback_active = true;
                 }
             } else if self.repel_fallback_active {
-                system.memory.write_bytes(ENCOUNT_REPEL_STEPS_ADDR, &[0]);
+                system.memory.write_bytes(repel_addr, &[0]);
                 self.repel_fallback_active = false;
             }
         }
@@ -320,31 +326,34 @@ impl PokeZPatcher {
 
     pub fn sync_after_frame(&mut self, system: &mut System, cfg: &PokeZConfig, in_battle: bool) {
         if cfg.hard_level_cap && (in_battle || self.was_in_battle) {
-            let badges = if system.memory.is_readable(MISC_BADGES_ADDR, 1) {
+            let delta = live_ram_delta();
+            let badges_addr = addr_with_delta(MISC_BADGES_ADDR, delta);
+            let badges = if system.memory.is_readable(badges_addr, 1) {
                 let mut b = [0u8; 1];
-                system.memory.read_bytes(MISC_BADGES_ADDR, &mut b);
+                system.memory.read_bytes(badges_addr, &mut b);
                 b[0].count_ones() as u8
             } else {
                 0
             };
             let badge_cap = kalos_level_cap_for_badges(badges);
-            let mut buf = [0u8; SIZE_6PARTY];
+            let mut buf = [0u8; LIVE_PARTY_SLOT_LEN];
+            let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
             for i in 0..6usize {
-                let addr = PARTY_BASE_ADDR.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
-                if !system.memory.is_readable(addr, SIZE_6PARTY as u32)
-                    || !system.memory.is_writable(addr, SIZE_6PARTY as u32)
+                let addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+                if !system.memory.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32)
+                    || !system.memory.is_writable(addr, LIVE_PARTY_SLOT_LEN as u32)
                 {
                     break;
                 }
                 system.memory.read_bytes(addr, &mut buf);
-                if let Some(mon) = pokexy_save::parse_pk6_summary(i + 1, &buf, true) {
+                if let Some(mon) = pokexy_save::parse_live_ram_party_slot(i + 1, &buf) {
                     if mon.is_egg {
                         continue;
                     }
                     let eff_cap = badge_cap.max(self.pre_battle_levels[i]);
                     let max_exp = min_exp_for_level(species_growth_rate(mon.species), eff_cap);
                     if mon.level > eff_cap || mon.exp > max_exp {
-                        if clamp_party_pk6_exp(&mut buf, max_exp, eff_cap) {
+                        if clamp_live_ram_party_slot_exp(&mut buf, max_exp, eff_cap) {
                             system.memory.write_bytes(addr, &buf);
                         }
                     }

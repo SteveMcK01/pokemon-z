@@ -382,6 +382,18 @@ impl Title {
             .map(|slice| slice.to_vec())
     }
 
+    /// Zero-copy slice view of an un-layered RomFS file by `/`-separated path.
+    pub fn romfs_file_slice(&self, rel_path: &str) -> Option<&[u8]> {
+        if let Some(update) = &self.update {
+            if let Some(bytes) = update.title.romfs_file_slice(rel_path) {
+                return Some(bytes);
+            }
+        }
+        let fs = self.romfs.as_ref()?;
+        let entry = fs.lookup(rel_path).ok()?;
+        self.read_romfs(&entry, 0, usize::try_from(entry.data_size).ok()?)
+    }
+
     pub fn image(&self) -> &RomImage {
         &self.image
     }
