@@ -1,0 +1,1986 @@
+//! Nintendo 3DS `BCH\0` (H3D) in-place texture recolorer & procedural 3D Skateboard mesh
+//! patcher for Pokémon X/Y, plus Nintendo 3DS LZ11 (`0x11`) compression/decompression and
+//! GameFreak mini-container (`PC`/`MM`/`CM`/`GR`) unpacking/repacking.
+//!
+//! All BCH structural offsets & PICA200 register semantics are verified directly against
+//! `gdkchan/SPICA` (`H3DHeader`, `H3DRelocator`, `H3DTexture`, `H3DModel`, `H3DMesh`,
+//! `H3DSubMesh`, `PICACommandReader`) and `zakuro-gpu/src/texture.rs`.
+
+use std::collections::HashMap;
+
+const MAGIC_BCH: &[u8; 4] = b"BCH\0";
+
+// ---------------------------------------------------------------------------
+// Nintendo 3DS LZ11 (0x11) Decompression & Compression
+// ---------------------------------------------------------------------------
+
+/// Decompresses a Nintendo 3DS LZ11 (`0x11`) stream up to `max_out` bytes.
+pub fn decompress_lz11(src: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if src.len() < 4 || src[0] != 0x11 {
+        return None;
+    }
+    let out_len = (src[1] as usize) | ((src[2] as usize) << 8) | ((src[3] as usize) << 16);
+    if out_len == 0 || out_len > max_out {
+        return None;
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let mut pos = 4usize;
+
+    while out.len() < out_len {
+        let flags = *src.get(pos)?;
+        pos += 1;
+        for bit in (0..8).rev() {
+            if out.len() >= out_len {
+                break;
+            }
+            if (flags & (1 << bit)) == 0 {
+                let b = *src.get(pos)?;
+                pos += 1;
+                out.push(b);
+            } else {
+                let b0 = *src.get(pos)? as usize;
+                let b1 = *src.get(pos + 1)? as usize;
+                pos += 2;
+                let top = b0 >> 4;
+                let (len, disp) = if top == 0 {
+                    let b2 = *src.get(pos)? as usize;
+                    pos += 1;
+                    let l = ((b0 & 0x0F) << 4) + (b1 >> 4) + 0x11;
+                    let d = (((b1 & 0x0F) << 8) | b2) + 1;
+                    (l, d)
+                } else if top == 1 {
+                    let b2 = *src.get(pos)? as usize;
+                    let b3 = *src.get(pos + 1)? as usize;
+                    pos += 2;
+                    let l = (((b0 & 0x0F) << 12) | (b1 << 4) | (b2 >> 4)) + 0x111;
+                    let d = (((b2 & 0x0F) << 8) | b3) + 1;
+                    (l, d)
+                } else {
+                    let l = top + 1;
+                    let d = (((b0 & 0x0F) << 8) | b1) + 1;
+                    (l, d)
+                };
+                if disp == 0 || disp > out.len() {
+                    return None;
+                }
+                for _ in 0..len {
+                    if out.len() >= out_len {
+                        break;
+                    }
+                    let byte = out[out.len() - disp];
+                    out.push(byte);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Compresses `src` into valid Nintendo 3DS LZ11 (`0x11`) using a fast hash-table greedy matcher.
+pub fn compress_lz11(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + src.len() + src.len() / 8);
+    let len = src.len();
+    out.push(0x11);
+    out.push((len & 0xFF) as u8);
+    out.push(((len >> 8) & 0xFF) as u8);
+    out.push(((len >> 16) & 0xFF) as u8);
+
+    const HASH_BITS: usize = 15;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    let mut head = vec![usize::MAX; HASH_SIZE];
+    let mut prev = vec![usize::MAX; len];
+
+    let hash3 = |p: usize| -> usize {
+        let a = src[p] as usize;
+        let b = src[p + 1] as usize;
+        let c = src[p + 2] as usize;
+        ((a << 10) ^ (b << 5) ^ c) & (HASH_SIZE - 1)
+    };
+
+    let mut pos = 0usize;
+    while pos < len {
+        let flag_pos = out.len();
+        out.push(0);
+        let mut flags = 0u8;
+
+        for bit in (0..8).rev() {
+            if pos >= len {
+                break;
+            }
+            let mut best_len = 0usize;
+            let mut best_disp = 0usize;
+
+            if pos + 3 <= len {
+                let h = hash3(pos);
+                let mut cur = head[h];
+                let min_pos = pos.saturating_sub(0x1000);
+                let max_match = (len - pos).min(0x10110);
+                let mut steps = 0usize;
+
+                while cur != usize::MAX && cur >= min_pos && steps < 24 {
+                    steps += 1;
+                    let disp = pos - cur;
+                    if disp >= 1 && disp <= 0x1000 {
+                        let mut m = 0usize;
+                        while m < max_match && src[cur + m] == src[pos + m] {
+                            m += 1;
+                        }
+                        if m >= 3 && m > best_len {
+                            best_len = m;
+                            best_disp = disp;
+                            if m == max_match {
+                                break;
+                            }
+                        }
+                    }
+                    cur = prev[cur];
+                }
+            }
+
+            if best_len >= 3 {
+                flags |= 1 << bit;
+                let d = best_disp - 1;
+                if best_len <= 0x10 {
+                    let top = best_len - 1;
+                    out.push(((top << 4) | ((d >> 8) & 0x0F)) as u8);
+                    out.push((d & 0xFF) as u8);
+                } else if best_len <= 0x110 {
+                    let l = best_len - 0x11;
+                    out.push(((l >> 4) & 0x0F) as u8);
+                    out.push((((l & 0x0F) << 4) | ((d >> 8) & 0x0F)) as u8);
+                    out.push((d & 0xFF) as u8);
+                } else {
+                    let l = best_len - 0x111;
+                    out.push((0x10 | ((l >> 12) & 0x0F)) as u8);
+                    out.push(((l >> 4) & 0xFF) as u8);
+                    out.push((((l & 0x0F) << 4) | ((d >> 8) & 0x0F)) as u8);
+                    out.push((d & 0xFF) as u8);
+                }
+                let advance = best_len;
+                for off in 0..advance {
+                    if pos + off + 3 <= len {
+                        let h = hash3(pos + off);
+                        prev[pos + off] = head[h];
+                        head[h] = pos + off;
+                    }
+                }
+                pos += advance;
+            } else {
+                if pos + 3 <= len {
+                    let h = hash3(pos);
+                    prev[pos] = head[h];
+                    head[h] = pos;
+                }
+                out.push(src[pos]);
+                pos += 1;
+            }
+        }
+        out[flag_pos] = flags;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// GameFreak Mini-Container & BCH Range Scanner
+// ---------------------------------------------------------------------------
+
+/// Parses a GameFreak 2-ASCII-letter mini-container (`[u8; 2]`, `count: u16`, `(count+1)*u32` offsets).
+fn parse_gf_container_ranges(buf: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let m0 = buf[0];
+    let m1 = buf[1];
+    if !m0.is_ascii_uppercase() || !m1.is_ascii_uppercase() {
+        return None;
+    }
+    let count = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+    if count == 0 || count > 256 {
+        return None;
+    }
+    let table_end = 4usize.checked_add((count + 1) * 4)?;
+    if table_end > buf.len() {
+        return None;
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let off = read_u32_le(buf, 4 + i * 4)? as usize;
+        if off > buf.len() {
+            return None;
+        }
+        if i == 0 && off < table_end {
+            return None;
+        }
+        if let Some(&prev) = offsets.last() {
+            if off < prev {
+                return None;
+            }
+        }
+        offsets.push(off);
+    }
+    if offsets.last().copied().unwrap_or(0) != buf.len() {
+        // Gen 6 containers end at padded container length (within <= 4 bytes of buf.len())
+        if offsets.last().copied().unwrap_or(0) + 4 < buf.len() {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for w in offsets.windows(2) {
+        if w[1] > w[0] {
+            out.push((w[0], w[1]));
+        }
+    }
+    Some(out)
+}
+
+/// Finds all byte ranges `(start, end)` containing `BCH\0` assets inside a raw entry or
+/// GameFreak mini-container (`PC`/`MM`/`CM`/`GR`, up to depth 2).
+pub fn find_bch_ranges(buf: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    collect_bch_ranges(buf, 0, 0, &mut out);
+    out
+}
+
+fn collect_bch_ranges(slice: &[u8], base: usize, depth: usize, out: &mut Vec<(usize, usize)>) {
+    if slice.starts_with(MAGIC_BCH) {
+        out.push((base, base + slice.len()));
+        return;
+    }
+    if depth >= 2 {
+        return;
+    }
+    if let Some(children) = parse_gf_container_ranges(slice) {
+        for (s, e) in children {
+            collect_bch_ranges(&slice[s..e], base + s, depth + 1, out);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BCH Header & Non-Destructive Relocator (SPICA `H3DHeader` + `H3DRelocator`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct BchHeader {
+    bc: u8,
+    contents_addr: u32,
+    strings_addr: u32,
+    commands_addr: u32,
+    raw_data_addr: u32,
+    raw_ext_addr: u32,
+    reloc_addr: u32,
+    contents_len: u32,
+    strings_len: u32,
+    commands_len: u32,
+    raw_data_len: u32,
+    raw_ext_len: u32,
+    reloc_len: u32,
+}
+
+impl BchHeader {
+    fn parse(bch: &[u8]) -> Option<Self> {
+        if bch.get(0..4) != Some(MAGIC_BCH) || bch.len() < 0x30 {
+            return None;
+        }
+        let bc = bch[0x04];
+        let contents_addr = read_u32_le(bch, 0x08)?;
+        let strings_addr = read_u32_le(bch, 0x0C)?;
+        let commands_addr = read_u32_le(bch, 0x10)?;
+        let raw_data_addr = read_u32_le(bch, 0x14)?;
+        let (
+            raw_ext_addr,
+            reloc_addr,
+            contents_len,
+            strings_len,
+            commands_len,
+            raw_data_len,
+            raw_ext_len,
+            reloc_len,
+        ) = if bc >= 0x21 {
+            if bch.len() < 0x38 {
+                return None;
+            }
+            (
+                read_u32_le(bch, 0x18)?,
+                read_u32_le(bch, 0x1C)?,
+                read_u32_le(bch, 0x20)?,
+                read_u32_le(bch, 0x24)?,
+                read_u32_le(bch, 0x28)?,
+                read_u32_le(bch, 0x2C)?,
+                read_u32_le(bch, 0x30)?,
+                read_u32_le(bch, 0x34)?,
+            )
+        } else {
+            (
+                0,
+                read_u32_le(bch, 0x18)?,
+                read_u32_le(bch, 0x1C)?,
+                read_u32_le(bch, 0x20)?,
+                read_u32_le(bch, 0x24)?,
+                read_u32_le(bch, 0x28)?,
+                0,
+                read_u32_le(bch, 0x2C)?,
+            )
+        };
+
+        let len = bch.len() as u64;
+        for &(a, l) in &[
+            (contents_addr, contents_len),
+            (strings_addr, strings_len),
+            (commands_addr, commands_len),
+            (raw_data_addr, raw_data_len),
+            (raw_ext_addr, raw_ext_len),
+            (reloc_addr, reloc_len),
+        ] {
+            if a as u64 + l as u64 > len {
+                return None;
+            }
+        }
+
+        Some(Self {
+            bc,
+            contents_addr,
+            strings_addr,
+            commands_addr,
+            raw_data_addr,
+            raw_ext_addr,
+            reloc_addr,
+            contents_len,
+            strings_len,
+            commands_len,
+            raw_data_len,
+            raw_ext_len,
+            reloc_len,
+        })
+    }
+
+    fn section_addr(&self, sec: u32) -> u32 {
+        match sec {
+            0 => self.contents_addr,                               // Contents
+            1 => self.strings_addr,                                // Strings
+            2 | 3 => self.commands_addr,                           // Commands / CommandsSrc
+            4 | 5 | 6 | 8 => self.raw_data_addr,                   // RawData / Texture / Vertex / Index8
+            7 => self.raw_data_addr | (1 << 31),                   // RawDataIndex16
+            9 | 10 | 11 | 13 => self.raw_ext_addr,                 // RawExt / Texture / Vertex / Index8
+            12 => self.raw_ext_addr | (1 << 31),                   // RawExtIndex16
+            _ => 0,
+        }
+    }
+
+    fn legacy_reloc_diff(&self, target: u32) -> i32 {
+        // SPICA `H3DRelocator.GetLegacyRelocDiff`:
+        // RawDataVertex == 6, CommandsSrc == 3
+        if self.bc > 7 && self.bc < 0x21 && target >= 6 {
+            -1
+        } else if self.bc < 7 && target >= 3 {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn build_reloc_map(&self, bch: &[u8]) -> Option<HashMap<u32, u32>> {
+        let mut map = HashMap::new();
+        let start = self.reloc_addr as usize;
+        let end = start + self.reloc_len as usize;
+        let slice = bch.get(start..end)?;
+        for entry in slice.chunks_exact(4) {
+            let val = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+            let mut ptr_addr = val & 0x01FF_FFFF;
+            let target_raw = (val >> 25) & 0x0F;
+            let source_raw = val >> 29;
+            let target = (target_raw as i32 + self.legacy_reloc_diff(target_raw)).max(0) as u32;
+            if target != 1 {
+                ptr_addr <<= 2;
+            }
+            let slot = self.section_addr(source_raw).wrapping_add(ptr_addr);
+            if let Some(raw_val) = read_u32_le(bch, slot as usize) {
+                map.insert(slot, raw_val.wrapping_add(self.section_addr(target)));
+            }
+        }
+        Some(map)
+    }
+
+    fn ptr(&self, bch: &[u8], reloc: &HashMap<u32, u32>, slot: usize) -> Option<u32> {
+        if let Some(&abs) = reloc.get(&(slot as u32)) {
+            return Some(abs);
+        }
+        let v = read_u32_le(bch, slot)?;
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    fn read_cstr<'a>(&self, bch: &'a [u8], reloc: &HashMap<u32, u32>, slot: usize) -> String {
+        let Some(addr) = self.ptr(bch, reloc, slot) else {
+            return String::new();
+        };
+        let off = addr as usize;
+        if off < self.strings_addr as usize || off >= bch.len() {
+            return String::new();
+        }
+        let tail = &bch[off..];
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len().min(96));
+        String::from_utf8_lossy(&tail[..end]).into_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PICA200 Command Stream Parser (`SPICA.PICA.PICACommandReader`)
+// ---------------------------------------------------------------------------
+
+struct PicaCmd {
+    reg: u16,
+    slot_byte_offset: usize,
+    param: u32,
+}
+
+fn parse_pica_commands(bch: &[u8], addr: usize, words_len: usize) -> Vec<PicaCmd> {
+    let mut out = Vec::new();
+    let Some(end) = addr.checked_add(words_len.saturating_mul(4)) else {
+        return out;
+    };
+    if end > bch.len() || words_len < 2 {
+        return out;
+    }
+    let mut i = 0usize;
+    while i + 1 < words_len {
+        let param_slot = addr + i * 4;
+        let mut parameter = u32::from_le_bytes(bch[param_slot..param_slot + 4].try_into().unwrap());
+        let cmd_slot = addr + (i + 1) * 4;
+        let command = u32::from_le_bytes(bch[cmd_slot..cmd_slot + 4].try_into().unwrap());
+        i += 2;
+
+        let mut id = (command & 0xFFFF) as u16;
+        let extra = ((command >> 20) & 0x7FF) as usize;
+        let consecutive = (command >> 31) != 0;
+
+        if consecutive {
+            let mut slot = param_slot;
+            for step in 0..=extra {
+                out.push(PicaCmd {
+                    reg: id,
+                    slot_byte_offset: slot,
+                    param: parameter,
+                });
+                id = id.wrapping_add(1);
+                if step < extra {
+                    if i >= words_len {
+                        break;
+                    }
+                    slot = addr + i * 4;
+                    parameter = u32::from_le_bytes(bch[slot..slot + 4].try_into().unwrap());
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(PicaCmd {
+                reg: id,
+                slot_byte_offset: param_slot,
+                param: parameter,
+            });
+            for _ in 0..extra {
+                if i >= words_len {
+                    break;
+                }
+                let slot = addr + i * 4;
+                let p = u32::from_le_bytes(bch[slot..slot + 4].try_into().unwrap());
+                out.push(PicaCmd {
+                    reg: id,
+                    slot_byte_offset: slot,
+                    param: p,
+                });
+                i += 1;
+            }
+        }
+        if (i & 1) != 0 {
+            i += 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// BCH Texture Parsing & In-Place Recoloring
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct BchTextureInfo {
+    pub name: String,
+    pub format: u8,
+    pub mipmaps: u8,
+    pub width: u32,
+    pub height: u32,
+    pub raw_offset: usize,
+}
+
+fn parse_textures(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<BchTextureInfo> {
+    let mut out = Vec::new();
+    // H3D root struct at ContentsAddress: Models(+0x00), Materials(+0x0C), Shaders(+0x18), Textures(+0x24)
+    let dict_base = hdr.contents_addr as usize + 0x24;
+    let Some(values_ptr) = hdr.ptr(bch, reloc, dict_base) else {
+        return out;
+    };
+    let Some(count) = read_u32_le(bch, dict_base + 4) else {
+        return out;
+    };
+    let count = (count as usize).min(256);
+    for idx in 0..count {
+        let Some(tex_ptr) = hdr.ptr(bch, reloc, values_ptr as usize + idx * 4) else {
+            continue;
+        };
+        let t = tex_ptr as usize;
+        if t + 0x20 > bch.len() {
+            continue;
+        }
+        let Some(cmd_ptr) = hdr.ptr(bch, reloc, t) else {
+            continue;
+        };
+        let Some(cmd_len) = read_u32_le(bch, t + 4) else {
+            continue;
+        };
+        let format = bch[t + 0x18];
+        let mipmaps = bch[t + 0x19];
+        let name = hdr.read_cstr(bch, reloc, t + 0x1C);
+
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut raw_offset = 0usize;
+        for cmd in parse_pica_commands(bch, cmd_ptr as usize, cmd_len as usize) {
+            match cmd.reg {
+                0x0082 => {
+                    height = cmd.param & 0x7FF;
+                    width = (cmd.param >> 16) & 0x7FF;
+                }
+                0x0085 => {
+                    raw_offset = hdr
+                        .ptr(bch, reloc, cmd.slot_byte_offset)
+                        .unwrap_or(cmd.param) as usize;
+                }
+                _ => {}
+            }
+        }
+        if width > 0 && height > 0 && raw_offset > 0 && raw_offset < bch.len() {
+            out.push(BchTextureInfo {
+                name,
+                format,
+                mipmaps,
+                width,
+                height,
+                raw_offset,
+            });
+        }
+    }
+    out
+}
+
+fn format_byte_len(width: u32, height: u32, format: u8) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    match format {
+        0 => pixels.checked_mul(4),       // RGBA8
+        1 => pixels.checked_mul(3),       // RGB8
+        2 | 3 | 4 | 5 | 6 => pixels.checked_mul(2), // RGBA5551, RGB565, RGBA4, LA8, HILO8
+        7 | 8 | 9 => Some(pixels),        // L8, A8, LA4
+        10 | 11 | 12 => Some(pixels / 2), // L4, A4, ETC1
+        13 => Some(pixels),               // ETC1A4
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteKind {
+    /// Forest green slouchy knit beanie (Pokémon Grayscale reference: `#206A41` mid, `#083920` dark).
+    Beanie,
+    /// Dark charcoal/navy-black hoodie (`#20242E`), keeping bright white drawstrings (`>= 185`).
+    Hoodie,
+}
+
+fn is_mask_or_helper_texture(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with("_m")
+        || l.ends_with("_h")
+        || l.ends_with("_n")
+        || l.ends_with("_s")
+        || l.contains("_mask")
+        || l.contains("hlight")
+        || l.contains("hight")
+        || l.contains("_norm")
+        || l.contains("shadow")
+        || l.contains("_rim")
+        || l.contains("_env")
+}
+
+fn remap_rgb(rgb: [u8; 3], palette: PaletteKind) -> [u8; 3] {
+    let [r, g, b] = rgb;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let chroma = max_c - min_c;
+    let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
+
+    match palette {
+        PaletteKind::Beanie => {
+            // Preserve crisp neutral black outlines only at extreme dark edge, lift black/white knit
+            // ribs into rich Forest Green shading matching Grayscale's beanie (#206A41 / #083920).
+            let t = lum.powf(0.75).clamp(0.0, 1.0);
+            let out_r = (8.0 + t * 44.0).round().clamp(0.0, 255.0) as u8;
+            let out_g = (52.0 + t * 92.0).round().clamp(0.0, 255.0) as u8;
+            let out_b = (28.0 + t * 62.0).round().clamp(0.0, 255.0) as u8;
+            [out_r, out_g, out_b]
+        }
+        PaletteKind::Hoodie => {
+            // Keep bright white drawstrings & collar cuffs untouched.
+            if min_c >= 180 && chroma <= 48 {
+                return rgb;
+            }
+            // Shift olive/aqua/yellow/brown fabric into deep charcoal/navy-black (#20242E).
+            let t = lum.clamp(0.0, 1.0);
+            let out_r = (18.0 + t * 44.0).round().clamp(0.0, 255.0) as u8;
+            let out_g = (22.0 + t * 48.0).round().clamp(0.0, 255.0) as u8;
+            let out_b = (32.0 + t * 64.0).round().clamp(0.0, 255.0) as u8;
+            [out_r, out_g, out_b]
+        }
+    }
+}
+
+#[inline]
+fn expand4(v: u8) -> u8 {
+    (v << 4) | v
+}
+
+#[inline]
+fn expand5(v: u8) -> u8 {
+    (v << 3) | (v >> 2)
+}
+
+#[inline]
+fn expand6(v: u8) -> u8 {
+    (v << 2) | (v >> 4)
+}
+
+#[inline]
+fn sign_extend_3(v: u32) -> i32 {
+    if (v & 4) != 0 {
+        (v as i32) - 8
+    } else {
+        v as i32
+    }
+}
+
+fn recolor_etc1_color_word(color: &mut [u8], palette: PaletteKind) {
+    let word = u64::from_le_bytes(color[..8].try_into().unwrap());
+    let low = (word & 0xFFFF_FFFF) as u32;
+    let high = (word >> 32) as u32;
+
+    let flip = high & 1;
+    let table0 = (high >> 5) & 0x7;
+    let table1 = (high >> 2) & 0x7;
+
+    let (b0, b1) = if (high & 2) != 0 {
+        let r0 = ((high >> 27) & 0x1F) as i32;
+        let g0 = ((high >> 19) & 0x1F) as i32;
+        let b0c = ((high >> 11) & 0x1F) as i32;
+        let dr = sign_extend_3((high >> 24) & 0x7);
+        let dg = sign_extend_3((high >> 16) & 0x7);
+        let db = sign_extend_3((high >> 8) & 0x7);
+        (
+            [expand5(r0 as u8), expand5(g0 as u8), expand5(b0c as u8)],
+            [
+                expand5((r0 + dr).clamp(0, 31) as u8),
+                expand5((g0 + dg).clamp(0, 31) as u8),
+                expand5((b0c + db).clamp(0, 31) as u8),
+            ],
+        )
+    } else {
+        (
+            [
+                expand4(((high >> 28) & 0xF) as u8),
+                expand4(((high >> 20) & 0xF) as u8),
+                expand4(((high >> 12) & 0xF) as u8),
+            ],
+            [
+                expand4(((high >> 24) & 0xF) as u8),
+                expand4(((high >> 16) & 0xF) as u8),
+                expand4(((high >> 8) & 0xF) as u8),
+            ],
+        )
+    };
+
+    let n0 = remap_rgb(b0, palette);
+    let n1 = remap_rgb(b1, palette);
+
+    // Re-encode in 4-bit individual mode (diff = 0) so each 2x4 or 4x2 subblock is independent
+    // while keeping original flip, modifier tables, and per-pixel luminance bits verbatim.
+    let new_high: u32 = ((n0[0] as u32 >> 4) << 28)
+        | ((n1[0] as u32 >> 4) << 24)
+        | ((n0[1] as u32 >> 4) << 20)
+        | ((n1[1] as u32 >> 4) << 16)
+        | ((n0[2] as u32 >> 4) << 12)
+        | ((n1[2] as u32 >> 4) << 8)
+        | (table0 << 5)
+        | (table1 << 2)
+        | flip;
+
+    let new_word = ((new_high as u64) << 32) | (low as u64);
+    color[..8].copy_from_slice(&new_word.to_le_bytes());
+}
+
+fn recolor_level_in_place(slice: &mut [u8], format: u8, palette: PaletteKind) -> bool {
+    match format {
+        0 => {
+            // RGBA8: [A, B, G, R]
+            for px in slice.chunks_exact_mut(4) {
+                if px[0] > 8 {
+                    let [r, g, b] = remap_rgb([px[3], px[2], px[1]], palette);
+                    px[3] = r;
+                    px[2] = g;
+                    px[1] = b;
+                }
+            }
+            true
+        }
+        1 => {
+            // RGB8: [B, G, R]
+            for px in slice.chunks_exact_mut(3) {
+                let [r, g, b] = remap_rgb([px[2], px[1], px[0]], palette);
+                px[2] = r;
+                px[1] = g;
+                px[0] = b;
+            }
+            true
+        }
+        2 => {
+            // RGBA5551
+            for px in slice.chunks_exact_mut(2) {
+                let v = u16::from_le_bytes([px[0], px[1]]);
+                if (v & 1) == 0 {
+                    continue;
+                }
+                let rgb = [
+                    expand5(((v >> 11) & 0x1F) as u8),
+                    expand5(((v >> 6) & 0x1F) as u8),
+                    expand5(((v >> 1) & 0x1F) as u8),
+                ];
+                let [r, g, b] = remap_rgb(rgb, palette);
+                let out = ((r as u16 >> 3) << 11) | ((g as u16 >> 3) << 6) | ((b as u16 >> 3) << 1) | 1;
+                px.copy_from_slice(&out.to_le_bytes());
+            }
+            true
+        }
+        3 => {
+            // RGB565
+            for px in slice.chunks_exact_mut(2) {
+                let v = u16::from_le_bytes([px[0], px[1]]);
+                let rgb = [
+                    expand5(((v >> 11) & 0x1F) as u8),
+                    expand6(((v >> 5) & 0x3F) as u8),
+                    expand5((v & 0x1F) as u8),
+                ];
+                let [r, g, b] = remap_rgb(rgb, palette);
+                let out = ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
+                px.copy_from_slice(&out.to_le_bytes());
+            }
+            true
+        }
+        4 => {
+            // RGBA4
+            for px in slice.chunks_exact_mut(2) {
+                let v = u16::from_le_bytes([px[0], px[1]]);
+                let a4 = v & 0xF;
+                if a4 == 0 {
+                    continue;
+                }
+                let rgb = [
+                    expand4(((v >> 12) & 0xF) as u8),
+                    expand4(((v >> 8) & 0xF) as u8),
+                    expand4(((v >> 4) & 0xF) as u8),
+                ];
+                let [r, g, b] = remap_rgb(rgb, palette);
+                let out = ((r as u16 >> 4) << 12) | ((g as u16 >> 4) << 8) | ((b as u16 >> 4) << 4) | a4;
+                px.copy_from_slice(&out.to_le_bytes());
+            }
+            true
+        }
+        12 => {
+            for blk in slice.chunks_exact_mut(8) {
+                recolor_etc1_color_word(blk, palette);
+            }
+            true
+        }
+        13 => {
+            for blk in slice.chunks_exact_mut(16) {
+                recolor_etc1_color_word(&mut blk[8..16], palette);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn recolor_texture_in_place(bch: &mut [u8], tex: &BchTextureInfo, palette: PaletteKind) -> bool {
+    let mut w = tex.width;
+    let mut h = tex.height;
+    let mut off = tex.raw_offset;
+    let levels = tex.mipmaps.max(1);
+    let mut changed = false;
+
+    for _ in 0..levels {
+        if w < 8 && matches!(tex.format, 12 | 13) {
+            break;
+        }
+        let Some(len) = format_byte_len(w, h, tex.format) else {
+            break;
+        };
+        if off + len > bch.len() {
+            break;
+        }
+        if recolor_level_in_place(&mut bch[off..off + len], tex.format, palette) {
+            changed = true;
+        }
+        off += len;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    changed
+}
+
+/// Scans a `BCH\0` buffer for Grayscale Custom Boy clothing diffuse textures (`hatknit` beanie and
+/// `topssweat`/`hoodie` pullover) and recolors them in place. Returns names of patched textures.
+pub fn patch_bch_custom_boy_textures(bch: &mut [u8]) -> Vec<String> {
+    let Some(hdr) = BchHeader::parse(bch) else {
+        return Vec::new();
+    };
+    let Some(reloc) = hdr.build_reloc_map(bch) else {
+        return Vec::new();
+    };
+    let textures = parse_textures(bch, &hdr, &reloc);
+    let mut patched = Vec::new();
+
+    for tex in textures {
+        if is_mask_or_helper_texture(&tex.name) {
+            continue;
+        }
+        let lower = tex.name.to_ascii_lowercase();
+        let palette = if lower.contains("hatknit") || lower.contains("hat_knit") || lower.contains("knitcap") {
+            Some(PaletteKind::Beanie)
+        } else if lower.contains("topssweat")
+            || lower.contains("tops_sweat")
+            || lower.contains("parka")
+            || lower.contains("hoodie")
+        {
+            Some(PaletteKind::Hoodie)
+        } else {
+            None
+        };
+        if let Some(pal) = palette {
+            if recolor_texture_in_place(bch, &tex, pal) {
+                patched.push(tex.name);
+            }
+        }
+    }
+    patched
+}
+
+/// Paints a 4-quadrant Grayscale Skateboard material atlas directly into a BCH texture using exact
+/// PICA200 Morton tiling (`x < w/2, y < h/2`: Charcoal Grip `#313131`; `x >= w/2, y < h/2`: Maple
+/// Wood `#B48339`; `x < w/2, y >= h/2`: Silver Trucks `#9CA4AE`; `x >= w/2, y >= h/2`: White
+/// Urethane Wheels `#F2F2F2`).
+pub fn paint_skateboard_atlas_in_place(bch: &mut [u8], tex: &BchTextureInfo) -> bool {
+    const GRIP: [u8; 3] = [0x31, 0x31, 0x35];
+    const MAPLE: [u8; 3] = [0xB4, 0x83, 0x39];
+    const SILVER: [u8; 3] = [0x9C, 0xA4, 0xAE];
+    const WHITE: [u8; 3] = [0xF2, 0xF2, 0xF2];
+
+    let quadrant_rgb = |x: u32, y: u32, w: u32, h: u32| -> [u8; 3] {
+        match (x >= w / 2, y >= h / 2) {
+            (false, false) => GRIP,
+            (true, false) => MAPLE,
+            (false, true) => SILVER,
+            (true, true) => WHITE,
+        }
+    };
+
+    let mut w = tex.width;
+    let mut h = tex.height;
+    let mut off = tex.raw_offset;
+    let levels = tex.mipmaps.max(1);
+    let mut painted = false;
+
+    for _ in 0..levels {
+        if w == 0 || h == 0 {
+            break;
+        }
+        let Some(len) = format_byte_len(w, h, tex.format) else {
+            break;
+        };
+        if off + len > bch.len() {
+            break;
+        }
+        let slice = &mut bch[off..off + len];
+        match tex.format {
+            0 | 1 | 2 | 3 | 4 if w % 8 == 0 && h % 8 == 0 => {
+                let bpp = match tex.format {
+                    0 => 4u32,
+                    1 => 3u32,
+                    _ => 2u32,
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let m = ((x & 1)
+                            | ((y & 1) << 1)
+                            | ((x & 2) << 1)
+                            | ((y & 2) << 2)
+                            | ((x & 4) << 2)
+                            | ((y & 4) << 3)) as u32;
+                        let tile = (y / 8) * (w / 8) + (x / 8);
+                        let byte_off = ((tile * 64 + m) * bpp) as usize;
+                        let [r, g, b] = quadrant_rgb(x, y, w, h);
+                        if byte_off + bpp as usize <= slice.len() {
+                            match tex.format {
+                                0 => {
+                                    slice[byte_off] = 0xFF;
+                                    slice[byte_off + 1] = b;
+                                    slice[byte_off + 2] = g;
+                                    slice[byte_off + 3] = r;
+                                }
+                                1 => {
+                                    slice[byte_off] = b;
+                                    slice[byte_off + 1] = g;
+                                    slice[byte_off + 2] = r;
+                                }
+                                2 => {
+                                    let v = ((r as u16 >> 3) << 11)
+                                        | ((g as u16 >> 3) << 6)
+                                        | ((b as u16 >> 3) << 1)
+                                        | 1;
+                                    slice[byte_off..byte_off + 2].copy_from_slice(&v.to_le_bytes());
+                                }
+                                3 => {
+                                    let v = ((r as u16 >> 3) << 11)
+                                        | ((g as u16 >> 2) << 5)
+                                        | (b as u16 >> 3);
+                                    slice[byte_off..byte_off + 2].copy_from_slice(&v.to_le_bytes());
+                                }
+                                4 => {
+                                    let v = ((r as u16 >> 4) << 12)
+                                        | ((g as u16 >> 4) << 8)
+                                        | ((b as u16 >> 4) << 4)
+                                        | 0xF;
+                                    slice[byte_off..byte_off + 2].copy_from_slice(&v.to_le_bytes());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                painted = true;
+            }
+            12 | 13 if w >= 8 && h >= 8 && w % 8 == 0 && h % 8 == 0 => {
+                let block_size = if tex.format == 13 { 16usize } else { 8usize };
+                let tiles_x = w / 8;
+                let tiles_y = h / 8;
+                for ty in 0..tiles_y {
+                    for tx in 0..tiles_x {
+                        let tile = ty * tiles_x + tx;
+                        for sub in 0..4u32 {
+                            let cx = tx * 8 + (sub % 2) * 4 + 2;
+                            let cy = ty * 8 + (sub / 2) * 4 + 2;
+                            let [r, g, b] = quadrant_rgb(cx, cy, w, h);
+                            let block_off = (tile * 4 + sub) as usize * block_size;
+                            if block_off + block_size <= slice.len() {
+                                if tex.format == 13 {
+                                    // Opaque alpha (0xFF per pixel = all F nibbles)
+                                    slice[block_off..block_off + 8].fill(0xFF);
+                                }
+                                let color_off = if tex.format == 13 { block_off + 8 } else { block_off };
+                                let high: u32 = ((r as u32 >> 3) << 27)
+                                    | ((g as u32 >> 3) << 19)
+                                    | ((b as u32 >> 3) << 11)
+                                    | 0x02; // diff=1, dr=dg=db=0, table0=0, table1=0
+                                let word: u64 = ((high as u64) << 32) | 0xFFFF_0000u64; // modifier -2
+                                slice[color_off..color_off + 8].copy_from_slice(&word.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                painted = true;
+            }
+            _ => break,
+        }
+        off += len;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    painted
+}
+
+// ---------------------------------------------------------------------------
+// BCH Model Inspection & 3D Bicycle -> 3D Skateboard Mesh Replacement
+// ---------------------------------------------------------------------------
+
+/// Checks whether a `BCH\0` buffer belongs to a Bicycle asset (by model or texture names).
+pub fn is_bicycle_bch(bch: &[u8]) -> bool {
+    let Some(hdr) = BchHeader::parse(bch) else {
+        return false;
+    };
+    let Some(reloc) = hdr.build_reloc_map(bch) else {
+        return false;
+    };
+    let check_name = |name: &str| -> bool {
+        let l = name.to_ascii_lowercase();
+        !l.contains("recycle")
+            && !l.contains("tricycle")
+            && (l.contains("bicycle") || l.contains("jitensha") || l.contains("cycle") || l.contains("bike"))
+    };
+
+    // Inspect Model names (Models dict at ContentsAddress + 0x00, Name at H3DModel + 0x74? wait: walk Models values!)
+    // Actually inspecting Textures AND all null-terminated strings in StringsAddress is safe and catches
+    // Japanese/short model names like `cycle`, `o_cycle`, `pc_cycle`, `bicycle`.
+    for tex in parse_textures(bch, &hdr, &reloc) {
+        if check_name(&tex.name) {
+            return true;
+        }
+    }
+    let s_start = hdr.strings_addr as usize;
+    let s_end = s_start + hdr.strings_len as usize;
+    if let Some(str_sec) = bch.get(s_start..s_end) {
+        for raw_str in str_sec.split(|&b| b == 0) {
+            if let Ok(s) = std::str::from_utf8(raw_str) {
+                if check_name(s) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct MeshAttr {
+    name: u8,     // PICAAttributeName
+    format: u8,   // 0=i8, 1=u8, 2=i16, 3=f32
+    elements: u8, // 1..=4
+    byte_offset: usize,
+    scale: f32,
+}
+
+#[derive(Debug, Clone)]
+struct SubMeshRef {
+    index_offset: usize,
+    index_count: usize,
+    is_16bit: bool,
+    primitive_mode: u8,
+    max_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct MeshRef {
+    vertex_offset: usize,
+    vertex_stride: usize,
+    vertex_count: usize,
+    attrs: Vec<MeshAttr>,
+    pos_offset: [f32; 3],
+    submeshes: Vec<SubMeshRef>,
+}
+
+fn align_offset(off: usize, format: u8) -> usize {
+    match format {
+        2 => (off + 1) & !1,
+        3 => (off + 3) & !3,
+        _ => off,
+    }
+}
+
+fn attr_size(format: u8, elements: u8) -> usize {
+    let elem_bytes = match format {
+        2 => 2,
+        3 => 4,
+        _ => 1,
+    };
+    elem_bytes * elements as usize
+}
+
+fn decode_f24_vec4(w0: u32, w1: u32, w2: u32) -> [f32; 4] {
+    let f24 = |v: u32| -> f32 {
+        let bits = if (v & 0x7FFFFF) != 0 {
+            let mantissa = v & 0xFFFF;
+            let exponent = (((v >> 16) & 0x7F) + 64) & 0xFF;
+            let sign = (v >> 23) & 1;
+            mantissa.wrapping_shl(7) | (exponent << 23) | (sign << 31)
+        } else {
+            (v & 0x800000) << 8
+        };
+        f32::from_bits(bits)
+    };
+    [
+        f24(w2 & 0xFFFFFF),
+        f24((w2 >> 24) | ((w1 & 0xFFFF) << 8)),
+        f24((w1 >> 16) | ((w0 & 0xFF) << 16)),
+        f24(w0 >> 8),
+    ]
+}
+
+fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<MeshRef> {
+    let mut out = Vec::new();
+    let dict_base = hdr.contents_addr as usize;
+    let Some(models_ptr) = hdr.ptr(bch, reloc, dict_base) else {
+        return out;
+    };
+    let Some(model_count) = read_u32_le(bch, dict_base + 4) else {
+        return out;
+    };
+
+    for mi in 0..(model_count as usize).min(32) {
+        let Some(model_ptr) = hdr.ptr(bch, reloc, models_ptr as usize + mi * 4) else {
+            continue;
+        };
+        let m = model_ptr as usize;
+        // H3DModel: Flags(1)+Scaling(1)+SilCnt(2)+WorldTransform(0x30)+Materials(0x0C) => Meshes at +0x40
+        let Some(meshes_ptr) = hdr.ptr(bch, reloc, m + 0x40) else {
+            continue;
+        };
+        let Some(mesh_count) = read_u32_le(bch, m + 0x44) else {
+            continue;
+        };
+        for idx in 0..(mesh_count as usize).min(128) {
+            let mh = meshes_ptr as usize + idx * 0x38; // Inline H3DMesh stride = 0x38
+            if mh + 0x38 > bch.len() {
+                break;
+            }
+            let Some(enable_ptr) = hdr.ptr(bch, reloc, mh + 0x08) else {
+                continue;
+            };
+            let Some(enable_len) = read_u32_le(bch, mh + 0x0C) else {
+                continue;
+            };
+            let Some(sub_ptr) = hdr.ptr(bch, reloc, mh + 0x10) else {
+                continue;
+            };
+            let Some(sub_count) = read_u32_le(bch, mh + 0x14) else {
+                continue;
+            };
+
+            // Parse EnableCommands (SPICA `H3DMesh.Deserialize` + `PICACommandReader`)
+            let mut vertex_offset = 0usize;
+            let mut buf_formats: u64 = 0;
+            let mut buf_attrs: u64 = 0;
+            let mut buf_perm: u64 = 0;
+            let mut vertex_stride = 0usize;
+            let mut attr_total = 0usize;
+            let mut uniforms = [[0.0f32; 4]; 96];
+            let mut uni_idx = 0u32;
+            let mut uni_32 = false;
+            let mut f24_words = [0u32; 3];
+
+            for cmd in parse_pica_commands(bch, enable_ptr as usize, enable_len as usize) {
+                match cmd.reg {
+                    0x0201 => buf_formats |= cmd.param as u64,
+                    0x0202 => buf_formats |= (cmd.param as u64) << 32,
+                    0x0203 => {
+                        vertex_offset = hdr
+                            .ptr(bch, reloc, cmd.slot_byte_offset)
+                            .unwrap_or(cmd.param) as usize;
+                    }
+                    0x0204 => buf_attrs |= cmd.param as u64,
+                    0x0205 => {
+                        buf_attrs |= ((cmd.param & 0xFFFF) as u64) << 32;
+                        vertex_stride = ((cmd.param >> 16) & 0xFF) as usize;
+                    }
+                    0x0242 => attr_total = (cmd.param as usize + 1).min(12),
+                    0x02BB => buf_perm |= cmd.param as u64,
+                    0x02BC => buf_perm |= (cmd.param as u64) << 32,
+                    0x02C0 => {
+                        uni_idx = (cmd.param & 0xFF) << 2;
+                        uni_32 = (cmd.param >> 31) != 0;
+                    }
+                    0x02C1..=0x02C8 => {
+                        let uidx = ((uni_idx >> 2) & 0x5F) as usize;
+                        if uni_32 {
+                            let val = f32::from_bits(cmd.param);
+                            match uni_idx & 3 {
+                                0 => uniforms[uidx][3] = val,
+                                1 => uniforms[uidx][2] = val,
+                                2 => uniforms[uidx][1] = val,
+                                _ => uniforms[uidx][0] = val,
+                            }
+                        } else {
+                            let slot = (uni_idx & 3) as usize;
+                            if slot < 3 {
+                                f24_words[slot] = cmd.param;
+                            }
+                            if (uni_idx & 3) == 2 {
+                                uni_idx += 1;
+                                uniforms[uidx] = decode_f24_vec4(f24_words[0], f24_words[1], f24_words[2]);
+                            }
+                        }
+                        uni_idx = uni_idx.wrapping_add(1);
+                    }
+                    _ => {}
+                }
+            }
+
+            if vertex_offset == 0 || vertex_stride == 0 || vertex_offset >= bch.len() {
+                continue;
+            }
+
+            let mut attrs = Vec::new();
+            let mut cur_off = 0usize;
+            for i in 0..attr_total {
+                if ((buf_formats >> (48 + i)) & 1) != 0 {
+                    continue; // Fixed attribute
+                }
+                let perm_idx = ((buf_attrs >> (i * 4)) & 0xF) as usize;
+                let name = ((buf_perm >> (perm_idx * 4)) & 0xF) as u8;
+                let fmt = ((buf_formats >> (perm_idx * 4)) & 0xF) as u8;
+                let format = fmt & 3;
+                let elements = (fmt >> 2) + 1;
+                cur_off = align_offset(cur_off, format);
+                let scale = match name {
+                    0 => uniforms[7][0],
+                    1 => uniforms[7][1],
+                    2 => uniforms[7][2],
+                    3 => uniforms[7][3],
+                    4 => uniforms[8][0],
+                    5 => uniforms[8][1],
+                    6 => uniforms[8][2],
+                    8 => uniforms[8][3],
+                    _ => 1.0,
+                };
+                attrs.push(MeshAttr {
+                    name,
+                    format,
+                    elements,
+                    byte_offset: cur_off,
+                    scale: if scale == 0.0 || !scale.is_finite() { 1.0 } else { scale },
+                });
+                cur_off += attr_size(format, elements);
+            }
+
+            // Parse SubMeshes (stride = 0x34)
+            let mut submeshes = Vec::new();
+            let mut max_vertex_idx = 0usize;
+            for si in 0..(sub_count as usize).min(64) {
+                let sm = sub_ptr as usize + si * 0x34;
+                if sm + 0x34 > bch.len() {
+                    break;
+                }
+                let Some(sm_cmd_ptr) = hdr.ptr(bch, reloc, sm + 0x2C) else {
+                    continue;
+                };
+                let Some(sm_cmd_len) = read_u32_le(bch, sm + 0x30) else {
+                    continue;
+                };
+                let mut idx_raw = 0u32;
+                let mut idx_count = 0usize;
+                let mut prim_mode = 0u8;
+                for cmd in parse_pica_commands(bch, sm_cmd_ptr as usize, sm_cmd_len as usize) {
+                    match cmd.reg {
+                        0x0227 => {
+                            idx_raw = hdr
+                                .ptr(bch, reloc, cmd.slot_byte_offset)
+                                .unwrap_or(cmd.param);
+                        }
+                        0x0228 => idx_count = cmd.param as usize,
+                        0x025E => prim_mode = (cmd.param >> 8) as u8,
+                        _ => {}
+                    }
+                }
+                let is_16bit = (idx_raw >> 31) != 0;
+                let index_offset = (idx_raw & 0x7FFF_FFFF) as usize;
+                let elem_bytes = if is_16bit { 2 } else { 1 };
+                if index_offset == 0
+                    || idx_count == 0
+                    || index_offset + idx_count * elem_bytes > bch.len()
+                {
+                    continue;
+                }
+                let mut local_max = 0usize;
+                for k in 0..idx_count {
+                    let v = if is_16bit {
+                        u16::from_le_bytes([
+                            bch[index_offset + k * 2],
+                            bch[index_offset + k * 2 + 1],
+                        ]) as usize
+                    } else {
+                        bch[index_offset + k] as usize
+                    };
+                    local_max = local_max.max(v);
+                }
+                max_vertex_idx = max_vertex_idx.max(local_max);
+                submeshes.push(SubMeshRef {
+                    index_offset,
+                    index_count: idx_count,
+                    is_16bit,
+                    primitive_mode: prim_mode,
+                    max_index: local_max,
+                });
+            }
+            if submeshes.is_empty() {
+                continue;
+            }
+            let vertex_count = max_vertex_idx + 1;
+            if vertex_offset + vertex_count * vertex_stride > bch.len() {
+                continue;
+            }
+            out.push(MeshRef {
+                vertex_offset,
+                vertex_stride,
+                vertex_count,
+                attrs,
+                pos_offset: [uniforms[6][0], uniforms[6][1], uniforms[6][2]],
+                submeshes,
+            });
+        }
+    }
+    out
+}
+
+fn read_attr_floats(buf: &[u8], attr: &MeshAttr) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    for e in 0..(attr.elements as usize).min(4) {
+        let off = attr.byte_offset + e * match attr.format {
+            2 => 2,
+            3 => 4,
+            _ => 1,
+        };
+        let raw = match attr.format {
+            0 => buf.get(off).map(|&b| (b as i8) as f32).unwrap_or(0.0),
+            1 => buf.get(off).map(|&b| b as f32).unwrap_or(0.0),
+            2 => buf
+                .get(off..off + 2)
+                .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32)
+                .unwrap_or(0.0),
+            3 => buf
+                .get(off..off + 4)
+                .map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        out[e] = raw * attr.scale;
+    }
+    out
+}
+
+fn write_attr_floats(buf: &mut [u8], attr: &MeshAttr, vals: [f32; 4]) {
+    let inv_scale = if attr.scale.abs() > 1e-12 {
+        1.0 / attr.scale
+    } else {
+        1.0
+    };
+    for e in 0..(attr.elements as usize).min(4) {
+        let off = attr.byte_offset + e * match attr.format {
+            2 => 2,
+            3 => 4,
+            _ => 1,
+        };
+        let scaled = vals[e] * inv_scale;
+        match attr.format {
+            0 => {
+                if let Some(slot) = buf.get_mut(off) {
+                    *slot = (scaled.round().clamp(-127.0, 127.0) as i8) as u8;
+                }
+            }
+            1 => {
+                if let Some(slot) = buf.get_mut(off) {
+                    *slot = scaled.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            2 => {
+                if let Some(slice) = buf.get_mut(off..off + 2) {
+                    let v = scaled.round().clamp(-32767.0, 32767.0) as i16;
+                    slice.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            3 => {
+                if let Some(slice) = buf.get_mut(off..off + 4) {
+                    slice.copy_from_slice(&scaled.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Sk8Vert {
+    pos: [f32; 3],
+    nrm: [f32; 3],
+    uv: [f32; 2],
+}
+
+/// Builds a crisp low-poly 3D Skateboard (`~72` vertices, `<= 100` triangles) directly inside the
+/// Bicycle's measured bounding box `(min, max)` along `along_z` (`true` = Z-forward, `false` = X-forward).
+fn build_skateboard_geometry(
+    min: [f32; 3],
+    max: [f32; 3],
+    along_z: bool,
+) -> (Vec<Sk8Vert>, Vec<u16>) {
+    let cx = (min[0] + max[0]) * 0.5;
+    let cz = (min[2] + max[2]) * 0.5;
+    let span_x = (max[0] - min[0]).max(0.05);
+    let span_y = (max[1] - min[1]).max(0.05);
+    let span_z = (max[2] - min[2]).max(0.05);
+
+    let board_len = if along_z { span_z } else { span_x } * 0.92;
+    let board_wid = (board_len * 0.30).min(if along_z { span_x } else { span_z } * 0.90);
+    let half_w = board_wid * 0.5;
+
+    let ground_y = min[1];
+    let wheel_r = (span_y * 0.085).clamp(0.02 * board_len, 0.065 * board_len);
+    let wheel_w = wheel_r * 0.72;
+    let truck_h = wheel_r * 1.15;
+    let deck_bot = ground_y + wheel_r * 2.0 + truck_h * 0.45;
+    let deck_thk = (wheel_r * 0.42).max(0.008 * board_len);
+    let deck_top = deck_bot + deck_thk;
+    let kick_lift = wheel_r * 1.15;
+
+    let map_pt = |side: f32, y: f32, fwd: f32| -> [f32; 3] {
+        if along_z {
+            [cx + side, y, cz + fwd]
+        } else {
+            [cx + fwd, y, cz + side]
+        }
+    };
+    let map_nrm = |ns: f32, ny: f32, nf: f32| -> [f32; 3] {
+        if along_z {
+            [ns, ny, nf]
+        } else {
+            [nf, ny, ns]
+        }
+    };
+
+    let mut verts = Vec::with_capacity(92);
+    let mut indices = Vec::with_capacity(300);
+
+    let mut add_box = |s0: f32,
+                       s1: f32,
+                       y0: f32,
+                       y1: f32,
+                       f0: f32,
+                       f1: f32,
+                       top_uv: [f32; 2],
+                       side_uv: [f32; 2]| {
+        let base = verts.len() as u16;
+        // 8 corners transformed cleanly into a 12-triangle box with proper per-face UVs:
+        // top quad uses top_uv (Grip on deck top), sides/bottom use side_uv (Maple/Silver/White).
+        // Top quad (4 verts, nrm = +Y)
+        let t_corners = [[s0, y1, f0], [s1, y1, f0], [s1, y1, f1], [s0, y1, f1]];
+        for c in t_corners {
+            verts.push(Sk8Vert {
+                pos: map_pt(c[0], c[1], c[2]),
+                nrm: map_nrm(0.0, 1.0, 0.0),
+                uv: top_uv,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+
+        // Bottom + 4 side faces share 8 verts with side_uv and radial normals
+        let s_base = verts.len() as u16;
+        let corners = [
+            [s0, y0, f0],
+            [s1, y0, f0],
+            [s1, y0, f1],
+            [s0, y0, f1],
+            [s0, y1, f0],
+            [s1, y1, f0],
+            [s1, y1, f1],
+            [s0, y1, f1],
+        ];
+        for c in corners {
+            let ny = if c[1] <= (y0 + y1) * 0.5 { -0.7 } else { 0.4 };
+            let ns = if c[0] < (s0 + s1) * 0.5 { -0.6 } else { 0.6 };
+            verts.push(Sk8Vert {
+                pos: map_pt(c[0], c[1], c[2]),
+                nrm: map_nrm(ns, ny, 0.2),
+                uv: side_uv,
+            });
+        }
+        // bottom (0,3,2,1), front (3,2,6,7), back (1,0,4,5), left (0,3,7,4), right (2,1,5,6)
+        indices.extend_from_slice(&[
+            s_base, s_base + 3, s_base + 2, s_base, s_base + 2, s_base + 1,
+            s_base + 3, s_base + 7, s_base + 6, s_base + 3, s_base + 6, s_base + 2,
+            s_base + 1, s_base + 5, s_base + 4, s_base + 1, s_base + 4, s_base,
+            s_base, s_base + 4, s_base + 7, s_base, s_base + 7, s_base + 3,
+            s_base + 2, s_base + 6, s_base + 5, s_base + 2, s_base + 5, s_base + 1,
+        ]);
+    };
+
+    const UV_GRIP: [f32; 2] = [0.25, 0.75];
+    const UV_MAPLE: [f32; 2] = [0.75, 0.75];
+    const UV_SILVER: [f32; 2] = [0.25, 0.25];
+    const UV_WHEEL: [f32; 2] = [0.75, 0.25];
+
+    // 1. Main flat skateboard deck
+    let flat_half_l = board_len * 0.34;
+    add_box(
+        -half_w, half_w,
+        deck_bot, deck_top,
+        -flat_half_l, flat_half_l,
+        UV_GRIP, UV_MAPLE,
+    );
+
+    // 2. Nose & Tail kicktails (slightly narrower, raised above deck plane)
+    let kick_half_l = board_len * 0.50;
+    add_box(
+        -half_w * 0.84, half_w * 0.84,
+        deck_bot + kick_lift * 0.45, deck_top + kick_lift,
+        flat_half_l * 0.94, kick_half_l,
+        UV_GRIP, UV_MAPLE,
+    );
+    add_box(
+        -half_w * 0.84, half_w * 0.84,
+        deck_bot + kick_lift * 0.45, deck_top + kick_lift,
+        -kick_half_l, -flat_half_l * 0.94,
+        UV_GRIP, UV_MAPLE,
+    );
+
+    // 3. Two metallic silver truck axles / baseplates at +- 0.28 * board_len
+    let truck_fwd = board_len * 0.28;
+    let axle_y0 = ground_y + wheel_r * 0.65;
+    let axle_y1 = deck_bot + 0.002 * board_len;
+    let axle_thk_f = wheel_r * 0.42;
+    let axle_w = half_w * 0.94;
+    for &fz in &[truck_fwd, -truck_fwd] {
+        add_box(
+            -axle_w, axle_w,
+            axle_y0, axle_y1,
+            fz - axle_thk_f, fz + axle_thk_f,
+            UV_SILVER, UV_SILVER,
+        );
+    }
+
+    // 4. Four white urethane wheels on the outer edges of the two trucks
+    let wy0 = ground_y;
+    let wy1 = ground_y + wheel_r * 2.0;
+    let wx_out = half_w * 0.98;
+    let wx_in = wx_out - wheel_w;
+    for &fz in &[truck_fwd, -truck_fwd] {
+        add_box(-wx_out, -wx_in, wy0, wy1, fz - wheel_r, fz + wheel_r, UV_WHEEL, UV_WHEEL);
+        add_box(wx_in, wx_out, wy0, wy1, fz - wheel_r, fz + wheel_r, UV_WHEEL, UV_WHEEL);
+    }
+
+    (verts, indices)
+}
+
+/// Replaces a Bicycle `BCH\0` in-place with a procedural 3D Skateboard fitted into the Bicycle's
+/// exact bounding box + a 4-quadrant Grayscale Skateboard diffuse texture.
+pub fn patch_bch_bicycle_to_skateboard(bch: &mut [u8]) -> Result<(), String> {
+    let hdr = BchHeader::parse(bch).ok_or_else(|| "invalid BCH header".to_owned())?;
+    let reloc = hdr
+        .build_reloc_map(bch)
+        .ok_or_else(|| "invalid BCH relocation table".to_owned())?;
+    let meshes = parse_meshes(bch, &hdr, &reloc);
+    if meshes.is_empty() {
+        return Err("no valid meshes found in Bicycle BCH".to_owned());
+    }
+
+    // Measure full bicycle bounding box across every mesh & find largest suitable target mesh
+    let mut min_pt = [f32::INFINITY; 3];
+    let mut max_pt = [f32::NEG_INFINITY; 3];
+    let mut primary: Option<(usize, usize, usize)> = None; // (mesh_idx, sub_idx, score)
+
+    for (mi, mesh) in meshes.iter().enumerate() {
+        let Some(pos_attr) = mesh.attrs.iter().find(|a| a.name == 0) else {
+            continue;
+        };
+        for vi in 0..mesh.vertex_count {
+            let v_off = mesh.vertex_offset + vi * mesh.vertex_stride;
+            let v = read_attr_floats(&bch[v_off..v_off + mesh.vertex_stride], pos_attr);
+            for k in 0..3 {
+                let p = v[k] + mesh.pos_offset[k];
+                if p.is_finite() {
+                    min_pt[k] = min_pt[k].min(p);
+                    max_pt[k] = max_pt[k].max(p);
+                }
+            }
+        }
+        if mesh.vertex_count >= 108 {
+            for (si, sm) in mesh.submeshes.iter().enumerate() {
+                if sm.primitive_mode == 0 && sm.index_count >= 324 {
+                    let score = sm.index_count;
+                    if primary.is_none_or(|(_, _, best)| score > best) {
+                        primary = Some((mi, si, score));
+                    }
+                }
+            }
+        }
+    }
+
+    let (prim_mi, prim_si, _) = primary.ok_or_else(|| {
+        "no mesh in Bicycle BCH has >= 108 vertices / >= 396 triangle indices".to_owned()
+    })?;
+    if !min_pt[0].is_finite() || !max_pt[0].is_finite() {
+        return Err("bicycle bounding box unavailable".to_owned());
+    }
+
+    let span_x = (max_pt[0] - min_pt[0]).abs();
+    let span_z = (max_pt[2] - min_pt[2]).abs();
+    let along_z = span_z >= span_x;
+
+    let prim_mesh = &meshes[prim_mi];
+    let (sk8_verts, sk8_indices) = build_skateboard_geometry(min_pt, max_pt, along_z);
+
+    // Clone bone indices & weights from vertex 0 of the primary mesh so skinning follows root bone.
+    let mut template_buf = vec![0u8; prim_mesh.vertex_stride];
+    template_buf.copy_from_slice(
+        &bch[prim_mesh.vertex_offset..prim_mesh.vertex_offset + prim_mesh.vertex_stride],
+    );
+
+    let max_idx_written = sk8_verts.len().min(prim_mesh.vertex_count);
+    for (vi, sv) in sk8_verts.iter().take(max_idx_written).enumerate() {
+        let v_off = prim_mesh.vertex_offset + vi * prim_mesh.vertex_stride;
+        let v_slice = &mut bch[v_off..v_off + prim_mesh.vertex_stride];
+        v_slice.copy_from_slice(&template_buf);
+
+        for attr in &prim_mesh.attrs {
+            match attr.name {
+                0 => write_attr_floats(
+                    v_slice,
+                    attr,
+                    [
+                        sv.pos[0] - prim_mesh.pos_offset[0],
+                        sv.pos[1] - prim_mesh.pos_offset[1],
+                        sv.pos[2] - prim_mesh.pos_offset[2],
+                        1.0,
+                    ],
+                ),
+                1 => write_attr_floats(v_slice, attr, [sv.nrm[0], sv.nrm[1], sv.nrm[2], 1.0]),
+                3 => write_attr_floats(v_slice, attr, [1.0, 1.0, 1.0, 1.0]),
+                4 => write_attr_floats(v_slice, attr, [sv.uv[0], sv.uv[1], 0.0, 0.0]),
+                _ => {} // preserve cloned BoneIndex & BoneWeight from root vertex
+            }
+        }
+    }
+
+    // Write Skateboard indices into primary submesh (degens 0,0,0 for remaining indices) & collapse
+    // all secondary submeshes/meshes so zero leftover bicycle geometry remains visible.
+    for (mi, mesh) in meshes.iter().enumerate() {
+        for (si, sm) in mesh.submeshes.iter().enumerate() {
+            let is_primary = mi == prim_mi && si == prim_si;
+            for k in 0..sm.index_count {
+                let idx_val: u16 = if is_primary {
+                    sk8_indices.get(k).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                if sm.is_16bit {
+                    let p = sm.index_offset + k * 2;
+                    bch[p..p + 2].copy_from_slice(&idx_val.to_le_bytes());
+                } else {
+                    let p = sm.index_offset + k;
+                    bch[p] = (idx_val & 0xFF) as u8;
+                }
+            }
+        }
+    }
+
+    // Repaint Bicycle diffuse texture(s) into the 4-quadrant Skateboard atlas
+    let textures = parse_textures(bch, &hdr, &reloc);
+    for tex in textures {
+        if !is_mask_or_helper_texture(&tex.name) {
+            paint_skateboard_atlas_in_place(bch, &tex);
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GARC Entry Dispatch (Handles Raw BCH, GF Containers, & LZ11 Compression)
+// ---------------------------------------------------------------------------
+
+fn transform_decompressed_entry(
+    buf: &mut [u8],
+    custom_boy: bool,
+    skateboard: bool,
+    patched_textures: &mut Vec<String>,
+    skateboard_patched: &mut bool,
+) -> bool {
+    let mut changed = false;
+    for (s, e) in find_bch_ranges(buf) {
+        let bch = &mut buf[s..e];
+        if custom_boy {
+            let hits = patch_bch_custom_boy_textures(bch);
+            if !hits.is_empty() {
+                patched_textures.extend(hits);
+                changed = true;
+            }
+        }
+        if skateboard && is_bicycle_bch(bch) {
+            match patch_bch_bicycle_to_skateboard(bch) {
+                Ok(()) => {
+                    *skateboard_patched = true;
+                    changed = true;
+                }
+                Err(err) => {
+                    log::warn!("Skateboard BCH mesh skipped ({s}..{e}): {err}");
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Processes one raw GARC sub-entry (handling LZ11 compression, GameFreak mini-containers, and raw BCH).
+/// Returns `Some((new_entry_bytes, patched_tex_names, skateboard_matched))` if mutated.
+pub fn process_garc_entry(
+    entry: &[u8],
+    custom_boy: bool,
+    skateboard: bool,
+) -> Option<(Vec<u8>, Vec<String>, bool)> {
+    let mut patched_textures = Vec::new();
+    let mut skateboard_patched = false;
+
+    if entry.first() == Some(&0x11) {
+        // Quick heuristic before expensive decompression: 24-bit output len <= 6 MiB
+        if entry.len() >= 8 {
+            let out_len = (entry[1] as usize) | ((entry[2] as usize) << 8) | ((entry[3] as usize) << 16);
+            if out_len >= 64 && out_len <= 6 * 1024 * 1024 {
+                if let Some(mut decomp) = decompress_lz11(entry, 6 * 1024 * 1024) {
+                    if transform_decompressed_entry(
+                        &mut decomp,
+                        custom_boy,
+                        skateboard,
+                        &mut patched_textures,
+                        &mut skateboard_patched,
+                    ) {
+                        let recomp = compress_lz11(&decomp);
+                        return Some((recomp, patched_textures, skateboard_patched));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    if !find_bch_ranges(entry).is_empty() {
+        let mut owned = entry.to_vec();
+        if transform_decompressed_entry(
+            &mut owned,
+            custom_boy,
+            skateboard,
+            &mut patched_textures,
+            &mut skateboard_patched,
+        ) {
+            return Some((owned, patched_textures, skateboard_patched));
+        }
+    }
+    None
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a minimal valid `BCH\0` (`bc = 0x21`) with 1 texture and optionally 1 bicycle mesh.
+    fn build_synthetic_bch(tex_name: &str, format: u8, with_mesh: bool) -> Vec<u8> {
+        let contents_addr = 0x80usize;
+        let contents_len = if with_mesh { 0x260usize } else { 0x100usize };
+        let strings_addr = contents_addr + contents_len;
+        let mut strings = Vec::new();
+        strings.extend_from_slice(tex_name.as_bytes());
+        strings.push(0);
+        let mesh_str_off = strings.len();
+        if with_mesh {
+            strings.extend_from_slice(b"o_bicycle\0");
+        }
+        while strings.len() % 16 != 0 {
+            strings.push(0);
+        }
+
+        let commands_addr = strings_addr + strings.len();
+        // Texture0Commands: 4 commands * 2 words = 8 words = 32 bytes (at commands_addr + 0)
+        // If with_mesh:
+        //   EnableCommands at +32 (0x20): 12 words = 48 bytes
+        //   SubMesh0 Commands at +80 (0x50): 4 words = 16 bytes
+        let commands_len = if with_mesh { 128usize } else { 32usize };
+        let raw_addr = commands_addr + commands_len;
+
+        let tex_bytes = match format {
+            13 => 8 * 8,     // 8x8 ETC1A4 = 64 B
+            12 => 8 * 8 / 2, // 8x8 ETC1 = 32 B
+            0 => 8 * 8 * 4,  // 8x8 RGBA8 = 256 B
+            _ => 8 * 8 * 2,  // 8x8 RGB565 = 128 B
+        };
+        let vert_count = if with_mesh { 120usize } else { 0 };
+        let vert_stride = 20usize; // Pos f32*3 (12) + Nrm i8*3 (3+1pad? 16) + UV f32*2? Let's do: Pos f32*3 (12) + UV0 f32*2 (8) = 20
+        let idx_count = if with_mesh { 420usize } else { 0 };
+        let vert_bytes = vert_count * vert_stride;
+        let idx_bytes = idx_count * 2;
+        let raw_len = tex_bytes + vert_bytes + idx_bytes;
+        let reloc_addr = raw_addr + raw_len;
+
+        let mut buf = vec![0u8; reloc_addr];
+        buf[0..4].copy_from_slice(MAGIC_BCH);
+        buf[0x04] = 0x21;
+        buf[0x05] = 0x21;
+        buf[0x08..0x0C].copy_from_slice(&(contents_addr as u32).to_le_bytes());
+        buf[0x0C..0x10].copy_from_slice(&(strings_addr as u32).to_le_bytes());
+        buf[0x10..0x14].copy_from_slice(&(commands_addr as u32).to_le_bytes());
+        buf[0x14..0x18].copy_from_slice(&(raw_addr as u32).to_le_bytes());
+        buf[0x1C..0x20].copy_from_slice(&(reloc_addr as u32).to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&(contents_len as u32).to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        buf[0x28..0x2C].copy_from_slice(&(commands_len as u32).to_le_bytes());
+        buf[0x2C..0x30].copy_from_slice(&(raw_len as u32).to_le_bytes());
+
+        buf[strings_addr..strings_addr + strings.len()].copy_from_slice(&strings);
+
+        // Contents layout:
+        // H3D root starts at contents_addr (0x80).
+        // Models dict at +0x00, Textures dict at +0x24.
+        // Place Textures values array at contents_addr + 0xB8, H3DTexture struct at contents_addr + 0xC0.
+        let tex_ptr_slot = contents_addr + 0xB8;
+        let tex_struct = contents_addr + 0xC0;
+        buf[contents_addr + 0x24..contents_addr + 0x28].copy_from_slice(&(tex_ptr_slot as u32).to_le_bytes());
+        buf[contents_addr + 0x28..contents_addr + 0x2C].copy_from_slice(&1u32.to_le_bytes());
+        buf[tex_ptr_slot..tex_ptr_slot + 4].copy_from_slice(&(tex_struct as u32).to_le_bytes());
+
+        buf[tex_struct..tex_struct + 4].copy_from_slice(&(commands_addr as u32).to_le_bytes());
+        buf[tex_struct + 4..tex_struct + 8].copy_from_slice(&6u32.to_le_bytes());
+        buf[tex_struct + 0x18] = format;
+        buf[tex_struct + 0x19] = 1;
+        buf[tex_struct + 0x1C..tex_struct + 0x20].copy_from_slice(&(strings_addr as u32).to_le_bytes());
+
+        // Texture0Commands: DIM (0x0082) + ADDR1 (0x0085) + TYPE (0x008E)
+        let write_cmd = |b: &mut [u8], slot: usize, reg: u16, param: u32| {
+            b[slot..slot + 4].copy_from_slice(&param.to_le_bytes());
+            b[slot + 4..slot + 8].copy_from_slice(&(0x000F_0000u32 | reg as u32).to_le_bytes());
+        };
+        write_cmd(&mut buf, commands_addr, 0x0082, (8 << 16) | 8);
+        write_cmd(&mut buf, commands_addr + 8, 0x0085, raw_addr as u32);
+        write_cmd(&mut buf, commands_addr + 16, 0x008E, format as u32);
+
+        if with_mesh {
+            let model_ptr_slot = contents_addr + 0xEC;
+            let model_struct = contents_addr + 0xF0;
+            let meshes_arr = contents_addr + 0x160;
+            let submeshes_arr = contents_addr + 0x1A0;
+            let en_cmds = commands_addr + 32;
+            let sm_cmds = commands_addr + 80;
+            let verts_off = raw_addr + tex_bytes;
+            let idxs_off = verts_off + vert_bytes;
+
+            buf[contents_addr..contents_addr + 4].copy_from_slice(&(model_ptr_slot as u32).to_le_bytes());
+            buf[contents_addr + 4..contents_addr + 8].copy_from_slice(&1u32.to_le_bytes());
+            buf[model_ptr_slot..model_ptr_slot + 4].copy_from_slice(&(model_struct as u32).to_le_bytes());
+            // H3DModel.Meshes at +0x40
+            buf[model_struct + 0x40..model_struct + 0x44].copy_from_slice(&(meshes_arr as u32).to_le_bytes());
+            buf[model_struct + 0x44..model_struct + 0x48].copy_from_slice(&1u32.to_le_bytes());
+            // H3DMesh[0]: EnableCommands (+0x08), SubMeshes (+0x10)
+            buf[meshes_arr + 0x08..meshes_arr + 0x0C].copy_from_slice(&(en_cmds as u32).to_le_bytes());
+            buf[meshes_arr + 0x0C..meshes_arr + 0x10].copy_from_slice(&12u32.to_le_bytes());
+            buf[meshes_arr + 0x10..meshes_arr + 0x14].copy_from_slice(&(submeshes_arr as u32).to_le_bytes());
+            buf[meshes_arr + 0x14..meshes_arr + 0x18].copy_from_slice(&1u32.to_le_bytes());
+            // SubMesh[0].Commands (+0x2C)
+            buf[submeshes_arr + 0x2C..submeshes_arr + 0x30].copy_from_slice(&(sm_cmds as u32).to_le_bytes());
+            buf[submeshes_arr + 0x30..submeshes_arr + 0x34].copy_from_slice(&6u32.to_le_bytes());
+
+            // EnableCommands: Attr 0 = Pos (Float*3, fmt=0x0B), Attr 1 = TexCoord0 (Float*2, fmt=0x07)
+            let fmt_low: u32 = 0x0B | (0x07 << 4);
+            let perm_low: u32 = 0x00 | (0x04 << 4);
+            let attr_cfg1: u32 = 0x00 | (0x01 << 4);
+            let attr_cfg2: u32 = ((vert_stride as u32) << 16) | (2 << 28);
+            write_cmd(&mut buf, en_cmds, 0x0242, 1); // 2 attrs
+            write_cmd(&mut buf, en_cmds + 8, 0x0201, fmt_low);
+            write_cmd(&mut buf, en_cmds + 16, 0x02BB, perm_low);
+            write_cmd(&mut buf, en_cmds + 24, 0x0203, verts_off as u32);
+            write_cmd(&mut buf, en_cmds + 32, 0x0204, attr_cfg1);
+            write_cmd(&mut buf, en_cmds + 40, 0x0205, attr_cfg2);
+
+            // SubMesh commands: INDEXBUFFER_CONFIG (bit 31 = 16-bit), NUMVERTICES, PRIMITIVE_CONFIG = 0
+            write_cmd(&mut buf, sm_cmds, 0x0227, (idxs_off as u32) | (1u32 << 31));
+            write_cmd(&mut buf, sm_cmds + 8, 0x0228, idx_count as u32);
+            write_cmd(&mut buf, sm_cmds + 16, 0x025E, 0);
+
+            // Populate bounding box (-1..1 X, 0..1.5 Y, -2..2 Z) so Z is longest axis
+            for vi in 0..vert_count {
+                let p = verts_off + vi * vert_stride;
+                let x = if vi % 2 == 0 { -1.0f32 } else { 1.0f32 };
+                let y = if vi % 3 == 0 { 0.0f32 } else { 1.5f32 };
+                let z = if vi < vert_count / 2 { -2.0f32 } else { 2.0f32 };
+                buf[p..p + 4].copy_from_slice(&x.to_le_bytes());
+                buf[p + 4..p + 8].copy_from_slice(&y.to_le_bytes());
+                buf[p + 8..p + 12].copy_from_slice(&z.to_le_bytes());
+            }
+            for ki in 0..idx_count {
+                let v = (ki % vert_count) as u16;
+                let p = idxs_off + ki * 2;
+                buf[p..p + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            let _ = mesh_str_off;
+        }
+        buf
+    }
+
+    #[test]
+    fn lz11_compress_decompress_roundtrip() {
+        let mut sample = Vec::new();
+        for i in 0..4096u32 {
+            sample.push((i % 29) as u8);
+            if i % 13 == 0 {
+                sample.extend_from_slice(b"BCH\0SKATEBOARD");
+            }
+        }
+        let comp = compress_lz11(&sample);
+        assert!(comp.len() < sample.len());
+        let decomp = decompress_lz11(&comp, sample.len() + 64).expect("valid lz11");
+        assert_eq!(decomp, sample);
+    }
+
+    #[test]
+    fn recolors_custom_boy_beanie_and_hoodie_preserves_white_and_skips_masks() {
+        // ETC1A4 Beanie
+        let mut beanie = build_synthetic_bch("b2_hatknit01", 13, false);
+        let hits = patch_bch_custom_boy_textures(&mut beanie);
+        assert_eq!(hits, vec!["b2_hatknit01"]);
+        // Mask texture must be skipped
+        let mut mask = build_synthetic_bch("b2_hatknit01_m", 13, false);
+        assert!(patch_bch_custom_boy_textures(&mut mask).is_empty());
+
+        // RGBA8 Hoodie: texel 0 = dark red hoodie, texel 1 = bright white drawstring
+        let mut hoodie = build_synthetic_bch("b2_topssweat01", 0, false);
+        let raw_off = BchHeader::parse(&hoodie)
+            .map(|h| parse_textures(&hoodie, &h, &h.build_reloc_map(&hoodie).unwrap())[0].raw_offset)
+            .unwrap();
+        hoodie[raw_off..raw_off + 4].copy_from_slice(&[0xFF, 0x20, 0x80, 0xC0]); // ABGR red/greenish
+        hoodie[raw_off + 4..raw_off + 8].copy_from_slice(&[0xFF, 0xF5, 0xF5, 0xF5]); // ABGR bright white
+
+        let h_hits = patch_bch_custom_boy_textures(&mut hoodie);
+        assert_eq!(h_hits, vec!["b2_topssweat01"]);
+        // Texel 0 shifted into charcoal/navy-black (R < G < B)
+        assert!(hoodie[raw_off + 3] < hoodie[raw_off + 1]);
+        // Texel 1 white drawstring preserved verbatim
+        assert_eq!(&hoodie[raw_off + 4..raw_off + 8], &[0xFF, 0xF5, 0xF5, 0xF5]);
+    }
+
+    #[test]
+    fn replaces_bicycle_mesh_with_bounded_3d_skateboard_and_paints_atlas() {
+        let mut bch = build_synthetic_bch("o_bicycle_diff", 12, true);
+        let tex_before = bch[0x280 + 0x80..0x280 + 0x80 + 32].to_vec();
+        assert!(is_bicycle_bch(&bch));
+        patch_bch_bicycle_to_skateboard(&mut bch).expect("skateboard mesh patch");
+
+        let hdr = BchHeader::parse(&bch).unwrap();
+        let reloc = hdr.build_reloc_map(&bch).unwrap();
+        let tex = &parse_textures(&bch, &hdr, &reloc)[0];
+        assert_ne!(&bch[tex.raw_offset..tex.raw_offset + 32], tex_before.as_slice());
+
+        let meshes = parse_meshes(&bch, &hdr, &reloc);
+        assert_eq!(meshes.len(), 1);
+        let mesh = &meshes[0];
+        let pos_attr = &mesh.attrs[0];
+        for vi in 0..108 {
+            let off = mesh.vertex_offset + vi * mesh.vertex_stride;
+            let p = read_attr_floats(&bch[off..off + mesh.vertex_stride], pos_attr);
+            assert!(p[0] >= -1.01 && p[0] <= 1.01, "x out of bounds: {}", p[0]);
+            assert!(p[1] >= -0.01 && p[1] <= 1.51, "y out of bounds: {}", p[1]);
+            assert!(p[2] >= -2.01 && p[2] <= 2.01, "z out of bounds: {}", p[2]);
+        }
+    }
+}

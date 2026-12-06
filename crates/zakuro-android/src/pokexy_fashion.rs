@@ -5,6 +5,7 @@
 use crate::pokexy_live::{addr_with_delta, live_ram_delta};
 use crate::pokexy_save::{read_utf16_string, update_block_checksum, SAV6XY_SIZE};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use zakuro_core::memory::Memory;
 
@@ -65,6 +66,31 @@ enum FashionCommand {
 
 static LIVE_FASHION: RwLock<Option<FashionSnapshot>> = RwLock::new(None);
 static PENDING_FASHION_CMD: Mutex<Option<FashionCommand>> = Mutex::new(None);
+static AUTO_EQUIPPED_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Exact Pokémon Grayscale Custom Boy outfit preset mapped onto XY Male (`Calem`) `TrainerFashion6`:
+/// Forest Green Knit Cap (`hat=18`), Dark Charcoal Hoodie w/ White Drawstrings (`top=19`),
+/// Light Skin (`1`), Shaggy Medium Brown Hair (`1`/`1`), Green/Teal Lenses (`3`),
+/// Cuffed Blue Jeans (`bottom=5`), Black Skate Sneakers (`shoes=9`), No Bag (`bag=0`).
+pub fn grayscale_custom_boy_fields() -> FashionFields {
+    FashionFields {
+        gender: 0,
+        skin: 1,
+        hair_color: 1,
+        hair_style: 1,
+        hair_front: 0,
+        hat: 18,
+        hat_accessory: 0,
+        top: 19,
+        bottom: 5,
+        dress: 0,
+        socks: 1,
+        shoes: 9,
+        bag: 0,
+        contacts: true,
+        contact_color: 3,
+    }
+}
 
 #[inline]
 fn get_bits(value: u32, start: u32, bits: u32) -> u32 {
@@ -264,6 +290,53 @@ pub fn clear() {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_FASHION.write().unwrap_or_else(|e| e.into_inner()) = None;
+    AUTO_EQUIPPED_ONCE.store(false, Ordering::Release);
+}
+
+/// Automatically equips the Grayscale Custom Boy outfit once per session when `enabled` is true,
+/// the save is in a safe overworld zone as Calem (`gender == 0`), and he is still wearing his
+/// default post-mirror outfit (`hat` in `2..=4` and `top == 1`, never overriding pajamas intro).
+pub fn maybe_auto_equip_grayscale_boy(
+    mem: &mut Memory,
+    enabled: bool,
+    in_battle: bool,
+    zone_id: i32,
+) -> Option<String> {
+    if !enabled || in_battle || zone_id <= 0 || AUTO_EQUIPPED_ONCE.load(Ordering::Acquire) {
+        return None;
+    }
+    let base = addr_with_delta(MY_STATUS_RAM_V15, live_ram_delta());
+    if !mem.is_readable(base, MY_STATUS_LEN as u32)
+        || !mem.is_writable(base + TRAINER_FASHION_OFFSET as u32, 16)
+    {
+        return None;
+    }
+    let mut ms = [0u8; MY_STATUS_LEN];
+    mem.read_bytes(base, &mut ms);
+    let (gender, ot) = validate_mystatus_slice(&ms)?;
+    if gender != 0 {
+        return None;
+    }
+    let cur = decode_fashion(&ms[TRAINER_FASHION_OFFSET..TRAINER_FASHION_OFFSET + 16], 0);
+    // Only auto-upgrade from default starting outfit (red/blue/black logo cap + starting zipped jacket);
+    // skip pajamas (top=10) during Vaniville intro and skip already-customized wardrobes.
+    if cur.top != 1 || !(2..=4).contains(&cur.hat) {
+        AUTO_EQUIPPED_ONCE.store(true, Ordering::Release);
+        return None;
+    }
+    let target = grayscale_custom_boy_fields();
+    let encoded = encode_fashion(&ms[TRAINER_FASHION_OFFSET..TRAINER_FASHION_OFFSET + 16], &target);
+    mem.write_bytes(base + TRAINER_FASHION_OFFSET as u32, &encoded);
+    AUTO_EQUIPPED_ONCE.store(true, Ordering::Release);
+    *LIVE_FASHION.write().unwrap_or_else(|e| e.into_inner()) = Some(FashionSnapshot {
+        ok: true,
+        trainer_name: ot,
+        gender: 0,
+        boutique_unlocked: false,
+        safe_to_edit: true,
+        fields: decode_fashion(&encoded, 0),
+    });
+    Some("Equipped Pokémon Grayscale Custom Boy outfit! Step through a doorway to update 3D model.".to_owned())
 }
 
 pub fn live_fashion_json() -> String {
@@ -470,5 +543,9 @@ mod tests {
         assert_eq!(snap.trainer_name, "Serena");
         assert_eq!(snap.gender, 1);
         assert_eq!(snap.fields, outfit);
+
+        let boy = grayscale_custom_boy_fields();
+        let raw_boy = encode_fashion(&[0u8; 16], &boy);
+        assert_eq!(decode_fashion(&raw_boy, 0), boy);
     }
 }

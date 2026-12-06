@@ -1422,6 +1422,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if let Some(msg) = zone_tracker.sync(&mut system.memory, in_battle_scene, &pz_cfg) {
             platform::message(app, &msg);
         }
+        if let Some(msg) = pokexy_fashion::maybe_auto_equip_grayscale_boy(
+            &mut system.memory,
+            pz_cfg.grayscale_custom_boy,
+            in_battle,
+            pokexy_live::live_zone_id(),
+        ) {
+            platform::message(app, &msg);
+        }
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }

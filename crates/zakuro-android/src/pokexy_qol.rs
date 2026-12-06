@@ -287,21 +287,21 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
     Ok(patched_zones)
 }
 
-/// Applies active Pokémon X/Y QoL GARC overrides (`a/2/1/5`, `a/0/1/2`) directly in memory at ROM boot.
+/// Applies active Pokémon X/Y QoL, Grayscale 3D Custom Boy, and 3D Skateboard GARC overrides directly in memory at ROM boot.
 pub fn apply_romfs_qol(title: &mut zakuro_fs::Title, mod_dir: Option<&Path>, cfg: &PokeZConfig) {
     let pid = title.program_id();
     if pid != TITLE_POKEMON_X && pid != TITLE_POKEMON_Y {
         return;
     }
     let is_y = pid == TITLE_POKEMON_Y;
-    let mut overrides: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut overrides: Vec<(String, Vec<u8>)> = Vec::new();
 
     if cfg.trade_evo_fixes {
         if let Some(mut evo_bytes) = title.read_romfs_file("a/2/1/5") {
             match patch_trade_evolutions(&mut evo_bytes) {
                 Ok(n) => {
                     log::info!("QoL: patched {n} Trade Evolution entries in a/2/1/5");
-                    overrides.push(("a/2/1/5", evo_bytes));
+                    overrides.push(("a/2/1/5".to_owned(), evo_bytes));
                 }
                 Err(e) => log::warn!("QoL: trade evolution patch skipped: {e}"),
             }
@@ -313,15 +313,20 @@ pub fn apply_romfs_qol(title: &mut zakuro_fs::Title, mod_dir: Option<&Path>, cfg
             match patch_catch_em_all(&mut enc_bytes, is_y) {
                 Ok(n) => {
                     log::info!("QoL: patched {n} encounter tables in a/0/1/2 (Gotta Catch 'Em All!)");
-                    overrides.push(("a/0/1/2", enc_bytes));
+                    overrides.push(("a/0/1/2".to_owned(), enc_bytes));
                 }
                 Err(e) => log::warn!("QoL: Catch 'Em All patch skipped: {e}"),
             }
         }
     }
 
+    overrides.extend(crate::pokexy_custom_boy::apply_custom_boy_and_skateboard(title, cfg));
+
     if !overrides.is_empty() {
-        match title.lay_mods_and_memory(mod_dir, &overrides) {
+        let (paths, bufs): (Vec<String>, Vec<Vec<u8>>) = overrides.into_iter().unzip();
+        let override_refs: Vec<(&str, Vec<u8>)> =
+            paths.iter().map(String::as_str).zip(bufs).collect();
+        match title.lay_mods_and_memory(mod_dir, &override_refs) {
             Ok(Some(changes)) => log::info!(
                 "QoL: layered RomFS active ({} replaced, {} patched, {} added)",
                 changes.replaced,

@@ -37,6 +37,8 @@ pub struct PokeZConfig {
     pub fly_anywhere: bool,
     pub no_outlines: bool,
     pub fast_movement: bool,
+    pub grayscale_custom_boy: bool,
+    pub skateboard_mode: bool,
     pub last_pokeball_id: u16,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
@@ -68,6 +70,8 @@ impl Default for PokeZConfig {
             fly_anywhere: true,
             no_outlines: false,
             fast_movement: false,
+            grayscale_custom_boy: true,
+            skateboard_mode: true,
             last_pokeball_id: 4,
             pip_enabled: true,
             pip_collapsed: true,
@@ -185,6 +189,8 @@ mod tests {
             fly_anywhere: false,
             no_outlines: true,
             fast_movement: true,
+            grayscale_custom_boy: false,
+            skateboard_mode: false,
             last_pokeball_id: 999,
             pip_enabled: true,
             pip_collapsed: false,
@@ -204,6 +210,8 @@ mod tests {
         assert!(!cfg.fly_anywhere);
         assert!(cfg.no_outlines);
         assert!(cfg.fast_movement);
+        assert!(!cfg.grayscale_custom_boy);
+        assert!(!cfg.skateboard_mode);
         assert_eq!(cfg.last_pokeball_id, 4);
         assert!(cfg.disable_shiny_lock);
         assert!(cfg.no_random_encounters);

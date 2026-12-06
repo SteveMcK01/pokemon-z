@@ -36,6 +36,7 @@ final class PokeZFashionDialog {
     static native String nativeInspectSaveFashion(String mainPath);
     static native String nativeApplySaveFashion(String mainPath, String fieldsJson);
     static native String nativeUnlockBoutiqueClothes(String mainPath);
+    static native String nativeCustomAssetsStatusJson();
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;
@@ -472,6 +473,20 @@ final class PokeZFashionDialog {
         c.addView(label("Instant Kalos ensembles tailored for " + (curGender == 0 ? "Calem" : "Serena"),
                 11, p.muted, false));
 
+        if (curGender == 0) {
+            Button boyBtn = new Button(activity);
+            boyBtn.setText("Grayscale Custom Boy (3D) — Forest Beanie & Charcoal Hoodie");
+            boyBtn.setAllCaps(false);
+            boyBtn.setTextSize(12);
+            boyBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            boyBtn.setBackground(p.shape(0xff14532d, 0xff22c55e, 2, 8));
+            boyBtn.setTextColor(0xffffffff);
+            boyBtn.setOnClickListener(v -> applyGrayscaleCustomBoyPreset());
+            LinearLayout.LayoutParams gblp = new LinearLayout.LayoutParams(-1, dp(40));
+            gblp.topMargin = dp(6);
+            c.addView(boyBtn, gblp);
+        }
+
         String[] names = {"Classic Kalos", "Street Skater", "Lumiose Ace", "Champion Chic", "Pajama Chill"};
         LinearLayout row1 = new LinearLayout(activity);
         row1.setPadding(0, dp(6), 0, dp(4));
@@ -494,6 +509,26 @@ final class PokeZFashionDialog {
         c.addView(row1);
         c.addView(row2);
         bodyHost.addView(c);
+    }
+
+    private void applyGrayscaleCustomBoyPreset() {
+        if (curGender != 0) return;
+        selectById(spSkin, SKIN_IDS, 1);           // Light-tan skin
+        selectById(spHairColor, HAIR_COLOR_IDS, 1);// Brown hair
+        selectById(spHairStyle, M_HAIR_STYLE_IDS, 1); // Medium shaggy
+        selectById(spHairFront, M_HAIR_FRONT_IDS, 0); // Default fringe
+        selectById(spHat, M_HAT_IDS, 18);          // Knit Cap -> Forest Green Beanie
+        selectById(spHatAcc, M_HAT_ACC_IDS, 0);    // None
+        selectById(spTop, M_TOP_IDS, 19);          // Hoodie -> Charcoal + White Drawstrings
+        selectById(spBottom, M_BOTTOM_IDS, 5);     // Cuffed Blue Jeans
+        selectById(spSocks, M_SOCK_IDS, 1);        // Ankle Socks (Black)
+        selectById(spShoes, M_SHOE_IDS, 9);        // Skate Sneakers (Black + White Sole)
+        selectById(spBag, M_BAG_IDS, 0);           // No Bag
+        if (cbContacts != null) cbContacts.setChecked(true);
+        selectById(spContactColor, CONTACT_COLOR_IDS, 3); // Green/Teal eyes
+        Toast.makeText(activity,
+                "Loaded Grayscale Custom Boy — tap Apply Outfit to save",
+                Toast.LENGTH_SHORT).show();
     }
 
     private void applyPresetSelection(int presetIdx) {
@@ -796,9 +831,23 @@ final class PokeZFashionDialog {
         fastMoveCb.setChecked(cfg.fastMovement);
         c.addView(fastMoveCb);
 
+        CheckBox grayscaleBoyCb = new CheckBox(activity);
+        grayscaleBoyCb.setText("Grayscale Custom Boy (3D Beanie & Hoodie, reload ROM)");
+        grayscaleBoyCb.setTextColor(p.ink);
+        grayscaleBoyCb.setChecked(cfg.grayscaleCustomBoy);
+        c.addView(grayscaleBoyCb);
+
+        CheckBox skateboardCb = new CheckBox(activity);
+        skateboardCb.setText("3D Skateboard (Replaces Bicycle + Text, reload ROM)");
+        skateboardCb.setTextColor(p.ink);
+        skateboardCb.setChecked(cfg.skateboardMode);
+        c.addView(skateboardCb);
+
         Runnable saveLiveFlags = () -> {
             cfg.noOutlines = noOutlinesCb.isChecked();
             cfg.fastMovement = fastMoveCb.isChecked();
+            cfg.grayscaleCustomBoy = grayscaleBoyCb.isChecked();
+            cfg.skateboardMode = skateboardCb.isChecked();
             try {
                 cfg.save(activity);
                 if (onConfigReload != null) onConfigReload.run();
@@ -808,6 +857,24 @@ final class PokeZFashionDialog {
         };
         noOutlinesCb.setOnClickListener(v -> saveLiveFlags.run());
         fastMoveCb.setOnClickListener(v -> saveLiveFlags.run());
+        grayscaleBoyCb.setOnClickListener(v -> saveLiveFlags.run());
+        skateboardCb.setOnClickListener(v -> saveLiveFlags.run());
+
+        String customSummary = "Grayscale 3D Assets: Ready (loaded at ROM boot)";
+        if (gameRunning) {
+            try {
+                JSONObject st = new JSONObject(nativeCustomAssetsStatusJson());
+                customSummary = "Grayscale 3D Active: "
+                        + st.optInt("custom_boy_textures_patched") + " boy tex ("
+                        + st.optInt("custom_boy_garcs_patched") + " GARCs) · "
+                        + st.optInt("skateboard_models_patched") + " Skateboard 3D · "
+                        + st.optInt("skateboard_texts_patched") + " text files";
+            } catch (Exception ignored) {
+            }
+        }
+        TextView customStatusTv = label(customSummary, 11, KALOS_GOLD, false);
+        customStatusTv.setPadding(0, dp(4), 0, 0);
+        c.addView(customStatusTv);
 
         boolean hasTex = false;
         try {

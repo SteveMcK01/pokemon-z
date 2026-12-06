@@ -63,6 +63,8 @@ final class PokeZConfig {
     boolean flyAnywhere = true;
     boolean noOutlines = false;
     boolean fastMovement = false;
+    boolean grayscaleCustomBoy = true;
+    boolean skateboardMode = true;
     int lastPokeballId = 4;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
@@ -119,6 +121,8 @@ final class PokeZConfig {
             cfg.flyAnywhere = obj.optBoolean("fly_anywhere", cfg.flyAnywhere);
             cfg.noOutlines = obj.optBoolean("no_outlines", cfg.noOutlines);
             cfg.fastMovement = obj.optBoolean("fast_movement", cfg.fastMovement);
+            cfg.grayscaleCustomBoy = obj.optBoolean("grayscale_custom_boy", cfg.grayscaleCustomBoy);
+            cfg.skateboardMode = obj.optBoolean("skateboard_mode", cfg.skateboardMode);
             cfg.lastPokeballId = obj.optInt("last_pokeball_id", cfg.lastPokeballId);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
@@ -156,6 +160,8 @@ final class PokeZConfig {
             obj.put("fly_anywhere", flyAnywhere);
             obj.put("no_outlines", noOutlines);
             obj.put("fast_movement", fastMovement);
+            obj.put("grayscale_custom_boy", grayscaleCustomBoy);
+            obj.put("skateboard_mode", skateboardMode);
             obj.put("last_pokeball_id", lastPokeballId);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
@@ -361,6 +367,27 @@ final class PokeZConfig {
         fastMoveCheck.setMinHeight(p.dp(46));
         content.addView(fastMoveCheck);
 
+        TextView customBoyHeading = new TextView(activity);
+        customBoyHeading.setText("Grayscale 3D Custom Boy & Skateboard (Reload ROM to apply RomFS)");
+        customBoyHeading.setTextSize(15);
+        customBoyHeading.setTextColor(p.ink);
+        customBoyHeading.setPadding(0, p.dp(10), 0, p.dp(2));
+        content.addView(customBoyHeading);
+
+        CheckBox grayscaleBoyCheck = new CheckBox(activity);
+        grayscaleBoyCheck.setText("Grayscale Custom Boy (3D Beanie & Hoodie)");
+        grayscaleBoyCheck.setTextColor(p.ink);
+        grayscaleBoyCheck.setChecked(cfg.grayscaleCustomBoy);
+        grayscaleBoyCheck.setMinHeight(p.dp(46));
+        content.addView(grayscaleBoyCheck);
+
+        CheckBox skateboardCheck = new CheckBox(activity);
+        skateboardCheck.setText("3D Skateboard (Replaces Bicycle + Text)");
+        skateboardCheck.setTextColor(p.ink);
+        skateboardCheck.setChecked(cfg.skateboardMode);
+        skateboardCheck.setMinHeight(p.dp(46));
+        content.addView(skateboardCheck);
+
         CheckBox levelCapCheck = new CheckBox(activity);
         levelCapCheck.setText("Hard Badge Level Caps (Kalos Gym Ace caps, live)");
         levelCapCheck.setTextColor(p.ink);
@@ -527,6 +554,8 @@ final class PokeZConfig {
                     cfg.flyAnywhere = flyAnywhereCheck.isChecked();
                     cfg.noOutlines = noOutlinesCheck.isChecked();
                     cfg.fastMovement = fastMoveCheck.isChecked();
+                    cfg.grayscaleCustomBoy = grayscaleBoyCheck.isChecked();
+                    cfg.skateboardMode = skateboardCheck.isChecked();
                     cfg.hardLevelCap = levelCapCheck.isChecked();
                     cfg.noRandomEncounters = noEncCheck.isChecked();
                     cfg.disableShinyLock = shinyLockCheck.isChecked();

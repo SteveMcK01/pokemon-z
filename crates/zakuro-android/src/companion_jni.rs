@@ -1,6 +1,9 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
-use crate::{pokexy_fashion, pokexy_field, pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_types};
+use crate::{
+    pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map, pokexy_pc,
+    pokexy_save, pokexy_types,
+};
 use jni::{
     objects::{JObject, JString},
     sys::{jboolean, jfloat, jint, jstring},
@@ -100,6 +103,14 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeInspec
     return_json(env, &json)
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_custom_boy::status_json())
+}
+
 fn mutate_save(
     mut env: JNIEnv<'_>,
     main_path: JString<'_>,
@@ -123,6 +134,14 @@ fn mutate_save(
         Err(e) => error_json(&e),
     };
     return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_custom_boy::status_json())
 }
 
 #[no_mangle]
@@ -316,6 +335,14 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeIn
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_custom_boy::status_json())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeApplySaveFashion(
     mut env: JNIEnv<'_>,
     _: JObject<'_>,
@@ -349,6 +376,14 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeAp
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_custom_boy::status_json())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeUnlockBoutiqueClothes(
     mut env: JNIEnv<'_>,
     _: JObject<'_>,
@@ -374,4 +409,12 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeUn
         Err(e) => error_json(&e),
     };
     return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_custom_boy::status_json())
 }
