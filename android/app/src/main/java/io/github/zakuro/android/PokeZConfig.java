@@ -82,6 +82,7 @@ final class PokeZConfig {
 
     void save(Context context) throws IOException {
         clamp();
+        String encoded;
         JSONObject obj = new JSONObject();
         try {
             obj.put("ui_theme", uiTheme);
@@ -93,6 +94,7 @@ final class PokeZConfig {
             obj.put("pip_collapsed", pipCollapsed);
             obj.put("external_save_uri", externalSaveUri);
             obj.put("external_save_label", externalSaveLabel);
+            encoded = obj.toString(2);
         } catch (Exception e) {
             throw new IOException("Cannot encode Pokémon Z settings", e);
         }
@@ -100,7 +102,7 @@ final class PokeZConfig {
         File target = new File(dir, FILE_NAME);
         File tmp = new File(dir, FILE_NAME + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(obj.toString(2).getBytes(StandardCharsets.UTF_8));
+            out.write(encoded.getBytes(StandardCharsets.UTF_8));
             out.getFD().sync();
         }
         if (!tmp.renameTo(target)) {
