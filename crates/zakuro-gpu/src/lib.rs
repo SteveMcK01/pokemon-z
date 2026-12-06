@@ -1227,7 +1227,7 @@ impl Gpu {
         #[cfg(feature = "vulkan")]
         if !self.scouting && self.scene3d.hint.enabled && !self.scene3d.instances.is_empty() {
             if let Some(target) = raster::extract_scene3d_target(&self.internal, memory) {
-                self.scene3d.observe_draw(&self.vertex_shader.float_uniforms, target);
+                self.scene3d.observe_draw(&self.vertex_shader.float_uniforms[..], target);
             }
         }
         let twins = self.resources.twins();
