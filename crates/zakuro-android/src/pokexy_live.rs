@@ -18,6 +18,7 @@ static LIVE_ZONE_SOURCE: AtomicU8 = AtomicU8::new(0);
 static LIVE_RAM_DELTA: AtomicI32 = AtomicI32::new(0);
 static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
 static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
+static PENDING_GRANT_SKATEBOARD: AtomicBool = AtomicBool::new(false);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
@@ -46,6 +47,9 @@ const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
 pub(crate) const ITEMS_POUCH_ADDR: u32 = 0x08C6_7564;
 const ITEMS_POUCH_SLOTS: usize = 400;
 const ITEMS_POUCH_LEN: usize = ITEMS_POUCH_SLOTS * 4;
+pub const KEY_ITEMS_POUCH_ADDR: u32 = ITEMS_POUCH_ADDR + 0x640; // 0x08C6_7BA4
+const KEY_ITEMS_POUCH_SLOTS: usize = 96;
+const KEY_ITEMS_POUCH_LEN: usize = KEY_ITEMS_POUCH_SLOTS * 4;
 pub const TMHM_POUCH_ADDR: u32 = ITEMS_POUCH_ADDR + 0x7C0; // 0x08C6_7D24
 const TMHM_POUCH_SLOTS: usize = 106;
 const TMHM_POUCH_LEN: usize = TMHM_POUCH_SLOTS * 4;
@@ -56,6 +60,8 @@ const ZUKAN_PTR_ADDR: u32 = 0x08CC_8D4C;
 pub const ITEM_REPEL: u16 = 79;
 pub const ITEM_SUPER_REPEL: u16 = 76;
 pub const ITEM_MAX_REPEL: u16 = 77;
+pub const ITEM_BICYCLE_GREEN: u16 = 450;
+pub const ITEM_BICYCLE_YELLOW: u16 = 713;
 
 pub const STRIDE_PARTY_RAM: u32 = 0x1E4;
 const SIZE_6PARTY: usize = 0x104;
@@ -109,6 +115,52 @@ pub struct LiveHudSnapshot {
     pub repel_counts: [u16; 3],
     pub pokeballs: Vec<LiveBagItem>,
     pub enemy_caught: Option<bool>,
+}
+
+pub fn request_grant_skateboard() {
+    PENDING_GRANT_SKATEBOARD.store(true, Ordering::Release);
+}
+
+/// Inserts `item_id` (qty 1) into the Key Items pouch if neither `item_id` nor `alt_id` is already owned.
+pub fn grant_key_item_in_pouch(raw: &mut [u8], item_id: u16, alt_id: u16) -> Result<bool, String> {
+    if raw.len() < KEY_ITEMS_POUCH_LEN {
+        return Err("Key Items pouch buffer truncated".to_owned());
+    }
+    let mut first_empty: Option<usize> = None;
+    for i in 0..KEY_ITEMS_POUCH_SLOTS {
+        let off = i * 4;
+        let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        if id > 750 || qty > 999 {
+            return Err("Key Items pouch RAM not initialized yet".to_owned());
+        }
+        if (id == item_id || id == alt_id) && qty > 0 {
+            return Ok(false);
+        }
+        if id == 0 && qty == 0 && first_empty.is_none() {
+            first_empty = Some(off);
+        }
+    }
+    let off = first_empty.ok_or_else(|| "Key Items pouch is full".to_owned())?;
+    raw[off..off + 2].copy_from_slice(&item_id.to_le_bytes());
+    raw[off + 2..off + 4].copy_from_slice(&1u16.to_le_bytes());
+    Ok(true)
+}
+
+fn grant_skateboard_in_ram(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Result<bool, String> {
+    let addr = addr_with_delta(KEY_ITEMS_POUCH_ADDR, delta);
+    if !mem.is_readable(addr, KEY_ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(addr, KEY_ITEMS_POUCH_LEN as u32)
+    {
+        return Err("Key Items RAM unavailable right now".to_owned());
+    }
+    let mut buf = vec![0u8; KEY_ITEMS_POUCH_LEN];
+    mem.read_bytes(addr, &mut buf);
+    let added = grant_key_item_in_pouch(&mut buf, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW)?;
+    if added {
+        mem.write_bytes(addr, &buf);
+    }
+    Ok(added)
 }
 
 pub fn live_zone_id() -> i32 {
@@ -705,6 +757,14 @@ impl LiveZoneTracker {
             self.dismissed_repel_cycle = true;
             force_refresh = true;
         }
+        if PENDING_GRANT_SKATEBOARD.swap(false, Ordering::AcqRel) {
+            toast = Some(match grant_skateboard_in_ram(mem, delta) {
+                Ok(true) => "Added Skateboard to Key Items! Check Bag -> Key Items.".to_owned(),
+                Ok(false) => "Skateboard is already in your Key Items pocket!".to_owned(),
+                Err(e) => format!("Skateboard cheat skipped: {e}"),
+            });
+            force_refresh = true;
+        }
 
         if let Some(base) = self.situation_base {
             if let Some(pose) = check_situation_addr(mem, base) {
@@ -1034,5 +1094,25 @@ mod tests {
 
         let parsed = parse_items_pouch(&raw).expect("valid pouch");
         assert_eq!(parsed, vec![(ITEM_MAX_REPEL, 2), (15, 7), (4, 10)]);
+    }
+
+    #[test]
+    fn grants_skateboard_into_key_items_pouch_idempotently() {
+        let mut raw = vec![0u8; KEY_ITEMS_POUCH_LEN];
+        raw[0..2].copy_from_slice(&644u16.to_le_bytes()); // Roller Skates
+        raw[2..4].copy_from_slice(&1u16.to_le_bytes());
+
+        assert_eq!(
+            grant_key_item_in_pouch(&mut raw, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW),
+            Ok(true)
+        );
+        assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), ITEM_BICYCLE_GREEN);
+        assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 1);
+
+        // Second call sees existing Skateboard cleanly
+        assert_eq!(
+            grant_key_item_in_pouch(&mut raw, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW),
+            Ok(false)
+        );
     }
 }

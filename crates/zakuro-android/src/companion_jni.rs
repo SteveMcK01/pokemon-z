@@ -386,3 +386,11 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCu
 ) -> jstring {
     return_json(env, &pokexy_custom_boy::status_json())
 }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeGrantSkateboardLive(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_live::request_grant_skateboard();
+}

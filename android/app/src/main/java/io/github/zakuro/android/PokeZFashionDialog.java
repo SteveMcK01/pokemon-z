@@ -37,6 +37,7 @@ final class PokeZFashionDialog {
     static native String nativeApplySaveFashion(String mainPath, String fieldsJson);
     static native String nativeUnlockBoutiqueClothes(String mainPath);
     static native String nativeCustomAssetsStatusJson();
+    static native void nativeGrantSkateboardLive();
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;
@@ -875,6 +876,24 @@ final class PokeZFashionDialog {
         TextView customStatusTv = label(customSummary, 11, KALOS_GOLD, false);
         customStatusTv.setPadding(0, dp(4), 0, 0);
         c.addView(customStatusTv);
+
+        if (gameRunning) {
+            Button cheatBtn = new Button(activity);
+            cheatBtn.setText("Give Skateboard Now (Test Cheat)");
+            cheatBtn.setAllCaps(false);
+            cheatBtn.setTextSize(12);
+            cheatBtn.setBackground(p.shape(0xff713f12, KALOS_GOLD, 1, 8));
+            cheatBtn.setTextColor(0xffffffff);
+            cheatBtn.setOnClickListener(v -> {
+                nativeGrantSkateboardLive();
+                Toast.makeText(activity,
+                        "Skateboard requested! Close menu & check Bag -> Key Items.",
+                        Toast.LENGTH_LONG).show();
+            });
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, dp(38));
+            clp.topMargin = dp(8);
+            c.addView(cheatBtn, clp);
+        }
 
         boolean hasTex = false;
         try {
