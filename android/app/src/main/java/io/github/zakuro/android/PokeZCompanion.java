@@ -44,7 +44,7 @@ final class PokeZCompanion {
     static native String nativeLiveHudJson();
     static native float nativeMoveEffectiveness(int moveType, int defType1, int defType2, int defAbility, boolean inverse);
     private static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
-    private static native String nativeInspectSaveJson(String mainPath);
+    static native String nativeInspectSaveJson(String mainPath);
     private static native String nativeSortBoxes(String mainPath, int mode);
     private static native String nativeSortBag(String mainPath, int mode);
 
