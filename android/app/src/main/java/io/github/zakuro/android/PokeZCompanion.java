@@ -40,7 +40,9 @@ final class PokeZCompanion {
         System.loadLibrary("zakuro_android");
     }
 
-    private static native int nativeLiveZoneId();
+    static native int nativeLiveZoneId();
+    static native String nativeLiveHudJson();
+    static native float nativeMoveEffectiveness(int moveType, int defType1, int defType2, int defAbility, boolean inverse);
     private static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
     private static native String nativeInspectSaveJson(String mainPath);
     private static native String nativeSortBoxes(String mainPath, int mode);
@@ -202,6 +204,12 @@ final class PokeZCompanion {
         int width = Math.min(dp(680), activity.getResources().getDisplayMetrics().widthPixels - dp(24));
         if (dialog.getWindow() != null) {
             dialog.getWindow().setLayout(width, -2);
+            dialog.getWindow().clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            dialog.getWindow().setSoftInputMode(
+                    android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                            | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         }
 
         styleTabs();
@@ -299,25 +307,42 @@ final class PokeZCompanion {
         caughtSet.clear();
         seenSet.clear();
         File main = SaveManager.findMainSaveFile(activity, titleId);
-        if (!main.isFile()) {
-            saveSummary = null;
-            return;
-        }
-        try {
-            String rawJson = nativeInspectSaveJson(main.getAbsolutePath());
-            if (rawJson != null && !rawJson.isEmpty()) {
-                saveSummary = new JSONObject(rawJson);
-                JSONArray cArr = saveSummary.optJSONArray("caught_ids");
-                if (cArr != null) {
-                    for (int i = 0; i < cArr.length(); i++) caughtSet.add(cArr.optInt(i));
+        if (main.isFile()) {
+            try {
+                String rawJson = nativeInspectSaveJson(main.getAbsolutePath());
+                if (rawJson != null && !rawJson.isEmpty()) {
+                    saveSummary = new JSONObject(rawJson);
+                    JSONArray cArr = saveSummary.optJSONArray("caught_ids");
+                    if (cArr != null) {
+                        for (int i = 0; i < cArr.length(); i++) caughtSet.add(cArr.optInt(i));
+                    }
+                    JSONArray sArr = saveSummary.optJSONArray("seen_ids");
+                    if (sArr != null) {
+                        for (int i = 0; i < sArr.length(); i++) seenSet.add(sArr.optInt(i));
+                    }
                 }
-                JSONArray sArr = saveSummary.optJSONArray("seen_ids");
-                if (sArr != null) {
-                    for (int i = 0; i < sArr.length(); i++) seenSet.add(sArr.optInt(i));
-                }
+            } catch (Exception ignored) {
+                saveSummary = null;
             }
-        } catch (Exception ignored) {
+        } else {
             saveSummary = null;
+        }
+        if (gameRunning) {
+            try {
+                String liveRaw = nativeLiveHudJson();
+                if (liveRaw != null && !liveRaw.isEmpty()) {
+                    JSONObject live = new JSONObject(liveRaw);
+                    JSONArray liveParty = live.optJSONArray("party");
+                    if (liveParty != null && liveParty.length() > 0) {
+                        if (saveSummary == null) saveSummary = new JSONObject();
+                        saveSummary.put("party", liveParty);
+                        JSONArray liveDc = live.optJSONArray("daycare");
+                        if (liveDc != null && liveDc.length() == 2) saveSummary.put("daycare", liveDc);
+                        saveSummary.put("egg_available", live.optBoolean("egg_available"));
+                    }
+                }
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -471,6 +496,7 @@ final class PokeZCompanion {
         qBox.setTextColor(p.ink);
         qBox.setHintTextColor(p.muted);
         qBox.setSingleLine(true);
+        enableKeyboardInput(qBox);
         bodyHost.addView(qBox);
 
         LinearLayout list = new LinearLayout(activity);
@@ -522,6 +548,24 @@ final class PokeZCompanion {
             public void afterTextChanged(Editable s) {}
         });
         refresh.run();
+    }
+
+    private void enableKeyboardInput(EditText edit) {
+        edit.setFocusable(true);
+        edit.setFocusableInTouchMode(true);
+        edit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        View.OnClickListener showIme = v -> edit.post(() -> {
+            edit.requestFocus();
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) activity.getSystemService(Activity.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+        edit.setOnClickListener(showIme);
+        edit.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus) showIme.onClick(v);
+        });
     }
 
     private void renderZoneSlots(LinearLayout container, JSONArray slots) {
@@ -586,6 +630,7 @@ final class PokeZCompanion {
         search.setTextColor(p.ink);
         search.setHintTextColor(p.muted);
         search.setSingleLine(true);
+        enableKeyboardInput(search);
         searchRow.addView(search, new LinearLayout.LayoutParams(0, -2, 1f));
 
         Spinner typeSpin = new Spinner(activity);

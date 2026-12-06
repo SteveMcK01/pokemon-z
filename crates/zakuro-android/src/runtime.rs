@@ -1350,7 +1350,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
         let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
         active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
-        zone_tracker.sync(&mut system.memory);
+        zone_tracker.sync(
+            &mut system.memory,
+            one_screen.scene() == one_screen::SceneKind::Battle,
+        );
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }

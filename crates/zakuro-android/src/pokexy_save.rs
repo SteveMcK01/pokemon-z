@@ -320,7 +320,7 @@ pub struct SortReport {
     pub moved_or_total: usize,
 }
 
-fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -> Option<PartyMonSummary> {
+pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -> Option<PartyMonSummary> {
     let min_len = if is_party { SIZE_6PARTY } else { SIZE_6STORED };
     if raw_slice.len() < min_len {
         return None;

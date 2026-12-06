@@ -3,7 +3,7 @@
 use crate::{pokexy_live, pokexy_save, pokexy_types};
 use jni::{
     objects::{JObject, JString},
-    sys::{jboolean, jint, jstring},
+    sys::{jboolean, jfloat, jint, jstring},
     JNIEnv,
 };
 use std::{fs, path::Path};
@@ -36,6 +36,33 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveZo
     _: JObject<'_>,
 ) -> jint {
     pokexy_live::live_zone_id()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveHudJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_live::live_hud_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeMoveEffectiveness(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    move_type: jint,
+    def_type1: jint,
+    def_type2: jint,
+    def_ability: jint,
+    inverse: jboolean,
+) -> jfloat {
+    let atk = u8::try_from(move_type).unwrap_or(0);
+    let d1 = u8::try_from(def_type1).unwrap_or(0);
+    let d2 = u8::try_from(def_type2)
+        .ok()
+        .filter(|&v| (v as usize) < pokexy_types::TYPE_COUNT);
+    let abl = u16::try_from(def_ability).unwrap_or(0);
+    pokexy_types::defensive_multiplier(atk, d1, d2, abl, inverse != 0)
 }
 
 #[no_mangle]

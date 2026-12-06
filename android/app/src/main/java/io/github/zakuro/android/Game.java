@@ -152,6 +152,7 @@ public final class Game extends NativeActivity {
     private Palette palette;
     private boolean menuOpen;
     private android.widget.TextView stats;
+    private PokeZHudOverlay pokezHud;
     private final android.os.Handler hud = new android.os.Handler(android.os.Looper.getMainLooper());
     private String nativeStats = "";
     private GameSettings settings;
@@ -163,6 +164,9 @@ public final class Game extends NativeActivity {
                 if ((settings.flag("show_fps") || settings.flag("warm_before_start")) && !nativeStats.isEmpty()) text += "\n" + nativeStats;
                 stats.setText(text.trim());
                 stats.setVisibility(text.trim().isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
+            }
+            if (pokezHud != null && !menuOpen && !isFinishing()) {
+                pokezHud.tick();
             }
             hud.postDelayed(this, 1000);
         }
@@ -218,6 +222,9 @@ public final class Game extends NativeActivity {
         stats = new android.widget.TextView(this); stats.setTextColor(0xffffffff); stats.setBackgroundColor(0x99000000); stats.setTextSize(13); stats.setTypeface(android.graphics.Typeface.MONOSPACE);
         stats.setPadding(dp(6), dp(3), dp(6), dp(3)); stats.setVisibility(android.view.View.GONE);
         panel(stats, android.view.Gravity.TOP | android.view.Gravity.START, false);
+        pokezHud = new PokeZHudOverlay(this, id);
+        panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.START, true, -2, -2, dp(8), dp(34));
+        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(56));
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);
             String[] labels={"L","↑","↓","←","→","Select","Start","Y","X","B","A","R","ZL","ZR","L3","R3"};
@@ -345,6 +352,7 @@ public final class Game extends NativeActivity {
                 palette,
                 () -> {
                     nativeReloadPokeZConfig();
+                    if (pokezHud != null) pokezHud.reloadConfig();
                     nativeCommand(RESUME);
                 },
                 this::pauseMenu,
