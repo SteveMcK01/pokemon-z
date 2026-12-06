@@ -384,7 +384,7 @@ mod tests {
             }
         }
 
-        let mut garc = build_test_garc(&[b"zonedata", &zone]);
+        let mut garc = build_test_garc(&[&b"zonedata"[..], &zone[..]]);
         let touched = patch_catch_em_all(&mut garc, false).unwrap(); // Pokemon X -> adds Y's Spritzee (682)
         assert!(touched >= 1);
 

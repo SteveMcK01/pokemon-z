@@ -561,13 +561,13 @@ mod tests {
         b[0x08] = 45;
         b[0x13] = 20;
         b[0x18..0x1B].copy_from_slice(&[1, 1, 2]);
-        let personal = build_test_garc(&[&[0u8; 4], &ptable]);
+        let personal = build_test_garc(&[&[0u8; 4][..], &ptable[..]]);
 
         let mut evo1 = [0u8; EVO_FILE_SIZE];
         evo1[0..2].copy_from_slice(&4u16.to_le_bytes());
         evo1[2..4].copy_from_slice(&16u16.to_le_bytes());
         evo1[4..6].copy_from_slice(&2u16.to_le_bytes());
-        let evolution = build_test_garc(&[&[0u8; EVO_FILE_SIZE], &evo1, &[0u8; EVO_FILE_SIZE]]);
+        let evolution = build_test_garc(&[&[0u8; EVO_FILE_SIZE][..], &evo1[..], &[0u8; EVO_FILE_SIZE][..]]);
 
         let mut lvl1 = Vec::new();
         lvl1.extend_from_slice(&1u16.to_le_bytes());
@@ -575,7 +575,7 @@ mod tests {
         lvl1.extend_from_slice(&2u16.to_le_bytes());
         lvl1.extend_from_slice(&7u16.to_le_bytes());
         lvl1.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-        let levelup = build_test_garc(&[&[0xFF; 4], &lvl1, &[0xFF; 4]]);
+        let levelup = build_test_garc(&[&[0xFFu8; 4][..], &lvl1[..], &[0xFFu8; 4][..]]);
 
         let mut m1 = [0u8; MOVE_SIZE];
         m1[0x00] = 0; // Normal
@@ -583,7 +583,7 @@ mod tests {
         m1[0x03] = 40;
         m1[0x04] = 100;
         m1[0x05] = 35;
-        let moves = build_test_garc(&[&[0u8; MOVE_SIZE], &m1, &m1]);
+        let moves = build_test_garc(&[&[0u8; MOVE_SIZE][..], &m1[..], &m1[..]]);
 
         let mut zonedata = vec![0u8; 56];
         zonedata[0x1C] = 1; // metlist[1] = "Route 2"
@@ -592,7 +592,7 @@ mod tests {
         enc1_proper[0x20..0x22].copy_from_slice(&1u16.to_le_bytes()); // Bulbasaur
         enc1_proper[0x22] = 3;
         enc1_proper[0x23] = 4;
-        let encdata = build_test_garc(&[&zonedata, &enc1_proper]);
+        let encdata = build_test_garc(&[&zonedata[..], &enc1_proper[..]]);
 
         let cfg = PokeZConfig::default();
         let cache = extract_dex_cache_from_buffers(

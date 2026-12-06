@@ -114,7 +114,7 @@ impl GarcIndex {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn build_test_garc(files: &[&[u8]]) -> Vec<u8> {
