@@ -1,6 +1,6 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
-use crate::{pokexy_field, pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_types};
+use crate::{pokexy_fashion, pokexy_field, pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_types};
 use jni::{
     objects::{JObject, JString},
     sys::{jboolean, jfloat, jint, jstring},
@@ -264,4 +264,114 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeQuickT
     if let Ok(id) = u16::try_from(item_id) {
         pokexy_field::request_throw_pokeball(id);
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeLiveFashionJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_fashion::live_fashion_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeRequestLiveFashion(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_fashion::request_live_fashion();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeApplyLiveFashion(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    fields_json: JString<'_>,
+) {
+    if let Ok(raw_json) = env.get_string(&fields_json).map(String::from) {
+        if let Ok(fields) = serde_json::from_str::<pokexy_fashion::FashionFields>(&raw_json) {
+            pokexy_fashion::request_apply_live_fashion(fields);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeInspectSaveFashion(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    main_path: JString<'_>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&main_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let raw = match fs::read(&path_str) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_fashion::inspect_save_fashion(&raw) {
+        Ok(snap) => serde_json::to_string(&snap).unwrap_or_else(|e| error_json(&e.to_string())),
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeApplySaveFashion(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    main_path: JString<'_>,
+    fields_json: JString<'_>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&main_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let Ok(json_str): Result<String, _> = env.get_string(&fields_json).map(Into::into) else {
+        return return_json(env, &error_json("invalid outfit payload"));
+    };
+    let fields: pokexy_fashion::FashionFields = match serde_json::from_str(&json_str) {
+        Ok(f) => f,
+        Err(e) => return return_json(env, &error_json(&format!("Invalid outfit JSON: {e}"))),
+    };
+    let path = Path::new(&path_str);
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_fashion::apply_save_fashion(&mut raw, &fields) {
+        Ok(()) => match write_atomic(path, &raw) {
+            Ok(()) => serde_json::json!({ "ok": true, "message": "Saved custom outfit cleanly!" })
+                .to_string(),
+            Err(e) => error_json(&e),
+        },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeUnlockBoutiqueClothes(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    main_path: JString<'_>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&main_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let path = Path::new(&path_str);
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_fashion::unlock_all_boutique_clothes(&mut raw) {
+        Ok(()) => match write_atomic(path, &raw) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "message": "Unlocked all Kalos Boutique clothing & accessories!"
+            })
+            .to_string(),
+            Err(e) => error_json(&e),
+        },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
 }

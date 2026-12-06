@@ -272,8 +272,8 @@ public final class Game extends NativeActivity {
         // Two per row in reading order; the index is the case in pauseAction.
         boolean nightly = GameImport.nightly(this);
         String[] entries = nightly
-                ? new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","PC Anywhere…","Local wireless room…"}
-                : new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","PC Anywhere…"};
+                ? new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","PC Anywhere…","Wardrobe…","Local wireless room…"}
+                : new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","PC Anywhere…","Wardrobe…"};
         Palette p=palette;
         android.widget.LinearLayout card=new android.widget.LinearLayout(this);
         card.setOrientation(android.widget.LinearLayout.VERTICAL); card.setPadding(p.dp(24),p.dp(22),p.dp(24),p.dp(22));
@@ -334,9 +334,23 @@ public final class Game extends NativeActivity {
             case 10: openPokeZSettings(); break;
             case 11: openKalosCompanion(0); break;
             case 12: openKalosCompanion(4); break;
-            case 13: roomMenu(); break;
+            case 13: openWardrobe(); break;
+            case 14: roomMenu(); break;
         }
         return true;
+    }
+    private void openWardrobe() {
+        menuOpen = false;
+        PokeZFashionDialog.show(
+                this,
+                palette,
+                getIntent().getStringExtra("game_id"),
+                true,
+                () -> {
+                    nativeReloadPokeZConfig();
+                    if (pokezHud != null) pokezHud.reloadConfig();
+                },
+                this::pauseMenu);
     }
     private void openKalosCompanion(int initialTab) {
         menuOpen = false;

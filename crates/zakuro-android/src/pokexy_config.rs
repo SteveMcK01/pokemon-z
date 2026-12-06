@@ -35,6 +35,8 @@ pub struct PokeZConfig {
     pub repel_mode: u8,
     pub hm_freedom: bool,
     pub fly_anywhere: bool,
+    pub no_outlines: bool,
+    pub fast_movement: bool,
     pub last_pokeball_id: u16,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
@@ -64,6 +66,8 @@ impl Default for PokeZConfig {
             repel_mode: 1,
             hm_freedom: true,
             fly_anywhere: true,
+            no_outlines: false,
+            fast_movement: false,
             last_pokeball_id: 4,
             pip_enabled: true,
             pip_collapsed: true,
@@ -179,6 +183,8 @@ mod tests {
             repel_mode: 9,
             hm_freedom: true,
             fly_anywhere: false,
+            no_outlines: true,
+            fast_movement: true,
             last_pokeball_id: 999,
             pip_enabled: true,
             pip_collapsed: false,
@@ -196,6 +202,8 @@ mod tests {
         assert_eq!(cfg.repel_mode, 2);
         assert!(cfg.hm_freedom);
         assert!(!cfg.fly_anywhere);
+        assert!(cfg.no_outlines);
+        assert!(cfg.fast_movement);
         assert_eq!(cfg.last_pokeball_id, 4);
         assert!(cfg.disable_shiny_lock);
         assert!(cfg.no_random_encounters);

@@ -8,6 +8,7 @@ use crate::{
     presentation::cpu_pixels,
     platform,
     pokexy_config::{self, PokeZConfig},
+    pokexy_fashion,
     pokexy_field,
     pokexy_live,
     pokexy_map,
@@ -998,6 +999,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     field_ctrl.reset();
                     pokexy_map::clear();
                     pokexy_pc::clear();
+                    pokexy_fashion::clear();
                     active_aspect = None;
                     last_display_key = None;
                     touch_ctrl.clear();
@@ -1163,6 +1165,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 );
             }
             if let Some(msg) = pokexy_pc::process_pc_commands(
+                &mut sys.memory,
+                pokexy_live::live_in_battle(),
+                pokexy_live::live_zone_id(),
+            ) {
+                platform::message(app, &msg);
+            }
+            if let Some(msg) = pokexy_fashion::process_fashion_commands(
                 &mut sys.memory,
                 pokexy_live::live_in_battle(),
                 pokexy_live::live_zone_id(),

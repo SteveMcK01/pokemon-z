@@ -453,12 +453,19 @@ public final class Launcher extends Activity {
         if (busyNotice()) return;
         String[][] items = {
             {"Kalos Companion…", "Pokédex lookup, Gen 6 Type Checker, Route Radar, Egg/Day Care tracker & Box/Bag Auto-Sorter."},
+            {"Wardrobe Studio…", "Customize Calem/Serena outfits, unlock all Kalos boutique clothes & toggle HD No Outlines / Fast Skates."},
             {"Backup / Restore Slots (1–3)…", "Save or restore raw PKForge-compatible main save snapshots in 3 local atomic slots."},
             {"Sync with PKForge Save Folder", "Manually push/pull raw 415 KB Gen 6 main save files with your chosen external folder."},
             {"Export Save ZIP…", "Package all in-game save files into a ZIP archive."},
             {"Restore Save ZIP…", "Restore in-game saves from a previously exported ZIP archive."}};
         chooser("Saves · " + name(id), items,
-            new Runnable[]{() -> PokeZCompanion.show(this, p, id, false, null), () -> openSaveSlots(id), () -> syncExternalSaveNow(id), () -> pickSave(id, false), () -> pickSave(id, true)});
+            new Runnable[]{
+                () -> PokeZCompanion.show(this, p, id, false, null),
+                () -> PokeZFashionDialog.show(this, p, id, false, null, null),
+                () -> openSaveSlots(id),
+                () -> syncExternalSaveNow(id),
+                () -> pickSave(id, false),
+                () -> pickSave(id, true)});
     }
 
     private void openPokeZSettings() {

@@ -43,6 +43,18 @@ const NO_ENCOUNTERS_ORIG: u32 = 0xE350_0000; // cmp r0, #0
 const EXP_HOOK_ADDR: u32 = 0x0017_5FB0;
 const EXP_HOOK_ORIG: u32 = 0xE1D0_02B2; // ldrh r0, [r0, #0x22]
 
+// Verified No Outlines float constants (-1.0f / +1.0f -> 0.0f / 0.0f):
+const NO_OUTLINES_V15_ADDR: u32 = 0x0036_2ED8;
+const NO_OUTLINES_V10_ADDR: u32 = 0x0036_1D34;
+const NO_OUTLINES_ORIG_0: u32 = 0xBF80_0000;
+const NO_OUTLINES_ORIG_1: u32 = 0x3F80_0000;
+
+// Verified DllField.cro 2x Walk/Run/Skate speed divisor pairs (Multi-PokemonFramework Movement.cpp):
+const SPEED_ORIG_A: [u32; 2] = [0x13A0_5006, 0x03A0_5004];
+const SPEED_PATCH_A: [u32; 2] = [0x13A0_5003, 0x03A0_5002];
+const SPEED_ORIG_B: [u32; 2] = [0x13A0_500A, 0x03A0_5007];
+const SPEED_PATCH_B: [u32; 2] = [0x13A0_5005, 0x03A0_5003];
+
 // Verified CanUseFlyAnywhere / FlyMapInSummary RAM function-pointer override:
 // Enables Fly map from any Pokémon's Summary menu (Multi-PokemonFramework / Gen6CTRPluginFramework).
 const FLY_SUMMARY_ADDR: u32 = 0x08C6_1CF0;
@@ -62,6 +74,8 @@ pub struct ScannedHooks {
     pub shiny_lock: Option<HookSite>,
     pub no_encounters: Option<HookSite>,
     pub exp_hook: Option<HookSite>,
+    pub no_outlines_0: Option<HookSite>,
+    pub no_outlines_1: Option<HookSite>,
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -132,7 +146,44 @@ pub fn scan_text_hooks(base_addr: u32, text: &[u8]) -> ScannedHooks {
         }
     }
 
+    for candidate in [NO_OUTLINES_V15_ADDR, NO_OUTLINES_V10_ADDR] {
+        if let Some(off) = candidate.checked_sub(base_addr).map(|d| d as usize) {
+            if read_u32_le(text, off) == Some(NO_OUTLINES_ORIG_0)
+                && read_u32_le(text, off + 4) == Some(NO_OUTLINES_ORIG_1)
+            {
+                out.no_outlines_0 = Some(HookSite {
+                    addr: candidate,
+                    original: NO_OUTLINES_ORIG_0,
+                });
+                out.no_outlines_1 = Some(HookSite {
+                    addr: candidate + 4,
+                    original: NO_OUTLINES_ORIG_1,
+                });
+                break;
+            }
+        }
+    }
+
     out
+}
+
+fn find_word_pair(base: u32, code: &[u8], a: [u32; 2], b: [u32; 2]) -> Option<u32> {
+    let target_a: Vec<u8> = a.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let target_b: Vec<u8> = b.iter().flat_map(|w| w.to_le_bytes()).collect();
+    for off in (0..code.len().saturating_sub(7)).step_by(4) {
+        let w = &code[off..off + 8];
+        if w == target_a.as_slice() || w == target_b.as_slice() {
+            return Some(base.wrapping_add(off as u32));
+        }
+    }
+    None
+}
+
+/// Scans loaded `DllField.cro` machine code for the two verified walk/run/skate speed divisor pairs.
+pub fn scan_dllfield_speed_hooks(base: u32, code: &[u8]) -> Option<(u32, u32)> {
+    let addr_a = find_word_pair(base, code, SPEED_ORIG_A, SPEED_PATCH_A)?;
+    let addr_b = find_word_pair(base, code, SPEED_ORIG_B, SPEED_PATCH_B)?;
+    Some((addr_a, addr_b))
 }
 
 /// Maps `PokeZConfig::shiny_odds_mode` (`1..=5`) into an ARM32 `mov r0, #rerolls` word.
@@ -184,6 +235,11 @@ pub struct PokeZPatcher {
     shiny_lock: PatchSlot,
     no_encounters: PatchSlot,
     exp_hook: PatchSlot,
+    no_outlines_0: PatchSlot,
+    no_outlines_1: PatchSlot,
+    dllfield_base: Option<u32>,
+    speed_sites: Option<(u32, u32)>,
+    speed_applied: bool,
     fly_summary_addr: Option<u32>,
     last_fly_anywhere: Option<bool>,
     repel_fallback_active: bool,
@@ -218,14 +274,17 @@ impl PokeZPatcher {
         self.shiny_lock.site = found.shiny_lock;
         self.no_encounters.site = found.no_encounters;
         self.exp_hook.site = found.exp_hook;
+        self.no_outlines_0.site = found.no_outlines_0;
+        self.no_outlines_1.site = found.no_outlines_1;
         self.scanned = true;
         log::info!(
-            "PokeZPatcher scanned .text 0x{base:08X}+0x{len:X}: shiny_reroll={}, always_shiny={}, shiny_lock={}, no_encounters={}, exp_hook={}",
+            "PokeZPatcher scanned .text 0x{base:08X}+0x{len:X}: shiny_reroll={}, always_shiny={}, shiny_lock={}, no_encounters={}, exp_hook={}, no_outlines={}",
             found.shiny_reroll.is_some(),
             found.always_shiny.is_some(),
             found.shiny_lock.is_some(),
             found.no_encounters.is_some(),
             found.exp_hook.is_some(),
+            found.no_outlines_0.is_some(),
         );
     }
 
@@ -271,12 +330,15 @@ impl PokeZPatcher {
         let want_always = (cfg.shiny_odds_mode == 6).then_some(ALWAYS_SHINY_PATCH);
         let want_lock = cfg.disable_shiny_lock.then_some(ARM_NOP);
         let want_no_enc = cfg.no_random_encounters.then_some(ARM_BX_LR);
+        let want_no_outlines = cfg.no_outlines.then_some(0u32);
 
         let mut dirty = false;
         dirty |= self.shiny_reroll.sync(&mut system.memory, want_reroll);
         dirty |= self.always_shiny.sync(&mut system.memory, want_always);
         dirty |= self.shiny_lock.sync(&mut system.memory, want_lock);
         dirty |= self.no_encounters.sync(&mut system.memory, want_no_enc);
+        dirty |= self.no_outlines_0.sync(&mut system.memory, want_no_outlines);
+        dirty |= self.no_outlines_1.sync(&mut system.memory, want_no_outlines);
 
         // Fallback if `.text` No-Encounters offset didn't match (e.g. non-1.5 build): sustain Repel.
         let repel_addr = addr_with_delta(ENCOUNT_REPEL_STEPS_ADDR, live_ram_delta());
@@ -355,6 +417,77 @@ impl PokeZPatcher {
                     }
                 }
                 self.fly_summary_addr = None;
+            }
+        }
+
+        // DllField.cro Turbo Movement / Fast Skates live scan & patch.
+        let dllfield = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllField"))
+            .map(|m| (m.base, m.size));
+        match dllfield {
+            None => {
+                self.dllfield_base = None;
+                self.speed_sites = None;
+                self.speed_applied = false;
+            }
+            Some((cro_base, cro_size)) => {
+                if self.dllfield_base != Some(cro_base) {
+                    self.dllfield_base = Some(cro_base);
+                    self.speed_sites = None;
+                    self.speed_applied = false;
+                    let scan_len = cro_size.min(0x40_0000);
+                    if scan_len >= 0x1000 && system.memory.is_readable(cro_base, scan_len) {
+                        let mut cro_buf = vec![0u8; scan_len as usize];
+                        system.memory.read_bytes(cro_base, &mut cro_buf);
+                        self.speed_sites = scan_dllfield_speed_hooks(cro_base, &cro_buf);
+                        log::info!(
+                            "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{scan_len:X}: speed_hooks={}",
+                            self.speed_sites.is_some()
+                        );
+                    }
+                }
+                if let Some((addr_a, addr_b)) = self.speed_sites {
+                    if self.speed_applied != cfg.fast_movement {
+                        let (want_a, want_b) = if cfg.fast_movement {
+                            (SPEED_PATCH_A, SPEED_PATCH_B)
+                        } else {
+                            (SPEED_ORIG_A, SPEED_ORIG_B)
+                        };
+                        let (expect_a, expect_b) = if cfg.fast_movement {
+                            (SPEED_ORIG_A, SPEED_ORIG_B)
+                        } else {
+                            (SPEED_PATCH_A, SPEED_PATCH_B)
+                        };
+                        let mut wrote = false;
+                        if system.memory.is_readable(addr_a, 8) && system.memory.is_readable(addr_b, 8) {
+                            let mut cur_a = [0u8; 8];
+                            let mut cur_b = [0u8; 8];
+                            system.memory.read_bytes(addr_a, &mut cur_a);
+                            system.memory.read_bytes(addr_b, &mut cur_b);
+                            let cur_a_words = [
+                                u32::from_le_bytes(cur_a[0..4].try_into().unwrap()),
+                                u32::from_le_bytes(cur_a[4..8].try_into().unwrap()),
+                            ];
+                            let cur_b_words = [
+                                u32::from_le_bytes(cur_b[0..4].try_into().unwrap()),
+                                u32::from_le_bytes(cur_b[4..8].try_into().unwrap()),
+                            ];
+                            if (cur_a_words == expect_a || cur_a_words == want_a)
+                                && (cur_b_words == expect_b || cur_b_words == want_b)
+                            {
+                                wrote |= system.memory.write32_privileged(addr_a, want_a[0]);
+                                wrote |= system.memory.write32_privileged(addr_a + 4, want_a[1]);
+                                wrote |= system.memory.write32_privileged(addr_b, want_b[0]);
+                                wrote |= system.memory.write32_privileged(addr_b + 4, want_b[1]);
+                                self.speed_applied = cfg.fast_movement;
+                                dirty |= wrote;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -484,5 +617,63 @@ mod tests {
         assert_eq!(shiny_reroll_word(4), Some(0xE3A0_0010));
         assert_eq!(shiny_reroll_word(5), Some(0xE3A0_0040));
         assert_eq!(shiny_reroll_word(6), None);
+    }
+
+    #[test]
+    fn scans_no_outlines_v15_v10_and_dllfield_speed_hooks() {
+        let base = 0x0010_0000u32;
+        let mut text = vec![0u8; 0x30_0000];
+        let v15_off = (NO_OUTLINES_V15_ADDR - base) as usize;
+        text[v15_off..v15_off + 4].copy_from_slice(&NO_OUTLINES_ORIG_0.to_le_bytes());
+        text[v15_off + 4..v15_off + 8].copy_from_slice(&NO_OUTLINES_ORIG_1.to_le_bytes());
+        let hooks15 = scan_text_hooks(base, &text);
+        assert_eq!(
+            hooks15.no_outlines_0,
+            Some(HookSite {
+                addr: NO_OUTLINES_V15_ADDR,
+                original: NO_OUTLINES_ORIG_0
+            })
+        );
+        assert_eq!(
+            hooks15.no_outlines_1,
+            Some(HookSite {
+                addr: NO_OUTLINES_V15_ADDR + 4,
+                original: NO_OUTLINES_ORIG_1
+            })
+        );
+
+        let mut text10 = vec![0u8; 0x30_0000];
+        let v10_off = (NO_OUTLINES_V10_ADDR - base) as usize;
+        text10[v10_off..v10_off + 4].copy_from_slice(&NO_OUTLINES_ORIG_0.to_le_bytes());
+        text10[v10_off + 4..v10_off + 8].copy_from_slice(&NO_OUTLINES_ORIG_1.to_le_bytes());
+        let hooks10 = scan_text_hooks(base, &text10);
+        assert_eq!(
+            hooks10.no_outlines_0,
+            Some(HookSite {
+                addr: NO_OUTLINES_V10_ADDR,
+                original: NO_OUTLINES_ORIG_0
+            })
+        );
+
+        let cro_base = 0x0800_0000u32;
+        let mut cro = vec![0u8; 0x1000];
+        cro[0x100..0x104].copy_from_slice(&SPEED_ORIG_A[0].to_le_bytes());
+        cro[0x104..0x108].copy_from_slice(&SPEED_ORIG_A[1].to_le_bytes());
+        cro[0x240..0x244].copy_from_slice(&SPEED_ORIG_B[0].to_le_bytes());
+        cro[0x244..0x248].copy_from_slice(&SPEED_ORIG_B[1].to_le_bytes());
+        assert_eq!(
+            scan_dllfield_speed_hooks(cro_base, &cro),
+            Some((cro_base + 0x100, cro_base + 0x240))
+        );
+
+        // Also matches already-patched speed pairs for toggle-off
+        cro[0x100..0x104].copy_from_slice(&SPEED_PATCH_A[0].to_le_bytes());
+        cro[0x104..0x108].copy_from_slice(&SPEED_PATCH_A[1].to_le_bytes());
+        assert_eq!(
+            scan_dllfield_speed_hooks(cro_base, &cro),
+            Some((cro_base + 0x100, cro_base + 0x240))
+        );
+
+        assert_eq!(scan_dllfield_speed_hooks(cro_base, &vec![0u8; 0x200]), None);
     }
 }

@@ -129,7 +129,7 @@ fn block_crc_offset(id: usize) -> usize {
     BLOCK_INFO_OFFSET + 0x14 + (id * 8) + 6
 }
 
-fn update_block_checksum(raw: &mut [u8], id: usize) -> Result<(), String> {
+pub(crate) fn update_block_checksum(raw: &mut [u8], id: usize) -> Result<(), String> {
     let (off, len) = BLOCKS_XY
         .get(id)
         .copied()
@@ -668,7 +668,7 @@ pub fn pk6_checksum(data: &[u8]) -> u16 {
     sum
 }
 
-fn read_utf16_string(slice: &[u8]) -> String {
+pub(crate) fn read_utf16_string(slice: &[u8]) -> String {
     let mut units = Vec::with_capacity(slice.len() / 2);
     for ch in slice.chunks_exact(2) {
         let u = u16::from_le_bytes([ch[0], ch[1]]);

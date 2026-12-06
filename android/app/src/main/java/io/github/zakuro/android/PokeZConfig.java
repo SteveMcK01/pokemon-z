@@ -61,6 +61,8 @@ final class PokeZConfig {
     int repelMode = 1; // 0..2
     boolean hmFreedom = true;
     boolean flyAnywhere = true;
+    boolean noOutlines = false;
+    boolean fastMovement = false;
     int lastPokeballId = 4;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
@@ -115,6 +117,8 @@ final class PokeZConfig {
             cfg.repelMode = obj.optInt("repel_mode", cfg.repelMode);
             cfg.hmFreedom = obj.optBoolean("hm_freedom", cfg.hmFreedom);
             cfg.flyAnywhere = obj.optBoolean("fly_anywhere", cfg.flyAnywhere);
+            cfg.noOutlines = obj.optBoolean("no_outlines", cfg.noOutlines);
+            cfg.fastMovement = obj.optBoolean("fast_movement", cfg.fastMovement);
             cfg.lastPokeballId = obj.optInt("last_pokeball_id", cfg.lastPokeballId);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
@@ -150,6 +154,8 @@ final class PokeZConfig {
             obj.put("repel_mode", repelMode);
             obj.put("hm_freedom", hmFreedom);
             obj.put("fly_anywhere", flyAnywhere);
+            obj.put("no_outlines", noOutlines);
+            obj.put("fast_movement", fastMovement);
             obj.put("last_pokeball_id", lastPokeballId);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
@@ -341,6 +347,20 @@ final class PokeZConfig {
         flyAnywhereCheck.setMinHeight(p.dp(46));
         content.addView(flyAnywhereCheck);
 
+        CheckBox noOutlinesCheck = new CheckBox(activity);
+        noOutlinesCheck.setText("HD No Outlines (remove black 3D cel outlines, live)");
+        noOutlinesCheck.setTextColor(p.ink);
+        noOutlinesCheck.setChecked(cfg.noOutlines);
+        noOutlinesCheck.setMinHeight(p.dp(46));
+        content.addView(noOutlinesCheck);
+
+        CheckBox fastMoveCheck = new CheckBox(activity);
+        fastMoveCheck.setText("Turbo Movement / Fast Skates (2× walk, run & skate speed, live)");
+        fastMoveCheck.setTextColor(p.ink);
+        fastMoveCheck.setChecked(cfg.fastMovement);
+        fastMoveCheck.setMinHeight(p.dp(46));
+        content.addView(fastMoveCheck);
+
         CheckBox levelCapCheck = new CheckBox(activity);
         levelCapCheck.setText("Hard Badge Level Caps (Kalos Gym Ace caps, live)");
         levelCapCheck.setTextColor(p.ink);
@@ -505,6 +525,8 @@ final class PokeZConfig {
                     cfg.catchEmAll = catchAllCheck.isChecked();
                     cfg.hmFreedom = hmFreedomCheck.isChecked();
                     cfg.flyAnywhere = flyAnywhereCheck.isChecked();
+                    cfg.noOutlines = noOutlinesCheck.isChecked();
+                    cfg.fastMovement = fastMoveCheck.isChecked();
                     cfg.hardLevelCap = levelCapCheck.isChecked();
                     cfg.noRandomEncounters = noEncCheck.isChecked();
                     cfg.disableShinyLock = shinyLockCheck.isChecked();
