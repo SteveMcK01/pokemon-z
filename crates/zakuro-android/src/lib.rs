@@ -15,6 +15,8 @@ mod crash;
 #[cfg(any(target_os = "android", test))]
 mod driver;
 #[cfg(any(target_os = "android", test))]
+mod garc;
+#[cfg(any(target_os = "android", test))]
 mod geometry;
 #[cfg(any(target_os = "android", test))]
 mod input;
@@ -24,6 +26,8 @@ mod one_screen;
 mod platform;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_config;
+#[cfg(any(target_os = "android", test))]
+mod pokexy_qol;
 #[cfg(any(target_os = "android", test))]
 mod pacing;
 #[cfg(any(target_os = "android", test))]

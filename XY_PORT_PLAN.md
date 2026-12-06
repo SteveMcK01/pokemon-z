@@ -28,15 +28,13 @@
 4. **Fast-Forward (`2x`/`3x`/`4x`/`Max`) with 1× Audio Pitch (`runtime.rs`):** Live speed-up toggle (`FF` touch pill + Settings) gating `audio.push` at `>= 15.5 ms` intervals when speed != `100%` so BGM and SFX remain clocked at 1× speed and pitch.
 5. **Stage 1 Smart One-Screen Mode & Aspect-Adaptive Full-Screen 3D (`one_screen.rs` + `touch_controls.rs`):** Enabled by default (`one_screen_mode = true`, `full_screen_3d = true`); `CameraAspectPatcher` adapts Pokémon X/Y's live 3D camera aspect float and presenter `top_width` to match Galaxy Z Fold & landscape displays with zero black bars or stretching, while tracking live 3DS CRO modules in `ldr:ro` (`DllField`, `DllBattle`, `DllBag`, `DllBox`, etc.) and Overworld `X`/`B` peek to automatically show/hide a Pokédex/Slate-bezel-framed **Floating Sheet** (sized to clear the bottom pill bar and face buttons), **Large Top Split**, or **Full Swap** bottom screen.
 
-### Phase 1B: Battle Auto-Hide, Targeted One-Screen HUDs & Core Gameplay QoL (Planned)
-1. **Controller Battle Auto-Hide & Custom Foldable Presets:** Auto-hide D-pad/Circle Pad/face buttons during battle scenes (keeping saved toggle state on disk and allowing manual re-show via `PAD`), plus Stage 2 native One-Screen Overworld X-Menu & Battle Command HUD overlays (while niche screens cleanly keep using Stage 1's auto-appearing native bottom screen).
-2. **Core Gameplay QoL (`PokéXYZ-RDComp` RomFS/CRO Hooks):**
-   - **Trade Evolution Fixes:** Lv. 36/37+ for pure trade evolutions (e.g., Kadabra, Machoke, Graveler, Haunter, Boldore, Gurdurr, Phantump, Pumpkaboo); level-up while holding the evolution item for item-trade evolutions (including Spritzee/Sachet & Swirlix/Whipped Dream); counterpart-in-party or Lv. 36+ for Karrablast & Shelmet.
-   - **Hard Badge Level Caps:** Enforce Kalos badge level caps (Bug through Iceberg Badges + Champion cap) via EXP award hooks.
-   - **Shiny Odds Multiplier:** Configurable `1/4096` (Gen 6 vanilla), `1/1024`, `1/256`, `1/64`, or `100%` across wild encounters, static/gift Pokémon, starters, and hatched eggs while preserving nature, gender, and ability slot (respecting Gen 6 Shiny Charm & Masuda stacking).
-   - **No Random Encounters & Always-Bite Fishing:** Native encounter hooks to suppress random wild encounters on demand and guarantee bites when fishing.
-   - **Clock Override:** Live RTC time-of-day override for time-sensitive Kalos evolutions, encounters, and daily events.
-   - **Gotta Catch 'Em All! (Kalos Live RomFS/GARC Patching):** Live GARC/RomFS encounter & event overrides merging *Pokémon X* and *Pokémon Y* version exclusives (Clauncher/Skrelp, Swirlix/Spritzee, opposite box legendaries post-game, exclusive Mega Stones), Fossil/Friend Safari access, and built-in Mythical/Event encounters (Diancie, Hoopa, Volcanion, Mega Blaziken Torchic, Vivillon patterns).
+### Phase 1B: Battle Auto-Hide & Core Gameplay QoL (In Progress)
+1. **Controller Battle Auto-Hide (Completed):** Auto-hides D-pad/Circle Pad/face buttons during `DllBattle` scenes while preserving `touch_visible` on disk, keeping the 8-pill bar live, and allowing instant manual toggle via `PAD`.
+2. **Core Gameplay QoL (`garc.rs`, `pokexy_qol.rs`, `zakuro-fs` In-Memory Overrides):**
+   - **Trade Evolution Fixes (Completed):** Live `a/2/1/5` GARC patching at boot (`Method 5` -> Lv. 36, `Method 6` -> Held Item Day/Night or Use Item fallback, `Method 7` -> Party counterpart / Lv. 36 fallback, Inkay Lv. 30 fallback).
+   - **Clock Override (Completed):** Live `System::set_clock_override` presets (`System`, `Morning 08:00`, `Day 14:00`, `Evening 18:00`, `Mega Hour 20:30`, `Night 22:00`).
+   - **Gotta Catch 'Em All! (Completed — Base Encounters):** Live `a/0/1/2` GARC patching mirroring all *Pokémon X* / *Pokémon Y* version exclusives across habitats & hordes plus Kalos/Kanto starters, Torchic, fossils, opposite box legendary, and Diancie/Hoopa/Volcanion (Mega Stones & Safari enhancements remain planned).
+   - **Remaining Phase 1B Native Hooks (Planned):** **Hard Badge Level Caps**, **Shiny Odds Multiplier**, **No Random Encounters**, **Always-Bite Fishing**.
 
 ### Phase 2: Companion Suite, 3-Screen PiP HUD & Gen 6 Battle HUD (Planned)
 1. **Collapsible Top-Left 3-Screen PiP HUD:** Toggled via bottom-row `PIP` pill (zero-bleed touch capture, 60–180% scale, Pokédex/Classic Slate outer chrome with Gen 6 in-game UI styling inside) with finger drag-to-scroll (momentum coasting, post-drag tap suppression, thin edge scroll indicator) and upscaled readable radar cards, cycling live between:

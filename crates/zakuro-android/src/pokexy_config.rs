@@ -21,6 +21,11 @@ pub struct PokeZConfig {
     /// 0 = Floating Sheet, 1 = Large Top Split, 2 = Full Swap
     pub one_screen_sub_style: u8,
     pub full_screen_3d: bool,
+    pub battle_auto_hide: bool,
+    /// 0 = System, 1 = Morning (08:00), 2 = Day (14:00), 3 = Evening (18:00), 4 = Mega Hour (20:30), 5 = Night (22:00)
+    pub clock_override: u8,
+    pub trade_evo_fixes: bool,
+    pub catch_em_all: bool,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
     pub external_save_uri: String,
@@ -38,6 +43,10 @@ impl Default for PokeZConfig {
             one_screen_mode: true,
             one_screen_sub_style: 0,
             full_screen_3d: true,
+            battle_auto_hide: true,
+            clock_override: 0,
+            trade_evo_fixes: true,
+            catch_em_all: true,
             pip_enabled: true,
             pip_collapsed: true,
             external_save_uri: String::new(),
@@ -53,7 +62,19 @@ impl PokeZConfig {
         self.touch_opacity = self.touch_opacity.clamp(20, 100);
         self.fast_forward_speed = self.fast_forward_speed.min(3);
         self.one_screen_sub_style = self.one_screen_sub_style.min(2);
+        self.clock_override = self.clock_override.min(5);
         self
+    }
+
+    pub fn clock_override_hour_min(&self) -> Option<(u8, u8)> {
+        match self.clock_override {
+            1 => Some((8, 0)),
+            2 => Some((14, 0)),
+            3 => Some((18, 0)),
+            4 => Some((20, 30)),
+            5 => Some((22, 0)),
+            _ => None,
+        }
     }
 
     pub fn fast_forward_percent(&self) -> i32 {
@@ -124,6 +145,10 @@ mod tests {
             one_screen_mode: true,
             one_screen_sub_style: 9,
             full_screen_3d: false,
+            battle_auto_hide: true,
+            clock_override: 9,
+            trade_evo_fixes: true,
+            catch_em_all: false,
             pip_enabled: true,
             pip_collapsed: false,
             external_save_uri: "content://tree/abc".to_owned(),
@@ -135,6 +160,7 @@ mod tests {
         assert_eq!(cfg.touch_opacity, 20);
         assert_eq!(cfg.fast_forward_percent(), 400);
         assert_eq!(cfg.one_screen_sub_style, 2);
+        assert_eq!(cfg.clock_override_hour_min(), Some((22, 0)));
 
         cfg.save(&dir).unwrap();
         let loaded = PokeZConfig::load(&dir);

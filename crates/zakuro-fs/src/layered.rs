@@ -64,21 +64,40 @@ impl Layered {
     /// romfs, a RomFS in image, with the mod in dir over it. None when the
     /// mod changes nothing in it.
     pub fn new(romfs: &RomFs, image: &[u8], dir: &Path) -> Result<Option<Layered>, FsError> {
+        Self::new_with_overrides(romfs, image, Some(dir), &[])
+    }
+
+    /// romfs with optional Luma/Citra mod dir plus in-memory file overrides.
+    pub fn new_with_overrides(
+        romfs: &RomFs,
+        image: &[u8],
+        dir: Option<&Path>,
+        overrides: &[(&str, Vec<u8>)],
+    ) -> Result<Option<Layered>, FsError> {
         let mut tree = Tree::read(romfs)?;
         let content = tree.content();
         let mut changes = Changes::default();
-        let files = dir.join("romfs");
-        if files.is_dir() {
-            tree.lay(&files, content, &mut changes)?;
+        if let Some(d) = dir {
+            let files = d.join("romfs");
+            if files.is_dir() {
+                tree.lay(&files, content, &mut changes)?;
+            }
+            let patches = d.join("romfs_ext");
+            if patches.is_dir() {
+                tree.patch(&patches, content, (romfs, image), &mut changes)?;
+            }
         }
-        let patches = dir.join("romfs_ext");
-        if patches.is_dir() {
-            tree.patch(&patches, content, (romfs, image), &mut changes)?;
+        for (rel_path, bytes) in overrides {
+            tree.apply_memory(rel_path, bytes.clone(), content, &mut changes);
         }
         if !changes.any() {
             return Ok(None);
         }
         Ok(Some(tree.layout(romfs, changes)))
+    }
+
+    pub fn meta_bytes(&self) -> &[u8] {
+        &self.meta
     }
 
     /// how many bytes the layered image has.
@@ -266,6 +285,49 @@ impl Tree {
             }
         }
         Ok(())
+    }
+
+    fn apply_memory(&mut self, rel_path: &str, bytes: Vec<u8>, start_dir: usize, changes: &mut Changes) {
+        let mut parts: Vec<&str> = rel_path.split('/').filter(|p| !p.is_empty()).collect();
+        let Some(file_name) = parts.pop() else {
+            return;
+        };
+        let mut at = start_dir;
+        for part in parts {
+            at = match self.find_dir(at, part) {
+                Some(child) => child,
+                None => {
+                    let child = self.dirs.len();
+                    self.dirs.push(dir(part.to_owned(), at));
+                    self.dirs[at].children.push(child);
+                    child
+                }
+            };
+        }
+        let size = bytes.len() as u64;
+        match self.find_file(at, file_name) {
+            Some(leaf) => {
+                let was_modded = self.leaves[leaf].modded.is_some();
+                self.leaves[leaf].size = size;
+                self.leaves[leaf].modded = Some(Source::Memory(bytes));
+                if was_modded {
+                    changes.patched += 1;
+                } else {
+                    changes.replaced += 1;
+                }
+            }
+            None => {
+                let leaf = self.leaves.len();
+                self.leaves.push(Leaf {
+                    name: file_name.to_owned(),
+                    size,
+                    game: None,
+                    modded: Some(Source::Memory(bytes)),
+                });
+                self.dirs[at].files.push(leaf);
+                changes.added += 1;
+            }
+        }
     }
 
     /// the patches and stubs in host, for the files of the directory at.

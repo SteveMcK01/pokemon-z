@@ -114,6 +114,7 @@ pub struct OneScreenState {
     last_cro_sig: String,
     scene: SceneKind,
     manual_override: Option<bool>,
+    battle_pad_override: Option<bool>,
     x_peek: bool,
     prev_x_down: bool,
     prev_b_down: bool,
@@ -125,6 +126,7 @@ impl Default for OneScreenState {
             last_cro_sig: String::new(),
             scene: SceneKind::BootOrTitle,
             manual_override: None,
+            battle_pad_override: None,
             x_peek: false,
             prev_x_down: false,
             prev_b_down: false,
@@ -135,6 +137,10 @@ impl Default for OneScreenState {
 impl OneScreenState {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn scene(&self) -> SceneKind {
+        self.scene
     }
 
     pub fn update_cros<'a, I: IntoIterator<Item = &'a str>>(&mut self, modules: I) {
@@ -150,9 +156,24 @@ impl OneScreenState {
         log::info!("One-Screen CROs: [{}] -> {:?}", self.last_cro_sig, new_scene);
         if new_scene != self.scene {
             self.manual_override = None;
+            self.battle_pad_override = None;
             self.x_peek = false;
             self.scene = new_scene;
         }
+    }
+
+    pub fn effective_touch_visible(&self, cfg: &PokeZConfig) -> bool {
+        if cfg.battle_auto_hide && self.scene == SceneKind::Battle {
+            self.battle_pad_override.unwrap_or(false)
+        } else {
+            cfg.touch_visible
+        }
+    }
+
+    pub fn toggle_battle_pad(&mut self) -> bool {
+        let next = !self.battle_pad_override.unwrap_or(false);
+        self.battle_pad_override = Some(next);
+        next
     }
 
     pub fn observe_buttons(&mut self, pad_bits: u32) {

@@ -64,11 +64,23 @@ fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> 
 /// is what the retail kernel does.
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
-pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
+pub fn load(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
+    load_with_title_hook(path, config, |_, _| {})
+}
+
+pub fn load_with_title_hook<F>(
+    path: impl AsRef<std::path::Path>,
+    mut config: Config,
+    on_title: F,
+) -> Result<System, LoadError>
+where
+    F: FnOnce(&mut Title, Option<&std::path::Path>),
+{
     let mut title = Title::load(path)?;
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
     crate::mods::lay(&mut title, config.data_dir.as_deref());
+    on_title(&mut title, config.data_dir.as_deref());
     let dlc = load_dlc(&title, &config.dlc);
 
     let exheader = &title.exheader;

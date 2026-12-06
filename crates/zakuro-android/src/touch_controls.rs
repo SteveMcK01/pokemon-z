@@ -330,6 +330,7 @@ impl TouchController {
         FingerRole::Stylus
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
         &mut self,
         id: i32,
@@ -339,9 +340,10 @@ impl TouchController {
         wh: f32,
         safe: [f32; 4],
         cfg: &PokeZConfig,
+        touch_vis: bool,
     ) {
         self.update_layout(ww, wh, safe, cfg);
-        let role = self.classify_down(x, y, cfg.touch_visible);
+        let role = self.classify_down(x, y, touch_vis);
         let idx = self
             .fingers
             .iter()
@@ -356,18 +358,18 @@ impl TouchController {
                 y,
             };
         }
-        self.recompute(cfg.touch_visible);
+        self.recompute(touch_vis);
     }
 
-    pub fn pointer_move(&mut self, id: i32, x: f32, y: f32, cfg: &PokeZConfig) {
+    pub fn pointer_move(&mut self, id: i32, x: f32, y: f32, touch_vis: bool) {
         if let Some(slot) = self.fingers.iter_mut().find(|f| f.active && f.id == id) {
             slot.x = x;
             slot.y = y;
         }
-        self.recompute(cfg.touch_visible);
+        self.recompute(touch_vis);
     }
 
-    pub fn pointer_up(&mut self, id: i32, x: f32, y: f32, cfg: &PokeZConfig) {
+    pub fn pointer_up(&mut self, id: i32, x: f32, y: f32, touch_vis: bool) {
         let mut released_role = None;
         if let Some(slot) = self.fingers.iter_mut().find(|f| f.active && f.id == id) {
             released_role = Some(slot.role);
@@ -391,7 +393,7 @@ impl TouchController {
                 _ => {}
             }
         }
-        self.recompute(cfg.touch_visible);
+        self.recompute(touch_vis);
     }
 
     pub fn pointer_cancel(&mut self) {
@@ -460,6 +462,7 @@ impl TouchController {
         safe: [f32; 4],
         cfg: &PokeZConfig,
         ff_active: bool,
+        touch_vis: bool,
         sub_visible: bool,
         bottom_frame: Option<[f32; 4]>,
         upload_texture: bool,
@@ -481,7 +484,6 @@ impl TouchController {
 
         let mut b = MeshBuilder::default();
         let l = &self.layout;
-        let touch_vis = cfg.touch_visible;
         let pokedex = cfg.ui_theme == 0;
         let op = (cfg.touch_opacity as f32 / 100.0).clamp(0.20, 1.0);
         let thick = l.ww.min(l.wh) * 0.0028;
@@ -1323,24 +1325,24 @@ mod tests {
         let l = ctrl.layout;
 
         // Finger 1 holds D-pad Right
-        ctrl.pointer_down(1, l.dpad.cx + l.dpad.r * 0.65, l.dpad.cy, ww, wh, safe, &cfg);
+        ctrl.pointer_down(1, l.dpad.cx + l.dpad.r * 0.65, l.dpad.cy, ww, wh, safe, &cfg, true);
         // Finger 2 holds A button
-        ctrl.pointer_down(2, l.face[0].cx, l.face[0].cy, ww, wh, safe, &cfg);
+        ctrl.pointer_down(2, l.face[0].cx, l.face[0].cy, ww, wh, safe, &cfg, true);
         // Finger 3 touches bottom-screen stylus area
-        ctrl.pointer_down(3, ww * 0.5, wh * 0.6, ww, wh, safe, &cfg);
+        ctrl.pointer_down(3, ww * 0.5, wh * 0.6, ww, wh, safe, &cfg, true);
 
         assert_ne!(ctrl.pad_bits() & bits::RIGHT, 0);
         assert_ne!(ctrl.pad_bits() & bits::A, 0);
         assert_eq!(ctrl.stylus_window_pos(), Some((ww * 0.5, wh * 0.6)));
 
         // Finger 4 tilts Circle Pad up-left
-        ctrl.pointer_down(4, l.cpad.cx - l.cpad.r * 0.5, l.cpad.cy - l.cpad.r * 0.5, ww, wh, safe, &cfg);
+        ctrl.pointer_down(4, l.cpad.cx - l.cpad.r * 0.5, l.cpad.cy - l.cpad.r * 0.5, ww, wh, safe, &cfg, true);
         let c = ctrl.circle().unwrap();
         assert!(c[0] < -0.3 && c[1] > 0.3);
 
         // Tap FF pill
-        ctrl.pointer_down(5, l.ff_btn.cx, l.ff_btn.cy, ww, wh, safe, &cfg);
-        ctrl.pointer_up(5, l.ff_btn.cx, l.ff_btn.cy, &cfg);
+        ctrl.pointer_down(5, l.ff_btn.cx, l.ff_btn.cy, ww, wh, safe, &cfg, true);
+        ctrl.pointer_up(5, l.ff_btn.cx, l.ff_btn.cy, true);
         assert!(ctrl.take_actions().toggled_ff);
     }
 
@@ -1355,6 +1357,7 @@ mod tests {
                 1848,
                 [0.0, 0.0, 2160.0, 1848.0],
                 &cfg,
+                true,
                 true,
                 true,
                 Some([600.0, 1000.0, 960.0, 720.0]),

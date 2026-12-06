@@ -31,6 +31,7 @@ final class PokeZConfig {
     static final String[] THEME_NAMES = {"Gen 1 Kanto Pokédex", "Classic Slate"};
     static final String[] FF_SPEED_NAMES = {"2x", "3x", "4x", "Max"};
     static final String[] SUB_STYLE_NAMES = {"Floating Sheet", "Large Top Split", "Full Swap"};
+    static final String[] CLOCK_NAMES = {"System Clock", "Morning (08:00)", "Day (14:00)", "Evening (18:00)", "Mega Hour (20:30)", "Night (22:00)"};
 
     int uiTheme = 0; // 0 = Gen 1 Kanto Pokedex (default), 1 = Classic Slate
     boolean touchVisible = true;
@@ -40,6 +41,10 @@ final class PokeZConfig {
     boolean oneScreenMode = true;
     int oneScreenSubStyle = 0; // 0=Floating Sheet, 1=Large Top Split, 2=Full Swap
     boolean fullScreen3d = true;
+    boolean battleAutoHide = true;
+    int clockOverride = 0; // 0..5
+    boolean tradeEvoFixes = true;
+    boolean catchEmAll = true;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
     String externalSaveUri = "";
@@ -51,6 +56,7 @@ final class PokeZConfig {
         touchOpacity = Math.max(20, Math.min(100, touchOpacity));
         fastForwardSpeed = Math.max(0, Math.min(3, fastForwardSpeed));
         oneScreenSubStyle = Math.max(0, Math.min(2, oneScreenSubStyle));
+        clockOverride = Math.max(0, Math.min(5, clockOverride));
         if (externalSaveUri == null) externalSaveUri = "";
         if (externalSaveLabel == null) externalSaveLabel = "";
     }
@@ -78,6 +84,10 @@ final class PokeZConfig {
             cfg.oneScreenMode = obj.optBoolean("one_screen_mode", cfg.oneScreenMode);
             cfg.oneScreenSubStyle = obj.optInt("one_screen_sub_style", cfg.oneScreenSubStyle);
             cfg.fullScreen3d = obj.optBoolean("full_screen_3d", cfg.fullScreen3d);
+            cfg.battleAutoHide = obj.optBoolean("battle_auto_hide", cfg.battleAutoHide);
+            cfg.clockOverride = obj.optInt("clock_override", cfg.clockOverride);
+            cfg.tradeEvoFixes = obj.optBoolean("trade_evo_fixes", cfg.tradeEvoFixes);
+            cfg.catchEmAll = obj.optBoolean("catch_em_all", cfg.catchEmAll);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
             cfg.externalSaveUri = obj.optString("external_save_uri", "");
@@ -101,6 +111,10 @@ final class PokeZConfig {
             obj.put("one_screen_mode", oneScreenMode);
             obj.put("one_screen_sub_style", oneScreenSubStyle);
             obj.put("full_screen_3d", fullScreen3d);
+            obj.put("battle_auto_hide", battleAutoHide);
+            obj.put("clock_override", clockOverride);
+            obj.put("trade_evo_fixes", tradeEvoFixes);
+            obj.put("catch_em_all", catchEmAll);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
             obj.put("external_save_uri", externalSaveUri);
@@ -249,6 +263,54 @@ final class PokeZConfig {
         subGroup.check(0x2300 + cfg.oneScreenSubStyle);
         content.addView(subGroup);
 
+        CheckBox battleAutoHideCheck = new CheckBox(activity);
+        battleAutoHideCheck.setText("Auto-hide touch controls in battles");
+        battleAutoHideCheck.setTextColor(p.ink);
+        battleAutoHideCheck.setChecked(cfg.battleAutoHide);
+        battleAutoHideCheck.setMinHeight(p.dp(46));
+        content.addView(battleAutoHideCheck);
+
+        TextView qolHeading = new TextView(activity);
+        qolHeading.setText("Gameplay QoL");
+        qolHeading.setTextSize(15);
+        qolHeading.setTextColor(p.ink);
+        qolHeading.setPadding(0, p.dp(10), 0, p.dp(2));
+        content.addView(qolHeading);
+
+        CheckBox tradeEvoCheck = new CheckBox(activity);
+        tradeEvoCheck.setText("Trade Evolution Fixes (offline evolution, takes effect on launch)");
+        tradeEvoCheck.setTextColor(p.ink);
+        tradeEvoCheck.setChecked(cfg.tradeEvoFixes);
+        tradeEvoCheck.setMinHeight(p.dp(46));
+        content.addView(tradeEvoCheck);
+
+        CheckBox catchAllCheck = new CheckBox(activity);
+        catchAllCheck.setText("Gotta Catch 'Em All! (both versions + starters + mythicals, on launch)");
+        catchAllCheck.setTextColor(p.ink);
+        catchAllCheck.setChecked(cfg.catchEmAll);
+        catchAllCheck.setMinHeight(p.dp(46));
+        content.addView(catchAllCheck);
+
+        TextView clockHeading = new TextView(activity);
+        clockHeading.setText("Live RTC Clock Override");
+        clockHeading.setTextSize(14);
+        clockHeading.setTextColor(p.ink);
+        clockHeading.setPadding(0, p.dp(6), 0, p.dp(2));
+        content.addView(clockHeading);
+
+        RadioGroup clockGroup = new RadioGroup(activity);
+        clockGroup.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < CLOCK_NAMES.length; i++) {
+            RadioButton rb = new RadioButton(activity);
+            rb.setId(0x2400 + i);
+            rb.setText(CLOCK_NAMES[i]);
+            rb.setTextColor(p.ink);
+            rb.setMinHeight(p.dp(38));
+            clockGroup.addView(rb);
+        }
+        clockGroup.check(0x2400 + cfg.clockOverride);
+        content.addView(clockGroup);
+
         AlertDialog[] holder = new AlertDialog[1];
         if (onPickSaveFolder != null) {
             TextView saveHeading = new TextView(activity);
@@ -325,6 +387,11 @@ final class PokeZConfig {
                     cfg.fullScreen3d = fullScreenCheck.isChecked();
                     int checkedSub = subGroup.getCheckedRadioButtonId() - 0x2300;
                     cfg.oneScreenSubStyle = Math.max(0, Math.min(2, checkedSub));
+                    cfg.battleAutoHide = battleAutoHideCheck.isChecked();
+                    cfg.tradeEvoFixes = tradeEvoCheck.isChecked();
+                    cfg.catchEmAll = catchAllCheck.isChecked();
+                    int checkedClock = clockGroup.getCheckedRadioButtonId() - 0x2400;
+                    cfg.clockOverride = Math.max(0, Math.min(5, checkedClock));
                     try {
                         cfg.save(activity);
                         if (onSaved != null) onSaved.run();

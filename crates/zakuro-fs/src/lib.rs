@@ -340,13 +340,46 @@ impl Title {
     /// lays the mod in dir over the RomFS. what it changed, when it changed
     /// anything.
     pub fn lay_mods(&mut self, dir: &Path) -> Result<Option<layered::Changes>, FsError> {
+        self.lay_mods_and_memory(Some(dir), &[])
+    }
+
+    /// Lays optional Luma/Citra mods plus live in-memory file overrides over the RomFS.
+    pub fn lay_mods_and_memory(
+        &mut self,
+        dir: Option<&Path>,
+        overrides: &[(&str, Vec<u8>)],
+    ) -> Result<Option<layered::Changes>, FsError> {
         let Some(romfs) = &self.romfs else {
             return Ok(None);
         };
-        let layered = layered::Layered::new(romfs, self.image.data(), dir)?;
+        let layered = layered::Layered::new_with_overrides(romfs, self.image.data(), dir, overrides)?;
         let changes = layered.as_ref().map(|layered| layered.changes);
         self.layered = layered.map(std::sync::Arc::new);
         Ok(changes)
+    }
+
+    /// Reads an entire RomFS file by /-separated path, honoring any update or layered override.
+    pub fn read_romfs_file(&self, rel_path: &str) -> Option<Vec<u8>> {
+        if let Some(update) = &self.update {
+            if let Some(bytes) = update.title.read_romfs_file(rel_path) {
+                return Some(bytes);
+            }
+        }
+        if let Some(layered) = &self.layered {
+            if let Ok(romfs) = romfs::RomFs::parse_level3(layered.meta_bytes(), 0) {
+                if let Ok(entry) = romfs.lookup(rel_path) {
+                    let mut buf = vec![0u8; usize::try_from(entry.data_size).ok()?];
+                    let read = layered.read(self.image.data(), romfs.file_data_offset(&entry), &mut buf);
+                    if read == buf.len() {
+                        return Some(buf);
+                    }
+                }
+            }
+        }
+        let fs = self.romfs.as_ref()?;
+        let entry = fs.lookup(rel_path).ok()?;
+        self.read_romfs(&entry, 0, usize::try_from(entry.data_size).ok()?)
+            .map(|slice| slice.to_vec())
     }
 
     pub fn image(&self) -> &RomImage {

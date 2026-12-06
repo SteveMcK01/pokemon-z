@@ -152,7 +152,7 @@ impl Surface {
         &mut self,
         system: &mut System,
         cursor: Option<[f32; 2]>,
-        touch_overlay: Option<(&mut TouchController, [f32; 4], &PokeZConfig, bool, bool)>,
+        touch_overlay: Option<(&mut TouchController, [f32; 4], &PokeZConfig, bool, bool, bool)>,
     ) -> Result<(), PresentError> {
         let shown = geometry::places(
             &self.settings,
@@ -190,7 +190,7 @@ impl Surface {
         let bottom_pixels = cpu_pixels(&mut self.cpu_images[1], &bottom, bottom_gpu.is_some());
         let right_pixels = cpu_pixels(&mut self.cpu_images[2], right, right_gpu.is_some());
         let mut overlay = Overlay::default();
-        if let Some((touch_ctrl, safe, pz_cfg, ff_active, sub_visible)) = touch_overlay {
+        if let Some((touch_ctrl, safe, pz_cfg, ff_active, touch_vis, sub_visible)) = touch_overlay {
             let width = self.window.0.width().max(1) as u32;
             let height = self.window.0.height().max(1) as u32;
             let upload = !self.touch_texture;
@@ -209,6 +209,7 @@ impl Surface {
                 safe,
                 pz_cfg,
                 ff_active,
+                touch_vis,
                 sub_visible,
                 bottom_frame,
                 upload,
@@ -338,6 +339,7 @@ impl Input {
         settings: &Advanced,
         touch_ctrl: &mut TouchController,
         pz_cfg: &PokeZConfig,
+        touch_vis: bool,
     ) {
         let Ok(mut events) = app.input_events_iter() else {
             return;
@@ -414,33 +416,33 @@ impl Input {
                             MotionAction::Down => {
                                 if motion.pointer_count() > 0 {
                                     let p = motion.pointer_at_index(0);
-                                    touch_ctrl.pointer_down(p.pointer_id(), p.x(), p.y(), ww, wh, safe, pz_cfg);
+                                    touch_ctrl.pointer_down(p.pointer_id(), p.x(), p.y(), ww, wh, safe, pz_cfg, touch_vis);
                                 }
                             }
                             MotionAction::PointerDown => {
                                 let idx = motion.pointer_index();
                                 if idx < motion.pointer_count() {
                                     let p = motion.pointer_at_index(idx);
-                                    touch_ctrl.pointer_down(p.pointer_id(), p.x(), p.y(), ww, wh, safe, pz_cfg);
+                                    touch_ctrl.pointer_down(p.pointer_id(), p.x(), p.y(), ww, wh, safe, pz_cfg, touch_vis);
                                 }
                             }
                             MotionAction::Move => {
                                 for p in motion.pointers() {
-                                    touch_ctrl.pointer_move(p.pointer_id(), p.x(), p.y(), pz_cfg);
+                                    touch_ctrl.pointer_move(p.pointer_id(), p.x(), p.y(), touch_vis);
                                 }
                             }
                             MotionAction::PointerUp => {
                                 let idx = motion.pointer_index();
                                 if idx < motion.pointer_count() {
                                     let p = motion.pointer_at_index(idx);
-                                    touch_ctrl.pointer_up(p.pointer_id(), p.x(), p.y(), pz_cfg);
+                                    touch_ctrl.pointer_up(p.pointer_id(), p.x(), p.y(), touch_vis);
                                 }
                             }
                             MotionAction::Up => {
                                 if motion.pointer_count() > 0 {
                                     let idx = motion.pointer_index().min(motion.pointer_count() - 1);
                                     let p = motion.pointer_at_index(idx);
-                                    touch_ctrl.pointer_up(p.pointer_id(), p.x(), p.y(), pz_cfg);
+                                    touch_ctrl.pointer_up(p.pointer_id(), p.x(), p.y(), touch_vis);
                                 } else {
                                     touch_ctrl.clear();
                                 }
@@ -492,20 +494,32 @@ fn apply_touch_actions(
 ) {
     let actions = touch_ctrl.take_actions();
     if actions.toggled_pad {
-        pz_cfg.touch_visible = !pz_cfg.touch_visible;
-        if let Some(dir) = files_dir {
-            if let Err(e) = pz_cfg.save(dir) {
-                log::warn!("save PokeZConfig: {e}");
+        if pz_cfg.battle_auto_hide && one_screen.scene() == one_screen::SceneKind::Battle {
+            let shown = one_screen.toggle_battle_pad();
+            platform::message(
+                app,
+                if shown {
+                    "Battle controls shown"
+                } else {
+                    "Battle controls hidden"
+                },
+            );
+        } else {
+            pz_cfg.touch_visible = !pz_cfg.touch_visible;
+            if let Some(dir) = files_dir {
+                if let Err(e) = pz_cfg.save(dir) {
+                    log::warn!("save PokeZConfig: {e}");
+                }
             }
+            platform::message(
+                app,
+                if pz_cfg.touch_visible {
+                    "Virtual controller shown"
+                } else {
+                    "Virtual controller hidden"
+                },
+            );
         }
-        platform::message(
-            app,
-            if pz_cfg.touch_visible {
-                "Virtual controller shown"
-            } else {
-                "Virtual controller hidden"
-            },
-        );
     }
     if actions.toggled_pip {
         if pz_cfg.one_screen_mode {
@@ -804,7 +818,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     audio = None;
                 }
                 MainEvent::InputAvailable => {
-                    input.read(app, surface.as_ref(), &settings, &mut touch_ctrl, &pz_cfg);
+                    let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
+                    input.read(app, surface.as_ref(), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis);
                     apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
                 }
                 MainEvent::RedrawNeeded { .. } => {
@@ -812,6 +827,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
                         let safe = bridge::safe_rect(ww, wh);
                         let sub_visible = one_screen.bottom_visible();
+                        let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
                             let desired = one_screen::effective_display(
                                 &geometry::display(&settings, false, false),
@@ -830,7 +846,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         if let Err(e) = s.present(
                             system,
                             (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
-                            Some((&mut touch_ctrl, safe, &pz_cfg, ff_active, sub_visible)),
+                            Some((&mut touch_ctrl, safe, &pz_cfg, ff_active, eff_touch_vis, sub_visible)),
                         ) {
                             if !matches!(e, PresentError::OutOfDate) {
                                 failure = Some(e.to_string());
@@ -1132,8 +1148,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 device,
                 ..Config::default()
             };
-            let mut loaded =
-                zakuro_core::loader::load(&launch.game, config).map_err(|e| e.to_string())?;
+            let mut loaded = zakuro_core::loader::load_with_title_hook(&launch.game, config, |title, data_dir| {
+                let mod_dir = data_dir.map(|d| zakuro_core::mods::dir(d, title.program_id()));
+                crate::pokexy_qol::apply_romfs_qol(title, mod_dir.as_deref(), &pz_cfg);
+            })
+            .map_err(|e| e.to_string())?;
+            loaded.set_clock_override(pz_cfg.clock_override_hour_min());
             if settings.region >= 0 {
                 loaded.config.region = settings.region as u8;
             }
@@ -1258,9 +1278,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if let Some(dir) = files_dir.as_deref() {
                 pz_cfg = PokeZConfig::load(dir);
                 last_display_key = None;
+                if let Some(sys) = system.as_mut() {
+                    sys.set_clock_override(pz_cfg.clock_override_hour_min());
+                }
             }
         }
-        input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg);
+        let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
+        input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis);
         apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
         let motion = if settings.motion_enabled {
             sensors.as_mut().and_then(|s| s.sample(rotation))
@@ -1276,7 +1300,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             system.set_interpolation(interpolate);
         }
         let mut virtual_input = bridge::input();
-        if pz_cfg.touch_visible {
+        if one_screen.effective_touch_visible(&pz_cfg) {
             virtual_input.buttons |= touch_ctrl.pad_bits();
             if virtual_input.sticks[0].is_none() {
                 virtual_input.sticks[0] = touch_ctrl.circle();
@@ -1396,7 +1420,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             match s.present(
                 system,
                 (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
-                Some((&mut touch_ctrl, safe, &pz_cfg, ff_active, sub_visible)),
+                Some((
+                    &mut touch_ctrl,
+                    safe,
+                    &pz_cfg,
+                    ff_active,
+                    one_screen.effective_touch_visible(&pz_cfg),
+                    sub_visible,
+                )),
             ) {
                 Ok(()) => {
                     let extra = framegen::EXTRA_PRESENTS.swap(0, std::sync::atomic::Ordering::Relaxed) as u32;

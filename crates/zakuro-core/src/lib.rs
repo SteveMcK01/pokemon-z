@@ -1354,6 +1354,28 @@ impl System {
         memory::config::set_slider_3d(self.memory.phys.shared_page_mut(), value);
     }
 
+    /// Overrides the live RTC time of day (local hour/minute) or restores host system time.
+    pub fn set_clock_override(&mut self, hour_min: Option<(u8, u8)>) {
+        let elapsed_ms = crate::kernel::thread::ticks_to_nanos(self.cpu.cycles) / 1_000_000;
+        let now = self.config.clock.unwrap_or_else(memory::config::host_clock);
+        let target_now = match hour_min {
+            None => now,
+            Some((hour, minute)) => {
+                const DAY_MS: u64 = 86_400_000;
+                let day_start = now - (now % DAY_MS);
+                let offset_ms =
+                    (u64::from(hour.min(23)) * 3600 + u64::from(minute.min(59)) * 60) * 1000;
+                day_start + offset_ms
+            }
+        };
+        self.boot_clock = target_now.saturating_sub(elapsed_ms);
+        memory::config::update_datetime(
+            self.memory.phys.shared_page_mut(),
+            self.boot_clock,
+            self.cpu.cycles,
+        );
+    }
+
     /// where a screen's picture is on the host's GPU, for a presenter sharing
     /// its device to draw straight from, none when the GPU does not show the
     /// screens itself or did not draw what the screen shows, read_screen_scaled
