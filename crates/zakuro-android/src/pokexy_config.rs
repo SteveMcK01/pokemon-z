@@ -17,6 +17,9 @@ pub struct PokeZConfig {
     pub touch_opacity: u32,
     /// 0 = 2x, 1 = 3x, 2 = 4x, 3 = Max (unlimited)
     pub fast_forward_speed: u8,
+    pub one_screen_mode: bool,
+    /// 0 = Floating Sheet, 1 = Large Top Split, 2 = Full Swap
+    pub one_screen_sub_style: u8,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
     pub external_save_uri: String,
@@ -31,6 +34,8 @@ impl Default for PokeZConfig {
             touch_scale: 100,
             touch_opacity: 85,
             fast_forward_speed: 1,
+            one_screen_mode: true,
+            one_screen_sub_style: 0,
             pip_enabled: true,
             pip_collapsed: true,
             external_save_uri: String::new(),
@@ -45,6 +50,7 @@ impl PokeZConfig {
         self.touch_scale = self.touch_scale.clamp(70, 140);
         self.touch_opacity = self.touch_opacity.clamp(20, 100);
         self.fast_forward_speed = self.fast_forward_speed.min(3);
+        self.one_screen_sub_style = self.one_screen_sub_style.min(2);
         self
     }
 
@@ -113,6 +119,8 @@ mod tests {
             touch_scale: 250,
             touch_opacity: 5,
             fast_forward_speed: 2,
+            one_screen_mode: true,
+            one_screen_sub_style: 9,
             pip_enabled: true,
             pip_collapsed: false,
             external_save_uri: "content://tree/abc".to_owned(),
@@ -123,6 +131,7 @@ mod tests {
         assert_eq!(cfg.touch_scale, 140);
         assert_eq!(cfg.touch_opacity, 20);
         assert_eq!(cfg.fast_forward_percent(), 400);
+        assert_eq!(cfg.one_screen_sub_style, 2);
 
         cfg.save(&dir).unwrap();
         let loaded = PokeZConfig::load(&dir);

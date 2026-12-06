@@ -452,6 +452,7 @@ impl TouchController {
     }
 
     /// Emits Vulkan overlay vertices & indices into `overlay`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         ww: u32,
@@ -459,6 +460,8 @@ impl TouchController {
         safe: [f32; 4],
         cfg: &PokeZConfig,
         ff_active: bool,
+        sub_visible: bool,
+        bottom_frame: Option<[f32; 4]>,
         upload_texture: bool,
         overlay: &mut Overlay,
     ) {
@@ -485,9 +488,41 @@ impl TouchController {
         let thick = thick.max(2.0);
         let m = self.pad_mask;
 
+        // Floating Bottom Screen hardware bezel (drawn behind controller controls)
+        if let Some([bx, by, bw, bh]) = bottom_frame {
+            if bw > 8.0 && bh > 8.0 {
+                let outer_t = (thick * 2.1).max(4.0);
+                let inner_t = (thick * 0.95).max(2.0);
+                let cx = bx + bw * 0.5;
+                let cy = by + bh * 0.5;
+                let outer_rc = RectGeom {
+                    cx,
+                    cy,
+                    hw: bw * 0.5 + inner_t + outer_t,
+                    hh: bh * 0.5 + inner_t + outer_t,
+                };
+                let inner_rc = RectGeom {
+                    cx,
+                    cy,
+                    hw: bw * 0.5 + inner_t,
+                    hh: bh * 0.5 + inner_t,
+                };
+                if pokedex {
+                    b.push_pill(&outer_rc, outer_t * 2.4, outer_t, [0.0; 4], [0.84, 0.14, 0.18, 0.92]);
+                    b.push_pill(&inner_rc, inner_t * 2.0, inner_t, [0.0; 4], [0.88, 0.90, 0.94, 0.90]);
+                } else {
+                    b.push_pill(&inner_rc, outer_t * 2.0, outer_t * 0.9, [0.0; 4], [0.46, 0.66, 0.94, 0.86]);
+                }
+            }
+        }
+
         // Always draw center utility pills: PAD, PIP, FF, DEX/MENU
         {
-            let pip_open = cfg.pip_enabled && !cfg.pip_collapsed;
+            let pip_open = if cfg.one_screen_mode {
+                sub_visible
+            } else {
+                cfg.pip_enabled && !cfg.pip_collapsed
+            };
             if pokedex {
                 b.push_pill(
                     &l.toggle_btn,
@@ -1315,7 +1350,17 @@ mod tests {
         for theme in [0, 1] {
             let cfg = PokeZConfig { ui_theme: theme, ..PokeZConfig::default() };
             let mut overlay = Overlay::default();
-            ctrl.draw(2160, 1848, [0.0, 0.0, 2160.0, 1848.0], &cfg, true, true, &mut overlay);
+            ctrl.draw(
+                2160,
+                1848,
+                [0.0, 0.0, 2160.0, 1848.0],
+                &cfg,
+                true,
+                true,
+                Some([600.0, 1000.0, 960.0, 720.0]),
+                true,
+                &mut overlay,
+            );
             assert_eq!(overlay.textures.len(), 1);
             assert_eq!(overlay.meshes.len(), 1);
             let mesh = &overlay.meshes[0];

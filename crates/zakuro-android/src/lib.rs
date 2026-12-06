@@ -18,6 +18,8 @@ mod driver;
 mod geometry;
 #[cfg(any(target_os = "android", test))]
 mod input;
+#[cfg(any(target_os = "android", test))]
+mod one_screen;
 #[cfg(target_os = "android")]
 mod platform;
 #[cfg(any(target_os = "android", test))]

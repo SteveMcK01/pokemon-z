@@ -30,12 +30,15 @@ final class PokeZConfig {
     static final String FILE_NAME = "pokexy_settings.json";
     static final String[] THEME_NAMES = {"Gen 1 Kanto Pokédex", "Classic Slate"};
     static final String[] FF_SPEED_NAMES = {"2x", "3x", "4x", "Max"};
+    static final String[] SUB_STYLE_NAMES = {"Floating Sheet", "Large Top Split", "Full Swap"};
 
     int uiTheme = 0; // 0 = Gen 1 Kanto Pokedex (default), 1 = Classic Slate
     boolean touchVisible = true;
     int touchScale = 100; // 70..140
     int touchOpacity = 85; // 20..100
     int fastForwardSpeed = 1; // 0=2x, 1=3x, 2=4x, 3=Max
+    boolean oneScreenMode = true;
+    int oneScreenSubStyle = 0; // 0=Floating Sheet, 1=Large Top Split, 2=Full Swap
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
     String externalSaveUri = "";
@@ -46,6 +49,7 @@ final class PokeZConfig {
         touchScale = Math.max(70, Math.min(140, touchScale));
         touchOpacity = Math.max(20, Math.min(100, touchOpacity));
         fastForwardSpeed = Math.max(0, Math.min(3, fastForwardSpeed));
+        oneScreenSubStyle = Math.max(0, Math.min(2, oneScreenSubStyle));
         if (externalSaveUri == null) externalSaveUri = "";
         if (externalSaveLabel == null) externalSaveLabel = "";
     }
@@ -70,6 +74,8 @@ final class PokeZConfig {
             cfg.touchScale = obj.optInt("touch_scale", cfg.touchScale);
             cfg.touchOpacity = obj.optInt("touch_opacity", cfg.touchOpacity);
             cfg.fastForwardSpeed = obj.optInt("fast_forward_speed", cfg.fastForwardSpeed);
+            cfg.oneScreenMode = obj.optBoolean("one_screen_mode", cfg.oneScreenMode);
+            cfg.oneScreenSubStyle = obj.optInt("one_screen_sub_style", cfg.oneScreenSubStyle);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
             cfg.externalSaveUri = obj.optString("external_save_uri", "");
@@ -90,6 +96,8 @@ final class PokeZConfig {
             obj.put("touch_scale", touchScale);
             obj.put("touch_opacity", touchOpacity);
             obj.put("fast_forward_speed", fastForwardSpeed);
+            obj.put("one_screen_mode", oneScreenMode);
+            obj.put("one_screen_sub_style", oneScreenSubStyle);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
             obj.put("external_save_uri", externalSaveUri);
@@ -204,6 +212,33 @@ final class PokeZConfig {
         ffGroup.check(0x2200 + cfg.fastForwardSpeed);
         content.addView(ffGroup);
 
+        CheckBox oneScreenCheck = new CheckBox(activity);
+        oneScreenCheck.setText("Smart One-Screen Mode (auto-hide bottom screen in overworld)");
+        oneScreenCheck.setTextColor(p.ink);
+        oneScreenCheck.setChecked(cfg.oneScreenMode);
+        oneScreenCheck.setMinHeight(p.dp(48));
+        content.addView(oneScreenCheck);
+
+        TextView subHeading = new TextView(activity);
+        subHeading.setText("One-Screen Bottom Screen Style");
+        subHeading.setTextSize(15);
+        subHeading.setTextColor(p.ink);
+        subHeading.setPadding(0, p.dp(8), 0, p.dp(2));
+        content.addView(subHeading);
+
+        RadioGroup subGroup = new RadioGroup(activity);
+        subGroup.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < SUB_STYLE_NAMES.length; i++) {
+            RadioButton rb = new RadioButton(activity);
+            rb.setId(0x2300 + i);
+            rb.setText(SUB_STYLE_NAMES[i]);
+            rb.setTextColor(p.ink);
+            rb.setMinHeight(p.dp(40));
+            subGroup.addView(rb);
+        }
+        subGroup.check(0x2300 + cfg.oneScreenSubStyle);
+        content.addView(subGroup);
+
         AlertDialog[] holder = new AlertDialog[1];
         if (onPickSaveFolder != null) {
             TextView saveHeading = new TextView(activity);
@@ -276,6 +311,9 @@ final class PokeZConfig {
                     cfg.touchOpacity = 20 + opacityBar.getProgress();
                     int checkedFf = ffGroup.getCheckedRadioButtonId() - 0x2200;
                     cfg.fastForwardSpeed = Math.max(0, Math.min(3, checkedFf));
+                    cfg.oneScreenMode = oneScreenCheck.isChecked();
+                    int checkedSub = subGroup.getCheckedRadioButtonId() - 0x2300;
+                    cfg.oneScreenSubStyle = Math.max(0, Math.min(2, checkedSub));
                     try {
                         cfg.save(activity);
                         if (onSaved != null) onSaved.run();

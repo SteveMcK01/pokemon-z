@@ -3,12 +3,13 @@ use crate::{
     bridge::{self, Command},
     geometry,
     input::Input,
+    one_screen::{self, OneScreenState},
     pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
     presentation::cpu_pixels,
     platform,
     pokexy_config::{self, PokeZConfig},
     sensors::Sensors,
-    settings::{Advanced, Binding, RightStick},
+    settings::{Advanced, Binding, Layout, RightStick},
     touch_controls::TouchController,
 };
 use android_activity::{
@@ -151,7 +152,7 @@ impl Surface {
         &mut self,
         system: &mut System,
         cursor: Option<[f32; 2]>,
-        touch_overlay: Option<(&mut TouchController, [f32; 4], &PokeZConfig, bool)>,
+        touch_overlay: Option<(&mut TouchController, [f32; 4], &PokeZConfig, bool, bool)>,
     ) -> Result<(), PresentError> {
         let shown = geometry::places(
             &self.settings,
@@ -189,12 +190,30 @@ impl Surface {
         let bottom_pixels = cpu_pixels(&mut self.cpu_images[1], &bottom, bottom_gpu.is_some());
         let right_pixels = cpu_pixels(&mut self.cpu_images[2], right, right_gpu.is_some());
         let mut overlay = Overlay::default();
-        if let Some((touch_ctrl, safe, pz_cfg, ff_active)) = touch_overlay {
+        if let Some((touch_ctrl, safe, pz_cfg, ff_active, sub_visible)) = touch_overlay {
             let width = self.window.0.width().max(1) as u32;
             let height = self.window.0.height().max(1) as u32;
             let upload = !self.touch_texture;
             self.touch_texture = true;
-            touch_ctrl.draw(width, height, safe, pz_cfg, ff_active, upload, &mut overlay);
+            let bottom_frame = if pz_cfg.one_screen_mode && pz_cfg.one_screen_sub_style == 0 {
+                shown
+                    .iter()
+                    .find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom)
+                    .map(|(v, _)| [v.x, v.y, v.width, v.height])
+            } else {
+                None
+            };
+            touch_ctrl.draw(
+                width,
+                height,
+                safe,
+                pz_cfg,
+                ff_active,
+                sub_visible,
+                bottom_frame,
+                upload,
+                &mut overlay,
+            );
         }
         if let Some(cursor) = cursor {
             self.cursor(cursor, &mut overlay);
@@ -448,12 +467,27 @@ impl Input {
     }
 }
 
+fn display_key(s: &Advanced) -> (Layout, bool, i32, i32, i32, i32, i32, i32, i32) {
+    (
+        s.layout,
+        s.swap_screens,
+        s.small_screen,
+        s.top_x,
+        s.top_y,
+        s.top_size,
+        s.bottom_x,
+        s.bottom_y,
+        s.bottom_size,
+    )
+}
+
 fn apply_touch_actions(
     app: &AndroidApp,
     touch_ctrl: &mut TouchController,
     pz_cfg: &mut PokeZConfig,
     files_dir: Option<&std::path::Path>,
     ff_active: &mut bool,
+    one_screen: &mut OneScreenState,
 ) {
     let actions = touch_ctrl.take_actions();
     if actions.toggled_pad {
@@ -473,18 +507,30 @@ fn apply_touch_actions(
         );
     }
     if actions.toggled_pip {
-        pz_cfg.pip_collapsed = !pz_cfg.pip_collapsed;
-        if let Some(dir) = files_dir {
-            let _ = pz_cfg.save(dir);
+        if pz_cfg.one_screen_mode {
+            let shown = one_screen.toggle_manual();
+            platform::message(
+                app,
+                if shown {
+                    "Bottom screen shown"
+                } else {
+                    "Bottom screen hidden"
+                },
+            );
+        } else {
+            pz_cfg.pip_collapsed = !pz_cfg.pip_collapsed;
+            if let Some(dir) = files_dir {
+                let _ = pz_cfg.save(dir);
+            }
+            platform::message(
+                app,
+                if pz_cfg.pip_collapsed {
+                    "PiP HUD collapsed"
+                } else {
+                    "PiP HUD expanded (Phase 2)"
+                },
+            );
         }
-        platform::message(
-            app,
-            if pz_cfg.pip_collapsed {
-                "PiP HUD collapsed"
-            } else {
-                "PiP HUD expanded (Phase 2)"
-            },
-        );
     }
     if actions.toggled_ff {
         *ff_active = !*ff_active;
@@ -541,6 +587,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let files_dir = app.internal_data_path();
     let mut pz_cfg = files_dir.as_deref().map(PokeZConfig::load).unwrap_or_default();
     let mut touch_ctrl = TouchController::default();
+    let mut one_screen = OneScreenState::default();
+    let mut last_display_key = None;
     let mut ff_active = false;
     let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
@@ -667,6 +715,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         (Some(mut s), Some(window)) => match s.reattach(window) {
                             Ok(()) => {
                                 surface = Some(s);
+                                last_display_key = None;
                                 next_frame = Instant::now();
                                 true
                             }
@@ -687,6 +736,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                     log::warn!("window recreated: presentation now uses GPU readback on the new Vulkan device");
                                 }
                                 surface = Some(s);
+                                last_display_key = None;
                                 next_frame = Instant::now();
                             }
                             Err(e) => failure = Some(e),
@@ -701,6 +751,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     audio = None;
                     input = Input::default();
+                    last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                 }
@@ -708,6 +759,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     if let Some(s) = &mut surface {
                         s.resize();
                     }
+                    last_display_key = None;
                     input.state.touch = None;
                     input.finger = None;
                     touch_ctrl.clear();
@@ -730,6 +782,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     focused = false;
                     audio = None;
                     input = Input::default();
+                    last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                 }
@@ -737,6 +790,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     resumed = false;
                     audio = None;
                     input = Input::default();
+                    last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                 }
@@ -748,16 +802,31 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 MainEvent::InputAvailable => {
                     input.read(app, surface.as_ref(), &settings, &mut touch_ctrl, &pz_cfg);
-                    apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active);
+                    apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
                 }
                 MainEvent::RedrawNeeded { .. } => {
                     if let (Some(s), Some(system)) = (&mut surface, &mut system) {
                         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
                         let safe = bridge::safe_rect(ww, wh);
+                        let sub_visible = one_screen.bottom_visible();
+                        if second.is_none() {
+                            let desired = one_screen::effective_display(
+                                &geometry::display(&settings, false, false),
+                                ww as u32,
+                                wh as u32,
+                                &pz_cfg,
+                                sub_visible,
+                            );
+                            let key = display_key(&desired);
+                            if last_display_key != Some(key) {
+                                s.configure(&desired);
+                                last_display_key = Some(key);
+                            }
+                        }
                         if let Err(e) = s.present(
                             system,
                             (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
-                            Some((&mut touch_ctrl, safe, &pz_cfg, ff_active)),
+                            Some((&mut touch_ctrl, safe, &pz_cfg, ff_active, sub_visible)),
                         ) {
                             if !matches!(e, PresentError::OutOfDate) {
                                 failure = Some(e.to_string());
@@ -817,6 +886,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     paused = true;
                     audio = None;
                     input = Input::default();
+                    last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                 }
@@ -877,6 +947,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     audio = None;
                     input = Input::default();
+                    one_screen.reset();
+                    last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                     next_frame = Instant::now();
@@ -903,13 +975,24 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 },
                 Command::Swap | Command::CycleLayout => {
                     if matches!(command, Command::Swap) {
-                        settings.swap_screens = !settings.swap_screens;
+                        if pz_cfg.one_screen_mode && second.is_none() {
+                            let shown = one_screen.toggle_manual();
+                            platform::message(
+                                app,
+                                if shown { "Bottom screen shown" } else { "Bottom screen hidden" },
+                            );
+                        } else {
+                            settings.swap_screens = !settings.swap_screens;
+                        }
                     } else {
                         settings.layout = settings.layout.next();
                         platform::message(app, settings.layout.label());
                     }
+                    last_display_key = None;
                     if let Some(surface) = &mut surface {
-                        surface.configure(&geometry::display(&settings, false, second.is_some()));
+                        if !(pz_cfg.one_screen_mode && second.is_none()) {
+                            surface.configure(&geometry::display(&settings, false, second.is_some()));
+                        }
                     }
                     if let Some(external) = &mut second {
                         external.configure(&geometry::display(&settings, true, true));
@@ -1168,16 +1251,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if pokexy_config::take_reload() {
             if let Some(dir) = files_dir.as_deref() {
                 pz_cfg = PokeZConfig::load(dir);
+                last_display_key = None;
             }
         }
         input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg);
-        apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active);
+        apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
         let motion = if settings.motion_enabled {
             sensors.as_mut().and_then(|s| s.sample(rotation))
         } else {
             None
         };
         let system = system.as_mut().unwrap();
+        one_screen.update_cros(system.cro.modules.iter().map(|m| m.name.as_str()));
         let interpolate = settings.interpolate_on_main(second.is_some())
             && s.shared
             && system.gpu.shows_directly();
@@ -1220,6 +1305,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         blowing.store(input.held(&settings, &virtual_input, Binding::Blow), std::sync::atomic::Ordering::Relaxed);
         let mut configured = input.configured(&settings, &virtual_input, motion);
+        one_screen.observe_buttons(configured.buttons.bits());
         if let (Some(external), Some((x, y, width, height))) = (&second, bridge::second_touch()) {
             configured.touch =
                 geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
@@ -1282,10 +1368,25 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if vsync || present_start >= next_present {
             let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
             let safe = bridge::safe_rect(ww, wh);
+            let sub_visible = one_screen.bottom_visible();
+            if second.is_none() {
+                let desired = one_screen::effective_display(
+                    &geometry::display(&settings, false, false),
+                    ww as u32,
+                    wh as u32,
+                    &pz_cfg,
+                    sub_visible,
+                );
+                let key = display_key(&desired);
+                if last_display_key != Some(key) {
+                    s.configure(&desired);
+                    last_display_key = Some(key);
+                }
+            }
             match s.present(
                 system,
                 (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
-                Some((&mut touch_ctrl, safe, &pz_cfg, ff_active)),
+                Some((&mut touch_ctrl, safe, &pz_cfg, ff_active, sub_visible)),
             ) {
                 Ok(()) => {
                     let extra = framegen::EXTRA_PRESENTS.swap(0, std::sync::atomic::Ordering::Relaxed) as u32;
