@@ -39,6 +39,7 @@ final class PokeZConfig {
     int fastForwardSpeed = 1; // 0=2x, 1=3x, 2=4x, 3=Max
     boolean oneScreenMode = true;
     int oneScreenSubStyle = 0; // 0=Floating Sheet, 1=Large Top Split, 2=Full Swap
+    boolean fullScreen3d = true;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
     String externalSaveUri = "";
@@ -76,6 +77,7 @@ final class PokeZConfig {
             cfg.fastForwardSpeed = obj.optInt("fast_forward_speed", cfg.fastForwardSpeed);
             cfg.oneScreenMode = obj.optBoolean("one_screen_mode", cfg.oneScreenMode);
             cfg.oneScreenSubStyle = obj.optInt("one_screen_sub_style", cfg.oneScreenSubStyle);
+            cfg.fullScreen3d = obj.optBoolean("full_screen_3d", cfg.fullScreen3d);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
             cfg.externalSaveUri = obj.optString("external_save_uri", "");
@@ -98,6 +100,7 @@ final class PokeZConfig {
             obj.put("fast_forward_speed", fastForwardSpeed);
             obj.put("one_screen_mode", oneScreenMode);
             obj.put("one_screen_sub_style", oneScreenSubStyle);
+            obj.put("full_screen_3d", fullScreen3d);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
             obj.put("external_save_uri", externalSaveUri);
@@ -219,6 +222,13 @@ final class PokeZConfig {
         oneScreenCheck.setMinHeight(p.dp(48));
         content.addView(oneScreenCheck);
 
+        CheckBox fullScreenCheck = new CheckBox(activity);
+        fullScreenCheck.setText("Full-Screen 3D (aspect-adaptive, removes black bars)");
+        fullScreenCheck.setTextColor(p.ink);
+        fullScreenCheck.setChecked(cfg.fullScreen3d);
+        fullScreenCheck.setMinHeight(p.dp(48));
+        content.addView(fullScreenCheck);
+
         TextView subHeading = new TextView(activity);
         subHeading.setText("One-Screen Bottom Screen Style");
         subHeading.setTextSize(15);
@@ -312,6 +322,7 @@ final class PokeZConfig {
                     int checkedFf = ffGroup.getCheckedRadioButtonId() - 0x2200;
                     cfg.fastForwardSpeed = Math.max(0, Math.min(3, checkedFf));
                     cfg.oneScreenMode = oneScreenCheck.isChecked();
+                    cfg.fullScreen3d = fullScreenCheck.isChecked();
                     int checkedSub = subGroup.getCheckedRadioButtonId() - 0x2300;
                     cfg.oneScreenSubStyle = Math.max(0, Math.min(2, checkedSub));
                     try {

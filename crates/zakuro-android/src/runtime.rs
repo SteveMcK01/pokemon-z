@@ -467,11 +467,12 @@ impl Input {
     }
 }
 
-fn display_key(s: &Advanced) -> (Layout, bool, i32, i32, i32, i32, i32, i32, i32) {
+fn display_key(s: &Advanced) -> (Layout, bool, i32, i32, i32, i32, i32, i32, i32, i32) {
     (
         s.layout,
         s.swap_screens,
         s.small_screen,
+        (s.top_width * 10.0).round() as i32,
         s.top_x,
         s.top_y,
         s.top_size,
@@ -588,6 +589,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut pz_cfg = files_dir.as_deref().map(PokeZConfig::load).unwrap_or_default();
     let mut touch_ctrl = TouchController::default();
     let mut one_screen = OneScreenState::default();
+    let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
+    let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
     let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
@@ -816,6 +819,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 wh as u32,
                                 &pz_cfg,
                                 sub_visible,
+                                active_aspect,
                             );
                             let key = display_key(&desired);
                             if last_display_key != Some(key) {
@@ -948,6 +952,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     audio = None;
                     input = Input::default();
                     one_screen.reset();
+                    aspect_patcher.reset();
+                    active_aspect = None;
                     last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
@@ -1311,6 +1317,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
         }
         system.set_input(configured);
+        let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
+        let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
+        active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }
@@ -1376,6 +1385,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     wh as u32,
                     &pz_cfg,
                     sub_visible,
+                    active_aspect,
                 );
                 let key = display_key(&desired);
                 if last_display_key != Some(key) {

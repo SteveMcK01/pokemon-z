@@ -197,12 +197,16 @@ pub fn effective_display(
     wh: u32,
     cfg: &PokeZConfig,
     sub_visible: bool,
+    aspect_override: Option<f32>,
 ) -> Advanced {
     if !cfg.one_screen_mode {
         return base.clone();
     }
     let mut out = base.clone();
     out.swap_screens = false;
+    if let Some(target_aspect) = aspect_override {
+        out.top_width = (240.0 * target_aspect).clamp(200.0, 640.0);
+    }
 
     if !sub_visible {
         out.layout = Layout::TopOnly;
@@ -227,32 +231,163 @@ pub fn effective_display(
                 out.top_x = 0;
                 out.top_y = 4;
                 out.top_size = 100;
-                out.bottom_x = 8;
-                out.bottom_y = 35;
-                out.bottom_size = 84;
+                out.bottom_x = 9;
+                out.bottom_y = 36;
+                out.bottom_size = 82;
             } else if aspect < 1.55 {
-                // Fold unfolded inner display (~2160x1848)
+                // Fold unfolded inner display (~2160x1848): clear both D-pad/Y and bottom 8-pill bar
                 out.top_x = 0;
                 out.top_y = 0;
                 out.top_size = 100;
-                out.bottom_x = 28;
-                out.bottom_y = 55;
-                out.bottom_size = 44;
+                let bottom_size = 38;
+                let bottom_h_pct = (bottom_size as f32) * 0.75 * aspect;
+                out.bottom_size = bottom_size;
+                out.bottom_x = 31;
+                out.bottom_y = (84.0 - bottom_h_pct).round().clamp(14.0, 52.0) as i32;
             } else {
                 // Wide landscape phone (~20:9) or landscape cover display
                 let top_w_pct = ((h * (400.0 / 240.0)) / w * 100.0)
                     .round()
                     .clamp(40.0, 100.0) as i32;
-                out.top_x = ((100 - top_w_pct) / 2).clamp(0, 100);
+                out.top_x = if aspect_override.is_some() {
+                    0
+                } else {
+                    ((100 - top_w_pct) / 2).clamp(0, 100)
+                };
                 out.top_y = 0;
                 out.top_size = 100;
-                out.bottom_x = 31;
-                out.bottom_y = 26;
-                out.bottom_size = 38;
+                let bottom_size = 34;
+                let bottom_h_pct = (bottom_size as f32) * 0.75 * aspect;
+                out.bottom_size = bottom_size;
+                out.bottom_x = 33;
+                out.bottom_y = (84.0 - bottom_h_pct).round().clamp(8.0, 44.0) as i32;
             }
         }
     }
     out
+}
+
+/// Vanilla Pokémon X/Y 3DS top-screen camera aspect ratio (`5.0 / 3.0 = 400.0 / 240.0`).
+const DEFAULT_ASPECT_BITS: u32 = 0x3FD5_5555;
+const DEFAULT_ASPECT_BITS_ROUNDED: u32 = 0x3FD5_5556;
+/// Known camera aspect float addresses across X/Y v1.0 & v1.5 updates.
+const KNOWN_ASPECT_ADDRS: [u32; 3] = [0x080E_ADDC, 0x080E_B104, 0x080E_B10C];
+const SCAN_START: u32 = 0x080E_8000;
+const SCAN_END: u32 = 0x080F_0000;
+
+#[derive(Default)]
+pub struct CameraAspectPatcher {
+    locked_addr: Option<u32>,
+    last_written_bits: Option<u32>,
+    scan_cooldown: u32,
+    logged_lock: bool,
+}
+
+fn read_u32(mem: &mut zakuro_core::memory::Memory, addr: u32) -> Option<u32> {
+    if !mem.is_readable(addr, 4) {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    mem.read_bytes(addr, &mut buf);
+    Some(u32::from_le_bytes(buf))
+}
+
+impl CameraAspectPatcher {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Patches X/Y's camera aspect ratio float so 3D rendering matches the Fold/phone display
+    /// without top/bottom letterboxing or geometric distortion.
+    pub fn sync(
+        &mut self,
+        mem: &mut zakuro_core::memory::Memory,
+        enabled: bool,
+        target_aspect: f32,
+    ) -> Option<f32> {
+        if !enabled || target_aspect < 0.90 {
+            if let (Some(addr), Some(written)) = (self.locked_addr, self.last_written_bits) {
+                if read_u32(mem, addr) == Some(written) {
+                    mem.write32_privileged(addr, DEFAULT_ASPECT_BITS);
+                }
+            }
+            self.last_written_bits = None;
+            return None;
+        }
+
+        let clamped_aspect = target_aspect.clamp(0.90, 2.50);
+        let desired_bits = clamped_aspect.to_bits();
+
+        if let Some(addr) = self.locked_addr {
+            let valid = match read_u32(mem, addr) {
+                Some(v) => {
+                    v == DEFAULT_ASPECT_BITS
+                        || v == DEFAULT_ASPECT_BITS_ROUNDED
+                        || Some(v) == self.last_written_bits
+                }
+                None => false,
+            };
+            if !valid {
+                self.locked_addr = None;
+                self.last_written_bits = None;
+                self.logged_lock = false;
+            }
+        }
+
+        if self.locked_addr.is_none() {
+            for addr in KNOWN_ASPECT_ADDRS {
+                if matches!(
+                    read_u32(mem, addr),
+                    Some(DEFAULT_ASPECT_BITS | DEFAULT_ASPECT_BITS_ROUNDED)
+                ) {
+                    self.locked_addr = Some(addr);
+                    break;
+                }
+            }
+            if self.locked_addr.is_none() {
+                if self.scan_cooldown == 0 {
+                    let mut hits = Vec::new();
+                    let mut addr = SCAN_START;
+                    while addr < SCAN_END {
+                        if matches!(
+                            read_u32(mem, addr),
+                            Some(DEFAULT_ASPECT_BITS | DEFAULT_ASPECT_BITS_ROUNDED)
+                        ) {
+                            hits.push(addr);
+                            if hits.len() > 2 {
+                                break;
+                            }
+                        }
+                        addr = addr.wrapping_add(4);
+                    }
+                    if !hits.is_empty() && hits.len() <= 2 {
+                        log::info!("Full-screen 3D camera scan hits: {hits:08X?}");
+                        self.locked_addr = Some(hits[0]);
+                    }
+                    self.scan_cooldown = 60;
+                } else {
+                    self.scan_cooldown -= 1;
+                }
+            }
+        }
+
+        if let Some(addr) = self.locked_addr {
+            if !self.logged_lock {
+                log::info!(
+                    "Full-screen 3D camera aspect locked at 0x{addr:08X} -> {:.3}",
+                    clamped_aspect
+                );
+                self.logged_lock = true;
+            }
+            if read_u32(mem, addr) != Some(desired_bits) {
+                mem.write32_privileged(addr, desired_bits);
+            }
+            self.last_written_bits = Some(desired_bits);
+            return Some(clamped_aspect);
+        }
+
+        None
+    }
 }
 
 #[cfg(test)]
@@ -319,31 +454,37 @@ mod tests {
         let base = Advanced::default();
         let mut cfg = PokeZConfig::default();
 
-        // Hidden -> TopOnly
-        let hidden = effective_display(&base, 2160, 1848, &cfg, false);
+        // Hidden -> TopOnly with optional full-screen aspect width
+        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25));
         assert_eq!(hidden.layout, Layout::TopOnly);
+        assert_eq!(hidden.top_width, 300.0);
         assert!(!hidden.swap_screens);
 
-        // Floating Sheet on Z Fold unfolded
-        let fold = effective_display(&base, 2160, 1848, &cfg, true);
+        // Floating Sheet on Z Fold unfolded: clears bottom pill bar and side buttons
+        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0));
         assert_eq!(fold.layout, Layout::Custom);
         assert_eq!((fold.top_x, fold.top_y, fold.top_size), (0, 0, 100));
-        assert_eq!((fold.bottom_x, fold.bottom_y, fold.bottom_size), (28, 55, 44));
+        assert_eq!((fold.bottom_x, fold.bottom_size), (31, 38));
+        assert!(fold.bottom_y <= 52);
 
-        // Floating Sheet on 20:9 wide phone
-        let wide = effective_display(&base, 2400, 1080, &cfg, true);
+        // Floating Sheet on 20:9 wide phone without aspect override centers top
+        let wide = effective_display(&base, 2400, 1080, &cfg, true, None);
         assert_eq!(wide.layout, Layout::Custom);
-        assert!(wide.top_x > 0 && wide.bottom_size == 38);
+        assert!(wide.top_x > 0 && wide.bottom_size == 34 && wide.bottom_x == 33);
+
+        // With aspect override on wide phone, top stretches edge-to-edge
+        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0));
+        assert_eq!(wide_fs.top_x, 0);
 
         // Floating Sheet on Portrait
-        let port = effective_display(&base, 1080, 2400, &cfg, true);
+        let port = effective_display(&base, 1080, 2400, &cfg, true, None);
         assert_eq!(port.layout, Layout::Custom);
-        assert_eq!((port.bottom_x, port.bottom_y, port.bottom_size), (8, 35, 84));
+        assert_eq!((port.bottom_x, port.bottom_y, port.bottom_size), (9, 36, 82));
 
         // Large Top Split & Full Swap
         cfg.one_screen_sub_style = 1;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true).layout, Layout::LargeTop);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None).layout, Layout::LargeTop);
         cfg.one_screen_sub_style = 2;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true).layout, Layout::BottomOnly);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None).layout, Layout::BottomOnly);
     }
 }

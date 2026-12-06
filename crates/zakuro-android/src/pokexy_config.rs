@@ -20,6 +20,7 @@ pub struct PokeZConfig {
     pub one_screen_mode: bool,
     /// 0 = Floating Sheet, 1 = Large Top Split, 2 = Full Swap
     pub one_screen_sub_style: u8,
+    pub full_screen_3d: bool,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
     pub external_save_uri: String,
@@ -36,6 +37,7 @@ impl Default for PokeZConfig {
             fast_forward_speed: 1,
             one_screen_mode: true,
             one_screen_sub_style: 0,
+            full_screen_3d: true,
             pip_enabled: true,
             pip_collapsed: true,
             external_save_uri: String::new(),
@@ -121,6 +123,7 @@ mod tests {
             fast_forward_speed: 2,
             one_screen_mode: true,
             one_screen_sub_style: 9,
+            full_screen_3d: false,
             pip_enabled: true,
             pip_collapsed: false,
             external_save_uri: "content://tree/abc".to_owned(),
