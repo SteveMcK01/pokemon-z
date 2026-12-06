@@ -63,6 +63,11 @@ const CORES: &[(u32, u32, Tier, bool)] = &[
     (0x41, 0xd40, Tier::Fine, true),
     (0x41, 0xd49, Tier::Fine, true),
     (0x41, 0xd4f, Tier::Fine, true),
+    (0x41, 0xd84, Tier::Fine, true),
+    (0x41, 0xd88, Tier::Fine, true),
+    (0x41, 0xd89, Tier::Fine, true),
+    (0x41, 0xd8a, Tier::Fine, true),
+    (0x41, 0xd8e, Tier::Fine, true),
     // Qualcomm Kryo & Oryon
     (0x51, 0x205, Tier::Blocked, false),
     (0x51, 0x211, Tier::Blocked, false),
@@ -73,6 +78,10 @@ const CORES: &[(u32, u32, Tier, bool)] = &[
     (0x51, 0x802, Tier::Warned, false),
     (0x51, 0x804, Tier::Warned, true),
     (0x51, 0x001, Tier::Fine, true),
+    (0x51, 0x002, Tier::Fine, true),
+    (0x51, 0x003, Tier::Fine, true),
+    (0x51, 0x004, Tier::Fine, true),
+    (0x51, 0x005, Tier::Fine, true),
     // Samsung M1-M4
     (0x53, 0x001, Tier::Blocked, false),
     (0x53, 0x002, Tier::Warned, false),
@@ -104,13 +113,13 @@ fn judge_phone(cpuinfo: &str, meminfo: &str) -> Verdict {
         })
         .collect();
     let known = cores.iter().flatten().map(|core| core.0).max();
-    let unknown = cores.is_empty() || cores.iter().any(Option::is_none);
-    let cpu = match known {
-        Some(Tier::Fine) => Tier::Fine,
-        _ if unknown => Tier::Warned,
-        Some(tier) => tier,
-        None => Tier::Warned,
-    };
+    let unknown_count = cores.iter().filter(|core| core.is_none()).count();
+    let unknown = cores.is_empty() || unknown_count > 0;
+    let total_cores = cores.len().max(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1),
+    );
     let kib = meminfo
         .lines()
         .find_map(|line| {
@@ -127,6 +136,13 @@ fn judge_phone(cpuinfo: &str, meminfo: &str) -> Verdict {
         Tier::Warned
     } else {
         Tier::Fine
+    };
+    let cpu = match known {
+        Some(Tier::Fine) => Tier::Fine,
+        None if unknown_count > 0 && total_cores >= 6 && memory == Tier::Fine => Tier::Fine,
+        _ if unknown => Tier::Warned,
+        Some(tier) => tier,
+        None => Tier::Warned,
     };
     let arm = !cpuinfo.contains("vendor_id");
     let tier = if arm { cpu.min(memory) } else { Tier::Blocked };
@@ -148,9 +164,18 @@ fn judge_phone(cpuinfo: &str, meminfo: &str) -> Verdict {
     };
     let big = cores.iter().flatten().filter(|core| core.1).count();
     let little = cores.iter().flatten().filter(|core| !core.1).count();
-    let jobs = (big + little / 2)
-        .min((kib * 2 / (3 * GIB_KIB)) as usize)
-        .max(1);
+    let core_jobs = if big + little > 0 {
+        big + little / 2 + unknown_count
+    } else {
+        total_cores
+    };
+    let cap = if total_cores >= 8 {
+        6
+    } else {
+        total_cores.saturating_sub(1).max(1)
+    };
+    let ram_jobs = (kib * 2 / (3 * GIB_KIB)) as usize;
+    let jobs = core_jobs.min(cap).min(ram_jobs).max(1);
     Verdict { tier, why, jobs }
 }
 
@@ -364,16 +389,6 @@ fn available_kib() -> Option<usize> {
     })
 }
 
-fn lower_priority(cmd: &mut Command) {
-    // SAFETY: setpriority is async-signal-safe between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-            Ok(())
-        });
-    }
-}
-
 fn compile_all(
     mode: &ExecMode,
     gen_dir: &Path,
@@ -439,7 +454,6 @@ fn compile_all(
                 let obj_path = src_path.with_extension("o");
 
                 let mut cmd = mode.clang();
-                lower_priority(&mut cmd);
                 cmd.args([
                     "-O2",
                     "-ffp-contract=off",
@@ -623,7 +637,12 @@ pub extern "system" fn Java_io_github_zakuro_android_Builder_nativeBuild<'a>(
         sources.push("_freestanding_rt.c".to_owned());
 
         let mode = probe_exec_mode(Path::new(&llvm_bin), work_path)?;
-        tell(format!("== compiling {} C files ({} mode)", sources.len(), mode.label()));
+        tell(format!(
+            "== compiling {} C files ({} mode, {} workers)",
+            sources.len(),
+            mode.label(),
+            jobs.max(1)
+        ));
 
         let objects = compile_all(
             &mode,
@@ -645,5 +664,24 @@ pub extern "system" fn Java_io_github_zakuro_android_Builder_nativeBuild<'a>(
     match outcome {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => jstr(env, &error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_flagship_arm64_cores_use_multi_core_workers() {
+        let mut cpuinfo = String::new();
+        for cpu in 0..8 {
+            cpuinfo.push_str(&format!(
+                "processor\t: {cpu}\nCPU implementer\t: 0x51\nCPU part\t: 0x999\n\n"
+            ));
+        }
+        let meminfo = "MemTotal:       16000000 kB\n";
+        let v = judge_phone(&cpuinfo, meminfo);
+        assert_eq!(v.tier, Tier::Fine);
+        assert_eq!(v.jobs, 6);
     }
 }
