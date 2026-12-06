@@ -8,6 +8,7 @@ use crate::{
     presentation::cpu_pixels,
     platform,
     pokexy_config::{self, PokeZConfig},
+    pokexy_live,
     sensors::Sensors,
     settings::{Advanced, Binding, Layout, RightStick},
     touch_controls::TouchController,
