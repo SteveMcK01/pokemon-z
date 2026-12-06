@@ -43,6 +43,12 @@ const NO_ENCOUNTERS_ORIG: u32 = 0xE350_0000; // cmp r0, #0
 const EXP_HOOK_ADDR: u32 = 0x0017_5FB0;
 const EXP_HOOK_ORIG: u32 = 0xE1D0_02B2; // ldrh r0, [r0, #0x22]
 
+// Verified CanUseFlyAnywhere / FlyMapInSummary RAM function-pointer override:
+// Enables Fly map from any Pokémon's Summary menu (Multi-PokemonFramework / Gen6CTRPluginFramework).
+const FLY_SUMMARY_ADDR: u32 = 0x08C6_1CF0;
+const FLY_SUMMARY_ORIG: u32 = 0x006B_65C4;
+const FLY_SUMMARY_PATCH: u32 = 0x006B_6A30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookSite {
     pub addr: u32,
@@ -178,6 +184,8 @@ pub struct PokeZPatcher {
     shiny_lock: PatchSlot,
     no_encounters: PatchSlot,
     exp_hook: PatchSlot,
+    fly_summary_addr: Option<u32>,
+    last_fly_anywhere: Option<bool>,
     repel_fallback_active: bool,
     was_in_battle: bool,
     pre_battle_levels: [u8; 6],
@@ -309,6 +317,46 @@ impl PokeZPatcher {
             }
         }
         dirty |= self.exp_hook.sync(&mut system.memory, want_exp_zero);
+
+        // Verified FlyMapInSummary (CanUseFlyAnywhere) live RAM function-pointer patch.
+        let fly_toggled = self.last_fly_anywhere != Some(cfg.fly_anywhere);
+        if !in_battle && (fly_toggled || self.frame_counter.is_multiple_of(15)) {
+            self.last_fly_anywhere = Some(cfg.fly_anywhere);
+            if cfg.fly_anywhere {
+                let delta = live_ram_delta();
+                let candidates = [FLY_SUMMARY_ADDR, addr_with_delta(FLY_SUMMARY_ADDR, delta)];
+                for addr in candidates {
+                    if system.memory.is_readable(addr, 4) && system.memory.is_writable(addr, 4) {
+                        let mut word = [0u8; 4];
+                        system.memory.read_bytes(addr, &mut word);
+                        let cur = u32::from_le_bytes(word);
+                        if cur == FLY_SUMMARY_ORIG {
+                            system
+                                .memory
+                                .write_bytes(addr, &FLY_SUMMARY_PATCH.to_le_bytes());
+                            self.fly_summary_addr = Some(addr);
+                            log::info!("PokeZPatcher: armed CanUseFlyAnywhere at 0x{addr:08X}");
+                            break;
+                        } else if cur == FLY_SUMMARY_PATCH {
+                            self.fly_summary_addr = Some(addr);
+                            break;
+                        }
+                    }
+                }
+            } else if let Some(addr) = self.fly_summary_addr {
+                if system.memory.is_readable(addr, 4) && system.memory.is_writable(addr, 4) {
+                    let mut word = [0u8; 4];
+                    system.memory.read_bytes(addr, &mut word);
+                    if u32::from_le_bytes(word) == FLY_SUMMARY_PATCH {
+                        system
+                            .memory
+                            .write_bytes(addr, &FLY_SUMMARY_ORIG.to_le_bytes());
+                        log::info!("PokeZPatcher: restored vanilla Summary action at 0x{addr:08X}");
+                    }
+                }
+                self.fly_summary_addr = None;
+            }
+        }
 
         if dirty {
             if let Some(lib) = system.recompiled.as_mut() {

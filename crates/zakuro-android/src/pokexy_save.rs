@@ -551,6 +551,115 @@ pub fn build_live_party_slot_from_stored(
     Ok(())
 }
 
+/// Snapshot of a single move slot before temporarily borrowing a Kalos field move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedMoveBackup {
+    pub pv: u32,
+    pub species: u16,
+    pub move_idx: usize,
+    pub orig_move: u16,
+    pub orig_pp: u8,
+    pub orig_pp_up: u8,
+    pub borrowed_move: u16,
+}
+
+/// Temporarily replaces `move_idx` (`0..4`) inside an active party `PK6` slot (preserving
+/// personality value, encryption, checksum, and the `+0xE8..+0x174` stats tail). Rejects Eggs.
+pub fn patch_live_party_slot_move(
+    raw_slot: &mut [u8],
+    move_idx: usize,
+    new_move: u16,
+    new_pp: u8,
+) -> Option<BorrowedMoveBackup> {
+    if raw_slot.len() < SIZE_6STORED || move_idx >= 4 || new_move == 0 || new_move > 621 {
+        return None;
+    }
+    if raw_slot[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let was_encrypted = pk6_is_encrypted(&raw_slot[..SIZE_6STORED]);
+    let mut stored = raw_slot[..SIZE_6STORED].to_vec();
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut stored);
+    }
+    let sanity = u16::from_le_bytes([stored[0x04], stored[0x05]]);
+    let species = u16::from_le_bytes([stored[0x08], stored[0x09]]);
+    let chk = u16::from_le_bytes([stored[0x06], stored[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&stored) {
+        return None;
+    }
+    let iv32 = u32::from_le_bytes([stored[0x74], stored[0x75], stored[0x76], stored[0x77]]);
+    if ((iv32 >> 30) & 1) == 1 {
+        return None;
+    }
+
+    let pv = u32::from_le_bytes([stored[0x00], stored[0x01], stored[0x02], stored[0x03]]);
+    let move_off = 0x5A + move_idx * 2;
+    let pp_off = 0x62 + move_idx;
+    let pp_up_off = 0x66 + move_idx;
+    let orig_move = u16::from_le_bytes([stored[move_off], stored[move_off + 1]]);
+    let orig_pp = stored[pp_off];
+    let orig_pp_up = stored[pp_up_off];
+
+    stored[move_off..move_off + 2].copy_from_slice(&new_move.to_le_bytes());
+    stored[pp_off] = new_pp;
+    stored[pp_up_off] = 0;
+
+    let new_chk = pk6_checksum(&stored);
+    stored[0x06..0x08].copy_from_slice(&new_chk.to_le_bytes());
+    if was_encrypted {
+        pk6_encrypt(&mut stored);
+    }
+    raw_slot[..SIZE_6STORED].copy_from_slice(&stored);
+    Some(BorrowedMoveBackup {
+        pv,
+        species,
+        move_idx,
+        orig_move,
+        orig_pp,
+        orig_pp_up,
+        borrowed_move: new_move,
+    })
+}
+
+/// Restores a previously borrowed move slot in-place after verifying `pv` matches.
+pub fn restore_live_party_slot_move(
+    raw_slot: &mut [u8],
+    backup: &BorrowedMoveBackup,
+) -> bool {
+    if raw_slot.len() < SIZE_6STORED || backup.move_idx >= 4 {
+        return false;
+    }
+    if u32::from_le_bytes([raw_slot[0], raw_slot[1], raw_slot[2], raw_slot[3]]) != backup.pv {
+        return false;
+    }
+    let was_encrypted = pk6_is_encrypted(&raw_slot[..SIZE_6STORED]);
+    let mut stored = raw_slot[..SIZE_6STORED].to_vec();
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut stored);
+    }
+    let sanity = u16::from_le_bytes([stored[0x04], stored[0x05]]);
+    let species = u16::from_le_bytes([stored[0x08], stored[0x09]]);
+    let chk = u16::from_le_bytes([stored[0x06], stored[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&stored) {
+        return false;
+    }
+    let move_off = 0x5A + backup.move_idx * 2;
+    let pp_off = 0x62 + backup.move_idx;
+    let pp_up_off = 0x66 + backup.move_idx;
+    stored[move_off..move_off + 2].copy_from_slice(&backup.orig_move.to_le_bytes());
+    stored[pp_off] = backup.orig_pp;
+    stored[pp_up_off] = backup.orig_pp_up;
+
+    let new_chk = pk6_checksum(&stored);
+    stored[0x06..0x08].copy_from_slice(&new_chk.to_le_bytes());
+    if was_encrypted {
+        pk6_encrypt(&mut stored);
+    }
+    raw_slot[..SIZE_6STORED].copy_from_slice(&stored);
+    true
+}
+
 pub fn pk6_checksum(data: &[u8]) -> u16 {
     let mut sum: u16 = 0;
     for chunk in data[8..SIZE_6STORED].chunks_exact(2) {
@@ -1174,5 +1283,36 @@ mod tests {
         let clamped = parse_live_ram_party_slot(2, &live_slot).expect("clamped live slot");
         assert_eq!(clamped.level, 12);
         assert_eq!(clamped.exp, 1728);
+    }
+
+    #[test]
+    fn patch_and_restore_live_party_slot_move_roundtrips_byte_for_byte() {
+        let stored = make_pk6(653, 1728, 0x1234, 0x5678_9ABC, None);
+        let mut live_slot = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        build_live_party_slot_from_stored(&stored, [40, 45, 40, 60, 62, 60], 3, &mut live_slot)
+            .expect("build live slot");
+        let original_slot = live_slot.clone();
+
+        let backup = patch_live_party_slot_move(&mut live_slot, 3, 15, 15).expect("patch Cut");
+        assert_eq!(backup.orig_move, 0);
+        assert_eq!(backup.borrowed_move, 15);
+        assert_eq!(&live_slot[SIZE_6STORED..], &original_slot[SIZE_6STORED..]);
+
+        let patched = parse_live_ram_party_slot(1, &live_slot).expect("valid patched pk6");
+        assert_eq!(patched.moves[3], 15);
+
+        // Wrong PV refuses restore
+        let mut wrong_pv = backup;
+        wrong_pv.pv ^= 1;
+        assert!(!restore_live_party_slot_move(&mut live_slot, &wrong_pv));
+
+        // Exact PV restores byte-for-byte identical encrypted PK6
+        assert!(restore_live_party_slot_move(&mut live_slot, &backup));
+        assert_eq!(live_slot, original_slot);
+
+        // Egg must never be patched
+        let mut egg = make_pk6(133, 0, 0x1234, 1, Some(5));
+        egg.resize(LIVE_PARTY_SLOT_LEN, 0);
+        assert_eq!(patch_live_party_slot_move(&mut egg, 3, 15, 15), None);
     }
 }

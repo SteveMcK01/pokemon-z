@@ -59,6 +59,9 @@ final class PokeZConfig {
     boolean noRandomEncounters = false;
     boolean hardLevelCap = false;
     int repelMode = 1; // 0..2
+    boolean hmFreedom = true;
+    boolean flyAnywhere = true;
+    int lastPokeballId = 4;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
     String externalSaveUri = "";
@@ -73,6 +76,7 @@ final class PokeZConfig {
         clockOverride = Math.max(0, Math.min(5, clockOverride));
         shinyOddsMode = Math.max(0, Math.min(6, shinyOddsMode));
         repelMode = Math.max(0, Math.min(2, repelMode));
+        if (lastPokeballId <= 0 || lastPokeballId > 750) lastPokeballId = 4;
         if (externalSaveUri == null) externalSaveUri = "";
         if (externalSaveLabel == null) externalSaveLabel = "";
     }
@@ -109,6 +113,9 @@ final class PokeZConfig {
             cfg.noRandomEncounters = obj.optBoolean("no_random_encounters", cfg.noRandomEncounters);
             cfg.hardLevelCap = obj.optBoolean("hard_level_cap", cfg.hardLevelCap);
             cfg.repelMode = obj.optInt("repel_mode", cfg.repelMode);
+            cfg.hmFreedom = obj.optBoolean("hm_freedom", cfg.hmFreedom);
+            cfg.flyAnywhere = obj.optBoolean("fly_anywhere", cfg.flyAnywhere);
+            cfg.lastPokeballId = obj.optInt("last_pokeball_id", cfg.lastPokeballId);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
             cfg.externalSaveUri = obj.optString("external_save_uri", "");
@@ -141,6 +148,9 @@ final class PokeZConfig {
             obj.put("no_random_encounters", noRandomEncounters);
             obj.put("hard_level_cap", hardLevelCap);
             obj.put("repel_mode", repelMode);
+            obj.put("hm_freedom", hmFreedom);
+            obj.put("fly_anywhere", flyAnywhere);
+            obj.put("last_pokeball_id", lastPokeballId);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
             obj.put("external_save_uri", externalSaveUri);
@@ -317,6 +327,20 @@ final class PokeZConfig {
         catchAllCheck.setMinHeight(p.dp(46));
         content.addView(catchAllCheck);
 
+        CheckBox hmFreedomCheck = new CheckBox(activity);
+        hmFreedomCheck.setText("HM Freedom (Quick Field Moves without move slots, live)");
+        hmFreedomCheck.setTextColor(p.ink);
+        hmFreedomCheck.setChecked(cfg.hmFreedom);
+        hmFreedomCheck.setMinHeight(p.dp(46));
+        content.addView(hmFreedomCheck);
+
+        CheckBox flyAnywhereCheck = new CheckBox(activity);
+        flyAnywhereCheck.setText("Fly Anywhere (open Fly Map from any Pokémon's Summary, live)");
+        flyAnywhereCheck.setTextColor(p.ink);
+        flyAnywhereCheck.setChecked(cfg.flyAnywhere);
+        flyAnywhereCheck.setMinHeight(p.dp(46));
+        content.addView(flyAnywhereCheck);
+
         CheckBox levelCapCheck = new CheckBox(activity);
         levelCapCheck.setText("Hard Badge Level Caps (Kalos Gym Ace caps, live)");
         levelCapCheck.setTextColor(p.ink);
@@ -479,6 +503,8 @@ final class PokeZConfig {
                     cfg.battleAutoHide = battleAutoHideCheck.isChecked();
                     cfg.tradeEvoFixes = tradeEvoCheck.isChecked();
                     cfg.catchEmAll = catchAllCheck.isChecked();
+                    cfg.hmFreedom = hmFreedomCheck.isChecked();
+                    cfg.flyAnywhere = flyAnywhereCheck.isChecked();
                     cfg.hardLevelCap = levelCapCheck.isChecked();
                     cfg.noRandomEncounters = noEncCheck.isChecked();
                     cfg.disableShinyLock = shinyLockCheck.isChecked();

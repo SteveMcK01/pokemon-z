@@ -58,7 +58,8 @@ final class PokeZHudOverlay {
     private final LinearLayout pipRoot;
     private final LinearLayout battleRoot;
     private final LinearLayout repelRoot;
-    private int pipScreen = 0; // 0=RADAR, 1=EGGS, 2=PARTY
+    private int pipScreen = 0; // 0=RADAR, 1=EGGS, 2=PARTY, 3=HM
+    private int selectedBallId = 4;
     private String lastLiveJson = "";
     private JSONObject lastLiveObj;
 
@@ -66,6 +67,7 @@ final class PokeZHudOverlay {
         this.activity = activity;
         this.titleId = titleId == null ? "" : titleId.toUpperCase(Locale.ROOT);
         this.cfg = PokeZConfig.load(activity);
+        this.selectedBallId = this.cfg.lastPokeballId;
 
         this.pipRoot = new LinearLayout(activity);
         this.pipRoot.setOrientation(LinearLayout.VERTICAL);
@@ -96,6 +98,7 @@ final class PokeZHudOverlay {
 
     void reloadConfig() {
         cfg = PokeZConfig.load(activity);
+        selectedBallId = cfg.lastPokeballId;
         renderPip();
         renderBattleDock();
         renderRepelBanner();
@@ -247,8 +250,10 @@ final class PokeZHudOverlay {
         if (!(v.getLayoutParams() instanceof WindowManager.LayoutParams) || !v.isAttachedToWindow()) return;
         WindowManager.LayoutParams lp = (WindowManager.LayoutParams) v.getLayoutParams();
         int next = touchable
-                ? (lp.flags & ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
-                : (lp.flags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+                ? ((lp.flags & ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+                : ((lp.flags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                        & ~WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
         if (next != lp.flags) {
             lp.flags = next;
             try {
@@ -271,11 +276,19 @@ final class PokeZHudOverlay {
 
         int outerBorder = (cfg.uiTheme == 0) ? 0xffdc2626 : 0xff64748b;
         int repelSteps = lastLiveObj != null ? lastLiveObj.optInt("repel_steps", 0) : 0;
+        JSONObject activeBorrow = lastLiveObj != null ? lastLiveObj.optJSONObject("active_field_borrow") : null;
         if (cfg.pipCollapsed) {
-            String pillLabel = repelSteps > 0 ? ("PiP ▾ · R:" + repelSteps) : "PiP HUD ▾";
-            TextView pill = txt(pillLabel, 11, 0xffffffff, true);
+            String pillLabel;
+            int pillStroke = outerBorder;
+            if (activeBorrow != null) {
+                pillLabel = "HM: " + activeBorrow.optString("move_name", "Field") + " ▾";
+                pillStroke = KALOS_GOLD;
+            } else {
+                pillLabel = repelSteps > 0 ? ("PiP ▾ · R:" + repelSteps) : "PiP HUD ▾";
+            }
+            TextView pill = txt(pillLabel, 11, activeBorrow != null ? KALOS_GOLD : 0xffffffff, true);
             pill.setPadding(dp(10), dp(5), dp(10), dp(5));
-            pill.setBackground(boxBg(0xdd18325a, outerBorder, 2, 10));
+            pill.setBackground(boxBg(0xdd18325a, pillStroke, 2, 10));
             pill.setOnClickListener(v -> {
                 cfg.pipCollapsed = false;
                 try { cfg.save(activity); } catch (Exception ignored) {}
@@ -290,25 +303,25 @@ final class PokeZHudOverlay {
         shell.setBackground(boxBg(0xeb0f172a, outerBorder, 2, 12));
         shell.setPadding(dp(8), dp(6), dp(8), dp(8));
 
-        // Header + 3 tabs + collapse button
+        // Header + 4 tabs + collapse button
         LinearLayout top = new LinearLayout(activity);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        String[] tabNames = {"RADAR", "EGGS", "PARTY"};
+        String[] tabNames = {"RADAR", "EGGS", "PARTY", "HM"};
         for (int i = 0; i < tabNames.length; i++) {
             final int idx = i;
-            TextView tab = txt(tabNames[i], 10, i == pipScreen ? 0xffffffff : 0xff94a3b8, true);
-            tab.setPadding(dp(6), dp(3), dp(6), dp(3));
+            TextView tab = txt(tabNames[i], 9, i == pipScreen ? 0xffffffff : 0xff94a3b8, true);
+            tab.setPadding(dp(5), dp(3), dp(5), dp(3));
             tab.setBackground(boxBg(i == pipScreen ? KALOS_BLUE : 0xff1e293b, 0, 0, 6));
             tab.setOnClickListener(v -> {
                 pipScreen = idx;
                 renderPip();
             });
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
-            tlp.setMarginEnd(dp(4));
+            tlp.setMarginEnd(dp(3));
             top.addView(tab, tlp);
         }
         View spacer = new View(activity);
-        top.addView(spacer, new LinearLayout.LayoutParams(dp(8), 1, 1f));
+        top.addView(spacer, new LinearLayout.LayoutParams(dp(4), 1, 1f));
         if (repelSteps > 0) {
             top.addView(badge("R:" + repelSteps, 0xff0284c7));
         }
@@ -329,14 +342,16 @@ final class PokeZHudOverlay {
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(0, dp(6), 0, 0);
         scroller.addView(content);
-        shell.addView(scroller, new LinearLayout.LayoutParams(dp(236), dp(142)));
+        shell.addView(scroller, new LinearLayout.LayoutParams(dp(250), dp(148)));
 
         if (pipScreen == 0) {
             fillPipRadar(content);
         } else if (pipScreen == 1) {
             fillPipEggs(content);
-        } else {
+        } else if (pipScreen == 2) {
             fillPipParty(content);
+        } else {
+            fillPipHm(content);
         }
         pipRoot.addView(shell);
     }
@@ -415,6 +430,102 @@ final class PokeZHudOverlay {
         if (eggs == 0) content.addView(txt("No Eggs in party", 10, 0xff94a3b8, false));
     }
 
+    private void fillPipHm(LinearLayout content) {
+        JSONObject activeBorrow = lastLiveObj != null ? lastLiveObj.optJSONObject("active_field_borrow") : null;
+        if (activeBorrow != null) {
+            LinearLayout banner = new LinearLayout(activity);
+            banner.setGravity(Gravity.CENTER_VERTICAL);
+            banner.setBackground(boxBg(0xff1e293b, KALOS_GOLD, 1, 6));
+            banner.setPadding(dp(6), dp(4), dp(6), dp(4));
+            String msg = String.format(Locale.ROOT, "Active: %s on %s (%ds)",
+                    activeBorrow.optString("move_name", "Field"),
+                    activeBorrow.optString("pokemon_name", "Party"),
+                    activeBorrow.optInt("seconds_left", 0));
+            TextView tv = txt(msg, 9, KALOS_GOLD, true);
+            tv.setSingleLine(true);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            banner.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView restoreBtn = txt("Restore", 9, 0xffffffff, true);
+            restoreBtn.setPadding(dp(6), dp(2), dp(6), dp(2));
+            restoreBtn.setBackground(boxBg(0xffdc2626, 0, 0, 4));
+            restoreBtn.setOnClickListener(v -> PokeZCompanion.nativeRestoreFieldMove());
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
+            rlp.setMarginStart(dp(4));
+            banner.addView(restoreBtn, rlp);
+
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+            blp.bottomMargin = dp(4);
+            content.addView(banner, blp);
+        }
+
+        int badgeMask = lastLiveObj != null ? lastLiveObj.optInt("badge_mask", 0) : 0;
+        Set<Integer> knownMoves = new HashSet<>();
+        JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
+        if (party != null) {
+            for (int i = 0; i < party.length(); i++) {
+                JSONObject mon = party.optJSONObject(i);
+                if (mon == null || mon.optBoolean("is_egg")) continue;
+                JSONArray mvs = mon.optJSONArray("moves");
+                if (mvs == null) continue;
+                for (int j = 0; j < mvs.length(); j++) {
+                    int m = mvs.optInt(j, 0);
+                    if (m > 0) knownMoves.add(m);
+                }
+            }
+        }
+
+        final int[] moveIds = {15, 57, 70, 127, 249, 19, 91, 148, 230};
+        final String[] moveNames = {"Cut", "Surf", "Strength", "Waterfall", "Rock Smash", "Fly", "Dig", "Flash", "Sweet Scent"};
+        final int[] badgeBits = {0, 2, 1, 7, -1, 3, -1, -1, -1};
+
+        for (int i = 0; i < moveIds.length; i += 2) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setPadding(0, 0, 0, dp(3));
+            for (int col = 0; col < 2; col++) {
+                int idx = i + col;
+                if (idx >= moveIds.length) {
+                    row.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
+                    continue;
+                }
+                final int mvId = moveIds[idx];
+                boolean known = knownMoves.contains(mvId);
+                int bBit = badgeBits[idx];
+                boolean badgeOk = (bBit < 0) || (((badgeMask >> bBit) & 1) != 0);
+
+                LinearLayout pill = new LinearLayout(activity);
+                pill.setGravity(Gravity.CENTER_VERTICAL);
+                pill.setBackground(boxBg(0xff1e293b, known ? 0xff16a34a : 0xff334155, 1, 6));
+                pill.setPadding(dp(6), dp(4), dp(5), dp(4));
+
+                TextView nm = txt(moveNames[idx], 9, 0xfff8fafc, true);
+                nm.setSingleLine(true);
+                nm.setEllipsize(TextUtils.TruncateAt.END);
+                pill.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                if (known) {
+                    pill.addView(badge("KNOWN", 0xff16a34a));
+                } else if (badgeOk) {
+                    pill.addView(badge("USE", KALOS_BLUE));
+                } else {
+                    pill.addView(badge("Badge", 0xffd97706));
+                }
+                pill.setOnClickListener(v -> PokeZCompanion.nativeUseFieldMove(mvId));
+
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (col == 0) plp.setMarginEnd(dp(4));
+                row.addView(pill, plp);
+            }
+            content.addView(row);
+        }
+
+        if (cfg.flyAnywhere) {
+            TextView tip = txt("Fly Anywhere: X → Pokémon → Summary", 9, 0xff93c5fd, false);
+            tip.setPadding(0, dp(2), 0, 0);
+            content.addView(tip);
+        }
+    }
+
     private void fillPipParty(LinearLayout content) {
         if (lastLiveObj != null && lastLiveObj.optBoolean("hard_level_cap")) {
             int cap = lastLiveObj.optInt("level_cap", 12);
@@ -463,17 +574,20 @@ final class PokeZHudOverlay {
         battleRoot.removeAllViews();
         if (lastLiveObj == null || !lastLiveObj.optBoolean("in_battle") || !dexReady) {
             battleRoot.setVisibility(View.GONE);
+            syncTouchable(battleRoot, false);
             return;
         }
         JSONObject pBtl = lastLiveObj.optJSONObject("player_battler");
         JSONObject eBtl = lastLiveObj.optJSONObject("enemy_battler");
         if (pBtl == null || eBtl == null) {
             battleRoot.setVisibility(View.GONE);
+            syncTouchable(battleRoot, false);
             return;
         }
         JSONArray moves = pBtl.optJSONArray("moves");
         if (moves == null || moves.length() == 0) {
             battleRoot.setVisibility(View.GONE);
+            syncTouchable(battleRoot, false);
             return;
         }
 
@@ -481,6 +595,7 @@ final class PokeZHudOverlay {
         JSONObject eObj = speciesById.get(eSp);
         if (eObj == null) {
             battleRoot.setVisibility(View.GONE);
+            syncTouchable(battleRoot, false);
             return;
         }
         int eT1 = eObj.optInt("t1", 0);
@@ -546,7 +661,7 @@ final class PokeZHudOverlay {
                     9, 0xffcbd5e1, false));
             chip.addView(meta);
 
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(116), -2);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(80), -2);
             if (i > 0) clp.setMarginStart(dp(4));
             movesRow.addView(chip, clp);
         }
@@ -554,25 +669,106 @@ final class PokeZHudOverlay {
 
         JSONArray balls = lastLiveObj.optJSONArray("pokeballs");
         if (balls != null && balls.length() > 0) {
-            StringBuilder ballLine = new StringBuilder("Balls: ");
+            int selIdx = 0;
             for (int i = 0; i < balls.length(); i++) {
                 JSONObject b = balls.optJSONObject(i);
-                if (b == null) continue;
-                int id = b.optInt("id");
-                String nm = itemNames.get(id);
-                if (nm == null || nm.isEmpty()) nm = "Ball #" + id;
-                if (i > 0) ballLine.append(" · ");
-                ballLine.append(nm).append(" ×").append(b.optInt("qty"));
+                if (b != null && b.optInt("id") == selectedBallId) {
+                    selIdx = i;
+                    break;
+                }
             }
-            TextView bv = txt(ballLine.toString(), 9, 0xff93c5fd, false);
-            bv.setSingleLine(true);
-            bv.setEllipsize(TextUtils.TruncateAt.END);
-            bv.setPadding(0, dp(3), 0, 0);
-            dock.addView(bv);
+            JSONObject curBall = balls.optJSONObject(selIdx);
+            final int chosenId = curBall != null ? curBall.optInt("id") : 4;
+            final int chosenQty = curBall != null ? curBall.optInt("qty") : 0;
+            selectedBallId = chosenId;
+            String ballName = itemNames.get(chosenId);
+            if (ballName == null || ballName.isEmpty()) ballName = "Ball #" + chosenId;
+
+            LinearLayout carousel = new LinearLayout(activity);
+            carousel.setGravity(Gravity.CENTER_VERTICAL);
+            carousel.setPadding(0, dp(4), 0, 0);
+
+            TextView prevBtn = txt("◀", 11, 0xffe2e8f0, true);
+            prevBtn.setGravity(Gravity.CENTER);
+            prevBtn.setBackground(boxBg(KALOS_NAVY, 0xff334155, 1, 6));
+            prevBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+            final int curIdxFinal = selIdx;
+            prevBtn.setOnClickListener(v -> cycleSelectedBall(balls, curIdxFinal, -1));
+            carousel.addView(prevBtn, new LinearLayout.LayoutParams(dp(30), -2));
+
+            LinearLayout ballPill = new LinearLayout(activity);
+            ballPill.setGravity(Gravity.CENTER_VERTICAL);
+            ballPill.setBackground(boxBg(0xff1e293b, 0xff334155, 1, 6));
+            ballPill.setPadding(dp(8), dp(3), dp(8), dp(3));
+
+            View dot = new View(activity);
+            dot.setBackground(boxBg(ballDotColor(chosenId), 0xffffffff, 1, 5));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(10), dp(10));
+            dlp.setMarginEnd(dp(6));
+            ballPill.addView(dot, dlp);
+
+            TextView bNameTv = txt(ballName + " ×" + chosenQty, 10, 0xfff8fafc, true);
+            bNameTv.setSingleLine(true);
+            bNameTv.setEllipsize(TextUtils.TruncateAt.END);
+            ballPill.addView(bNameTv);
+
+            LinearLayout.LayoutParams bplp = new LinearLayout.LayoutParams(0, -2, 1f);
+            bplp.setMarginStart(dp(4));
+            bplp.setMarginEnd(dp(4));
+            carousel.addView(ballPill, bplp);
+
+            TextView nextBtn = txt("▶", 11, 0xffe2e8f0, true);
+            nextBtn.setGravity(Gravity.CENTER);
+            nextBtn.setBackground(boxBg(KALOS_NAVY, 0xff334155, 1, 6));
+            nextBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+            nextBtn.setOnClickListener(v -> cycleSelectedBall(balls, curIdxFinal, 1));
+            carousel.addView(nextBtn, new LinearLayout.LayoutParams(dp(30), -2));
+
+            TextView throwBtn = txt("THROW", 10, 0xffffffff, true);
+            throwBtn.setGravity(Gravity.CENTER);
+            throwBtn.setBackground(boxBg(0xffdc2626, 0xfffca5a5, 1, 6));
+            throwBtn.setPadding(dp(10), dp(3), dp(10), dp(3));
+            throwBtn.setOnClickListener(v -> PokeZCompanion.nativeQuickThrowBall(chosenId));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
+            tlp.setMarginStart(dp(5));
+            carousel.addView(throwBtn, tlp);
+
+            dock.addView(carousel);
         }
 
         battleRoot.addView(dock);
         battleRoot.setVisibility(View.VISIBLE);
+        syncTouchable(battleRoot, true);
+    }
+
+    private void cycleSelectedBall(JSONArray balls, int curIdx, int step) {
+        int len = balls.length();
+        if (len <= 0) return;
+        int nextIdx = (curIdx + step + len) % len;
+        JSONObject next = balls.optJSONObject(nextIdx);
+        if (next == null) return;
+        selectedBallId = next.optInt("id", 4);
+        cfg.lastPokeballId = selectedBallId;
+        try {
+            cfg.save(activity);
+        } catch (Exception ignored) {
+        }
+        renderBattleDock();
+    }
+
+    private int ballDotColor(int itemId) {
+        switch (itemId) {
+            case 1: return 0xff9333ea; // Master Ball
+            case 2: return 0xfffacc15; // Ultra Ball
+            case 3: return 0xff2563eb; // Great Ball
+            case 4: return 0xffdc2626; // Poke Ball
+            case 13: return 0xff166534; // Dusk Ball
+            case 15: return 0xff38bdf8; // Quick Ball
+            case 10: return 0xff94a3b8; // Timer Ball
+            case 12: return 0xfff8fafc; // Premier Ball
+            case 11: return 0xffd97706; // Luxury Ball
+            default: return 0xff60a5fa;
+        }
     }
 
     private void renderRepelBanner() {

@@ -15,9 +15,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 3;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 4;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
+
+pub const FIELD_BIT_CUT: u16 = 1 << 0;
+pub const FIELD_BIT_FLY: u16 = 1 << 1;
+pub const FIELD_BIT_SURF: u16 = 1 << 2;
+pub const FIELD_BIT_STRENGTH: u16 = 1 << 3;
+pub const FIELD_BIT_WATERFALL: u16 = 1 << 4;
+pub const FIELD_BIT_ROCK_SMASH: u16 = 1 << 5;
+pub const FIELD_BIT_DIG: u16 = 1 << 6;
+pub const FIELD_BIT_FLASH: u16 = 1 << 7;
+pub const FIELD_BIT_SWEET_SCENT: u16 = 1 << 8;
 const MOVE_SIZE: usize = 0x22;
 const EVO_FILE_SIZE: usize = 48;
 const ENC_SLOTS: usize = 94;
@@ -53,6 +63,8 @@ pub struct DexSpecies {
     pub catch_rate: u8,
     #[serde(default)]
     pub exp_growth: u8,
+    #[serde(default)]
+    pub field_hm_mask: u16,
     pub evos: Vec<DexEvo>,
     pub learnset: Vec<[u16; 2]>, // [level, move_id]
     pub zones: Vec<u16>,
@@ -61,7 +73,45 @@ pub struct DexSpecies {
 static SPECIES_GROWTH: RwLock<[u8; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static SPECIES_BASE_STATS: RwLock<[[u8; 6]; MAX_XY_SPECIES + 1]> =
     RwLock::new([[50; 6]; MAX_XY_SPECIES + 1]);
+static SPECIES_FIELD_MASK: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Extracts the 9-bit Kalos field-move compatibility bitmask from `PersonalInfoXY` (`0x28..0x38`) and level-up moves.
+pub fn extract_field_hm_mask(personal_slice: &[u8], learnset: &[[u16; 2]]) -> u16 {
+    let mut mask = 0u16;
+    if let Some(tmhm) = personal_slice.get(0x28..0x38) {
+        for (bit_idx, out_bit) in [
+            (92usize, FIELD_BIT_CUT),
+            (93usize, FIELD_BIT_FLY),
+            (94usize, FIELD_BIT_SURF),
+            (95usize, FIELD_BIT_STRENGTH),
+            (96usize, FIELD_BIT_WATERFALL),
+            (98usize, FIELD_BIT_ROCK_SMASH),
+            (27usize, FIELD_BIT_DIG),
+            (69usize, FIELD_BIT_FLASH),
+        ] {
+            if (tmhm[bit_idx >> 3] & (1u8 << (bit_idx & 7))) != 0 {
+                mask |= out_bit;
+            }
+        }
+    }
+    if learnset.iter().any(|pair| pair[1] == 230) {
+        mask |= FIELD_BIT_SWEET_SCENT;
+    }
+    mask
+}
+
+/// Returns the cached 9-bit Kalos field-move compatibility mask (`FIELD_BIT_*`) for `species`.
+pub fn species_field_hm_mask(species: u16) -> u16 {
+    let idx = species as usize;
+    if idx == 0 || idx > MAX_XY_SPECIES {
+        return 0;
+    }
+    SPECIES_FIELD_MASK
+        .read()
+        .map(|m| m[idx])
+        .unwrap_or(0)
+}
 
 /// Returns the cached Gen 6 EXP growth rate index (`0..=5`) for `species`, defaulting to Medium Fast (`0`).
 pub fn species_growth_rate(species: u16) -> u8 {
@@ -180,6 +230,14 @@ fn populate_species_cache(species: &[DexSpecies], zone_names: &[String]) {
             let idx = s.id as usize;
             if (1..=MAX_XY_SPECIES).contains(&idx) {
                 guard[idx] = s.stats;
+            }
+        }
+    }
+    if let Ok(mut guard) = SPECIES_FIELD_MASK.write() {
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) {
+                guard[idx] = s.field_hm_mask;
             }
         }
     }
@@ -368,6 +426,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         #[serde(default)]
         exp_growth: u8,
         #[serde(default)]
+        field_hm_mask: u16,
+        #[serde(default)]
         stats: [u8; 6],
     }
     #[derive(Deserialize)]
@@ -402,6 +462,14 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
                 let idx = s.id as usize;
                 if (1..=MAX_XY_SPECIES).contains(&idx) && s.stats != [0; 6] {
                     guard[idx] = s.stats;
+                }
+            }
+        }
+        if let Ok(mut guard) = SPECIES_FIELD_MASK.write() {
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) {
+                    guard[idx] = s.field_hm_mask;
                 }
             }
         }
@@ -626,6 +694,7 @@ pub fn extract_dex_cache_from_buffers(
             .unwrap_or_else(|| format!("Pokémon #{sp}"));
         let t1 = p_slice[0x06];
         let t2 = if p_slice[0x07] == t1 { 255 } else { p_slice[0x07] };
+        let field_hm_mask = extract_field_hm_mask(p_slice, &learnset);
 
         species_out.push(DexSpecies {
             id: sp as u16,
@@ -644,6 +713,7 @@ pub fn extract_dex_cache_from_buffers(
             hatch: p_slice[0x13],
             catch_rate: p_slice[0x08],
             exp_growth: p_slice[0x15].min(5),
+            field_hm_mask,
             evos,
             learnset,
             zones: species_zones.remove(&(sp as u16)).unwrap_or_default(),
@@ -872,5 +942,28 @@ mod tests {
                 assert_eq!(level_for_exp(g, exp), lv);
             }
         }
+    }
+
+    #[test]
+    fn extracts_all_nine_field_move_bits_from_personal_and_learnset() {
+        let mut p = [0u8; PERSONAL_SIZE];
+        for bit in [27usize, 69, 92, 93, 94, 95, 96, 98] {
+            p[0x28 + (bit >> 3)] |= 1u8 << (bit & 7);
+        }
+        let learnset_with_scent = [[1u16, 15], [14u16, 230]];
+        let all = extract_field_hm_mask(&p, &learnset_with_scent);
+        assert_eq!(
+            all,
+            FIELD_BIT_CUT
+                | FIELD_BIT_FLY
+                | FIELD_BIT_SURF
+                | FIELD_BIT_STRENGTH
+                | FIELD_BIT_WATERFALL
+                | FIELD_BIT_ROCK_SMASH
+                | FIELD_BIT_DIG
+                | FIELD_BIT_FLASH
+                | FIELD_BIT_SWEET_SCENT
+        );
+        assert_eq!(extract_field_hm_mask(&[0u8; PERSONAL_SIZE], &[[5, 52]]), 0);
     }
 }

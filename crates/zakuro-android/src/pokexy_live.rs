@@ -3,7 +3,11 @@
 //! `PokeReader` / `Multi-PokemonFramework` X/Y memory addresses so mismatched memory never renders garbage.
 
 use crate::pokexy_config::PokeZConfig;
-use crate::pokexy_dex::kalos_level_cap_for_badges;
+use crate::pokexy_dex::{
+    kalos_level_cap_for_badges, FIELD_BIT_CUT, FIELD_BIT_DIG, FIELD_BIT_FLASH, FIELD_BIT_FLY,
+    FIELD_BIT_ROCK_SMASH, FIELD_BIT_STRENGTH, FIELD_BIT_SURF, FIELD_BIT_WATERFALL,
+};
+use crate::pokexy_field::{self, ActiveFieldBorrowSummary};
 use crate::pokexy_save::{self, DaycareSlotSummary, PartyMonSummary};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, Ordering};
@@ -27,9 +31,9 @@ const MAX_XY_ZONE_ID: u16 = 650;
 
 // Verified X/Y RAM addresses from Multi-PokemonFramework & PokeReader:
 const BATTLE_FLAG_ADDR: u32 = 0x081F_B170;
-const BATTLE_PLAYER_PTR_ADDR: u32 = 0x081F_B284;
+pub(crate) const BATTLE_PLAYER_PTR_ADDR: u32 = 0x081F_B284;
 const BATTLE_ENEMY_BASE_ADDR: u32 = 0x081F_F744;
-const PARTY_BASE_ADDR: u32 = 0x08CE_1CF8;
+pub(crate) const PARTY_BASE_ADDR: u32 = 0x08CE_1CF8;
 const DAYCARE_1_FLAG_ADDR: u32 = 0x08C7_FF44;
 const DAYCARE_1_PK6_ADDR: u32 = 0x08C7_FF4C;
 const DAYCARE_2_FLAG_ADDR: u32 = 0x08C8_0034;
@@ -37,9 +41,12 @@ const DAYCARE_2_PK6_ADDR: u32 = 0x08C8_003C;
 const DAYCARE_EGG_READY_ADDR: u32 = 0x08C8_0124;
 
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
-const ITEMS_POUCH_ADDR: u32 = 0x08C6_7564;
+pub(crate) const ITEMS_POUCH_ADDR: u32 = 0x08C6_7564;
 const ITEMS_POUCH_SLOTS: usize = 400;
 const ITEMS_POUCH_LEN: usize = ITEMS_POUCH_SLOTS * 4;
+pub const TMHM_POUCH_ADDR: u32 = ITEMS_POUCH_ADDR + 0x7C0; // 0x08C6_7D24
+const TMHM_POUCH_SLOTS: usize = 106;
+const TMHM_POUCH_LEN: usize = TMHM_POUCH_SLOTS * 4;
 const ENCOUNT_REPEL_ITEM_ADDR: u32 = 0x08C7_D238;
 const ENCOUNT_REPEL_STEPS_ADDR: u32 = 0x08C7_D23A;
 const ZUKAN_PTR_ADDR: u32 = 0x08CC_8D4C;
@@ -89,6 +96,9 @@ pub struct LiveHudSnapshot {
     pub daycare: [DaycareSlotSummary; 2],
     pub egg_available: bool,
     pub badges: u8,
+    pub badge_mask: u8,
+    pub owned_field_items: u16,
+    pub active_field_borrow: Option<ActiveFieldBorrowSummary>,
     pub level_cap: u8,
     pub hard_level_cap: bool,
     pub repel_steps: u8,
@@ -216,6 +226,59 @@ pub fn consume_item_from_pouch(raw: &mut [u8], item_id: u16) -> Option<u16> {
     None
 }
 
+/// Moves `ball_id` into the first Poké Ball slot of the live `Items` pouch so Battle -> Bag -> Poké Balls
+/// opens directly onto `ball_id` at slot #1. Returns the owned quantity if found.
+pub fn pin_pokeball_first_in_pouch(raw: &mut [u8], ball_id: u16) -> Option<u16> {
+    if !is_pokeball_item(ball_id) {
+        return None;
+    }
+    parse_items_pouch(raw)?;
+    let mut first_ball_idx: Option<usize> = None;
+    let mut target: Option<(usize, u16)> = None;
+    for i in 0..ITEMS_POUCH_SLOTS {
+        let off = i * 4;
+        let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        if id == 0 || qty == 0 || !is_pokeball_item(id) {
+            continue;
+        }
+        if first_ball_idx.is_none() {
+            first_ball_idx = Some(i);
+        }
+        if id == ball_id {
+            target = Some((i, qty));
+            break;
+        }
+    }
+    let (first_idx, (target_idx, qty)) = (first_ball_idx?, target?);
+    if target_idx > first_idx {
+        let a = first_idx * 4;
+        let b = target_idx * 4;
+        for k in 0..4usize {
+            raw.swap(a + k, b + k);
+        }
+    }
+    Some(qty)
+}
+
+/// Live RAM wrapper for `pin_pokeball_first_in_pouch`.
+pub fn pin_pokeball_in_live_ram(
+    mem: &mut zakuro_core::memory::Memory,
+    ball_id: u16,
+) -> Option<u16> {
+    let pouch_addr = addr_with_delta(ITEMS_POUCH_ADDR, live_ram_delta());
+    if !mem.is_readable(pouch_addr, ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(pouch_addr, ITEMS_POUCH_LEN as u32)
+    {
+        return None;
+    }
+    let mut raw = vec![0u8; ITEMS_POUCH_LEN];
+    mem.read_bytes(pouch_addr, &mut raw);
+    let qty = pin_pokeball_first_in_pouch(&mut raw, ball_id)?;
+    mem.write_bytes(pouch_addr, &raw);
+    Some(qty)
+}
+
 pub fn live_hud_json() -> String {
     let guard = LIVE_HUD.read().unwrap_or_else(|e| e.into_inner());
     match guard.as_ref() {
@@ -228,10 +291,15 @@ pub fn live_hud_json() -> String {
             "player_ty": 0.0,
             "player_rot": 0,
             "in_battle": false,
+            "player_battler": null,
+            "enemy_battler": null,
             "party": [],
             "daycare": [],
             "egg_available": false,
             "badges": 0,
+            "badge_mask": 0,
+            "owned_field_items": 0,
+            "active_field_borrow": null,
             "level_cap": 12,
             "hard_level_cap": false,
             "repel_steps": 0,
@@ -547,8 +615,36 @@ fn read_items_pouch_summary(
         }
     }
     balls.sort_by_key(|b| (pokeball_priority(b.id), b.id));
-    balls.truncate(6);
     (repel_counts, balls, true)
+}
+
+fn read_owned_field_items_mask(mem: &mut zakuro_core::memory::Memory, delta: i32) -> u16 {
+    let tmhm_addr = addr_with_delta(TMHM_POUCH_ADDR, delta);
+    if !mem.is_readable(tmhm_addr, TMHM_POUCH_LEN as u32) {
+        return 0;
+    }
+    let mut raw = vec![0u8; TMHM_POUCH_LEN];
+    mem.read_bytes(tmhm_addr, &mut raw);
+    let mut mask = 0u16;
+    for chunk in raw.chunks_exact(4) {
+        let id = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let qty = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if qty == 0 || id > 750 {
+            continue;
+        }
+        mask |= match id {
+            420 => FIELD_BIT_CUT,
+            421 => FIELD_BIT_FLY,
+            422 => FIELD_BIT_SURF,
+            423 => FIELD_BIT_STRENGTH,
+            424 => FIELD_BIT_WATERFALL,
+            619 => FIELD_BIT_ROCK_SMASH,
+            356 => FIELD_BIT_DIG,
+            398 => FIELD_BIT_FLASH,
+            _ => 0,
+        };
+    }
+    mask
 }
 
 impl LiveZoneTracker {
@@ -694,9 +790,10 @@ impl LiveZoneTracker {
         );
         let egg_available = read_u8(mem, addr_with_delta(DAYCARE_EGG_READY_ADDR, delta)) == Some(1);
 
-        let badges = read_u8(mem, addr_with_delta(MISC_BADGES_ADDR, delta))
-            .map(|b| b.count_ones() as u8)
-            .unwrap_or(0);
+        let badge_mask = read_u8(mem, addr_with_delta(MISC_BADGES_ADDR, delta)).unwrap_or(0);
+        let badges = badge_mask.count_ones() as u8;
+        let owned_field_items = read_owned_field_items_mask(mem, delta);
+        let active_field_borrow = pokexy_field::active_borrow_summary();
         let level_cap = kalos_level_cap_for_badges(badges);
 
         let (mut repel_counts, pokeballs, bag_valid) = read_items_pouch_summary(mem, delta);
@@ -780,6 +877,9 @@ impl LiveZoneTracker {
             daycare: [dc0, dc1],
             egg_available,
             badges,
+            badge_mask,
+            owned_field_items,
+            active_field_borrow,
             level_cap,
             hard_level_cap: cfg.hard_level_cap,
             repel_steps,
@@ -878,5 +978,23 @@ mod tests {
         // Invalid corrupted item id rejects safely
         raw[0..2].copy_from_slice(&999u16.to_le_bytes());
         assert_eq!(parse_items_pouch(&raw), None);
+    }
+
+    #[test]
+    fn pins_selected_pokeball_first_in_pouch() {
+        let mut raw = vec![0u8; ITEMS_POUCH_LEN];
+        raw[0..2].copy_from_slice(&ITEM_MAX_REPEL.to_le_bytes());
+        raw[2..4].copy_from_slice(&2u16.to_le_bytes());
+        raw[4..6].copy_from_slice(&4u16.to_le_bytes()); // Poké Ball in slot 1
+        raw[6..8].copy_from_slice(&10u16.to_le_bytes());
+        raw[8..10].copy_from_slice(&15u16.to_le_bytes()); // Quick Ball in slot 2
+        raw[10..12].copy_from_slice(&7u16.to_le_bytes());
+
+        assert_eq!(pin_pokeball_first_in_pouch(&mut raw, ITEM_MAX_REPEL), None);
+        assert_eq!(pin_pokeball_first_in_pouch(&mut raw, 13), None);
+        assert_eq!(pin_pokeball_first_in_pouch(&mut raw, 15), Some(7));
+
+        let parsed = parse_items_pouch(&raw).expect("valid pouch");
+        assert_eq!(parsed, vec![(ITEM_MAX_REPEL, 2), (15, 7), (4, 10)]);
     }
 }

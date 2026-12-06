@@ -1,6 +1,6 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
-use crate::{pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_types};
+use crate::{pokexy_field, pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_types};
 use jni::{
     objects::{JObject, JString},
     sys::{jboolean, jfloat, jint, jstring},
@@ -233,5 +233,35 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcMove
         usize::try_from(dst_slot),
     ) {
         pokexy_pc::request_move_slot(sb, ss, db, ds);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUseFieldMove(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    move_id: jint,
+) {
+    if let Ok(id) = u16::try_from(move_id) {
+        pokexy_field::request_field_move(id);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRestoreFieldMove(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_field::request_restore_field_move();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeQuickThrowBall(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    item_id: jint,
+) {
+    if let Ok(id) = u16::try_from(item_id) {
+        pokexy_field::request_throw_pokeball(id);
     }
 }

@@ -610,6 +610,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
+    let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
@@ -909,6 +910,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         for command in bridge::pending() {
             match command {
                 Command::Pause => {
+                    if let Some(sys) = system.as_mut() {
+                        if let Some(msg) =
+                            field_ctrl.restore_active_borrow(&mut sys.memory, pokexy_live::live_in_battle())
+                        {
+                            platform::message(app, &msg);
+                        }
+                    }
                     paused = true;
                     audio = None;
                     input = Input::default();
@@ -923,7 +931,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 // Java calls finish() right after; leave on its MainEvent::Destroy. Returning
                 // here freed this thread's looper while the input queue was still attached,
                 // and NativeActivity.onPause then crashed detaching it.
-                Command::Exit => paused = true,
+                Command::Exit => {
+                    if let Some(sys) = system.as_mut() {
+                        let _ = field_ctrl.restore_active_borrow(&mut sys.memory, pokexy_live::live_in_battle());
+                    }
+                    field_ctrl.reset();
+                    paused = true;
+                }
                 // the connection goes before the room this device opened, as at the end of run
                 Command::ReloadCheats => {
                     if let Some(system) = &mut system {
@@ -964,6 +978,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     platform::message(app, "Joining the room…");
                 }
                 Command::Restart => {
+                    if let Some(sys) = system.as_mut() {
+                        let _ = field_ctrl.restore_active_borrow(&mut sys.memory, pokexy_live::live_in_battle());
+                    }
                     system = None;
                     if let Some(s) = &mut surface {
                         s.cpu_images = [None, None, None];
@@ -977,6 +994,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     aspect_patcher.reset();
                     zone_tracker.reset();
                     patcher.reset();
+                    field_ctrl.reset();
                     pokexy_map::clear();
                     pokexy_pc::clear();
                     active_aspect = None;
@@ -1036,6 +1054,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 Command::Save(slot) | Command::Load(slot) => {
                     if let Some(system) = &mut system {
+                        if matches!(command, Command::Save(_)) {
+                            let _ = field_ctrl.restore_active_borrow(
+                                &mut system.memory,
+                                pokexy_live::live_in_battle(),
+                            );
+                        } else {
+                            field_ctrl.reset();
+                        }
                         let id = system
                             .title
                             .as_ref()
@@ -1128,6 +1154,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if let Some(sys) = system.as_mut() {
             if let Some(title) = sys.title.as_ref() {
                 pokexy_map::sync_zone_map(title, pokexy_live::live_zone_id());
+            }
+            if pokexy_pc::has_pending_command() {
+                let _ = field_ctrl.restore_active_borrow(
+                    &mut sys.memory,
+                    pokexy_live::live_in_battle(),
+                );
             }
             if let Some(msg) = pokexy_pc::process_pc_commands(
                 &mut sys.memory,
@@ -1365,12 +1397,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             configured.touch =
                 geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
         }
-        system.set_input(configured);
         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
         let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
         active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
         let in_battle_scene = one_screen.scene() == one_screen::SceneKind::Battle;
         let in_battle = in_battle_scene || pokexy_live::live_in_battle();
+        let user_active = !configured.buttons.is_empty() || configured.touch.is_some();
+        if let Some(msg) = field_ctrl.sync_before_frame(&mut system.memory, &pz_cfg, in_battle) {
+            platform::message(app, &msg);
+        }
+        field_ctrl.apply_macro_input(&mut configured, user_active);
+        system.set_input(configured);
         patcher.sync_before_frame(system, &pz_cfg, in_battle);
         if let Some(msg) = zone_tracker.sync(&mut system.memory, in_battle_scene, &pz_cfg) {
             platform::message(app, &msg);

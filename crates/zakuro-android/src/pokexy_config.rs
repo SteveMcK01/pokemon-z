@@ -33,6 +33,9 @@ pub struct PokeZConfig {
     pub hard_level_cap: bool,
     /// 0 = Off (Vanilla), 1 = Quick Prompt (<=5 steps), 2 = Auto-Renew
     pub repel_mode: u8,
+    pub hm_freedom: bool,
+    pub fly_anywhere: bool,
+    pub last_pokeball_id: u16,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
     pub external_save_uri: String,
@@ -59,6 +62,9 @@ impl Default for PokeZConfig {
             no_random_encounters: false,
             hard_level_cap: false,
             repel_mode: 1,
+            hm_freedom: true,
+            fly_anywhere: true,
+            last_pokeball_id: 4,
             pip_enabled: true,
             pip_collapsed: true,
             external_save_uri: String::new(),
@@ -77,6 +83,9 @@ impl PokeZConfig {
         self.clock_override = self.clock_override.min(5);
         self.shiny_odds_mode = self.shiny_odds_mode.min(6);
         self.repel_mode = self.repel_mode.min(2);
+        if self.last_pokeball_id == 0 || self.last_pokeball_id > 750 {
+            self.last_pokeball_id = 4;
+        }
         self
     }
 
@@ -168,6 +177,9 @@ mod tests {
             no_random_encounters: true,
             hard_level_cap: true,
             repel_mode: 9,
+            hm_freedom: true,
+            fly_anywhere: false,
+            last_pokeball_id: 999,
             pip_enabled: true,
             pip_collapsed: false,
             external_save_uri: "content://tree/abc".to_owned(),
@@ -182,6 +194,9 @@ mod tests {
         assert_eq!(cfg.clock_override_hour_min(), Some((22, 0)));
         assert_eq!(cfg.shiny_odds_mode, 6);
         assert_eq!(cfg.repel_mode, 2);
+        assert!(cfg.hm_freedom);
+        assert!(!cfg.fly_anywhere);
+        assert_eq!(cfg.last_pokeball_id, 4);
         assert!(cfg.disable_shiny_lock);
         assert!(cfg.no_random_encounters);
         assert!(cfg.hard_level_cap);

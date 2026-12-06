@@ -1,0 +1,583 @@
+//! Kalos HM Freedom / Quick Field Moves & Battle Poké Ball Quick-Throw macro controller.
+//!
+//! Field Moves work cleanly with zero permanent HM moveslots wasted:
+//! - If a party Pokémon already knows the move, obstacle moves trigger an automatic `A` prompt.
+//! - Otherwise, with HM Freedom enabled, `pokexy_field` temporarily borrows Slot 4 (or the first
+//!   empty moveslot) of the best compatible non-Egg party Pokémon in live XY RAM via checksummed
+//!   PK6 patching, keeps an exact `BorrowedMoveBackup`, and auto-restores the original move on
+//!   battle entry, countdown expiry, pause/save-state/restart/exit, PC Anywhere edits, or tap.
+
+use crate::pokexy_config::PokeZConfig;
+use crate::pokexy_dex::{
+    species_field_hm_mask, FIELD_BIT_CUT, FIELD_BIT_DIG, FIELD_BIT_FLASH, FIELD_BIT_FLY,
+    FIELD_BIT_ROCK_SMASH, FIELD_BIT_STRENGTH, FIELD_BIT_SURF, FIELD_BIT_SWEET_SCENT,
+    FIELD_BIT_WATERFALL,
+};
+use crate::pokexy_live::{
+    addr_with_delta, live_ram_delta, pin_pokeball_in_live_ram, refresh_party_only,
+    BATTLE_PLAYER_PTR_ADDR, PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
+};
+use crate::pokexy_save::{
+    parse_live_ram_party_slot, patch_live_party_slot_move, restore_live_party_slot_move,
+    BorrowedMoveBackup, PartyMonSummary, LIVE_PARTY_SLOT_LEN,
+};
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::RwLock;
+use zakuro_core::memory::Memory;
+use zakuro_core::services::hid::{InputState, PadState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldMoveSpec {
+    pub move_id: u16,
+    pub name: &'static str,
+    pub item_id: u16,
+    pub mask_bit: u16,
+    pub badge_bit: Option<u8>,
+    pub is_obstacle: bool,
+}
+
+pub const FIELD_MOVES: [FieldMoveSpec; 9] = [
+    FieldMoveSpec {
+        move_id: 15,
+        name: "Cut",
+        item_id: 420,
+        mask_bit: FIELD_BIT_CUT,
+        badge_bit: Some(0), // Bug Badge
+        is_obstacle: true,
+    },
+    FieldMoveSpec {
+        move_id: 57,
+        name: "Surf",
+        item_id: 422,
+        mask_bit: FIELD_BIT_SURF,
+        badge_bit: Some(2), // Rumble Badge
+        is_obstacle: true,
+    },
+    FieldMoveSpec {
+        move_id: 70,
+        name: "Strength",
+        item_id: 423,
+        mask_bit: FIELD_BIT_STRENGTH,
+        badge_bit: Some(1), // Cliff Badge
+        is_obstacle: true,
+    },
+    FieldMoveSpec {
+        move_id: 127,
+        name: "Waterfall",
+        item_id: 424,
+        mask_bit: FIELD_BIT_WATERFALL,
+        badge_bit: Some(7), // Iceberg Badge
+        is_obstacle: true,
+    },
+    FieldMoveSpec {
+        move_id: 249,
+        name: "Rock Smash",
+        item_id: 619,
+        mask_bit: FIELD_BIT_ROCK_SMASH,
+        badge_bit: None,
+        is_obstacle: true,
+    },
+    FieldMoveSpec {
+        move_id: 19,
+        name: "Fly",
+        item_id: 421,
+        mask_bit: FIELD_BIT_FLY,
+        badge_bit: Some(3), // Plant Badge
+        is_obstacle: false,
+    },
+    FieldMoveSpec {
+        move_id: 91,
+        name: "Dig",
+        item_id: 356,
+        mask_bit: FIELD_BIT_DIG,
+        badge_bit: None,
+        is_obstacle: false,
+    },
+    FieldMoveSpec {
+        move_id: 148,
+        name: "Flash",
+        item_id: 398,
+        mask_bit: FIELD_BIT_FLASH,
+        badge_bit: None,
+        is_obstacle: false,
+    },
+    FieldMoveSpec {
+        move_id: 230,
+        name: "Sweet Scent",
+        item_id: 0,
+        mask_bit: FIELD_BIT_SWEET_SCENT,
+        badge_bit: None,
+        is_obstacle: false,
+    },
+];
+
+pub fn field_move_spec(move_id: u16) -> Option<&'static FieldMoveSpec> {
+    FIELD_MOVES.iter().find(|s| s.move_id == move_id)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ActiveFieldBorrowSummary {
+    pub move_id: u16,
+    pub move_name: String,
+    pub party_slot: usize,
+    pub pokemon_species: u16,
+    pub pokemon_name: String,
+    pub seconds_left: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroStep {
+    pub touch: Option<(u16, u16)>,
+    pub buttons: PadState,
+    pub frames: u8,
+}
+
+struct ActiveBorrow {
+    backup: BorrowedMoveBackup,
+    party_slot: usize,
+    move_name: &'static str,
+    pokemon_name: String,
+    frames_remaining: u16,
+    last_seconds_published: u16,
+}
+
+static ACTIVE_BORROW_SUMMARY: RwLock<Option<ActiveFieldBorrowSummary>> = RwLock::new(None);
+static PENDING_FIELD_MOVE: AtomicU16 = AtomicU16::new(0);
+static PENDING_RESTORE_FIELD: AtomicBool = AtomicBool::new(false);
+static PENDING_THROW_BALL: AtomicU16 = AtomicU16::new(0);
+
+pub fn request_field_move(move_id: u16) {
+    PENDING_FIELD_MOVE.store(move_id, Ordering::Release);
+}
+
+pub fn request_restore_field_move() {
+    PENDING_RESTORE_FIELD.store(true, Ordering::Release);
+}
+
+pub fn request_throw_pokeball(ball_id: u16) {
+    PENDING_THROW_BALL.store(ball_id, Ordering::Release);
+}
+
+pub fn active_borrow_summary() -> Option<ActiveFieldBorrowSummary> {
+    ACTIVE_BORROW_SUMMARY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn publish_borrow_summary(summary: Option<ActiveFieldBorrowSummary>) {
+    *ACTIVE_BORROW_SUMMARY
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = summary;
+}
+
+/// Chooses the best `(party_index, move_slot_index)` for temporarily borrowing `spec`.
+/// Scans from the back of the party so the lead stays untouched when possible, strongly
+/// preferring non-Egg Pokémon whose `PersonalInfoXY` / level-up mask supports `spec`,
+/// and preferring an empty move slot (`0`) before borrowing Slot 4 (`3`).
+pub fn choose_field_borrow_slot(
+    party: &[PartyMonSummary],
+    spec: &FieldMoveSpec,
+) -> Option<(usize, usize)> {
+    let mut chosen_idx: Option<usize> = None;
+    for (idx, mon) in party.iter().enumerate().rev() {
+        if mon.is_egg {
+            continue;
+        }
+        if (species_field_hm_mask(mon.species) & spec.mask_bit) != 0 {
+            chosen_idx = Some(idx);
+            break;
+        }
+        if chosen_idx.is_none() {
+            chosen_idx = Some(idx);
+        }
+    }
+    let idx = chosen_idx?;
+    let move_slot = party[idx]
+        .moves
+        .iter()
+        .position(|&m| m == 0)
+        .unwrap_or(3);
+    Some((idx, move_slot))
+}
+
+/// Guest-frame-paced bottom-screen touch + A confirmation sequence after pinning the selected ball
+/// to Slot 1 of the Battle -> Bag -> Poké Balls pocket.
+pub fn build_quick_throw_macro() -> Vec<MacroStep> {
+    vec![
+        MacroStep {
+            touch: Some((48, 212)), // Battle bottom screen: BAG button
+            buttons: PadState::empty(),
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 18,
+        },
+        MacroStep {
+            touch: Some((236, 68)), // Top-right Poké Balls pocket button
+            buttons: PadState::empty(),
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 18,
+        },
+        MacroStep {
+            touch: Some((84, 54)), // First Poké Ball card in pocket
+            buttons: PadState::empty(),
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 14,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::A, // Confirm USE prompt
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 4,
+        },
+    ]
+}
+
+pub fn build_interact_macro() -> Vec<MacroStep> {
+    vec![MacroStep {
+        touch: None,
+        buttons: PadState::A,
+        frames: 5,
+    }]
+}
+
+#[derive(Default)]
+pub struct FieldAndBattleController {
+    active_borrow: Option<ActiveBorrow>,
+    macro_queue: VecDeque<MacroStep>,
+}
+
+impl FieldAndBattleController {
+    pub fn reset(&mut self) {
+        self.active_borrow = None;
+        self.macro_queue.clear();
+        publish_borrow_summary(None);
+    }
+
+    /// Restores any temporarily borrowed field move back into live party RAM (and `BtlPoke` if
+    /// combat just started) after verifying Personality Value (`pv`). Safe to call repeatedly.
+    pub fn restore_active_borrow(&mut self, mem: &mut Memory, in_battle: bool) -> Option<String> {
+        let borrow = self.active_borrow.take()?;
+        publish_borrow_summary(None);
+
+        let delta = live_ram_delta();
+        let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
+        let mut buf = [0u8; LIVE_PARTY_SLOT_LEN];
+        let mut restored_party = false;
+        for i in 0..6u32 {
+            let addr = party_base.wrapping_add(i * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_writable(addr, LIVE_PARTY_SLOT_LEN as u32)
+            {
+                break;
+            }
+            mem.read_bytes(addr, &mut buf);
+            if restore_live_party_slot_move(&mut buf, &borrow.backup) {
+                mem.write_bytes(addr, &buf);
+                restored_party = true;
+                break;
+            }
+        }
+        if restored_party {
+            refresh_party_only(mem);
+        }
+
+        if in_battle && mem.is_readable(BATTLE_PLAYER_PTR_ADDR, 4) {
+            let mut p_bytes = [0u8; 4];
+            mem.read_bytes(BATTLE_PLAYER_PTR_ADDR, &mut p_bytes);
+            let ptr = u32::from_le_bytes(p_bytes);
+            if (0x0800_0000..0x1000_0000).contains(&ptr) {
+                let btl_mv_addr = ptr.wrapping_add((0x11C + borrow.backup.move_idx * 0x0E) as u32);
+                if mem.is_readable(btl_mv_addr, 3) && mem.is_writable(btl_mv_addr, 3) {
+                    let mut mv = [0u8; 3];
+                    mem.read_bytes(btl_mv_addr, &mut mv);
+                    if u16::from_le_bytes([mv[0], mv[1]]) == borrow.backup.borrowed_move {
+                        let orig = borrow.backup.orig_move.to_le_bytes();
+                        mem.write_bytes(btl_mv_addr, &[orig[0], orig[1], borrow.backup.orig_pp]);
+                    }
+                }
+            }
+        }
+
+        Some(format!(
+            "Restored {}'s original move",
+            borrow.pokemon_name
+        ))
+    }
+
+    pub fn sync_before_frame(
+        &mut self,
+        mem: &mut Memory,
+        cfg: &PokeZConfig,
+        in_battle: bool,
+    ) -> Option<String> {
+        let mut toast: Option<String> = None;
+
+        if in_battle && self.active_borrow.is_some() {
+            toast = self.restore_active_borrow(mem, true);
+        }
+
+        if PENDING_RESTORE_FIELD.swap(false, Ordering::AcqRel) {
+            if let Some(msg) = self.restore_active_borrow(mem, in_battle) {
+                toast = Some(msg);
+            }
+        }
+
+        let req_move = PENDING_FIELD_MOVE.swap(0, Ordering::AcqRel);
+        if req_move != 0 {
+            if in_battle {
+                toast = Some("Field moves can only be used in the overworld".to_owned());
+            } else if let Some(spec) = field_move_spec(req_move) {
+                let _ = self.restore_active_borrow(mem, false);
+                let delta = live_ram_delta();
+                let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
+                let mut raw_slots = [[0u8; LIVE_PARTY_SLOT_LEN]; 6];
+                let mut party = Vec::with_capacity(6);
+                let mut readable_count = 0usize;
+                for i in 0..6usize {
+                    let addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+                    if !mem.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32)
+                        || !mem.is_writable(addr, LIVE_PARTY_SLOT_LEN as u32)
+                    {
+                        break;
+                    }
+                    mem.read_bytes(addr, &mut raw_slots[i]);
+                    readable_count += 1;
+                    if let Some(mon) = parse_live_ram_party_slot(i + 1, &raw_slots[i]) {
+                        party.push((i, mon));
+                    }
+                }
+
+                if let Some((_, holder)) = party
+                    .iter()
+                    .find(|(_, m)| !m.is_egg && m.moves.contains(&spec.move_id))
+                {
+                    let holder_name = if holder.nickname.is_empty() {
+                        format!("#{}", holder.species)
+                    } else {
+                        holder.nickname.clone()
+                    };
+                    if spec.is_obstacle {
+                        self.macro_queue.clear();
+                        self.macro_queue.extend(build_interact_macro());
+                        toast = Some(format!(
+                            "{} ready on {} — activating",
+                            spec.name, holder_name
+                        ));
+                    } else {
+                        toast = Some(format!(
+                            "{holder_name} already knows {} (open X → Pokémon)",
+                            spec.name
+                        ));
+                    }
+                } else if !cfg.hm_freedom {
+                    toast = Some(
+                        "Enable HM Freedom in Pokémon Z Settings to borrow field moves".to_owned(),
+                    );
+                } else {
+                    let summaries: Vec<PartyMonSummary> =
+                        party.iter().map(|(_, m)| m.clone()).collect();
+                    if let Some((vec_idx, move_slot)) = choose_field_borrow_slot(&summaries, spec)
+                    {
+                        let (ram_idx, mon) = &party[vec_idx];
+                        if *ram_idx < readable_count {
+                            let mut patched = raw_slots[*ram_idx];
+                            if let Some(backup) =
+                                patch_live_party_slot_move(&mut patched, move_slot, spec.move_id, 15)
+                            {
+                                let addr =
+                                    party_base.wrapping_add((*ram_idx as u32) * STRIDE_PARTY_RAM);
+                                mem.write_bytes(addr, &patched);
+                                refresh_party_only(mem);
+                                let pokemon_name = if mon.nickname.is_empty() {
+                                    format!("#{}", mon.species)
+                                } else {
+                                    mon.nickname.clone()
+                                };
+                                let frames_total: u16 = if spec.is_obstacle { 900 } else { 1800 };
+                                let seconds = frames_total.div_ceil(60);
+                                let party_slot = ram_idx + 1;
+                                publish_borrow_summary(Some(ActiveFieldBorrowSummary {
+                                    move_id: spec.move_id,
+                                    move_name: spec.name.to_owned(),
+                                    party_slot,
+                                    pokemon_species: mon.species,
+                                    pokemon_name: pokemon_name.clone(),
+                                    seconds_left: seconds,
+                                }));
+                                self.active_borrow = Some(ActiveBorrow {
+                                    backup,
+                                    party_slot,
+                                    move_name: spec.name,
+                                    pokemon_name: pokemon_name.clone(),
+                                    frames_remaining: frames_total,
+                                    last_seconds_published: seconds,
+                                });
+                                if spec.is_obstacle {
+                                    self.macro_queue.clear();
+                                    self.macro_queue.extend(build_interact_macro());
+                                }
+                                toast = Some(format!(
+                                    "Borrowed {} on {} (auto-restores safely)",
+                                    spec.name, pokemon_name
+                                ));
+                            }
+                        }
+                    } else {
+                        toast = Some("No eligible party Pokémon for field move".to_owned());
+                    }
+                }
+            }
+        }
+
+        if let Some(borrow) = self.active_borrow.as_mut() {
+            borrow.frames_remaining = borrow.frames_remaining.saturating_sub(1);
+            if borrow.frames_remaining == 0 {
+                if let Some(msg) = self.restore_active_borrow(mem, in_battle) {
+                    toast = Some(msg);
+                }
+            } else {
+                let sec = borrow.frames_remaining.div_ceil(60);
+                if sec != borrow.last_seconds_published {
+                    borrow.last_seconds_published = sec;
+                    publish_borrow_summary(Some(ActiveFieldBorrowSummary {
+                        move_id: borrow.backup.borrowed_move,
+                        move_name: borrow.move_name.to_owned(),
+                        party_slot: borrow.party_slot,
+                        pokemon_species: borrow.backup.species,
+                        pokemon_name: borrow.pokemon_name.clone(),
+                        seconds_left: sec,
+                    }));
+                }
+            }
+        }
+
+        let req_ball = PENDING_THROW_BALL.swap(0, Ordering::AcqRel);
+        if req_ball != 0 {
+            if !in_battle {
+                toast = Some("Poké Ball Quick-Throw works during wild battles".to_owned());
+            } else if let Some(qty) = pin_pokeball_in_live_ram(mem, req_ball) {
+                self.macro_queue.clear();
+                self.macro_queue.extend(build_quick_throw_macro());
+                toast = Some(format!("Throwing Poké Ball (×{qty} in Bag)…"));
+            } else {
+                toast = Some("Selected Poké Ball not in Bag".to_owned());
+            }
+        }
+
+        toast
+    }
+
+    pub fn apply_macro_input(
+        &mut self,
+        configured: &mut InputState,
+        user_touched_or_pressed: bool,
+    ) {
+        if user_touched_or_pressed && !self.macro_queue.is_empty() {
+            self.macro_queue.clear();
+            return;
+        }
+        if let Some(front) = self.macro_queue.front_mut() {
+            if let Some(pt) = front.touch {
+                configured.touch = Some(pt);
+            }
+            configured.buttons |= front.buttons;
+            front.frames = front.frames.saturating_sub(1);
+            if front.frames == 0 {
+                self.macro_queue.pop_front();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_mon(slot: usize, species: u16, is_egg: bool, moves: [u16; 4]) -> PartyMonSummary {
+        PartyMonSummary {
+            slot,
+            species,
+            form: 0,
+            nickname: format!("Mon{slot}"),
+            level: 20,
+            exp: 8000,
+            hp: 50,
+            hp_max: 50,
+            held_item: 0,
+            ability: 1,
+            nature: 0,
+            moves,
+            ivs: [15; 6],
+            evs: [0; 6],
+            is_shiny: false,
+            is_egg,
+            egg_cycles: 0,
+            egg_steps: 0,
+            egg_steps_flame: 0,
+        }
+    }
+
+    #[test]
+    fn quick_throw_macro_has_expected_sequence_and_a_confirm() {
+        let steps = build_quick_throw_macro();
+        assert_eq!(steps.len(), 8);
+        assert_eq!(steps[0].touch, Some((48, 212)));
+        assert_eq!(steps[2].touch, Some((236, 68)));
+        assert_eq!(steps[4].touch, Some((84, 54)));
+        assert_eq!(steps[6].buttons, PadState::A);
+    }
+
+    #[test]
+    fn apply_macro_input_advances_frames_and_cancels_on_manual_input() {
+        let mut ctrl = FieldAndBattleController::default();
+        ctrl.macro_queue.extend(build_interact_macro()); // 5 frames of PadState::A
+
+        let mut input = InputState::default();
+        ctrl.apply_macro_input(&mut input, false);
+        assert_eq!(input.buttons, PadState::A);
+        assert_eq!(ctrl.macro_queue.front().unwrap().frames, 4);
+
+        // User input cancels remaining queued macro frames immediately
+        let mut manual = InputState::default();
+        ctrl.apply_macro_input(&mut manual, true);
+        assert!(ctrl.macro_queue.is_empty());
+        assert!(manual.buttons.is_empty());
+    }
+
+    #[test]
+    fn choose_field_borrow_slot_prefers_non_lead_non_egg_and_empty_moveslot() {
+        let surf = field_move_spec(57).unwrap();
+        let party = vec![
+            dummy_mon(1, 653, false, [10, 52, 0, 0]), // Lead Fennekin
+            dummy_mon(2, 661, false, [10, 45, 98, 64]), // Fletchling (full moves)
+            dummy_mon(3, 133, true, [10, 0, 0, 0]),    // Egg (must be skipped)
+        ];
+        // No cached PersonalInfoXY mask in unit test -> picks last non-Egg (Fletchling idx 1, slot 4)
+        assert_eq!(choose_field_borrow_slot(&party, surf), Some((1, 3)));
+
+        // Non-egg at idx 1 with free moveslot 2 -> picks empty slot 2
+        let party2 = vec![
+            dummy_mon(1, 653, false, [10, 52, 0, 0]),
+            dummy_mon(2, 656, false, [1, 45, 0, 0]),
+        ];
+        assert_eq!(choose_field_borrow_slot(&party2, surf), Some((1, 2)));
+    }
+}

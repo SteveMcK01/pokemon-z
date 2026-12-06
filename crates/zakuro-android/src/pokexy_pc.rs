@@ -204,6 +204,13 @@ fn read_box_snapshot(
     })
 }
 
+pub fn has_pending_command() -> bool {
+    PENDING_CMD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
 /// Processes any queued PC Box inspection, party-box swap, or box-slot move in `runtime.rs`.
 pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> Option<String> {
     let cmd = PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()).take()?;
