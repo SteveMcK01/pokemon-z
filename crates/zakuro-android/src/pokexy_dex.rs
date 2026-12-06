@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 2;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 const MOVE_SIZE: usize = 0x22;
@@ -70,14 +70,29 @@ pub struct DexZone {
     pub slots: Vec<DexZoneSlot>,
 }
 
+pub fn gametext_path_for_3ds_lang(lang: u8) -> &'static str {
+    match lang {
+        0 => "a/0/7/3", // Japanese (Kanji / Standard)
+        1 => "a/0/7/4", // English
+        2 => "a/0/7/5", // French
+        3 => "a/0/7/7", // German
+        4 => "a/0/7/6", // Italian
+        5 => "a/0/7/8", // Spanish
+        7 => "a/0/7/9", // Korean
+        _ => "a/0/7/4", // Default English
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DexCache {
     pub schema_version: u32,
     pub title_id: String,
+    pub language: u8,
     pub trade_evo_fixes: bool,
     pub catch_em_all: bool,
     pub abilities: Vec<String>,
     pub items: Vec<String>,
+    pub zone_names: Vec<String>,
     pub moves: Vec<DexMove>,
     pub species: Vec<DexSpecies>,
     pub zones: Vec<DexZone>,
@@ -210,7 +225,7 @@ fn cache_path(data_dir: &Path, title_id: u64) -> PathBuf {
         .join("dex_cache.json")
 }
 
-fn existing_cache_matches(path: &Path, cfg: &PokeZConfig) -> bool {
+fn existing_cache_matches(path: &Path, cfg: &PokeZConfig, language: u8) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -218,11 +233,13 @@ fn existing_cache_matches(path: &Path, cfg: &PokeZConfig) -> bool {
     #[derive(Deserialize)]
     struct Header {
         schema_version: u32,
+        language: u8,
         trade_evo_fixes: bool,
         catch_em_all: bool,
     }
     serde_json::from_str::<Header>(&text).is_ok_and(|h| {
         h.schema_version == DEX_CACHE_SCHEMA_VERSION
+            && h.language == language
             && h.trade_evo_fixes == cfg.trade_evo_fixes
             && h.catch_em_all == cfg.catch_em_all
     })
@@ -240,6 +257,7 @@ pub struct RawRomGarcs<'a> {
 /// Pure buffer-driven builder for `DexCache`, testable cleanly on host without an NCCH image.
 pub fn extract_dex_cache_from_buffers(
     title_id: u64,
+    language: u8,
     cfg: &PokeZConfig,
     rom: &RawRomGarcs<'_>,
 ) -> Result<DexCache, String> {
@@ -272,11 +290,28 @@ pub fn extract_dex_cache_from_buffers(
             .saturating_sub(1),
     );
 
+    let mut zone_names = Vec::new();
     let mut zones = Vec::new();
     let mut species_zones: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
     if let Some(enc_garc) = rom.encdata {
         if let Ok(enc_idx) = GarcIndex::parse(enc_garc) {
             let zonedata = entry_decoded(enc_garc, &enc_idx, 0);
+            if let Some(zd) = zonedata.as_ref() {
+                let zcount = zd.len() / 56;
+                zone_names.reserve(zcount);
+                for z in 0..zcount {
+                    let ind = z * 56 + 0x1C;
+                    let name = zd
+                        .get(ind)
+                        .and_then(|&lo| {
+                            let hi = (*zd.get(ind + 1)? & 1) as usize;
+                            loc_names.get((lo as usize) + (hi << 8)).cloned()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Kalos Zone #{z:03}"));
+                    zone_names.push(name);
+                }
+            }
             for e in 1..enc_idx.entries().len() {
                 let Some(ed_raw) = entry_decoded(enc_garc, &enc_idx, e) else {
                     continue;
@@ -456,10 +491,12 @@ pub fn extract_dex_cache_from_buffers(
     Ok(DexCache {
         schema_version: _meta.schema_version,
         title_id: format!("{title_id:016X}"),
+        language,
         trade_evo_fixes: _meta.trade_evo_fixes,
         catch_em_all: _meta.catch_em_all,
         abilities: ability_names.into_iter().take(200).collect(),
         items: item_names.into_iter().take(760).collect(),
+        zone_names,
         moves: moves_out,
         species: species_out,
         zones,
@@ -467,18 +504,24 @@ pub fn extract_dex_cache_from_buffers(
 }
 
 /// Extracts Pokédex/Move/Learnset/Habitat cache directly from active RomFS layers (after QoL patches).
-pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &PokeZConfig) {
+pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &PokeZConfig, language: u8) {
     let pid = title.program_id();
     if pid != TITLE_POKEMON_X && pid != TITLE_POKEMON_Y {
         return;
     }
     let out_path = cache_path(data_dir, pid);
-    if existing_cache_matches(&out_path, cfg) {
+    if existing_cache_matches(&out_path, cfg, language) {
         return;
     }
 
+    let gametext_path = gametext_path_for_3ds_lang(language);
+    let gametext_opt = title
+        .read_romfs_file(gametext_path)
+        .or_else(|| title.read_romfs_file("a/0/7/4"))
+        .or_else(|| title.read_romfs_file("a/0/7/2"));
+
     let (Some(gametext), Some(personal), Some(evolution), Some(levelup), Some(moves)) = (
-        title.read_romfs_file("a/0/7/2"),
+        gametext_opt,
         title.read_romfs_file("a/2/1/8"),
         title.read_romfs_file("a/2/1/5"),
         title.read_romfs_file("a/2/1/4"),
@@ -497,7 +540,7 @@ pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &Poke
         encdata: encdata.as_deref(),
     };
 
-    let cache = match extract_dex_cache_from_buffers(pid, cfg, &raw) {
+    let cache = match extract_dex_cache_from_buffers(pid, language, cfg, &raw) {
         Ok(c) => c,
         Err(e) => {
             log::warn!("DexCache: failed to parse RomFS GARCs: {e}");
@@ -595,8 +638,11 @@ mod tests {
         let encdata = build_test_garc(&[&zonedata[..], &enc1_proper[..]]);
 
         let cfg = PokeZConfig::default();
+        assert_eq!(gametext_path_for_3ds_lang(1), "a/0/7/4");
+        assert_eq!(gametext_path_for_3ds_lang(2), "a/0/7/5");
         let cache = extract_dex_cache_from_buffers(
             TITLE_POKEMON_X,
+            1,
             &cfg,
             &RawRomGarcs {
                 gametext: &gametext,
@@ -608,6 +654,9 @@ mod tests {
             },
         )
         .expect("extract dex cache");
+
+        assert_eq!(cache.language, 1);
+        assert_eq!(cache.zone_names, vec!["Route 2".to_owned()]);
 
         assert_eq!(cache.species.len(), 2);
         let bulba = &cache.species[0];

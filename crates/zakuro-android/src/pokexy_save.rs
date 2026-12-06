@@ -8,10 +8,12 @@ const BLOCK_INFO_OFFSET: usize = SAV6XY_SIZE - 0x200; // 0x65400
 const MY_ITEM_OFFSET: usize = 0x00400;
 const MY_ITEM_LEN: usize = 0x00B88;
 const PLAY_TIME_OFFSET: usize = 0x01800;
+const SITUATION_OFFSET: usize = 0x01400;
 const MISC_OFFSET: usize = 0x04200;
 const BOX_LAYOUT_OFFSET: usize = 0x04400;
 const MY_STATUS_OFFSET: usize = 0x14000;
 const PARTY_OFFSET: usize = 0x14200;
+const ZUKAN_OFFSET: usize = 0x15000;
 const ENCOUNT_OFFSET: usize = 0x17E00;
 const DAYCARE_OFFSET: usize = 0x1B200;
 const BOX_OFFSET: usize = 0x22600;
@@ -299,10 +301,13 @@ pub struct SaveSummary {
     pub badges: u8,
     pub bp: u16,
     pub repel_steps: u8,
+    pub current_zone: u16,
     pub current_box: u8,
     pub party: Vec<PartyMonSummary>,
     pub daycare: [DaycareSlotSummary; 2],
     pub egg_available: bool,
+    pub caught_ids: Vec<u16>,
+    pub seen_ids: Vec<u16>,
     pub box_occupied: usize,
     pub box_capacity: usize,
     pub bag_pouches: Vec<PouchCount>,
@@ -428,7 +433,31 @@ pub fn inspect_save(raw: &[u8]) -> Result<SaveSummary, String> {
     let badges = (raw[MISC_OFFSET + 0x0C].count_ones()) as u8;
     let bp = u16::from_le_bytes([raw[MISC_OFFSET + 0x3C], raw[MISC_OFFSET + 0x3D]]);
     let repel_steps = raw[ENCOUNT_OFFSET + 2];
+    let current_zone = u16::from_le_bytes([raw[SITUATION_OFFSET + 2], raw[SITUATION_OFFSET + 3]]);
     let current_box = raw[BOX_LAYOUT_OFFSET + 0x43F].min(30);
+
+    // Zukan6 caught (OFS_CAUGHT=0x08, len 0x60) & seen (4x 0x60 starting at 0x68)
+    let mut caught_ids = Vec::new();
+    let mut seen_ids = Vec::new();
+    for sp in 1..=721usize {
+        let bit_idx = sp - 1;
+        let byte_i = bit_idx >> 3;
+        let mask = 1u8 << (bit_idx & 7);
+        if (raw[ZUKAN_OFFSET + 0x08 + byte_i] & mask) != 0 {
+            caught_ids.push(sp as u16);
+        }
+        let mut seen = false;
+        for region in 0..4usize {
+            let off = ZUKAN_OFFSET + 0x68 + region * 0x60 + byte_i;
+            if (raw[off] & mask) != 0 {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            seen_ids.push(sp as u16);
+        }
+    }
 
     let party_count = (raw[PARTY_OFFSET + 6 * SIZE_6PARTY] as usize).min(6);
     let mut party = Vec::with_capacity(party_count);
@@ -507,10 +536,13 @@ pub fn inspect_save(raw: &[u8]) -> Result<SaveSummary, String> {
         badges,
         bp,
         repel_steps,
+        current_zone,
         current_box,
         party,
         daycare,
         egg_available,
+        caught_ids,
+        seen_ids,
         box_occupied,
         box_capacity: TOTAL_BOX_SLOTS,
         bag_pouches,
@@ -716,12 +748,21 @@ mod tests {
         raw[MY_ITEM_OFFSET..MY_ITEM_OFFSET + 2].copy_from_slice(&17u16.to_le_bytes());
         raw[MY_ITEM_OFFSET + 2..MY_ITEM_OFFSET + 4].copy_from_slice(&12u16.to_le_bytes());
 
+        // Set Situation zone M=105 & Zukan caught/seen for Bulbasaur (1) and seen-only Fennekin (653)
+        raw[SITUATION_OFFSET + 2..SITUATION_OFFSET + 4].copy_from_slice(&105u16.to_le_bytes());
+        raw[ZUKAN_OFFSET + 0x08] |= 1 << 0; // species 1 caught
+        raw[ZUKAN_OFFSET + 0x68] |= 1 << 0; // species 1 seen
+        raw[ZUKAN_OFFSET + 0x68 + 0x60 + ((653 - 1) >> 3)] |= 1 << ((653 - 1) & 7); // species 653 seen female
+
         for id in 0..BLOCKS_XY.len() {
             update_block_checksum(&mut raw, id).unwrap();
         }
 
         let sum = inspect_save(&raw).unwrap();
         assert!(sum.valid);
+        assert_eq!(sum.current_zone, 105);
+        assert_eq!(sum.caught_ids, vec![1]);
+        assert_eq!(sum.seen_ids, vec![1, 653]);
         assert_eq!(sum.box_occupied, 2);
         assert_eq!(sum.party.len(), 1);
         assert!(sum.party[0].is_egg);

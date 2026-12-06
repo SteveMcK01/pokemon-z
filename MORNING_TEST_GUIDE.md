@@ -29,12 +29,11 @@ Styled for **Pokémon X/Y** (Kalos Navy header, Gen 6 color-coded 18-type badges
 - **In-Game Pause Menu:** `Menu` pill → **Kalos Companion…** (read-only save view while paused so live game RAM is never raced)
 - **Game Library:** Tap `X` / `Saves…` on Pokémon X/Y → **Kalos Companion…** (includes write-safe Box & Bag Auto-Sorter)
 
-Includes 5 tabs powered directly by your ROM & raw 415 KB `main` save:
-1. **Pokédex:** Automatically extracts Species, Base Stats/BST, Abilities, Evolutions (reflecting live Trade Evo Fixes), Wild Locations (reflecting live Catch 'Em All), Moves, and Level-Up Learnsets from your ROM's active RomFS GARCs into `<filesDir>/companion/<TITLE_ID>/dex_cache.json` on boot. Search by name or `#` and filter by Type.
-2. **Types:** Interactive Gen 6 18-type Defensive Type Checker (Fairy included, Steel neutral to Ghost & Dark, Inverse Battle switch, and key defensive abilities like Levitate, Wonder Guard, Flash Fire, Thick Fat, Filter/Solid Rock, etc.).
-3. **Radar:** Searchable Kalos Zone & Route Encounter Radar showing Grass, Yellow/Purple/Red Flowers, Rough Terrain, Surf, Rock Smash, Old/Good/Super Rod, and Horde level ranges.
-4. **Party/Egg:** Parses your raw `415,232-byte` `SAV6XY` `main` save — shows Trainer OT/TID, Badges `/8` + Obedience Cap, Playtime, Money, BP, Repel steps, **Route 7 Day Care slots + `EGG READY!` banner**, Party HP/Nature/IVs/Moves/Shiny `★`, and an **Egg Step Counter** (remaining hatch cycles + normal & Flame Body step estimates).
-5. **Box/Bag (Tools):** (Available from Library → `Saves… → Kalos Companion…` when the game is not running) Losslessly compacts & sorts all 31 PC Boxes (`National Dex`, `EXP ↓`, `Shiny First`, `Compact`) and all 5 Bag pouches (`Item ID`, `Quantity ↓`, `Compact`) while backing up `backups/pre_sort_main`, preserving every encrypted 232-byte `PK6` verbatim, recalculating exact `BlockInfo6` CRC-16-CCITT checksums, and syncing any linked external PKForge folder.
+Includes 4 tabs powered directly by your ROM, live game RAM, and raw 415 KB `main` save:
+1. **Radar (Default In-Game):** Automatically detects your active Kalos area from live `Situation6` RAM (`0x08C67190` / scan / warp fallback) or your last saved `Situation` block, displays ONLY the wild spawns in that area with Gen 6 type badges + `[C]` Caught / `[S]` Seen / `[NEW]` status badges (plus an optional expandable `"Browse All Kalos Wild Routes"` toggle below).
+2. **Pokédex:** Automatically extracts English species/moves/abilities/items/locations (`a/0/7/4` for 3DS English), Base Stats/BST, **inline Gen 6 Defensive Type Matchups**, Evolutions (reflecting live Trade Evo Fixes), Wild Locations (reflecting live Catch 'Em All), and Level-Up Learnsets into `dex_cache.json` on boot.
+3. **Party/Egg:** Parses your raw `415,232-byte` `SAV6XY` `main` save — shows Trainer OT/TID, Badges `/8` + Obedience Cap, Playtime, Money, BP, Repel steps, **Route 7 Day Care slots + `EGG READY!` banner**, Party HP/Nature/IVs/Moves/Shiny `★`, and an **Egg Step Counter** (remaining hatch cycles + normal & Flame Body step estimates).
+4. **Box/Bag (Tools):** (Available from Library → `Saves… → Kalos Companion…` when the game is not running) Losslessly compacts & sorts all 31 PC Boxes (`National Dex`, `EXP ↓`, `Shiny First`, `Compact`) and all 5 Bag pouches (`Item ID`, `Quantity ↓`, `Compact`) while backing up `backups/pre_sort_main`, preserving every encrypted 232-byte `PK6` verbatim, recalculating exact `BlockInfo6` CRC-16-CCITT checksums, and syncing any linked external PKForge folder.
 
 ---
 

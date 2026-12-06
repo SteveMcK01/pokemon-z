@@ -604,6 +604,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut touch_ctrl = TouchController::default();
     let mut one_screen = OneScreenState::default();
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
+    let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
@@ -969,6 +970,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     input = Input::default();
                     one_screen.reset();
                     aspect_patcher.reset();
+                    zone_tracker.reset();
                     active_aspect = None;
                     last_display_key = None;
                     touch_ctrl.clear();
@@ -1152,7 +1154,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 let mod_dir = data_dir.map(|d| zakuro_core::mods::dir(d, title.program_id()));
                 crate::pokexy_qol::apply_romfs_qol(title, mod_dir.as_deref(), &pz_cfg);
                 if let Some(dir) = files_dir.as_deref().or(data_dir) {
-                    crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg);
+                    crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg, settings.language as u8);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -1347,6 +1349,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
         let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
         active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
+        zone_tracker.sync(&mut system.memory);
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }

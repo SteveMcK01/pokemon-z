@@ -1,6 +1,6 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
-use crate::{pokexy_save, pokexy_types};
+use crate::{pokexy_live, pokexy_save, pokexy_types};
 use jni::{
     objects::{JObject, JString},
     sys::{jboolean, jint, jstring},
@@ -28,6 +28,14 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         format!("rename failed: {e}")
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveZoneId(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jint {
+    pokexy_live::live_zone_id()
 }
 
 #[no_mangle]
