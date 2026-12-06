@@ -1,0 +1,1327 @@
+//! Native Vulkan 1.3 virtual 3DS controller (Gen 1 Kanto Pokédex & Classic Slate themes).
+
+use crate::pokexy_config::PokeZConfig;
+use std::f32::consts::PI;
+use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
+
+pub const TOUCH_TEXTURE_ID: u64 = u64::MAX - 1;
+
+pub mod bits {
+    pub const A: u32 = 1;
+    pub const B: u32 = 2;
+    pub const SELECT: u32 = 4;
+    pub const START: u32 = 8;
+    pub const RIGHT: u32 = 16;
+    pub const LEFT: u32 = 32;
+    pub const UP: u32 = 64;
+    pub const DOWN: u32 = 128;
+    pub const R: u32 = 256;
+    pub const L: u32 = 512;
+    pub const X: u32 = 1024;
+    pub const Y: u32 = 2048;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CircleGeom {
+    pub cx: f32,
+    pub cy: f32,
+    pub r: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RectGeom {
+    pub cx: f32,
+    pub cy: f32,
+    pub hw: f32,
+    pub hh: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TouchLayout {
+    pub ww: f32,
+    pub wh: f32,
+    pub dpad: CircleGeom,
+    pub cpad: CircleGeom,
+    pub face: [CircleGeom; 4], // A, B, X, Y
+    pub l_btn: RectGeom,
+    pub select_btn: RectGeom,
+    pub toggle_btn: RectGeom,
+    pub pip_btn: RectGeom,
+    pub ff_btn: RectGeom,
+    pub menu_btn: RectGeom,
+    pub start_btn: RectGeom,
+    pub r_btn: RectGeom,
+}
+
+impl TouchLayout {
+    pub fn compute(ww: f32, wh: f32, safe: [f32; 4], scale_pct: u32) -> Self {
+        let sx = safe[0];
+        let sy = safe[1];
+        let sw = safe[2].max(1.0);
+        let sh = safe[3].max(1.0);
+        let u = sw.min(sh);
+        let sc = (scale_pct as f32 / 100.0).clamp(0.70, 1.40);
+        let margin = u * 0.032;
+
+        let dpad_r = u * 0.145 * sc;
+        let cpad_r = u * 0.112 * sc;
+        let btn_r = u * 0.064 * sc;
+        let face_step = btn_r * 1.96;
+        let row_hh = (u * 0.032 * sc).clamp(u * 0.024, u * 0.042);
+        let row_cy = sy + sh - margin - row_hh;
+
+        let dpad_right = sx + margin + 2.0 * dpad_r;
+        let face_left = sx + sw - margin - 2.0 * (face_step + btn_r);
+        let span_x0 = dpad_right + u * 0.016;
+        let span_x1 = face_left - u * 0.016;
+        let span_w = span_x1 - span_x0;
+
+        let (dpad, cpad, face_cx, face_cy, gap, pill_w, pill_hw, start_x);
+        if span_w >= u * 0.36 {
+            dpad = CircleGeom {
+                cx: sx + margin + dpad_r,
+                cy: sy + sh - margin - dpad_r,
+                r: dpad_r,
+            };
+            cpad = CircleGeom {
+                cx: dpad.cx,
+                cy: (dpad.cy - dpad_r - u * 0.026 - cpad_r).max(sy + margin + cpad_r),
+                r: cpad_r,
+            };
+            face_cx = sx + sw - margin - face_step - btn_r;
+            face_cy = sy + sh - margin - face_step - btn_r;
+
+            gap = (span_w * 0.012).min(u * 0.015).max(4.0);
+            pill_w = ((span_w - 7.0 * gap) / 8.0).min(u * 0.120 * sc);
+            pill_hw = pill_w * 0.5;
+            let row_w = 8.0 * pill_w + 7.0 * gap;
+            start_x = (span_x0 + span_x1) * 0.5 - row_w * 0.5;
+        } else {
+            let full_w = (sw - 2.0 * margin).max(64.0);
+            let pad_base_y = row_cy - row_hh - u * 0.024;
+            gap = (full_w * 0.008).max(3.0);
+            pill_w = (full_w - 7.0 * gap) / 8.0;
+            pill_hw = pill_w * 0.5;
+            start_x = sx + margin;
+
+            dpad = CircleGeom {
+                cx: sx + margin + dpad_r,
+                cy: pad_base_y - dpad_r,
+                r: dpad_r,
+            };
+            cpad = CircleGeom {
+                cx: dpad.cx,
+                cy: (dpad.cy - dpad_r - u * 0.022 - cpad_r).max(sy + margin + cpad_r),
+                r: cpad_r,
+            };
+            face_cx = sx + sw - margin - face_step - btn_r;
+            face_cy = pad_base_y - face_step - btn_r;
+        }
+
+        let face = [
+            CircleGeom { cx: face_cx + face_step, cy: face_cy, r: btn_r }, // A
+            CircleGeom { cx: face_cx, cy: face_cy + face_step, r: btn_r }, // B
+            CircleGeom { cx: face_cx, cy: face_cy - face_step, r: btn_r }, // X
+            CircleGeom { cx: face_cx - face_step, cy: face_cy, r: btn_r }, // Y
+        ];
+        let step = pill_w + gap;
+        let pill = |idx: usize| RectGeom {
+            cx: start_x + (idx as f32) * step + pill_hw,
+            cy: row_cy,
+            hw: pill_hw,
+            hh: row_hh,
+        };
+
+        Self {
+            ww,
+            wh,
+            dpad,
+            cpad,
+            face,
+            l_btn: pill(0),
+            select_btn: pill(1),
+            toggle_btn: pill(2),
+            pip_btn: pill(3),
+            ff_btn: pill(4),
+            menu_btn: pill(5),
+            start_btn: pill(6),
+            r_btn: pill(7),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FingerRole {
+    Stylus,
+    Dpad,
+    CirclePad,
+    FaceOrShoulder,
+    PadToggle,
+    PipBtn,
+    FfBtn,
+    MenuBtn,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TouchFinger {
+    id: i32,
+    active: bool,
+    role: FingerRole,
+    x: f32,
+    y: f32,
+}
+
+impl Default for TouchFinger {
+    fn default() -> Self {
+        Self {
+            id: -1,
+            active: false,
+            role: FingerRole::Stylus,
+            x: 0.0,
+            y: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TouchActions {
+    pub toggled_pad: bool,
+    pub toggled_pip: bool,
+    pub toggled_ff: bool,
+    pub open_menu: bool,
+}
+
+const MAX_FINGERS: usize = 10;
+
+pub struct TouchController {
+    fingers: [TouchFinger; MAX_FINGERS],
+    pad_mask: u32,
+    circle_vec: Option<[f32; 2]>,
+    stylus_xy: Option<(f32, f32)>,
+    pending_actions: TouchActions,
+    layout: TouchLayout,
+}
+
+impl Default for TouchController {
+    fn default() -> Self {
+        Self {
+            fingers: [TouchFinger::default(); MAX_FINGERS],
+            pad_mask: 0,
+            circle_vec: None,
+            stylus_xy: None,
+            pending_actions: TouchActions::default(),
+            layout: TouchLayout::default(),
+        }
+    }
+}
+
+fn hit_rect(r: &RectGeom, x: f32, y: f32, pad: f32) -> bool {
+    x >= r.cx - r.hw - pad
+        && x <= r.cx + r.hw + pad
+        && y >= r.cy - r.hh - pad
+        && y <= r.cy + r.hh + pad
+}
+
+fn hit_circle(c: &CircleGeom, x: f32, y: f32, scale: f32) -> bool {
+    let dx = x - c.cx;
+    let dy = y - c.cy;
+    let rr = c.r * scale;
+    dx * dx + dy * dy <= rr * rr
+}
+
+fn eval_dpad(dpad: &CircleGeom, x: f32, y: f32) -> u32 {
+    let dx = x - dpad.cx;
+    let dy = y - dpad.cy;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < dpad.r * 0.20 {
+        return 0;
+    }
+    let mut mask = 0;
+    if dy < -dist * 0.36 {
+        mask |= bits::UP;
+    }
+    if dy > dist * 0.36 {
+        mask |= bits::DOWN;
+    }
+    if dx < -dist * 0.36 {
+        mask |= bits::LEFT;
+    }
+    if dx > dist * 0.36 {
+        mask |= bits::RIGHT;
+    }
+    mask
+}
+
+fn eval_circle_pad(cpad: &CircleGeom, x: f32, y: f32) -> [f32; 2] {
+    if cpad.r <= 1.0 {
+        return [0.0, 0.0];
+    }
+    let nx = (x - cpad.cx) / cpad.r;
+    let ny = -(y - cpad.cy) / cpad.r; // +Y is up for 3DS Circle Pad
+    let mag = (nx * nx + ny * ny).sqrt();
+    if mag < 0.12 {
+        return [0.0, 0.0];
+    }
+    if mag > 1.0 {
+        [nx / mag, ny / mag]
+    } else {
+        [nx, ny]
+    }
+}
+
+impl TouchController {
+    pub fn clear(&mut self) {
+        self.fingers = [TouchFinger::default(); MAX_FINGERS];
+        self.pad_mask = 0;
+        self.circle_vec = None;
+        self.stylus_xy = None;
+    }
+
+    pub fn pad_bits(&self) -> u32 {
+        self.pad_mask
+    }
+
+    pub fn circle(&self) -> Option<[f32; 2]> {
+        self.circle_vec
+    }
+
+    pub fn stylus_window_pos(&self) -> Option<(f32, f32)> {
+        self.stylus_xy
+    }
+
+    pub fn take_actions(&mut self) -> TouchActions {
+        std::mem::take(&mut self.pending_actions)
+    }
+
+    pub fn update_layout(&mut self, ww: f32, wh: f32, safe: [f32; 4], cfg: &PokeZConfig) {
+        self.layout = TouchLayout::compute(ww, wh, safe, cfg.touch_scale);
+    }
+
+    fn classify_down(&self, x: f32, y: f32, touch_visible: bool) -> FingerRole {
+        let l = &self.layout;
+        if hit_rect(&l.toggle_btn, x, y, 8.0) {
+            return FingerRole::PadToggle;
+        }
+        if hit_rect(&l.pip_btn, x, y, 8.0) {
+            return FingerRole::PipBtn;
+        }
+        if hit_rect(&l.ff_btn, x, y, 8.0) {
+            return FingerRole::FfBtn;
+        }
+        if hit_rect(&l.menu_btn, x, y, 8.0) {
+            return FingerRole::MenuBtn;
+        }
+        if touch_visible {
+            if hit_circle(&l.dpad, x, y, 1.25) {
+                return FingerRole::Dpad;
+            }
+            if hit_circle(&l.cpad, x, y, 1.25) {
+                return FingerRole::CirclePad;
+            }
+            if l.face.iter().any(|c| hit_circle(c, x, y, 1.20))
+                || hit_rect(&l.l_btn, x, y, 10.0)
+                || hit_rect(&l.r_btn, x, y, 10.0)
+                || hit_rect(&l.select_btn, x, y, 10.0)
+                || hit_rect(&l.start_btn, x, y, 10.0)
+            {
+                return FingerRole::FaceOrShoulder;
+            }
+        }
+        FingerRole::Stylus
+    }
+
+    pub fn pointer_down(
+        &mut self,
+        id: i32,
+        x: f32,
+        y: f32,
+        ww: f32,
+        wh: f32,
+        safe: [f32; 4],
+        cfg: &PokeZConfig,
+    ) {
+        self.update_layout(ww, wh, safe, cfg);
+        let role = self.classify_down(x, y, cfg.touch_visible);
+        if let Some(slot) = self
+            .fingers
+            .iter_mut()
+            .find(|f| f.active && f.id == id)
+            .or_else(|| self.fingers.iter_mut().find(|f| !f.active))
+        {
+            *slot = TouchFinger {
+                id,
+                active: true,
+                role,
+                x,
+                y,
+            };
+        }
+        self.recompute(cfg.touch_visible);
+    }
+
+    pub fn pointer_move(&mut self, id: i32, x: f32, y: f32, cfg: &PokeZConfig) {
+        if let Some(slot) = self.fingers.iter_mut().find(|f| f.active && f.id == id) {
+            slot.x = x;
+            slot.y = y;
+        }
+        self.recompute(cfg.touch_visible);
+    }
+
+    pub fn pointer_up(&mut self, id: i32, x: f32, y: f32, cfg: &PokeZConfig) {
+        let mut released_role = None;
+        if let Some(slot) = self.fingers.iter_mut().find(|f| f.active && f.id == id) {
+            released_role = Some(slot.role);
+            slot.active = false;
+        }
+        if let Some(role) = released_role {
+            let l = &self.layout;
+            match role {
+                FingerRole::PadToggle if hit_rect(&l.toggle_btn, x, y, 12.0) => {
+                    self.pending_actions.toggled_pad = true;
+                }
+                FingerRole::PipBtn if hit_rect(&l.pip_btn, x, y, 12.0) => {
+                    self.pending_actions.toggled_pip = true;
+                }
+                FingerRole::FfBtn if hit_rect(&l.ff_btn, x, y, 12.0) => {
+                    self.pending_actions.toggled_ff = true;
+                }
+                FingerRole::MenuBtn if hit_rect(&l.menu_btn, x, y, 12.0) => {
+                    self.pending_actions.open_menu = true;
+                }
+                _ => {}
+            }
+        }
+        self.recompute(cfg.touch_visible);
+    }
+
+    pub fn pointer_cancel(&mut self) {
+        self.clear();
+    }
+
+    fn recompute(&mut self, touch_visible: bool) {
+        let mut mask = 0u32;
+        let mut circle: Option<[f32; 2]> = None;
+        let mut stylus: Option<(f32, f32)> = None;
+        let l = &self.layout;
+
+        for f in &self.fingers {
+            if !f.active {
+                continue;
+            }
+            match f.role {
+                FingerRole::Stylus => {
+                    if stylus.is_none() {
+                        stylus = Some((f.x, f.y));
+                    }
+                }
+                FingerRole::Dpad if touch_visible => {
+                    if hit_circle(&l.dpad, f.x, f.y, 1.45) {
+                        mask |= eval_dpad(&l.dpad, f.x, f.y);
+                    }
+                }
+                FingerRole::CirclePad if touch_visible => {
+                    circle = Some(eval_circle_pad(&l.cpad, f.x, f.y));
+                }
+                FingerRole::FaceOrShoulder if touch_visible => {
+                    const FACE_BITS: [u32; 4] = [bits::A, bits::B, bits::X, bits::Y];
+                    for (idx, c) in l.face.iter().enumerate() {
+                        if hit_circle(c, f.x, f.y, 1.25) {
+                            mask |= FACE_BITS[idx];
+                        }
+                    }
+                    if hit_rect(&l.l_btn, f.x, f.y, 12.0) {
+                        mask |= bits::L;
+                    }
+                    if hit_rect(&l.r_btn, f.x, f.y, 12.0) {
+                        mask |= bits::R;
+                    }
+                    if hit_rect(&l.select_btn, f.x, f.y, 12.0) {
+                        mask |= bits::SELECT;
+                    }
+                    if hit_rect(&l.start_btn, f.x, f.y, 12.0) {
+                        mask |= bits::START;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.pad_mask = if touch_visible { mask } else { 0 };
+        self.circle_vec = if touch_visible { circle } else { None };
+        self.stylus_xy = stylus;
+    }
+
+    /// Emits Vulkan overlay vertices & indices into `overlay`.
+    pub fn draw(
+        &mut self,
+        ww: u32,
+        wh: u32,
+        safe: [f32; 4],
+        cfg: &PokeZConfig,
+        ff_active: bool,
+        upload_texture: bool,
+        overlay: &mut Overlay,
+    ) {
+        if ww == 0 || wh == 0 {
+            return;
+        }
+        self.update_layout(ww as f32, wh as f32, safe, cfg);
+        if upload_texture {
+            overlay.textures.push(OverlayTexture {
+                id: TOUCH_TEXTURE_ID,
+                offset: None,
+                size: [1, 1],
+                pixels: vec![255; 4],
+                linear: false,
+            });
+        }
+
+        let mut b = MeshBuilder::default();
+        let l = &self.layout;
+        let touch_vis = cfg.touch_visible;
+        let pokedex = cfg.ui_theme == 0;
+        let op = (cfg.touch_opacity as f32 / 100.0).clamp(0.20, 1.0);
+        let thick = l.ww.min(l.wh) * 0.0028;
+        let thick = thick.max(2.0);
+        let m = self.pad_mask;
+
+        // Always draw center utility pills: PAD, PIP, FF, DEX/MENU
+        {
+            let pip_open = cfg.pip_enabled && !cfg.pip_collapsed;
+            if pokedex {
+                b.push_pill(
+                    &l.toggle_btn,
+                    l.toggle_btn.hh * 0.72,
+                    thick * 0.90,
+                    [0.11, 0.15, 0.18, if touch_vis { 0.56 } else { 0.32 }],
+                    [if touch_vis { 0.84 } else { 0.48 }, 0.14, 0.18, if touch_vis { 0.82 } else { 0.52 }],
+                );
+                let led_r = l.toggle_btn.hh * 0.23;
+                let mut pad_ix = l.toggle_btn.cx;
+                if l.toggle_btn.hw >= l.toggle_btn.hh * 1.45 {
+                    b.push_status_led(
+                        l.toggle_btn.cx - l.toggle_btn.hw * 0.54,
+                        l.toggle_btn.cy,
+                        led_r,
+                        if touch_vis {
+                            [0.24, 0.90, 0.44, 0.95]
+                        } else {
+                            [0.76, 0.18, 0.22, 0.70]
+                        },
+                    );
+                    pad_ix = l.toggle_btn.cx + led_r * 0.70;
+                }
+                b.draw_icon_gamepad(
+                    !touch_vis,
+                    pad_ix,
+                    l.toggle_btn.cy,
+                    pill_icon_size(&l.toggle_btn),
+                    thick * 0.88,
+                    [0.94, 0.96, 0.98, if touch_vis { 0.92 } else { 0.65 }],
+                );
+
+                b.push_pill(
+                    &l.pip_btn,
+                    l.pip_btn.hh * 0.72,
+                    thick * 0.90,
+                    if pip_open { [0.12, 0.26, 0.34, 0.68] } else { [0.10, 0.14, 0.18, 0.38] },
+                    if pip_open { [0.24, 0.78, 0.94, 0.92] } else { [0.76, 0.14, 0.18, 0.56] },
+                );
+                let mut pip_ix = l.pip_btn.cx;
+                if l.pip_btn.hw >= l.pip_btn.hh * 1.45 {
+                    b.push_status_led(
+                        l.pip_btn.cx - l.pip_btn.hw * 0.54,
+                        l.pip_btn.cy,
+                        led_r,
+                        if pip_open {
+                            [0.22, 0.88, 0.96, 0.96]
+                        } else {
+                            [0.42, 0.46, 0.52, 0.65]
+                        },
+                    );
+                    pip_ix = l.pip_btn.cx + led_r * 0.70;
+                }
+                b.draw_icon_pip(
+                    pip_open,
+                    pip_ix,
+                    l.pip_btn.cy,
+                    pill_icon_size(&l.pip_btn),
+                    thick * 0.88,
+                    [0.94, 0.96, 0.98, if pip_open { 0.96 } else { 0.72 }],
+                );
+
+                b.push_pill(
+                    &l.ff_btn,
+                    l.ff_btn.hh * 0.72,
+                    thick * 0.90,
+                    if ff_active { [0.86, 0.52, 0.08, 0.84] } else { [0.11, 0.15, 0.18, 0.50] },
+                    if ff_active { [1.0, 0.84, 0.36, 0.98] } else { [0.84, 0.14, 0.18, 0.75] },
+                );
+                b.draw_icon_ff(
+                    ff_active,
+                    cfg.fast_forward_speed,
+                    l.ff_btn.cx,
+                    l.ff_btn.cy,
+                    pill_icon_size(&l.ff_btn),
+                    thick * 0.85,
+                    [0.96, 0.98, 1.0, if ff_active { 0.98 } else { 0.90 }],
+                );
+
+                b.push_pill(
+                    &l.menu_btn,
+                    l.menu_btn.hh * 0.72,
+                    thick * 0.95,
+                    [0.68, 0.09, 0.13, 0.74],
+                    [0.88, 0.88, 0.92, 0.84],
+                );
+                let lens_r = l.menu_btn.hh * 0.42;
+                let mut icon_x = l.menu_btn.cx;
+                if l.menu_btn.hw >= l.menu_btn.hh * 1.45 {
+                    b.push_pokedex_lens(l.menu_btn.cx - l.menu_btn.hw * 0.48, l.menu_btn.cy, lens_r, 0.88);
+                    icon_x += lens_r * 0.68;
+                }
+                b.draw_icon_menu_bars(
+                    icon_x,
+                    l.menu_btn.cy,
+                    pill_icon_size(&l.menu_btn),
+                    thick * 0.92,
+                    [0.96, 0.98, 1.0, 0.92],
+                );
+            } else {
+                let fa = if touch_vis { 0.30 } else { 0.18 };
+                let ba = if touch_vis { 0.65 } else { 0.45 };
+                b.push_pill(&l.toggle_btn, l.toggle_btn.hh * 0.72, thick * 0.85, [0.10, 0.12, 0.16, fa], [0.78, 0.84, 0.94, ba]);
+                b.draw_icon_gamepad(!touch_vis, l.toggle_btn.cx, l.toggle_btn.cy, pill_icon_size(&l.toggle_btn), thick * 0.88, [0.92, 0.95, 1.0, if touch_vis { 0.85 } else { 0.55 }]);
+
+                b.push_pill(
+                    &l.pip_btn,
+                    l.pip_btn.hh * 0.72,
+                    thick * 0.85,
+                    if pip_open { [0.20, 0.42, 0.68, 0.76] } else { [0.10, 0.12, 0.16, 0.30] },
+                    [0.78, 0.84, 0.94, if pip_open { 0.95 } else { 0.60 }],
+                );
+                b.draw_icon_pip(pip_open, l.pip_btn.cx, l.pip_btn.cy, pill_icon_size(&l.pip_btn), thick * 0.88, [0.92, 0.95, 1.0, if pip_open { 0.96 } else { 0.65 }]);
+
+                b.push_pill(
+                    &l.ff_btn,
+                    l.ff_btn.hh * 0.72,
+                    thick * 0.85,
+                    if ff_active { [0.88, 0.54, 0.10, 0.78] } else { [0.10, 0.12, 0.16, 0.30] },
+                    if ff_active { [1.0, 0.84, 0.38, 0.96] } else { [0.78, 0.84, 0.94, 0.65] },
+                );
+                b.draw_icon_ff(ff_active, cfg.fast_forward_speed, l.ff_btn.cx, l.ff_btn.cy, pill_icon_size(&l.ff_btn), thick * 0.85, [0.96, 0.98, 1.0, if ff_active { 0.98 } else { 0.85 }]);
+
+                b.push_pill(&l.menu_btn, l.menu_btn.hh * 0.72, thick * 0.85, [0.10, 0.12, 0.16, 0.32], [0.78, 0.84, 0.94, 0.65]);
+                b.draw_icon_menu_bars(l.menu_btn.cx, l.menu_btn.cy, pill_icon_size(&l.menu_btn), thick * 0.92, [0.92, 0.95, 1.0, 0.85]);
+            }
+        }
+
+        if touch_vis {
+            // D-Pad (non-overlapping 45° mitered cross)
+            {
+                let cx = l.dpad.cx;
+                let cy = l.dpad.cy;
+                let r = l.dpad.r;
+                let arm_w = r * 0.35;
+                let arm_len = r * 0.92;
+                let arm_mid = (arm_w + arm_len) * 0.5;
+                let ch_sz = r * 0.22;
+
+                if pokedex {
+                    b.push_circle(cx, cy, r * 1.06, [0.58, 0.07, 0.10, 0.34 * op]);
+                    b.push_ring(cx, cy, r * 1.06, thick * 1.1, [0.88, 0.24, 0.28, 0.58 * op]);
+                    b.push_ring(cx, cy, r * 0.99, thick * 0.65, [0.78, 0.84, 0.88, 0.30 * op]);
+                } else {
+                    b.push_circle(cx, cy, r * 1.04, [0.06, 0.08, 0.11, 0.24 * op]);
+                    b.push_ring(cx, cy, r * 1.04, thick, [0.65, 0.72, 0.84, 0.35 * op]);
+                }
+                b.push_quad(
+                    [cx - arm_w, cy - arm_w],
+                    [cx + arm_w, cy - arm_w],
+                    [cx + arm_w, cy + arm_w],
+                    [cx - arm_w, cy + arm_w],
+                    if pokedex { [0.12, 0.15, 0.18, 0.56 * op] } else { [0.14, 0.17, 0.22, 0.38 * op] },
+                );
+
+                let dirs = [
+                    (0.0, -1.0, bits::UP, '^', cx, cy - arm_mid),
+                    (0.0, 1.0, bits::DOWN, 'v', cx, cy + arm_mid),
+                    (-1.0, 0.0, bits::LEFT, '<', cx - arm_mid, cy),
+                    (1.0, 0.0, bits::RIGHT, '>', cx + arm_mid, cy),
+                ];
+                for (ux, uy, bit, glyph, gx, gy) in dirs {
+                    let down = (m & bit) != 0;
+                    let (fill, rim) = if pokedex {
+                        (
+                            if down { [0.18, 0.76, 0.96, 0.80 * op] } else { [0.12, 0.15, 0.18, 0.56 * op] },
+                            if down { [0.45, 0.92, 1.00, 0.96 * op] } else { [0.72, 0.78, 0.84, 0.62 * op] },
+                        )
+                    } else {
+                        (
+                            if down { [0.35, 0.65, 0.95, 0.68 * op] } else { [0.14, 0.17, 0.22, 0.38 * op] },
+                            [0.75, 0.82, 0.94, (if down { 0.90 } else { 0.52 }) * op],
+                        )
+                    };
+                    b.push_dpad_arm(cx, cy, ux, uy, arm_w, arm_len, arm_w * (if pokedex { 0.30 } else { 0.35 }), thick, fill, rim);
+                    b.draw_glyph_shadowed(glyph, gx, gy, ch_sz, thick * 1.1, [0.94, 0.97, 1.0, (if down { 0.98 } else { 0.78 }) * op]);
+                }
+                if pokedex {
+                    b.push_circle(cx, cy, r * 0.18, [0.06, 0.08, 0.10, 0.62 * op]);
+                    b.push_ring(cx, cy, r * 0.18, thick * 0.75, [0.46, 0.52, 0.58, 0.42 * op]);
+                }
+            }
+
+            // Analog 3DS Circle Pad
+            {
+                let cx = l.cpad.cx;
+                let cy = l.cpad.cy;
+                let r = l.cpad.r;
+                let [sx, sy] = self.circle_vec.unwrap_or([0.0, 0.0]);
+                let active = self.circle_vec.is_some();
+                let knob_x = cx + sx * (r * 0.52);
+                let knob_y = cy - sy * (r * 0.52);
+                let knob_r = r * 0.44;
+
+                if pokedex {
+                    b.push_circle(cx, cy, r, [0.58, 0.07, 0.10, 0.28 * op]);
+                    b.push_ring(cx, cy, r, thick, [0.86, 0.22, 0.26, 0.55 * op]);
+                    b.push_ring(cx, cy, r * 0.88, thick * 0.6, [0.78, 0.84, 0.88, 0.28 * op]);
+                    b.push_circle(
+                        knob_x,
+                        knob_y,
+                        knob_r,
+                        if active { [0.18, 0.68, 0.90, 0.82 * op] } else { [0.22, 0.26, 0.32, 0.72 * op] },
+                    );
+                    b.push_ring(
+                        knob_x,
+                        knob_y,
+                        knob_r,
+                        thick * 0.95,
+                        if active { [0.48, 0.92, 1.0, 0.95 * op] } else { [0.84, 0.88, 0.92, 0.80 * op] },
+                    );
+                    b.push_ring(knob_x, knob_y, knob_r * 0.58, thick * 0.6, [0.64, 0.70, 0.76, 0.45 * op]);
+                } else {
+                    b.push_circle(cx, cy, r, [0.08, 0.10, 0.14, 0.24 * op]);
+                    b.push_ring(cx, cy, r, thick, [0.68, 0.75, 0.86, 0.38 * op]);
+                    b.push_circle(
+                        knob_x,
+                        knob_y,
+                        knob_r,
+                        if active { [0.35, 0.65, 0.95, 0.72 * op] } else { [0.20, 0.24, 0.30, 0.60 * op] },
+                    );
+                    b.push_ring(knob_x, knob_y, knob_r, thick * 0.9, [0.80, 0.86, 0.96, 0.75 * op]);
+                }
+            }
+
+            // Face buttons: Poké Ball split-ring A, B, X, Y
+            {
+                const FACE_BITS: [u32; 4] = [bits::A, bits::B, bits::X, bits::Y];
+                const LABELS: [char; 4] = ['A', 'B', 'X', 'Y'];
+                const COLS: [[f32; 3]; 4] = [
+                    [0.24, 0.82, 0.52],
+                    [0.92, 0.32, 0.36],
+                    [0.32, 0.62, 0.96],
+                    [0.92, 0.74, 0.24],
+                ];
+                for i in 0..4 {
+                    let pressed = (m & FACE_BITS[i]) != 0;
+                    let c = &l.face[i];
+                    if pokedex {
+                        let dome_a = (if pressed { 0.78 } else { 0.44 }) * op;
+                        let bot_a = (if pressed { 0.70 } else { 0.36 }) * op;
+                        b.push_half_circle(c.cx, c.cy, c.r, true, [0.80, 0.11, 0.16, dome_a]);
+                        b.push_half_circle(c.cx, c.cy, c.r, false, [0.90, 0.93, 0.96, bot_a]);
+                        b.push_line(c.cx - c.r * 0.95, c.cy, c.cx + c.r * 0.95, c.cy, thick * 1.15, [0.10, 0.12, 0.15, 0.76 * op]);
+                        b.push_circle(c.cx, c.cy, c.r * 0.34, [0.12, 0.15, 0.18, (if pressed { 0.88 } else { 0.64 }) * op]);
+                        b.push_ring(
+                            c.cx,
+                            c.cy,
+                            c.r * 0.34,
+                            thick * 0.75,
+                            if pressed { [COLS[i][0], COLS[i][1], COLS[i][2], 0.95 * op] } else { [0.88, 0.91, 0.95, 0.78 * op] },
+                        );
+                        b.push_ring(
+                            c.cx,
+                            c.cy,
+                            c.r,
+                            thick * 1.05,
+                            if pressed { [COLS[i][0], COLS[i][1], COLS[i][2], 0.98 * op] } else { [0.92, 0.94, 0.96, 0.80 * op] },
+                        );
+                        b.draw_glyph_shadowed(
+                            LABELS[i],
+                            c.cx,
+                            c.cy,
+                            c.r * 0.74,
+                            thick * 1.25,
+                            if pressed { [1.0, 1.0, 1.0, 0.98 * op] } else { [COLS[i][0], COLS[i][1], COLS[i][2], 0.96 * op] },
+                        );
+                    } else {
+                        let fa = (if pressed { 0.65 } else { 0.30 }) * op;
+                        let ba = (if pressed { 0.95 } else { 0.68 }) * op;
+                        b.push_circle(c.cx, c.cy, c.r, [COLS[i][0], COLS[i][1], COLS[i][2], fa]);
+                        b.push_ring(c.cx, c.cy, c.r, thick * 1.1, [COLS[i][0], COLS[i][1], COLS[i][2], ba]);
+                        b.draw_glyph_shadowed(LABELS[i], c.cx, c.cy, c.r * 0.72, thick * 1.2, [0.96, 0.98, 1.0, (if pressed { 0.98 } else { 0.85 }) * op]);
+                    }
+                }
+            }
+
+            // L, SEL, STA, R pills
+            {
+                let mut draw_bar_pill = |rc: &RectGeom, bit: u32, kind: u8| {
+                    let down = (m & bit) != 0;
+                    let (fill, rim) = if pokedex {
+                        (
+                            if down { [0.18, 0.68, 0.92, 0.76 * op] } else { [0.11, 0.15, 0.18, 0.48 * op] },
+                            if down { [0.46, 0.92, 1.00, 0.96 * op] } else { [0.84, 0.14, 0.18, 0.74 * op] },
+                        )
+                    } else {
+                        (
+                            if down { [0.35, 0.65, 0.95, 0.66 * op] } else { [0.12, 0.14, 0.18, 0.36 * op] },
+                            [0.75, 0.82, 0.94, (if down { 0.92 } else { 0.60 }) * op],
+                        )
+                    };
+                    b.push_pill(rc, rc.hh * 0.72, thick * 0.9, fill, rim);
+                    let col = [0.95, 0.97, 1.0, (if down { 0.98 } else { 0.86 }) * op];
+                    let ih = pill_icon_size(rc);
+                    match kind {
+                        0 => b.draw_icon_bumper(false, rc.cx, rc.cy, ih, thick * 0.9, col),
+                        1 => b.draw_icon_select(rc.cx, rc.cy, ih, thick * 0.9, col),
+                        2 => b.draw_icon_start(rc.cx, rc.cy, ih, thick * 0.9, col),
+                        _ => b.draw_icon_bumper(true, rc.cx, rc.cy, ih, thick * 0.9, col),
+                    }
+                };
+                draw_bar_pill(&l.l_btn, bits::L, 0);
+                draw_bar_pill(&l.select_btn, bits::SELECT, 1);
+                draw_bar_pill(&l.start_btn, bits::START, 2);
+                draw_bar_pill(&l.r_btn, bits::R, 3);
+            }
+        }
+
+        if !b.vertices.is_empty() {
+            overlay.meshes.push(OverlayMesh {
+                texture: TOUCH_TEXTURE_ID,
+                clip: [0, 0, ww, wh],
+                vertices: b.vertices,
+                indices: b.indices,
+            });
+        }
+    }
+}
+
+fn pill_icon_size(rc: &RectGeom) -> f32 {
+    (rc.hh * 0.92).min(rc.hw * 0.78)
+}
+
+#[derive(Default)]
+struct MeshBuilder {
+    vertices: Vec<OverlayVertex>,
+    indices: Vec<u32>,
+}
+
+fn premul(c: [f32; 4]) -> [u8; 4] {
+    let a = c[3].clamp(0.0, 1.0);
+    [
+        (c[0].clamp(0.0, 1.0) * a * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * a * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * a * 255.0).round() as u8,
+        (a * 255.0).round() as u8,
+    ]
+}
+
+impl MeshBuilder {
+    fn push_tri(&mut self, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], rgba: [f32; 4]) {
+        let color = premul(rgba);
+        let base = self.vertices.len() as u32;
+        for position in [p0, p1, p2] {
+            self.vertices.push(OverlayVertex {
+                position,
+                uv: [0.5, 0.5],
+                color,
+            });
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+
+    fn push_quad(&mut self, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], rgba: [f32; 4]) {
+        let color = premul(rgba);
+        let base = self.vertices.len() as u32;
+        for position in [p0, p1, p2, p3] {
+            self.vertices.push(OverlayVertex {
+                position,
+                uv: [0.5, 0.5],
+                color,
+            });
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, rgba: [f32; 4]) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.001 {
+            return;
+        }
+        let nx = (-dy / len) * (thick * 0.5);
+        let ny = (dx / len) * (thick * 0.5);
+        self.push_quad(
+            [x0 + nx, y0 + ny],
+            [x1 + nx, y1 + ny],
+            [x1 - nx, y1 - ny],
+            [x0 - nx, y0 - ny],
+            rgba,
+        );
+    }
+
+    fn push_circle(&mut self, cx: f32, cy: f32, rad: f32, rgba: [f32; 4]) {
+        const SEGS: usize = 24;
+        for i in 0..SEGS {
+            let a0 = (i as f32) * (2.0 * PI / SEGS as f32);
+            let a1 = ((i + 1) as f32) * (2.0 * PI / SEGS as f32);
+            self.push_tri(
+                [cx, cy],
+                [cx + a0.cos() * rad, cy + a0.sin() * rad],
+                [cx + a1.cos() * rad, cy + a1.sin() * rad],
+                rgba,
+            );
+        }
+    }
+
+    fn push_half_circle(&mut self, cx: f32, cy: f32, rad: f32, top_half: bool, rgba: [f32; 4]) {
+        const SEGS: usize = 16;
+        let start = if top_half { PI } else { 0.0 };
+        let step = PI / SEGS as f32;
+        for i in 0..SEGS {
+            let a0 = start + (i as f32) * step;
+            let a1 = start + ((i + 1) as f32) * step;
+            self.push_tri(
+                [cx, cy],
+                [cx + a0.cos() * rad, cy + a0.sin() * rad],
+                [cx + a1.cos() * rad, cy + a1.sin() * rad],
+                rgba,
+            );
+        }
+    }
+
+    fn push_ring(&mut self, cx: f32, cy: f32, rad: f32, thick: f32, rgba: [f32; 4]) {
+        const SEGS: usize = 28;
+        let r_in = rad - thick * 0.5;
+        let r_out = rad + thick * 0.5;
+        for i in 0..SEGS {
+            let a0 = (i as f32) * (2.0 * PI / SEGS as f32);
+            let a1 = ((i + 1) as f32) * (2.0 * PI / SEGS as f32);
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+            self.push_quad(
+                [cx + c0 * r_in, cy + s0 * r_in],
+                [cx + c0 * r_out, cy + s0 * r_out],
+                [cx + c1 * r_out, cy + s1 * r_out],
+                [cx + c1 * r_in, cy + s1 * r_in],
+                rgba,
+            );
+        }
+    }
+
+    fn push_pokedex_lens(&mut self, cx: f32, cy: f32, rad: f32, a: f32) {
+        self.push_circle(cx, cy, rad * 1.15, [0.12, 0.02, 0.04, a * 0.90]);
+        self.push_circle(cx, cy, rad, [0.90, 0.93, 0.95, a]);
+        self.push_circle(cx, cy, rad * 0.78, [0.06, 0.42, 0.72, a]);
+        self.push_circle(cx - rad * 0.08, cy - rad * 0.08, rad * 0.56, [0.18, 0.78, 0.96, a]);
+        self.push_circle(cx - rad * 0.24, cy - rad * 0.24, rad * 0.22, [0.85, 0.97, 1.00, a * 0.95]);
+    }
+
+    fn push_status_led(&mut self, cx: f32, cy: f32, rad: f32, rgba: [f32; 4]) {
+        self.push_circle(cx, cy, rad * 1.25, [0.12, 0.03, 0.04, rgba[3] * 0.85]);
+        self.push_circle(cx, cy, rad, rgba);
+        self.push_circle(cx - rad * 0.25, cy - rad * 0.25, rad * 0.30, [0.96, 0.98, 1.0, rgba[3] * 0.85]);
+    }
+
+    fn push_pill(&mut self, rc: &RectGeom, cr: f32, thick: f32, fill: [f32; 4], border: [f32; 4]) {
+        const ARC_SEGS: usize = 6;
+        const PERIM: usize = 4 * (ARC_SEGS + 1);
+        if rc.hw <= 0.0 || rc.hh <= 0.0 {
+            return;
+        }
+        let x0 = rc.cx - rc.hw;
+        let y0 = rc.cy - rc.hh;
+        let x1 = rc.cx + rc.hw;
+        let y1 = rc.cy + rc.hh;
+        let rad = cr.min(rc.hw.min(rc.hh)).max(0.0);
+        let bt = if thick > 0.0 && border[3] > 0.0 {
+            thick.min((rc.hw * 0.8).min(rc.hh * 0.8))
+        } else {
+            0.0
+        };
+        let r_in = (rad - bt).max(0.0);
+
+        let ocx = [x1 - rad, x1 - rad, x0 + rad, x0 + rad];
+        let ocy = [y0 + rad, y1 - rad, y1 - rad, y0 + rad];
+        let icx = [x1 - bt - r_in, x1 - bt - r_in, x0 + bt + r_in, x0 + bt + r_in];
+        let icy = [y0 + bt + r_in, y1 - bt - r_in, y1 - bt - r_in, y0 + bt + r_in];
+
+        let mut ox = [0.0f32; PERIM];
+        let mut oy = [0.0f32; PERIM];
+        let mut ix = [0.0f32; PERIM];
+        let mut iy = [0.0f32; PERIM];
+        let mut k = 0;
+        for c in 0..4 {
+            let a_start = (c as f32 - 1.0) * (PI * 0.5);
+            for j in 0..=ARC_SEGS {
+                let a = a_start + (j as f32 / ARC_SEGS as f32) * (PI * 0.5);
+                let (nx, ny) = (a.cos(), a.sin());
+                ox[k] = ocx[c] + nx * rad;
+                oy[k] = ocy[c] + ny * rad;
+                ix[k] = icx[c] + nx * r_in;
+                iy[k] = icy[c] + ny * r_in;
+                k += 1;
+            }
+        }
+        if fill[3] > 0.0 {
+            for k in 0..PERIM {
+                let kn = (k + 1) % PERIM;
+                self.push_tri([rc.cx, rc.cy], [ix[k], iy[k]], [ix[kn], iy[kn]], fill);
+            }
+        }
+        if bt > 0.0 {
+            for k in 0..PERIM {
+                let kn = (k + 1) % PERIM;
+                self.push_quad(
+                    [ix[k], iy[k]],
+                    [ox[k], oy[k]],
+                    [ox[kn], oy[kn]],
+                    [ix[kn], iy[kn]],
+                    border,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_dpad_arm(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        ux: f32,
+        uy: f32,
+        arm_w: f32,
+        arm_len: f32,
+        tip_rad: f32,
+        thick: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+    ) {
+        const ARC_SEGS: usize = 6;
+        const ARM_PTS: usize = 1 + (ARC_SEGS + 1) + (ARC_SEGS + 1) + 1;
+        let vx = -uy;
+        let vy = ux;
+        let bt = if thick > 0.0 && border[3] > 0.0 { thick } else { 0.0 };
+        let max_tip = arm_w.min((arm_len - arm_w - bt).max(0.0));
+        let rad = tip_rad.min(max_tip).max(0.0);
+        let mid_u = (arm_w + arm_len) * 0.5;
+        let mid_x = cx + mid_u * ux;
+        let mid_y = cy + mid_u * uy;
+
+        let mut iu = [0.0f32; ARM_PTS];
+        let mut iv = [0.0f32; ARM_PTS];
+        let mut ou = [0.0f32; ARM_PTS];
+        let mut ov = [0.0f32; ARM_PTS];
+
+        let acx_l = arm_len - rad;
+        let acy_l = -arm_w + rad;
+        let acx_r = arm_len - rad;
+        let acy_r = arm_w - rad;
+
+        let mut k = 0;
+        iu[k] = arm_w;
+        iv[k] = -arm_w;
+        ou[k] = arm_w + bt;
+        ov[k] = -arm_w - bt;
+        k += 1;
+
+        for j in 0..=ARC_SEGS {
+            let a = -(PI * 0.5) + (j as f32 / ARC_SEGS as f32) * (PI * 0.5);
+            let (ca, sa) = (a.cos(), a.sin());
+            iu[k] = acx_l + ca * rad;
+            iv[k] = acy_l + sa * rad;
+            ou[k] = acx_l + ca * (rad + bt);
+            ov[k] = acy_l + sa * (rad + bt);
+            k += 1;
+        }
+        for j in 0..=ARC_SEGS {
+            let a = (j as f32 / ARC_SEGS as f32) * (PI * 0.5);
+            let (ca, sa) = (a.cos(), a.sin());
+            iu[k] = acx_r + ca * rad;
+            iv[k] = acy_r + sa * rad;
+            ou[k] = acx_r + ca * (rad + bt);
+            ov[k] = acy_r + sa * (rad + bt);
+            k += 1;
+        }
+        iu[k] = arm_w;
+        iv[k] = arm_w;
+        ou[k] = arm_w + bt;
+        ov[k] = arm_w + bt;
+
+        if fill[3] > 0.0 {
+            for k in 0..ARM_PTS {
+                let kn = (k + 1) % ARM_PTS;
+                self.push_tri(
+                    [mid_x, mid_y],
+                    [cx + iu[k] * ux + iv[k] * vx, cy + iu[k] * uy + iv[k] * vy],
+                    [cx + iu[kn] * ux + iv[kn] * vx, cy + iu[kn] * uy + iv[kn] * vy],
+                    fill,
+                );
+            }
+        }
+        if bt > 0.0 {
+            for k in 0..(ARM_PTS - 1) {
+                let kn = k + 1;
+                self.push_quad(
+                    [cx + iu[k] * ux + iv[k] * vx, cy + iu[k] * uy + iv[k] * vy],
+                    [cx + ou[k] * ux + ov[k] * vx, cy + ou[k] * uy + ov[k] * vy],
+                    [cx + ou[kn] * ux + ov[kn] * vx, cy + ou[kn] * uy + ov[kn] * vy],
+                    [cx + iu[kn] * ux + iv[kn] * vx, cy + iu[kn] * uy + iv[kn] * vy],
+                    border,
+                );
+            }
+        }
+    }
+
+    fn draw_glyph(&mut self, ch: char, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let w = h * 0.62;
+        let (l, ri) = (cx - w * 0.5, cx + w * 0.5);
+        let (tp, bt) = (cy - h * 0.5, cy + h * 0.5);
+        match ch {
+            'A' => {
+                self.push_line(l, bt, cx, tp, t, rgba);
+                self.push_line(cx, tp, ri, bt, t, rgba);
+                self.push_line(l + w * 0.20, cy + h * 0.12, ri - w * 0.20, cy + h * 0.12, t, rgba);
+            }
+            'B' => {
+                self.push_line(l, tp, l, bt, t, rgba);
+                self.push_line(l, tp, cx + w * 0.15, tp, t, rgba);
+                self.push_line(cx + w * 0.15, tp, ri, tp + h * 0.22, t, rgba);
+                self.push_line(ri, tp + h * 0.22, cx + w * 0.10, cy, t, rgba);
+                self.push_line(l, cy, cx + w * 0.15, cy, t, rgba);
+                self.push_line(cx + w * 0.15, cy, ri, cy + h * 0.25, t, rgba);
+                self.push_line(ri, cy + h * 0.25, cx + w * 0.15, bt, t, rgba);
+                self.push_line(l, bt, cx + w * 0.15, bt, t, rgba);
+            }
+            'X' => {
+                self.push_line(l, tp, ri, bt, t, rgba);
+                self.push_line(ri, tp, l, bt, t, rgba);
+            }
+            'Y' => {
+                self.push_line(l, tp, cx, cy, t, rgba);
+                self.push_line(ri, tp, cx, cy, t, rgba);
+                self.push_line(cx, cy, cx, bt, t, rgba);
+            }
+            '^' => {
+                self.push_line(l, cy + h * 0.2, cx, tp + h * 0.1, t, rgba);
+                self.push_line(cx, tp + h * 0.1, ri, cy + h * 0.2, t, rgba);
+            }
+            'v' => {
+                self.push_line(l, cy - h * 0.2, cx, bt - h * 0.1, t, rgba);
+                self.push_line(cx, bt - h * 0.1, ri, cy - h * 0.2, t, rgba);
+            }
+            '<' => {
+                self.push_line(ri - w * 0.1, tp, l + w * 0.1, cy, t, rgba);
+                self.push_line(l + w * 0.1, cy, ri - w * 0.1, bt, t, rgba);
+            }
+            '>' => {
+                self.push_line(l + w * 0.1, tp, ri - w * 0.1, cy, t, rgba);
+                self.push_line(ri - w * 0.1, cy, l + w * 0.1, bt, t, rgba);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_glyph_shadowed(&mut self, ch: char, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        self.draw_glyph(ch, cx + t * 0.35, cy + t * 0.35, h, t * 1.45, [0.06, 0.07, 0.09, rgba[3] * 0.88]);
+        self.draw_glyph(ch, cx, cy, h, t, rgba);
+    }
+
+    fn push_rect_outline(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, t: f32, rgba: [f32; 4]) {
+        let (x0, x1) = (cx - hw, cx + hw);
+        let (y0, y1) = (cy - hh, cy + hh);
+        self.push_line(x0, y0, x1, y0, t, rgba);
+        self.push_line(x1, y0, x1, y1, t, rgba);
+        self.push_line(x1, y1, x0, y1, t, rgba);
+        self.push_line(x0, y1, x0, y0, t, rgba);
+    }
+
+    fn draw_icon_bumper(&mut self, is_right: bool, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let base = |this: &mut Self, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
+            let hw = h * 0.78;
+            let hh = h * 0.48;
+            let sgn = if is_right { 1.0 } else { -1.0 };
+            let tip_x = ox + sgn * hw * 0.42;
+            let back_x = ox - sgn * hw * 0.28;
+            let ch = hh * 0.56;
+            this.push_line(ox - hw, oy - hh * 0.25, ox - hw * 0.48, oy - hh, lt, c);
+            this.push_line(ox - hw * 0.48, oy - hh, ox + hw * 0.48, oy - hh, lt, c);
+            this.push_line(ox + hw * 0.48, oy - hh, ox + hw, oy - hh * 0.25, lt, c);
+            this.push_line(ox - hw, oy + hh, ox + hw, oy + hh, lt, c);
+            this.push_line(ox - hw, oy - hh * 0.25, ox - hw, oy + hh, lt, c);
+            this.push_line(ox + hw, oy - hh * 0.25, ox + hw, oy + hh, lt, c);
+            this.push_line(back_x, oy - ch, tip_x, oy + hh * 0.08, lt, c);
+            this.push_line(tip_x, oy + hh * 0.08, back_x, oy + ch + hh * 0.16, lt, c);
+        };
+        base(self, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
+        base(self, cx, cy, t, rgba);
+    }
+
+    fn draw_icon_select(&mut self, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let base = |this: &mut Self, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
+            let cw = h * 0.46;
+            let ch = h * 0.34;
+            let off_x = h * 0.22;
+            let off_y = h * 0.17;
+            this.push_rect_outline(ox + off_x, oy - off_y, cw, ch, lt, [c[0], c[1], c[2], c[3] * 0.82]);
+            this.push_rect_outline(ox - off_x, oy + off_y, cw, ch, lt, c);
+        };
+        base(self, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
+        base(self, cx, cy, t, rgba);
+    }
+
+    fn draw_icon_start(&mut self, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let tw = h * 0.48;
+        let th = h * 0.52;
+        self.push_tri(
+            [cx + t * 0.42 - tw * 0.65, cy + t * 0.42 - th],
+            [cx + t * 0.42 + tw * 0.95, cy + t * 0.42],
+            [cx + t * 0.42 - tw * 0.65, cy + t * 0.42 + th],
+            [0.06, 0.07, 0.09, rgba[3] * 0.85],
+        );
+        self.push_tri([cx - tw * 0.65, cy - th], [cx + tw * 0.95, cy], [cx - tw * 0.65, cy + th], rgba);
+    }
+
+    fn draw_icon_gamepad(&mut self, hidden: bool, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let base = |this: &mut Self, slash: bool, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
+            let hw = h * 0.78;
+            let hh = h * 0.48;
+            let dx = ox - hw * 0.42;
+            let dsz = hh * 0.42;
+            let dot_r = lt * 0.72;
+            this.push_rect_outline(ox, oy, hw, hh, lt, c);
+            this.push_line(dx - dsz, oy, dx + dsz, oy, lt * 0.9, c);
+            this.push_line(dx, oy - dsz, dx, oy + dsz, lt * 0.9, c);
+            this.push_circle(ox + hw * 0.30, oy + hh * 0.22, dot_r, c);
+            this.push_circle(ox + hw * 0.56, oy - hh * 0.22, dot_r, c);
+            if slash {
+                this.push_line(ox - hw * 0.88, oy + hh * 1.10, ox + hw * 0.88, oy - hh * 1.10, lt * 1.05, [0.96, 0.34, 0.36, c[3]]);
+            }
+        };
+        base(self, false, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
+        base(self, hidden, cx, cy, t, rgba);
+    }
+
+    fn draw_icon_pip(&mut self, pip_open: bool, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let base = |this: &mut Self, open: bool, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
+            let hw = h * 0.76;
+            let hh = h * 0.50;
+            let iw = hw * 0.40;
+            let ih = hh * 0.42;
+            let ix = ox - hw + iw + lt * 1.35;
+            let iy = oy - hh + ih + lt * 1.35;
+            this.push_rect_outline(ox, oy, hw, hh, lt, c);
+            if open {
+                this.push_quad([ix - iw, iy - ih], [ix + iw, iy - ih], [ix + iw, iy + ih], [ix - iw, iy + ih], [0.32, 0.88, 0.98, c[3]]);
+            } else {
+                this.push_rect_outline(ix, iy, iw, ih, lt * 0.85, c);
+            }
+        };
+        base(self, false, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
+        base(self, pip_open, cx, cy, t, rgba);
+    }
+
+    fn draw_icon_ff(&mut self, ff_on: bool, speed_idx: u8, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let base = |this: &mut Self, ox: f32, oy: f32, c: [f32; 4]| {
+            let count = if ff_on && speed_idx >= 3 { 3 } else { 2 };
+            let th = h * 0.42;
+            let tw = h * 0.38;
+            let step = tw * 1.15;
+            let y_off = if ff_on { -h * 0.08 } else { 0.0 };
+            let start_x = ox - (count as f32 - 1.0) * step * 0.5;
+            for i in 0..count {
+                let tx = start_x + (i as f32) * step;
+                this.push_tri([tx - tw * 0.55, oy + y_off - th], [tx + tw * 0.72, oy + y_off], [tx - tw * 0.55, oy + y_off + th], c);
+            }
+            if ff_on {
+                let pips = (speed_idx as usize + 1).clamp(1, 4);
+                let pip_r = t * 0.62;
+                let pstep = pip_r * 3.1;
+                let px0 = ox - (pips as f32 - 1.0) * pstep * 0.5;
+                let py = oy + h * 0.48;
+                for i in 0..pips {
+                    this.push_circle(px0 + (i as f32) * pstep, py, pip_r, c);
+                }
+            }
+        };
+        base(self, cx + t * 0.40, cy + t * 0.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
+        base(self, cx, cy, rgba);
+    }
+
+    fn draw_icon_menu_bars(&mut self, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
+        let base = |this: &mut Self, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
+            let hw = h * 0.56;
+            let dy = h * 0.32;
+            this.push_line(ox - hw, oy - dy, ox + hw, oy - dy, lt, c);
+            this.push_line(ox - hw, oy, ox + hw, oy, lt, c);
+            this.push_line(ox - hw, oy + dy, ox + hw, oy + dy, lt, c);
+        };
+        base(self, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
+        base(self, cx, cy, t, rgba);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multitouch_buttons_circle_pad_and_stylus_work_together() {
+        let cfg = PokeZConfig::default();
+        let mut ctrl = TouchController::default();
+        let (ww, wh) = (2160.0, 1848.0);
+        let safe = [0.0, 0.0, ww, wh];
+        ctrl.update_layout(ww, wh, safe, &cfg);
+        let l = ctrl.layout;
+
+        // Finger 1 holds D-pad Right
+        ctrl.pointer_down(1, l.dpad.cx + l.dpad.r * 0.65, l.dpad.cy, ww, wh, safe, &cfg);
+        // Finger 2 holds A button
+        ctrl.pointer_down(2, l.face[0].cx, l.face[0].cy, ww, wh, safe, &cfg);
+        // Finger 3 touches bottom-screen stylus area
+        ctrl.pointer_down(3, ww * 0.5, wh * 0.6, ww, wh, safe, &cfg);
+
+        assert_ne!(ctrl.pad_bits() & bits::RIGHT, 0);
+        assert_ne!(ctrl.pad_bits() & bits::A, 0);
+        assert_eq!(ctrl.stylus_window_pos(), Some((ww * 0.5, wh * 0.6)));
+
+        // Finger 4 tilts Circle Pad up-left
+        ctrl.pointer_down(4, l.cpad.cx - l.cpad.r * 0.5, l.cpad.cy - l.cpad.r * 0.5, ww, wh, safe, &cfg);
+        let c = ctrl.circle().unwrap();
+        assert!(c[0] < -0.3 && c[1] > 0.3);
+
+        // Tap FF pill
+        ctrl.pointer_down(5, l.ff_btn.cx, l.ff_btn.cy, ww, wh, safe, &cfg);
+        ctrl.pointer_up(5, l.ff_btn.cx, l.ff_btn.cy, &cfg);
+        assert!(ctrl.take_actions().toggled_ff);
+    }
+
+    #[test]
+    fn draw_emits_valid_indexed_mesh_both_themes() {
+        let mut ctrl = TouchController::default();
+        for theme in [0, 1] {
+            let cfg = PokeZConfig { ui_theme: theme, ..PokeZConfig::default() };
+            let mut overlay = Overlay::default();
+            ctrl.draw(2160, 1848, [0.0, 0.0, 2160.0, 1848.0], &cfg, true, true, &mut overlay);
+            assert_eq!(overlay.textures.len(), 1);
+            assert_eq!(overlay.meshes.len(), 1);
+            let mesh = &overlay.meshes[0];
+            assert!(!mesh.vertices.is_empty());
+            assert_eq!(mesh.indices.len() % 3, 0);
+            assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()));
+        }
+    }
+}

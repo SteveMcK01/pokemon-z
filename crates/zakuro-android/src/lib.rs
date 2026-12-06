@@ -21,6 +21,8 @@ mod input;
 #[cfg(target_os = "android")]
 mod platform;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_config;
+#[cfg(any(target_os = "android", test))]
 mod pacing;
 #[cfg(any(target_os = "android", test))]
 mod presentation;
@@ -39,6 +41,8 @@ mod sensors;
 pub mod settings;
 #[cfg(any(target_os = "android", test))]
 mod storage;
+#[cfg(any(target_os = "android", test))]
+mod touch_controls;
 mod transform;
 
 #[cfg(target_os = "android")]

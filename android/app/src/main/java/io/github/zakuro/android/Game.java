@@ -23,6 +23,8 @@ public final class Game extends NativeActivity {
     private native void nativeSecondTouch(boolean pressed, float x, float y, int width, int height);
     private native void nativeKeyboard(String text, int button);
     private native String nativeRoomStatus();
+    private native void nativeReloadPokeZConfig();
+    private native void nativeSafeInsets(int left, int top, int right, int bottom);
     private android.hardware.display.DisplayManager displays;
     private android.app.Presentation secondDisplay;
     private int failedSecondDisplay = -1;
@@ -260,8 +262,10 @@ public final class Game extends NativeActivity {
         if(menuOpen || errorDialog!=null || isFinishing()) return;
         menuOpen=true; nativeCommand(PAUSE);
         // Two per row in reading order; the index is the case in pauseAction.
-        String[] entries={"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Local wireless room…"};
-        if(!GameImport.nightly(this)) entries=java.util.Arrays.copyOf(entries,10); // stable has no network permission
+        boolean nightly = GameImport.nightly(this);
+        String[] entries = nightly
+                ? new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Local wireless room…"}
+                : new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…"};
         Palette p=palette;
         android.widget.LinearLayout card=new android.widget.LinearLayout(this);
         card.setOrientation(android.widget.LinearLayout.VERTICAL); card.setPadding(p.dp(24),p.dp(22),p.dp(24),p.dp(22));
@@ -319,9 +323,23 @@ public final class Game extends NativeActivity {
             case 7: hud.postDelayed(this::screenshot,250); break; // once the menu is gone
             case 8: confirmRestart(); break;
             case 9: confirmExit(); break;
-            case 10: roomMenu(); break;
+            case 10: openPokeZSettings(); break;
+            case 11: roomMenu(); break;
         }
         return true;
+    }
+    private void openPokeZSettings() {
+        menuOpen = false;
+        PokeZConfig.showSettingsDialog(
+                this,
+                palette,
+                () -> {
+                    nativeReloadPokeZConfig();
+                    nativeCommand(RESUME);
+                },
+                this::pauseMenu,
+                null,
+                null);
     }
     /** The game's cheat file changed in its settings: the core reads it again, enhancements stay as they are. */
     void reloadCheats() { nativeCommand(RELOADCHEATS); }
@@ -574,6 +592,8 @@ public final class Game extends NativeActivity {
             String id = getIntent().getStringExtra("game_id");
             saveGuard = SaveArchive.lock(getFilesDir(), id);
             SaveArchive.recover(getFilesDir(), id);
+            String syncMsg = SaveManager.syncFromExternalLocked(this, id);
+            if (syncMsg != null) android.util.Log.i("Zakuro", syncMsg);
             return null;
         } catch (Exception e) {
             return "Cannot open saves. " + e.getMessage();
@@ -586,6 +606,15 @@ public final class Game extends NativeActivity {
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         fullscreen();
+        getWindow().getDecorView().setOnApplyWindowInsetsListener((v, insets) -> {
+            android.view.DisplayCutout cutout = insets.getDisplayCutout();
+            int l = cutout != null ? Math.max(cutout.getSafeInsetLeft(), 0) : 0;
+            int t = cutout != null ? Math.max(cutout.getSafeInsetTop(), 0) : 0;
+            int r = cutout != null ? Math.max(cutout.getSafeInsetRight(), 0) : 0;
+            int b = cutout != null ? Math.max(cutout.getSafeInsetBottom(), 0) : 0;
+            nativeSafeInsets(l, t, r, b);
+            return v.onApplyWindowInsets(insets);
+        });
         overlays();
         displays = (android.hardware.display.DisplayManager)getSystemService(DISPLAY_SERVICE);
         displays.registerDisplayListener(displayListener,hud); updateSecondDisplay();
@@ -659,6 +688,8 @@ public final class Game extends NativeActivity {
             try { saveGuard.close(); } catch (java.io.IOException e) { android.util.Log.w("Zakuro", "Closing save lock", e); }
             saveGuard = null;
         }
+        String gameId = getIntent().getStringExtra("game_id");
+        if (gameId != null) SaveManager.syncToExternalAsync(getApplicationContext(), gameId);
         if (pendingRestart != null) {
             android.content.Intent next = pendingRestart;
             pendingRestart = null;
@@ -698,6 +729,8 @@ public final class Game extends NativeActivity {
     @Override protected void onPause() {
         playClock.removeCallbacks(playCheckpoint);
         recordPlay(true);
+        String gameId = getIntent().getStringExtra("game_id");
+        if (gameId != null) SaveManager.syncToExternalAsync(getApplicationContext(), gameId);
         super.onPause(); // last: a native fault in here must not lose the record
     }
     private void fullscreen() {

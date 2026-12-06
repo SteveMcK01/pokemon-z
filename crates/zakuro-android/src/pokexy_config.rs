@@ -1,0 +1,133 @@
+//! Persistent Pokémon Z overlay, theme, controller, and fast-forward config.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const CONFIG_FILE: &str = "pokexy_settings.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PokeZConfig {
+    /// 0 = Gen 1 Kanto Pokédex (default), 1 = Classic Slate
+    pub ui_theme: u8,
+    pub touch_visible: bool,
+    pub touch_scale: u32,
+    pub touch_opacity: u32,
+    /// 0 = 2x, 1 = 3x, 2 = 4x, 3 = Max (unlimited)
+    pub fast_forward_speed: u8,
+    pub pip_enabled: bool,
+    pub pip_collapsed: bool,
+    pub external_save_uri: String,
+    pub external_save_label: String,
+}
+
+impl Default for PokeZConfig {
+    fn default() -> Self {
+        Self {
+            ui_theme: 0,
+            touch_visible: true,
+            touch_scale: 100,
+            touch_opacity: 85,
+            fast_forward_speed: 1,
+            pip_enabled: true,
+            pip_collapsed: true,
+            external_save_uri: String::new(),
+            external_save_label: String::new(),
+        }
+    }
+}
+
+impl PokeZConfig {
+    pub fn clamped(mut self) -> Self {
+        self.ui_theme = if self.ui_theme == 1 { 1 } else { 0 };
+        self.touch_scale = self.touch_scale.clamp(70, 140);
+        self.touch_opacity = self.touch_opacity.clamp(20, 100);
+        self.fast_forward_speed = self.fast_forward_speed.min(3);
+        self
+    }
+
+    pub fn fast_forward_percent(&self) -> u32 {
+        match self.fast_forward_speed {
+            0 => 200,
+            1 => 300,
+            2 => 400,
+            _ => 0,
+        }
+    }
+
+    pub fn load(files_dir: &Path) -> Self {
+        let path = files_dir.join(CONFIG_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<Self>(&text)
+                .map(Self::clamped)
+                .unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, files_dir: &Path) -> Result<(), String> {
+        let path = files_dir.join(CONFIG_FILE);
+        let tmp = files_dir.join(format!("{CONFIG_FILE}.tmp"));
+        let json = serde_json::to_string_pretty(&self.clone().clamped())
+            .map_err(|e| format!("serialize PokeZConfig: {e}"))?;
+        fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+        Ok(())
+    }
+}
+
+static RELOAD_FLAG: AtomicBool = AtomicBool::new(false);
+
+pub fn request_reload() {
+    RELOAD_FLAG.store(true, Ordering::Release);
+}
+
+pub fn take_reload() -> bool {
+    RELOAD_FLAG.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeReloadPokeZConfig(
+    _env: jni::JNIEnv<'_>,
+    _obj: jni::objects::JObject<'_>,
+) {
+    request_reload();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_clamping() {
+        let dir = std::env::temp_dir().join(format!("pokez-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = PokeZConfig {
+            ui_theme: 9,
+            touch_visible: false,
+            touch_scale: 250,
+            touch_opacity: 5,
+            fast_forward_speed: 2,
+            pip_enabled: true,
+            pip_collapsed: false,
+            external_save_uri: "content://tree/abc".to_owned(),
+            external_save_label: "PKForgeSaves".to_owned(),
+        }
+        .clamped();
+        assert_eq!(cfg.ui_theme, 0);
+        assert_eq!(cfg.touch_scale, 140);
+        assert_eq!(cfg.touch_opacity, 20);
+        assert_eq!(cfg.fast_forward_percent(), 400);
+
+        cfg.save(&dir).unwrap();
+        let loaded = PokeZConfig::load(&dir);
+        assert_eq!(loaded, cfg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,297 @@
+package io.github.zakuro.android;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import org.json.JSONObject;
+
+/**
+ * Shared persistent settings for Pokémon Z (theme, virtual 3DS controller,
+ * fast-forward speed, PiP toggle, and external PKForge save folder).
+ * Stored in <filesDir>/pokexy_settings.json so both Java UI and Rust runtime read/write it.
+ */
+final class PokeZConfig {
+    static final String FILE_NAME = "pokexy_settings.json";
+    static final String[] THEME_NAMES = {"Gen 1 Kanto Pokédex", "Classic Slate"};
+    static final String[] FF_SPEED_NAMES = {"2x", "3x", "4x", "Max"};
+
+    int uiTheme = 0; // 0 = Gen 1 Kanto Pokedex (default), 1 = Classic Slate
+    boolean touchVisible = true;
+    int touchScale = 100; // 70..140
+    int touchOpacity = 85; // 20..100
+    int fastForwardSpeed = 1; // 0=2x, 1=3x, 2=4x, 3=Max
+    boolean pipEnabled = true;
+    boolean pipCollapsed = true;
+    String externalSaveUri = "";
+    String externalSaveLabel = "";
+
+    private void clamp() {
+        uiTheme = (uiTheme == 1) ? 1 : 0;
+        touchScale = Math.max(70, Math.min(140, touchScale));
+        touchOpacity = Math.max(20, Math.min(100, touchOpacity));
+        fastForwardSpeed = Math.max(0, Math.min(3, fastForwardSpeed));
+        if (externalSaveUri == null) externalSaveUri = "";
+        if (externalSaveLabel == null) externalSaveLabel = "";
+    }
+
+    static PokeZConfig load(Context context) {
+        PokeZConfig cfg = new PokeZConfig();
+        File file = new File(context.getFilesDir(), FILE_NAME);
+        if (!file.isFile()) {
+            cfg.clamp();
+            return cfg;
+        }
+        try (FileInputStream in = new FileInputStream(file)) {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            int n;
+            while ((n = in.read(chunk)) > 0 && buf.size() < 65536) {
+                buf.write(chunk, 0, n);
+            }
+            JSONObject obj = new JSONObject(buf.toString("UTF-8"));
+            cfg.uiTheme = obj.optInt("ui_theme", cfg.uiTheme);
+            cfg.touchVisible = obj.optBoolean("touch_visible", cfg.touchVisible);
+            cfg.touchScale = obj.optInt("touch_scale", cfg.touchScale);
+            cfg.touchOpacity = obj.optInt("touch_opacity", cfg.touchOpacity);
+            cfg.fastForwardSpeed = obj.optInt("fast_forward_speed", cfg.fastForwardSpeed);
+            cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
+            cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
+            cfg.externalSaveUri = obj.optString("external_save_uri", "");
+            cfg.externalSaveLabel = obj.optString("external_save_label", "");
+        } catch (Exception ignored) {
+        }
+        cfg.clamp();
+        return cfg;
+    }
+
+    void save(Context context) throws IOException {
+        clamp();
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("ui_theme", uiTheme);
+            obj.put("touch_visible", touchVisible);
+            obj.put("touch_scale", touchScale);
+            obj.put("touch_opacity", touchOpacity);
+            obj.put("fast_forward_speed", fastForwardSpeed);
+            obj.put("pip_enabled", pipEnabled);
+            obj.put("pip_collapsed", pipCollapsed);
+            obj.put("external_save_uri", externalSaveUri);
+            obj.put("external_save_label", externalSaveLabel);
+        } catch (Exception e) {
+            throw new IOException("Cannot encode Pokémon Z settings", e);
+        }
+        File dir = context.getFilesDir();
+        File target = new File(dir, FILE_NAME);
+        File tmp = new File(dir, FILE_NAME + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(obj.toString(2).getBytes(StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        if (!tmp.renameTo(target)) {
+            throw new IOException("Cannot save " + FILE_NAME);
+        }
+    }
+
+    static void showSettingsDialog(
+            Activity activity,
+            Palette p,
+            Runnable onSaved,
+            Runnable onCancel,
+            Runnable onPickSaveFolder,
+            Runnable onResetSaveFolder) {
+        PokeZConfig cfg = load(activity);
+
+        LinearLayout content = new LinearLayout(activity);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(p.dp(20), p.dp(12), p.dp(20), p.dp(12));
+
+        TextView themeHeading = new TextView(activity);
+        themeHeading.setText("Overlay Hardware Theme");
+        themeHeading.setTextSize(15);
+        themeHeading.setTextColor(p.ink);
+        content.addView(themeHeading);
+
+        RadioGroup themeGroup = new RadioGroup(activity);
+        themeGroup.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < THEME_NAMES.length; i++) {
+            RadioButton rb = new RadioButton(activity);
+            rb.setId(0x2100 + i);
+            rb.setText(THEME_NAMES[i]);
+            rb.setTextColor(p.ink);
+            rb.setMinHeight(p.dp(42));
+            themeGroup.addView(rb);
+        }
+        themeGroup.check(0x2100 + cfg.uiTheme);
+        content.addView(themeGroup);
+
+        CheckBox showPad = new CheckBox(activity);
+        showPad.setText("Show virtual 3DS controller");
+        showPad.setTextColor(p.ink);
+        showPad.setChecked(cfg.touchVisible);
+        showPad.setMinHeight(p.dp(48));
+        content.addView(showPad);
+
+        TextView scaleLabel = new TextView(activity);
+        scaleLabel.setText("Controller scale: " + cfg.touchScale + "%");
+        scaleLabel.setTextColor(p.ink);
+        content.addView(scaleLabel);
+
+        SeekBar scaleBar = new SeekBar(activity);
+        scaleBar.setMax(70); // 70..140
+        scaleBar.setProgress(cfg.touchScale - 70);
+        scaleBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int progress, boolean user) {
+                scaleLabel.setText("Controller scale: " + (70 + progress) + "%");
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        content.addView(scaleBar);
+
+        TextView opacityLabel = new TextView(activity);
+        opacityLabel.setText("Controller opacity: " + cfg.touchOpacity + "%");
+        opacityLabel.setTextColor(p.ink);
+        opacityLabel.setPadding(0, p.dp(8), 0, 0);
+        content.addView(opacityLabel);
+
+        SeekBar opacityBar = new SeekBar(activity);
+        opacityBar.setMax(80); // 20..100
+        opacityBar.setProgress(cfg.touchOpacity - 20);
+        opacityBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int progress, boolean user) {
+                opacityLabel.setText("Controller opacity: " + (20 + progress) + "%");
+            }
+            public void onStartTrackingTouch(SeekBar sb) {}
+            public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        content.addView(opacityBar);
+
+        TextView ffHeading = new TextView(activity);
+        ffHeading.setText("Fast-Forward Speed (1x audio pitch)");
+        ffHeading.setTextSize(15);
+        ffHeading.setTextColor(p.ink);
+        ffHeading.setPadding(0, p.dp(12), 0, p.dp(4));
+        content.addView(ffHeading);
+
+        RadioGroup ffGroup = new RadioGroup(activity);
+        ffGroup.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < FF_SPEED_NAMES.length; i++) {
+            RadioButton rb = new RadioButton(activity);
+            rb.setId(0x2200 + i);
+            rb.setText(FF_SPEED_NAMES[i]);
+            rb.setTextColor(p.ink);
+            rb.setPadding(0, 0, p.dp(12), 0);
+            ffGroup.addView(rb);
+        }
+        ffGroup.check(0x2200 + cfg.fastForwardSpeed);
+        content.addView(ffGroup);
+
+        AlertDialog[] holder = new AlertDialog[1];
+        if (onPickSaveFolder != null) {
+            TextView saveHeading = new TextView(activity);
+            saveHeading.setText("PKForge External Save Folder (raw main save)");
+            saveHeading.setTextSize(15);
+            saveHeading.setTextColor(p.ink);
+            saveHeading.setPadding(0, p.dp(14), 0, p.dp(2));
+            content.addView(saveHeading);
+
+            TextView saveStatus = new TextView(activity);
+            saveStatus.setText(cfg.externalSaveLabel.isEmpty()
+                    ? "Default (internal storage only)"
+                    : "Active: " + cfg.externalSaveLabel);
+            saveStatus.setTextSize(13);
+            saveStatus.setTextColor(p.muted);
+            content.addView(saveStatus);
+
+            LinearLayout folderBtns = new LinearLayout(activity);
+            folderBtns.setOrientation(LinearLayout.HORIZONTAL);
+            folderBtns.setPadding(0, p.dp(6), 0, 0);
+
+            Button pickBtn = new Button(activity);
+            pickBtn.setText("Choose Folder…");
+            pickBtn.setAllCaps(false);
+            pickBtn.setBackground(p.button(Palette.SECONDARY));
+            pickBtn.setTextColor(p.label(p.ink));
+            pickBtn.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                onPickSaveFolder.run();
+            });
+            folderBtns.addView(pickBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            Button resetBtn = new Button(activity);
+            resetBtn.setText("Reset Default");
+            resetBtn.setAllCaps(false);
+            resetBtn.setBackground(p.button(Palette.SECONDARY));
+            resetBtn.setTextColor(p.label(p.ink));
+            resetBtn.setEnabled(!cfg.externalSaveUri.isEmpty());
+            resetBtn.setOnClickListener(v -> {
+                cfg.externalSaveUri = "";
+                cfg.externalSaveLabel = "";
+                try {
+                    cfg.save(activity);
+                    saveStatus.setText("Default (internal storage only)");
+                    resetBtn.setEnabled(false);
+                    if (onResetSaveFolder != null) onResetSaveFolder.run();
+                } catch (IOException e) {
+                    Toast.makeText(activity, e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+            LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            resetLp.setMargins(p.dp(8), 0, 0, 0);
+            folderBtns.addView(resetBtn, resetLp);
+            content.addView(folderBtns);
+        }
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.addView(content);
+
+        final boolean[] handled = {false};
+        AlertDialog dialog = new AlertDialog.Builder(activity, p.dialogTheme())
+                .setTitle("Pokémon Z Settings")
+                .setView(scroll)
+                .setPositiveButton("Save", (d, w) -> {
+                    handled[0] = true;
+                    int checkedTheme = themeGroup.getCheckedRadioButtonId() - 0x2100;
+                    cfg.uiTheme = (checkedTheme == 1) ? 1 : 0;
+                    cfg.touchVisible = showPad.isChecked();
+                    cfg.touchScale = 70 + scaleBar.getProgress();
+                    cfg.touchOpacity = 20 + opacityBar.getProgress();
+                    int checkedFf = ffGroup.getCheckedRadioButtonId() - 0x2200;
+                    cfg.fastForwardSpeed = Math.max(0, Math.min(3, checkedFf));
+                    try {
+                        cfg.save(activity);
+                        if (onSaved != null) onSaved.run();
+                    } catch (IOException e) {
+                        Toast.makeText(activity, e.getMessage(), Toast.LENGTH_LONG).show();
+                        if (onCancel != null) onCancel.run();
+                    }
+                })
+                .setNegativeButton("Cancel", (d, w) -> {
+                    handled[0] = true;
+                    if (onCancel != null) onCancel.run();
+                })
+                .create();
+        dialog.setOnCancelListener(d -> {
+            if (!handled[0] && onCancel != null) onCancel.run();
+        });
+        holder[0] = dialog;
+        dialog.show();
+        p.dialog(dialog, false);
+    }
+}

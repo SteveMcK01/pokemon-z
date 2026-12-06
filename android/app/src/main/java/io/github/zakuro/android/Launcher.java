@@ -20,10 +20,10 @@ import java.util.*;
 
 /** Native widgets retain touch, D-pad, font scaling and accessibility behavior. */
 public final class Launcher extends Activity {
-    private static final int IMPORT = 1, REPLACE_CODE = 2, REPLACE_TEXTURES = 3, IMPORT_DRIVER = 4, EXPORT_SAVE = 5, RESTORE_SAVE = 6, EXPORT_FRONTEND = 7, READ_IISU = 8, WRITE_IISU = 9, REPLACE_MODS = 10, IMPORT_LOSSLESS = 11, EXPORT_DIAGNOSTICS = 12, EXPORT_SETTINGS = 13, IMPORT_SETTINGS = 14, IMPORT_CHEATS = 15, IMPORT_ADDON = 16, IMPORT_CAMERA = 17, BUILD_ROM = 18;
+    private static final int IMPORT = 1, REPLACE_CODE = 2, REPLACE_TEXTURES = 3, IMPORT_DRIVER = 4, EXPORT_SAVE = 5, RESTORE_SAVE = 6, EXPORT_FRONTEND = 7, READ_IISU = 8, WRITE_IISU = 9, REPLACE_MODS = 10, IMPORT_LOSSLESS = 11, EXPORT_DIAGNOSTICS = 12, EXPORT_SETTINGS = 13, IMPORT_SETTINGS = 14, IMPORT_CHEATS = 15, IMPORT_ADDON = 16, IMPORT_CAMERA = 17, BUILD_ROM = 18, PICK_SAVE_FOLDER = 19, EXPORT_CODE = 20;
     private String pendingSaveId;
     private Uri pendingIisu;
-    private String pendingCodeId, pendingTextureId, pendingModId, pendingDriverId, pendingCheatId, pendingAddonId, pendingCameraId;
+    private String pendingCodeId, pendingTextureId, pendingModId, pendingDriverId, pendingCheatId, pendingAddonId, pendingCameraId, pendingExportCodeId;
     private boolean pendingIncludeTextures;
     private int pendingBuildJobs = 1;
     private LinearLayout list;
@@ -60,6 +60,7 @@ public final class Launcher extends Activity {
             pendingCodeId = state.getString("pendingCodeId"); pendingTextureId = state.getString("pendingTextureId"); pendingModId = state.getString("pendingModId"); pendingCheatId = state.getString("pendingCheatId"); pendingAddonId = state.getString("pendingAddonId"); pendingCameraId = state.getString("pendingCameraId");
             pendingDriverId = state.getString("pendingDriverId");
             pendingSaveId = state.getString("pendingSaveId");
+            pendingExportCodeId = state.getString("pendingExportCodeId");
             pendingIncludeTextures = state.getBoolean("pendingIncludeTextures", false);
             pendingBuildJobs = state.getInt("pendingBuildJobs", 1);
         }
@@ -291,6 +292,39 @@ public final class Launcher extends Activity {
             if (result == RESULT_OK && id != null && intent != null && intent.getData() != null)
                 task.importCamera(getApplicationContext(), id, intent.getData());
         }
+        if (request == PICK_SAVE_FOLDER && result == RESULT_OK && intent != null && intent.getData() != null) {
+            Uri treeUri = intent.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (SecurityException ignored) {}
+            try {
+                PokeZConfig cfg = PokeZConfig.load(this);
+                cfg.externalSaveUri = treeUri.toString();
+                cfg.externalSaveLabel = SaveManager.describeTreeUri(this, treeUri);
+                cfg.save(this);
+                Toast.makeText(this, "PKForge save folder set: " + cfg.externalSaveLabel, Toast.LENGTH_LONG).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Cannot save folder: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
+        if (request == EXPORT_CODE) {
+            String id = pendingExportCodeId; pendingExportCodeId = null;
+            if (result == RESULT_OK && id != null && intent != null && intent.getData() != null) {
+                Uri destUri = intent.getData();
+                new Thread(() -> {
+                    String msg;
+                    try {
+                        long bytes = SaveManager.exportNativeCode(getApplicationContext(), id, destUri);
+                        msg = "Exported title.so (" + (bytes / 1024) + " KB)";
+                    } catch (Exception e) {
+                        msg = "Export failed: " + e.getMessage();
+                    }
+                    final String text = msg;
+                    runOnUiThread(() -> Toast.makeText(Launcher.this, text, Toast.LENGTH_LONG).show());
+                }, "pokez-export-so").start();
+            }
+        }
     }
     @Override protected void onSaveInstanceState(Bundle state) {
         if(pendingIisu!=null) state.putString("pendingIisu",pendingIisu.toString());
@@ -302,6 +336,7 @@ public final class Launcher extends Activity {
         if (pendingCheatId != null) state.putString("pendingCheatId", pendingCheatId);
         if (pendingAddonId != null) state.putString("pendingAddonId", pendingAddonId);
         if (pendingCameraId != null) state.putString("pendingCameraId", pendingCameraId);
+        if (pendingExportCodeId != null) state.putString("pendingExportCodeId", pendingExportCodeId);
         state.putBoolean("pendingIncludeTextures", pendingIncludeTextures);
         state.putInt("pendingBuildJobs", pendingBuildJobs);
         super.onSaveInstanceState(state);
@@ -336,6 +371,7 @@ public final class Launcher extends Activity {
     private void tools() {
         String[][] items = {
             {"Build ROM on-device (.3ds / .cci)…", "Compile a decrypted Pokémon X or Pokémon Y ROM directly on your phone (no PC required)."},
+            {"Pokémon Z overlay & save settings…", "Gen 1 Pokédex / Classic Slate theme, controller size & opacity, fast-forward speed, and PKForge save folder."},
             {"Sort: " + SORTS[sortOrder()], "Change the library order: last played, name, or play time."},
             {"Default settings…", "Settings every game starts with until you change them in that game's Settings."},
             {"Setup help", "What a game folder needs, and how to play."},
@@ -345,8 +381,8 @@ public final class Launcher extends Activity {
             {"Export settings…", "Save every game's settings and controller mapping to a file."},
             {"Import settings…", "Load a file saved with Export settings. If anything in it is invalid, nothing is changed."},
             {"Check for updates…", "Look for a newer Pokémon Z on GitHub, and choose whether to check when the app opens."}};
-        chooser("Menu", GameImport.nightly(this) ? items : Arrays.copyOf(items, 9), // nightly build only: self-update not yet run on a device
-            new Runnable[]{this::startBuildRom, this::nextSort, () -> SettingsDialog.show(this, GameSettings.DEFAULTS, null, "All games", false, this::showLibrary, null, null, null, null), () -> help(false), this::frontends, () -> StorageDialog.show(this), this::exportDiagnostics, this::exportSettings, this::importSettings, this::updates});
+        chooser("Menu", GameImport.nightly(this) ? items : Arrays.copyOf(items, 10), // nightly build only: self-update not yet run on a device
+            new Runnable[]{this::startBuildRom, this::openPokeZSettings, this::nextSort, () -> SettingsDialog.show(this, GameSettings.DEFAULTS, null, "All games", false, this::showLibrary, null, null, null, null), () -> help(false), this::frontends, () -> StorageDialog.show(this), this::exportDiagnostics, this::exportSettings, this::importSettings, this::updates});
     }
     /** Menu > Check for updates (nightly build only): the launch check switch and a check now. */
     private void updates() {
@@ -370,12 +406,15 @@ public final class Launcher extends Activity {
     }
     /** The tile's touch-only ⋯: Settings, Saves, and Pin where the home screen supports it (nightly build only). */
     private void more(String id) {
-        String[][] items = {{"Settings", "Resolution, textures, controls and native code."}, {"Saves", "Export or restore this game's in-game saves."},
+        String[][] items = {
+            {"Settings", "Resolution, textures, controls and native code."},
+            {"Saves", "PKForge save slots, external folder sync, and ZIP backup/restore."},
+            {"Export built title.so…", "Save this game's compiled native ARM64 title.so to phone storage for reuse or backup."},
             {"Pin to home screen", "Start this game from an icon on your home screen."}};
         ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
         boolean pinnable = GameImport.nightly(this) && shortcuts != null && shortcuts.isRequestPinShortcutSupported(); // pinning not yet run on a device
-        chooser(names.get(id), pinnable ? items : Arrays.copyOf(items, 2),
-            new Runnable[]{() -> options(id), () -> saves(id), () -> pin(id)});
+        chooser(names.get(id), pinnable ? items : Arrays.copyOf(items, 3),
+            new Runnable[]{() -> options(id), () -> saves(id), () -> exportCode(id), () -> pin(id)});
     }
     /** A list of labelled actions; items[i] = {label, one-line effect}. */
     private void chooser(String title, String[][] items, Runnable[] actions) {
@@ -412,11 +451,130 @@ public final class Launcher extends Activity {
     private void importSettings() { pickDocument(false, "*/*", null, IMPORT_SETTINGS); }
     void saves(String id) {
         if (busyNotice()) return;
-        controllerDialog(new AlertDialog.Builder(this, p.dialogTheme()).setTitle("Saves · " + name(id))
-                .setMessage("Export your in-game saves to Downloads, an SD card or cloud storage. The ZIP contains ordinary save files you can extract on a computer.\n\nSave in-game and exit to the library first. Restore accepts a Zakuroishi save ZIP for this game. Quick save states are separate and are not included.")
-                .setPositiveButton("Export ZIP…", (d, w) -> pickSave(id, false))
-                .setNeutralButton("Restore ZIP…", (d, w) -> pickSave(id, true))
-                .setNegativeButton("Cancel", null).create()).show();
+        String[][] items = {
+            {"Backup / Restore Slots (1–3)…", "Save or restore raw PKForge-compatible main save snapshots in 3 local atomic slots."},
+            {"Sync with PKForge Save Folder", "Manually push/pull raw 415 KB Gen 6 main save files with your chosen external folder."},
+            {"Export Save ZIP…", "Package all in-game save files into a ZIP archive."},
+            {"Restore Save ZIP…", "Restore in-game saves from a previously exported ZIP archive."}};
+        chooser("Saves · " + name(id), items,
+            new Runnable[]{() -> openSaveSlots(id), () -> syncExternalSaveNow(id), () -> pickSave(id, false), () -> pickSave(id, true)});
+    }
+
+    private void openPokeZSettings() {
+        PokeZConfig.showSettingsDialog(
+                this,
+                p,
+                () -> Toast.makeText(this, "Pokémon Z settings saved", Toast.LENGTH_SHORT).show(),
+                null,
+                this::pickSaveFolder,
+                () -> Toast.makeText(this, "External save folder reset to default", Toast.LENGTH_SHORT).show());
+    }
+
+    private void pickSaveFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, PICK_SAVE_FOLDER);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "No folder picker is available on this device.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openSaveSlots(String id) {
+        LinearLayout content = column();
+        content.setPadding(dp(20), dp(12), dp(20), dp(12));
+        content.addView(text("Raw decrypted 415 KB Gen 6 main saves — directly compatible with PKForge.", 13, p.muted));
+        TextView[] labels = new TextView[3];
+        AlertDialog[] holder = new AlertDialog[1];
+        for (int s = 1; s <= 3; s++) {
+            final int slot = s;
+            LinearLayout row = column();
+            row.setPadding(0, dp(12), 0, dp(6));
+            TextView lbl = text("Slot " + slot + " · " + SaveManager.slotInfo(this, id, slot), 15, p.ink);
+            labels[slot - 1] = lbl;
+            row.addView(lbl);
+
+            LinearLayout btns = new LinearLayout(this);
+            btns.setPadding(0, dp(6), 0, 0);
+            Button saveBtn = button("Save Slot " + slot, false, "slot.save." + slot);
+            saveBtn.setOnClickListener(v -> new Thread(() -> {
+                String msg;
+                try { msg = SaveManager.backupSlot(getApplicationContext(), id, slot); }
+                catch (Exception e) { msg = e.getMessage(); }
+                final String finalMsg = msg;
+                runOnUiThread(() -> {
+                    lbl.setText("Slot " + slot + " · " + SaveManager.slotInfo(Launcher.this, id, slot));
+                    Toast.makeText(Launcher.this, finalMsg, Toast.LENGTH_LONG).show();
+                });
+            }, "pokez-slot-save").start());
+            btns.addView(saveBtn, new LinearLayout.LayoutParams(0, -2, 1));
+
+            Button restoreBtn = button("Restore", false, "slot.restore." + slot);
+            restoreBtn.setOnClickListener(v -> new Thread(() -> {
+                String msg;
+                try { msg = SaveManager.restoreSlot(getApplicationContext(), id, slot); }
+                catch (Exception e) { msg = e.getMessage(); }
+                final String finalMsg = msg;
+                runOnUiThread(() -> Toast.makeText(Launcher.this, finalMsg, Toast.LENGTH_LONG).show());
+            }, "pokez-slot-restore").start());
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, -2, 1);
+            rlp.setMargins(dp(8), 0, 0, 0);
+            btns.addView(restoreBtn, rlp);
+            row.addView(btns);
+            content.addView(row);
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        holder[0] = controllerDialog(new AlertDialog.Builder(this, p.dialogTheme())
+                .setTitle("Backup Slots · " + name(id))
+                .setView(scroll)
+                .setNegativeButton("Close", null)
+                .create());
+        holder[0].show();
+    }
+
+    private void syncExternalSaveNow(String id) {
+        PokeZConfig cfg = PokeZConfig.load(this);
+        if (cfg.externalSaveUri.isEmpty()) {
+            Toast.makeText(this, "Choose a PKForge External Save Folder first.", Toast.LENGTH_LONG).show();
+            openPokeZSettings();
+            return;
+        }
+        new Thread(() -> {
+            String pulled = SaveManager.syncFromExternal(getApplicationContext(), id);
+            String pushed = pulled == null ? SaveManager.syncToExternal(getApplicationContext(), id) : null;
+            final String msg = pulled != null ? pulled : (pushed != null ? pushed : "External PKForge save already up to date.");
+            runOnUiThread(() -> Toast.makeText(Launcher.this, msg, Toast.LENGTH_LONG).show());
+        }, "pokez-manual-sync").start();
+    }
+
+    private void exportCode(String id) {
+        if (busyNotice()) return;
+        File soFile;
+        try {
+            soFile = new File(GameImport.active(this, id), "code/title.so");
+        } catch (Exception e) {
+            Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!soFile.isFile() || soFile.length() == 0) {
+            Toast.makeText(this, "No built title.so found for this game.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        pendingExportCodeId = id;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/octet-stream");
+        intent.putExtra(Intent.EXTRA_TITLE, "title-" + id + ".so");
+        try {
+            startActivityForResult(intent, EXPORT_CODE);
+        } catch (ActivityNotFoundException e) {
+            pendingExportCodeId = null;
+            Toast.makeText(this, "No document picker is available on this device.", Toast.LENGTH_LONG).show();
+        }
     }
     private void pickSave(String id, boolean restore) {
         if (busyNotice()) return;

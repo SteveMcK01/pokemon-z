@@ -6,8 +6,10 @@ use crate::{
     pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
     presentation::cpu_pixels,
     platform,
+    pokexy_config::{self, PokeZConfig},
     sensors::Sensors,
     settings::{Advanced, Binding, RightStick},
+    touch_controls::TouchController,
 };
 use android_activity::{
     input::{Axis, InputEvent, KeyAction, MotionAction, Source},
@@ -56,6 +58,7 @@ struct Surface {
     shared: bool,
     settings: Advanced,
     cursor_texture: bool,
+    touch_texture: bool,
     cpu_images: [Option<zakuro_core::Screen>; 3],
 }
 impl Surface {
@@ -76,6 +79,7 @@ impl Surface {
             shared: false,
             settings: settings.clone(),
             cursor_texture: false,
+            touch_texture: false,
             cpu_images: [None, None, None],
         };
         surface.configure(settings);
@@ -147,6 +151,7 @@ impl Surface {
         &mut self,
         system: &mut System,
         cursor: Option<[f32; 2]>,
+        touch_overlay: Option<(&mut TouchController, [f32; 4], &PokeZConfig, bool)>,
     ) -> Result<(), PresentError> {
         let shown = geometry::places(
             &self.settings,
@@ -184,6 +189,13 @@ impl Surface {
         let bottom_pixels = cpu_pixels(&mut self.cpu_images[1], &bottom, bottom_gpu.is_some());
         let right_pixels = cpu_pixels(&mut self.cpu_images[2], right, right_gpu.is_some());
         let mut overlay = Overlay::default();
+        if let Some((touch_ctrl, safe, pz_cfg, ff_active)) = touch_overlay {
+            let width = self.window.0.width().max(1) as u32;
+            let height = self.window.0.height().max(1) as u32;
+            let upload = !self.touch_texture;
+            self.touch_texture = true;
+            touch_ctrl.draw(width, height, safe, pz_cfg, ff_active, upload, &mut overlay);
+        }
         if let Some(cursor) = cursor {
             self.cursor(cursor, &mut overlay);
         }
@@ -300,7 +312,14 @@ fn picture(
 static CPU_SCREENS: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
 
 impl Input {
-    fn read(&mut self, app: &AndroidApp, surface: Option<&Surface>, settings: &Advanced) {
+    fn read(
+        &mut self,
+        app: &AndroidApp,
+        surface: Option<&Surface>,
+        settings: &Advanced,
+        touch_ctrl: &mut TouchController,
+        pz_cfg: &PokeZConfig,
+    ) {
         let Ok(mut events) = app.input_events_iter() else {
             return;
         };
@@ -365,38 +384,56 @@ impl Input {
                     } else if source & u32::from(Source::Touchscreen)
                         == u32::from(Source::Touchscreen)
                     {
+                        let (ww, wh) = surface
+                            .map(|s| (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32))
+                            .unwrap_or((1.0, 1.0));
+                        let safe = bridge::safe_rect(ww, wh);
                         match motion.action() {
-                            MotionAction::Cancel | MotionAction::Up => {
-                                self.finger = None;
-                                self.state.touch = None;
+                            MotionAction::Cancel => {
+                                touch_ctrl.pointer_cancel();
                             }
-                            MotionAction::PointerUp => {
-                                if motion.pointer_index() < motion.pointer_count()
-                                    && Some(
-                                        motion
-                                            .pointer_at_index(motion.pointer_index())
-                                            .pointer_id(),
-                                    ) == self.finger
-                                {
-                                    self.finger = None;
-                                    self.state.touch = None;
+                            MotionAction::Down => {
+                                if motion.pointer_count() > 0 {
+                                    let p = motion.pointer_at_index(0);
+                                    touch_ctrl.pointer_down(p.pointer_id(), p.x(), p.y(), ww, wh, safe, pz_cfg);
                                 }
                             }
-                            MotionAction::Down | MotionAction::PointerDown | MotionAction::Move => {
+                            MotionAction::PointerDown => {
+                                let idx = motion.pointer_index();
+                                if idx < motion.pointer_count() {
+                                    let p = motion.pointer_at_index(idx);
+                                    touch_ctrl.pointer_down(p.pointer_id(), p.x(), p.y(), ww, wh, safe, pz_cfg);
+                                }
+                            }
+                            MotionAction::Move => {
                                 for p in motion.pointers() {
-                                    let position = surface.and_then(|s| s.touch(p.x(), p.y()));
-                                    if self.finger == Some(p.pointer_id())
-                                        || (self.finger.is_none() && position.is_some())
-                                    {
-                                        self.finger = Some(p.pointer_id());
-                                        self.state.touch = position;
-                                        self.latched_touch = position.or(self.latched_touch);
-                                        break;
-                                    }
+                                    touch_ctrl.pointer_move(p.pointer_id(), p.x(), p.y(), pz_cfg);
+                                }
+                            }
+                            MotionAction::PointerUp => {
+                                let idx = motion.pointer_index();
+                                if idx < motion.pointer_count() {
+                                    let p = motion.pointer_at_index(idx);
+                                    touch_ctrl.pointer_up(p.pointer_id(), p.x(), p.y(), pz_cfg);
+                                }
+                            }
+                            MotionAction::Up => {
+                                if motion.pointer_count() > 0 {
+                                    let idx = motion.pointer_index().min(motion.pointer_count() - 1);
+                                    let p = motion.pointer_at_index(idx);
+                                    touch_ctrl.pointer_up(p.pointer_id(), p.x(), p.y(), pz_cfg);
+                                } else {
+                                    touch_ctrl.clear();
                                 }
                             }
                             _ => return InputStatus::Unhandled,
                         }
+                        let pos = touch_ctrl
+                            .stylus_window_pos()
+                            .and_then(|(x, y)| surface.and_then(|s| s.touch(x, y)));
+                        self.finger = None;
+                        self.state.touch = pos;
+                        self.latched_touch = pos.or(self.latched_touch);
                     } else {
                         return InputStatus::Unhandled;
                     }
@@ -408,6 +445,59 @@ impl Input {
         if menu {
             platform::pause_menu(app);
         }
+    }
+}
+
+fn apply_touch_actions(
+    app: &AndroidApp,
+    touch_ctrl: &mut TouchController,
+    pz_cfg: &mut PokeZConfig,
+    files_dir: Option<&std::path::Path>,
+    ff_active: &mut bool,
+) {
+    let actions = touch_ctrl.take_actions();
+    if actions.toggled_pad {
+        pz_cfg.touch_visible = !pz_cfg.touch_visible;
+        if let Some(dir) = files_dir {
+            if let Err(e) = pz_cfg.save(dir) {
+                log::warn!("save PokeZConfig: {e}");
+            }
+        }
+        platform::message(
+            app,
+            if pz_cfg.touch_visible {
+                "Virtual controller shown"
+            } else {
+                "Virtual controller hidden"
+            },
+        );
+    }
+    if actions.toggled_pip {
+        pz_cfg.pip_collapsed = !pz_cfg.pip_collapsed;
+        if let Some(dir) = files_dir {
+            let _ = pz_cfg.save(dir);
+        }
+        platform::message(
+            app,
+            if pz_cfg.pip_collapsed {
+                "PiP HUD collapsed"
+            } else {
+                "PiP HUD expanded (Phase 2)"
+            },
+        );
+    }
+    if actions.toggled_ff {
+        *ff_active = !*ff_active;
+        let label = match pz_cfg.fast_forward_speed {
+            0 => "Fast-forward: 2x",
+            1 => "Fast-forward: 3x",
+            2 => "Fast-forward: 4x",
+            _ => "Fast-forward: Max",
+        };
+        platform::message(app, if *ff_active { label } else { "Fast-forward: 1x" });
+    }
+    if actions.open_menu {
+        platform::pause_menu(app);
     }
 }
 
@@ -448,6 +538,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     }
     let launch = platform::launch(app)?;
     let _session = bridge::Session::start(app);
+    let files_dir = app.internal_data_path();
+    let mut pz_cfg = files_dir.as_deref().map(PokeZConfig::load).unwrap_or_default();
+    let mut touch_ctrl = TouchController::default();
+    let mut ff_active = false;
+    let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
     if !launch.rooms {
         settings.room_mode = crate::settings::RoomMode::Off; // stable: no network permission, a room stored by a nightly is ignored
@@ -606,6 +701,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     audio = None;
                     input = Input::default();
+                    touch_ctrl.clear();
                     bridge::clear_input();
                 }
                 MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
@@ -614,6 +710,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     input.state.touch = None;
                     input.finger = None;
+                    touch_ctrl.clear();
                 }
                 MainEvent::ConfigChanged { .. } => {
                     rotation = platform::rotation(app).unwrap_or(rotation);
@@ -633,12 +730,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     focused = false;
                     audio = None;
                     input = Input::default();
+                    touch_ctrl.clear();
                     bridge::clear_input();
                 }
                 MainEvent::Pause | MainEvent::Stop => {
                     resumed = false;
                     audio = None;
                     input = Input::default();
+                    touch_ctrl.clear();
                     bridge::clear_input();
                 }
                 MainEvent::Destroy => {
@@ -647,10 +746,19 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     parked = None;
                     audio = None;
                 }
-                MainEvent::InputAvailable => input.read(app, surface.as_ref(), &settings),
+                MainEvent::InputAvailable => {
+                    input.read(app, surface.as_ref(), &settings, &mut touch_ctrl, &pz_cfg);
+                    apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active);
+                }
                 MainEvent::RedrawNeeded { .. } => {
                     if let (Some(s), Some(system)) = (&mut surface, &mut system) {
-                        if let Err(e) = s.present(system, (settings.right_stick == RightStick::Cursor).then_some(input.cursor)) {
+                        let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
+                        let safe = bridge::safe_rect(ww, wh);
+                        if let Err(e) = s.present(
+                            system,
+                            (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
+                            Some((&mut touch_ctrl, safe, &pz_cfg, ff_active)),
+                        ) {
                             if !matches!(e, PresentError::OutOfDate) {
                                 failure = Some(e.to_string());
                             }
@@ -709,6 +817,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     paused = true;
                     audio = None;
                     input = Input::default();
+                    touch_ctrl.clear();
                     bridge::clear_input();
                 }
                 Command::Resume => {
@@ -768,6 +877,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     audio = None;
                     input = Input::default();
+                    touch_ctrl.clear();
                     bridge::clear_input();
                     next_frame = Instant::now();
                     platform::message(app, "Restarting game");
@@ -806,6 +916,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     input.state.touch = None;
                     input.finger = None;
+                    touch_ctrl.clear();
                     bridge::clear_input();
                 }
                 Command::Save(slot) | Command::Load(slot) => {
@@ -1054,7 +1165,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 std::thread::yield_now();
             }
         }
-        input.read(app, Some(s), &settings);
+        if pokexy_config::take_reload() {
+            if let Some(dir) = files_dir.as_deref() {
+                pz_cfg = PokeZConfig::load(dir);
+            }
+        }
+        input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg);
+        apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active);
         let motion = if settings.motion_enabled {
             sensors.as_mut().and_then(|s| s.sample(rotation))
         } else {
@@ -1067,15 +1184,29 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if system.gpu.interpolates() != interpolate {
             system.set_interpolation(interpolate);
         }
-        let virtual_input = bridge::input();
+        let mut virtual_input = bridge::input();
+        if pz_cfg.touch_visible {
+            virtual_input.buttons |= touch_ctrl.pad_bits();
+            if virtual_input.sticks[0].is_none() {
+                virtual_input.sticks[0] = touch_ctrl.circle();
+            }
+        }
         // Java runs them: quick load confirms first, saving takes the thumbnail.
         for hotkey in input.hotkeys(&settings, &virtual_input) {
             platform::hotkey(app, hotkey);
         }
         if let Some(on) = input.toggle_fast_forward(&settings, &virtual_input) {
+            ff_active = on;
             platform::message(app, if on { "Fast-forward on" } else { "Fast-forward off" });
         }
-        let speed = if input.fast_forward(&settings, &virtual_input) { settings.fast_forward_speed } else { settings.speed_limit };
+        let held_ff = input.fast_forward(&settings, &virtual_input);
+        let speed = if ff_active {
+            pz_cfg.fast_forward_percent()
+        } else if held_ff {
+            settings.fast_forward_speed
+        } else {
+            settings.speed_limit
+        };
         if speed != effective_speed {
             effective_speed = speed;
             let mut paced = settings.clone();
@@ -1123,7 +1254,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             retry_audio = Instant::now() + Duration::from_secs(2);
         }
         if let Some(audio) = &audio {
-            audio.push(&sound, if settings.mute { 0.0 } else { settings.volume });
+            if effective_speed == 100 || last_audio_push.elapsed() >= Duration::from_micros(15_500) {
+                audio.push(&sound, if settings.mute { 0.0 } else { settings.volume });
+                last_audio_push = Instant::now();
+            }
         }
         match outcome {
             FrameOutcome::Completed => {}
@@ -1146,9 +1280,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         s.presenter.set_short_queue(settings.short_vsync_queue);
         let vsync = s.presenter.waits_for_display() && display_paced;
         if vsync || present_start >= next_present {
+            let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
+            let safe = bridge::safe_rect(ww, wh);
             match s.present(
                 system,
                 (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
+                Some((&mut touch_ctrl, safe, &pz_cfg, ff_active)),
             ) {
                 Ok(()) => {
                     let extra = framegen::EXTRA_PRESENTS.swap(0, std::sync::atomic::Ordering::Relaxed) as u32;
@@ -1163,6 +1300,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 if let Err(error) = external.present(
                     system,
                     (settings.right_stick == RightStick::Cursor).then_some(input.cursor),
+                    None,
                 ) {
                     if !matches!(error, PresentError::OutOfDate) {
                         platform::message(app, &format!("Second display disconnected: {error}"));

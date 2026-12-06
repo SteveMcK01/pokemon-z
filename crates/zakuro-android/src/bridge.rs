@@ -36,6 +36,7 @@ struct State {
     second_window: Option<ndk::native_window::NativeWindow>,
     second_changed: bool,
     second_touch: Option<(f32, f32, u32, u32)>,
+    safe_insets: [i32; 4],
     /// the software keyboard's text and the button pressed, once typed.
     keyboard: Option<(String, usize)>,
 }
@@ -51,6 +52,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     second_window: None,
     second_changed: false,
     second_touch: None,
+    safe_insets: [0; 4],
     keyboard: None,
 });
 
@@ -231,6 +233,26 @@ pub fn second_surface() -> Option<Option<ndk::native_window::NativeWindow>> {
 }
 pub fn second_touch() -> Option<(f32, f32, u32, u32)> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).second_touch
+}
+pub fn safe_rect(ww: f32, wh: f32) -> [f32; 4] {
+    let [l, t, r, b] = STATE.lock().unwrap_or_else(|e| e.into_inner()).safe_insets;
+    let sx = (l.max(0) as f32).min((ww - 1.0).max(0.0));
+    let sy = (t.max(0) as f32).min((wh - 1.0).max(0.0));
+    let sw = (ww - sx - r.max(0) as f32).max(1.0);
+    let sh = (wh - sy - b.max(0) as f32).max(1.0);
+    [sx, sy, sw, sh]
+}
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSafeInsets(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    left: jint,
+    top: jint,
+    right: jint,
+    bottom: jint,
+) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.safe_insets = [left.max(0), top.max(0), right.max(0), bottom.max(0)];
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSecondSurface(

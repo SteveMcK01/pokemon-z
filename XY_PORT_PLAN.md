@@ -11,24 +11,27 @@
 
 ## 2. Phased Feature Roadmap (Priority First, Easiest -> Hardest)
 
-### Phase 0: Foundation, On-Device Builder & Android CI (In Progress)
+### Phase 0: Foundation, On-Device Builder & Android CI (Completed)
 1. **Fork & Repository Bootstrap:** Fork `Sekyleky/Zakuroishi` to `SteveMcK01/pokemon-z`, clone into `/home/SteveMcK01/pokemon-z` (`android-handheld`), rebrand package/authorities (`io.github.stevemck01.pokemonz`, `Pokémon Z`) for side-by-side install, and establish `AGENTS.md`, `XY_PORT_PLAN.md`, and `README.md` (with BYOD rules and full upstream attribution).
 2. **Signed Rolling Android `arm64-v8a` CI:** Configure `.github/workflows/build_android.yml` on `ubuntu-24.04` to build signed `arm64-v8a` APKs with `VERSION_CODE=$((9300000 + RUN_NUMBER))`, `<short-sha>` `VERSION_NAME`, persistent release signing (`ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` secrets with debug fallback), `libzakuro_android.so` symbol artifact upload, Java host tests, and rolling prerelease APK publishing (`android-latest`, `Pokémon Z Android build (latest)`).
 3. **On-Device ROM Builder Port (Upstream `fearkov/3dsrecomp` ABI, No Fastmem):** Port Pocket Native's `android/src/builder.rs` and `Builder.java` into `crates/zakuro-android/src/builder.rs` and `android/app/src/main/java/io/github/zakuro/android/Builder.java`, compiling against `Zakuroishi`'s pinned `fearkov/3dsrecomp` (`730fbac3b104a904d1a3d2faab8b3c903fad7a09`) with `-DRECOMP_FASTMEM` removed. Bundle LLVM 18.1.8 as `lib/arm64-v8a/libzakuro_llvm.so` (`extractNativeLibs="true"`) + freestanding headers in `assets/llvm-include/` with dual-mode direct / `/system/bin/linker64` execution.
 4. **Native Vulkan 1.3 Boot & Crash Log Exporter:** Verify both **Pokémon X** (`0004000000055D00`) and **Pokémon Y** (`0004000000055E00`) compile on-device and boot cleanly under Vulkan 1.3 on Samsung Galaxy Z Fold. Implement `crates/zakuro-android/src/crash.rs` (per-thread 64 KiB `sigaltstack` for `SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL`/`SIGFPE` capturing AArch64 `pc`/`sp`/`lr` + Rust panic hook) and Java uncaught exception logging into `pokemon-z-crash.log`, surfaced via `Diagnostics.java`'s **Export diagnostics** bundle alongside `pokemon-z-build.log`.
 
-### Phase 1: Gen 1 Kanto Pokédex UI, Touch Controls & Core QoL (Planned)
-1. **Virtual 3DS Touch Controller & Dynamic UI Insets:** Custom OpenGL/Vulkan virtual controller matching *Pokémon Grayscale* parity:
-   - Non-overlapping 45° mitered D-pad (crimson dish with recessed thumb dimple in Pokédex theme) + analog Circle Pad with configurable deadzone/sensitivity.
+### Phase 1A: Gen 1 Kanto Pokédex UI, Touch Controls, PKForge Save Sync & Fast-Forward (Completed)
+1. **Virtual 3DS Touch Controller & Dynamic UI Insets (`touch_controls.rs` + `bridge.rs`):** Native Vulkan 1.3 virtual controller matching *Pokémon Grayscale* parity:
+   - Non-overlapping 45° mitered D-pad (crimson dish with recessed thumb dimple in Pokédex theme) + analog Circle Pad.
    - Poké Ball split-ring `A`/`B`/`X`/`Y` face buttons.
-   - Single 8-pill bottom-center symbolic bar (`L`, `SEL`, `PAD`, `PIP`, `FF`, `DEX`/`MENU`, `STA`, `R`) with zero-overdraw convex rounded-corner border geometry and Day Care Egg alert LED styling.
-   - Simultaneous multi-touch bottom-screen stylus input, battle auto-hide (preserving saved visibility on disk and allowing manual toggle back on via `PAD`), and dynamic UI avoidance insets passed to the screen/HUD layout.
-2. **Switchable Hardware Themes & Foldable Layouts:** Live-switchable **Gen 1 Kanto Pokédex** (default: crimson hardware bezels, hinge chrome, glowing blue camera lens, R/Y/G LEDs, silver-framed screen bezels, `DEX` pill) and **Classic Slate** overlay themes, with internal menus styled to fit **Pokémon X/Y's native Gen 6 in-game UI**, plus One-Screen / widescreen / dual-screen foldable layout presets for Galaxy Z Fold unfolded/cover screens and portrait/landscape phones.
-3. **Custom External Save Folder, Atomic Backups & Persistent Config:** Android SAF external Save Folder picker + Reset to Default (keeping saves user-accessible), 3 atomic save backup/restore slots (`backups/`), and persistent INI/TOML settings shared across the Android/Rust overlay and native runtime hooks.
-4. **Core Gameplay QoL:**
+   - Single 8-pill bottom-center symbolic bar (`L`, `SEL`, `PAD`, `PIP`, `FF`, `DEX`/`MENU`, `STA`, `R`) with zero-overdraw rounded border geometry.
+   - Simultaneous multi-touch bottom-screen stylus input (`MAX_FINGERS = 10`), live scale (`70%`–`140%`) & opacity (`20%`–`100%`) sliders, and `DisplayCutout` UI avoidance insets (`nativeSafeInsets`).
+2. **Switchable Hardware Themes & In-App Configuration (`pokexy_config.rs` + `PokeZConfig.java`):** Live-switchable **Gen 1 Kanto Pokédex** (default crimson bezel, silver trims, cyan highlights) and **Classic Slate** overlay themes configurable from both `Launcher` and the in-game Pause menu (`nativeReloadPokeZConfig`), plus dual-screen/foldable layout options in `Zakuroishi`.
+3. **Custom External Save Folder, PKForge Compatibility, Atomic Backups & `title.so` Export (`SaveManager.java`):** Stores standard raw decrypted **415,232-byte (`0x65600`)** Gen 6 `main` save files without container wrappers (`savedata/<TITLE_ID>/user/savedata/<TITLE_ID>/main`), directly compatible with **PKForge** via both Android SAF `SavesProvider` (`io.github.stevemck01.pokemonz.saves`) and our Custom External Save Folder two-way atomic SAF sync + Reset to Default (`<tree>/<TITLE_ID>/main`), alongside 3 atomic save backup/restore slots (`backups/slot1..3/`), persistent JSON settings (`pokexy_settings.json`), and `Export built title.so…` in `Launcher`.
+4. **Fast-Forward (`2x`/`3x`/`4x`/`Max`) with 1× Audio Pitch (`runtime.rs`):** Live speed-up toggle (`FF` touch pill + Settings) gating `audio.push` at `>= 15.5 ms` intervals when speed != `100%` so BGM and SFX remain clocked at 1× speed and pitch.
+
+### Phase 1B: Battle Auto-Hide & Core Gameplay QoL (Planned)
+1. **Controller Battle Auto-Hide & Custom Foldable Presets:** Auto-hide D-pad/Circle Pad/face buttons during battle scenes (keeping saved toggle state on disk and allowing manual re-show via `PAD`), plus One-Screen / widescreen presets tuned for Galaxy Z Fold unfolded/cover screens.
+2. **Core Gameplay QoL (`PokéXYZ-RDComp` RomFS/CRO Hooks):**
    - **Trade Evolution Fixes:** Lv. 36/37+ for pure trade evolutions (e.g., Kadabra, Machoke, Graveler, Haunter, Boldore, Gurdurr, Phantump, Pumpkaboo); level-up while holding the evolution item for item-trade evolutions (including Spritzee/Sachet & Swirlix/Whipped Dream); counterpart-in-party or Lv. 36+ for Karrablast & Shelmet.
    - **Hard Badge Level Caps:** Enforce Kalos badge level caps (Bug through Iceberg Badges + Champion cap) via EXP award hooks.
-   - **Fast-Forward (`2x`/`3x`/`4x`/`Max`):** Live speed-up toggle (`FF` touch pill + Settings) keeping audible BGM and SFX clocked at 1× speed and pitch.
    - **Shiny Odds Multiplier:** Configurable `1/4096` (Gen 6 vanilla), `1/1024`, `1/256`, `1/64`, or `100%` across wild encounters, static/gift Pokémon, starters, and hatched eggs while preserving nature, gender, and ability slot (respecting Gen 6 Shiny Charm & Masuda stacking).
    - **No Random Encounters & Always-Bite Fishing:** Native encounter hooks to suppress random wild encounters on demand and guarantee bites when fishing.
    - **Clock Override:** Live RTC time-of-day override for time-sensitive Kalos evolutions, encounters, and daily events.
@@ -49,7 +52,7 @@
 
 ### Phase 3: Recompiler Function Hooks, Cartography Map & Shortcuts (Planned)
 1. **HM Freedom & One-Tap HM/TM Quick-Use:** Allow Cut, Fly, Surf, Strength, and Waterfall (plus Dig/Flash/Sweet Scent) from any compatible non-Egg party member without occupying a moveslot (with optional badge bypass), plus a sorted one-tap `Quick Field Moves` panel dispatching field moves (including Town Map Fly destination selection).
-2. **Portable PC Box Access ("PC Anywhere"):** Launch X/Y's Box Storage UI from the Companion/overlay anywhere during overworld free-roam with cutscene/battle/PSS/transition safety guardrails.
+2. **Portable PC Box Access ("PC Anywhere"):** Launch X/Y's Box Storage UI directly from the **in-game X / Start menu** anywhere during overworld free-roam with cutscene/battle/PSS/transition safety guardrails.
 3. **"Use Another Repel?" Expiry Prompt:** Native hook on Repel step countdown expiry prompting with remaining Bag counts to immediately apply Repel, Super Repel, or Max Repel.
 4. **Poké Ball Quick-Throw Carousel:** `< [Poké Ball + Qty] >` quick-throw carousel integrated directly into the wild battle command UI, enforcing catchable single-foe preconditions and remembering the last-used Poké Ball.
 5. **Gen 6 In-Game Styled Cartography Overhead Area Map:** Interactive top-down Companion Map built from Kalos zone/collision/entity/script GARC tables and native hooks: elevation contours & drop-shadows, auto-tiled terrain/shorelines/tall grass/flowers/ledges/ice/waterfalls, undefeated/defeated trainers with sight cones, uncollected Poké Ball items, hidden Dowsing Machine items, categorized warps/exits (`Route`, `Door`, `Cave`, `Center`), touch drag-pan, and tap-to-track waypoints (`ITEMS`, `EXITS`, `NEARBY`).
