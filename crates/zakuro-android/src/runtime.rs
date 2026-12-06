@@ -8,6 +8,7 @@ use crate::{
     presentation::cpu_pixels,
     platform,
     pokexy_config::{self, PokeZConfig},
+    pokexy_field,
     pokexy_live,
     pokexy_map,
     pokexy_patches::PokeZPatcher,
