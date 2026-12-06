@@ -1,0 +1,421 @@
+//! Generic Vulkan 3D scene-injection engine (`Phase 4B` / `4C`).
+//!
+//! Observes 3DS top-screen 3D draw calls inside a command list to lock onto the active overworld
+//! `Projection` + `View` matrices and native color/depth render targets, then injects additional
+//! textured 3D `BCH\0` actors (e.g., 3D Following Pokémon and roaming 3D Wild Pokémon) into that
+//! same hardware-depth-tested Vulkan pass with zero modifications to game code.
+
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct Scene3DTexture {
+    pub width: u32,
+    pub height: u32,
+    pub texels: Arc<[[u8; 4]]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scene3DSubMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub texture: Option<Scene3DTexture>,
+    pub alpha_blend: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scene3DModel {
+    pub submeshes: Vec<Scene3DSubMesh>,
+    pub min_y: f32,
+    pub height: f32,
+    pub max_radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scene3DInstance {
+    pub model: Arc<Scene3DModel>,
+    pub world_pos: [f32; 3],
+    pub yaw_rad: f32,
+    pub scale: f32,
+    pub bob_y: f32,
+    pub tilt_rad: f32,
+    pub shadow_radius: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Scene3DCameraHint {
+    pub player_world_pos: [f32; 3],
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Scene3DCameraStats {
+    pub locked: bool,
+    pub draws_scanned: u32,
+    pub last_proj_slot: u8,
+    pub last_view_slot: u8,
+    pub instances_drawn: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapturedTarget {
+    pub(crate) registers_target_addr: u32,
+    pub(crate) registers_depth_addr: u32,
+    pub(crate) color_format_reg: u32,
+    pub(crate) depth_format_reg: u32,
+    pub(crate) depth_color_mask_reg: u32,
+    pub(crate) depthmap_enable_reg: u32,
+    pub(crate) depth_range_reg: u32,
+    pub(crate) depth_near_reg: u32,
+    pub(crate) viewport_xy_reg: u32,
+    pub(crate) viewport_w_reg: u32,
+    pub(crate) viewport_h_reg: u32,
+    pub(crate) fb_dims_reg: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) viewport: (f32, f32, f32, f32),
+    pub(crate) upside_down: bool,
+    pub(crate) rotated_90: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapturedCamera {
+    pub(crate) proj: [[f32; 4]; 4],
+    pub(crate) view: [[f32; 4]; 4],
+    pub(crate) target: CapturedTarget,
+    pub(crate) score: f32,
+    pub(crate) proj_slot: usize,
+    pub(crate) view_slot: usize,
+}
+
+pub(crate) struct Scene3DState {
+    pub(crate) hint: Scene3DCameraHint,
+    pub(crate) instances: Vec<Scene3DInstance>,
+    pub(crate) last_slots: Option<(usize, usize)>,
+    pub(crate) captured: Option<CapturedCamera>,
+    pub(crate) draws_scanned: u32,
+    pub(crate) stats: Scene3DCameraStats,
+    pub(crate) white_tex: Scene3DTexture,
+}
+
+impl Default for Scene3DState {
+    fn default() -> Self {
+        let white: Arc<[[u8; 4]]> = Arc::from(vec![[0xFF, 0xFF, 0xFF, 0xFF]; 64]);
+        Self {
+            hint: Scene3DCameraHint::default(),
+            instances: Vec::new(),
+            last_slots: None,
+            captured: None,
+            draws_scanned: 0,
+            stats: Scene3DCameraStats::default(),
+            white_tex: Scene3DTexture {
+                width: 8,
+                height: 8,
+                texels: white,
+            },
+        }
+    }
+}
+
+impl Scene3DState {
+    pub(crate) fn begin_list(&mut self) {
+        self.captured = None;
+        self.draws_scanned = 0;
+    }
+
+    pub(crate) fn end_list(&mut self, drawn: u32) {
+        if let Some(cap) = &self.captured {
+            self.last_slots = Some((cap.proj_slot, cap.view_slot));
+            self.stats = Scene3DCameraStats {
+                locked: true,
+                draws_scanned: self.draws_scanned,
+                last_proj_slot: cap.proj_slot as u8,
+                last_view_slot: cap.view_slot as u8,
+                instances_drawn: drawn,
+            };
+        } else {
+            self.stats = Scene3DCameraStats {
+                locked: false,
+                draws_scanned: self.draws_scanned,
+                last_proj_slot: 0,
+                last_view_slot: 0,
+                instances_drawn: 0,
+            };
+        }
+    }
+
+    /// Inspects a 3D top-screen draw's float uniforms and registers to capture the active overworld
+    /// `Projection` and `View` matrices cleanly (supports both standard & 90°-rotated 3DS matrices).
+    pub(crate) fn observe_draw(
+        &mut self,
+        uniforms: &[[f32; 4]],
+        target: CapturedTarget,
+    ) {
+        if !self.hint.enabled || self.instances.is_empty() {
+            return;
+        }
+        if target.width < 200 || target.height < 360 || target.viewport.2 < 180.0 || target.viewport.3 < 300.0 {
+            return;
+        }
+        self.draws_scanned += 1;
+        if self.draws_scanned > 160 && self.captured.is_some() {
+            return;
+        }
+
+        // Fast path: check cached (proj_slot, view_slot) first
+        if let Some((ps, vs)) = self.last_slots {
+            if let Some(cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
+                if self.captured.is_none_or(|c| cap.score < c.score) {
+                    self.captured = Some(cap);
+                }
+                return;
+            }
+        }
+
+        // Full scan for perspective Projection matrix candidates
+        let max_slot = uniforms.len().saturating_sub(4);
+        let mut proj_candidates: [Option<(usize, bool)>; 8] = [None; 8];
+        let mut proj_len = 0usize;
+        let mut s = 0usize;
+        while s <= max_slot && proj_len < proj_candidates.len() {
+            if let Some(rot90) = classify_projection(&uniforms[s..s + 4]) {
+                proj_candidates[proj_len] = Some((s, rot90));
+                proj_len += 1;
+                s += 4;
+                continue;
+            }
+            s += 1;
+        }
+        if proj_len == 0 {
+            return;
+        }
+
+        // Scan 3-row orthonormal View matrix candidates
+        let max_view = uniforms.len().saturating_sub(3);
+        for vs in 0..=max_view {
+            if !is_orthonormal_view(&uniforms[vs..vs + 3]) {
+                continue;
+            }
+            for &(ps, rot90) in proj_candidates[..proj_len].iter().flatten() {
+                if vs >= ps && vs < ps + 4 {
+                    continue;
+                }
+                if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
+                    cap.target.rotated_90 = rot90;
+                    if self.captured.is_none_or(|c| cap.score < c.score) {
+                        self.captured = Some(cap);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether a 4×4 row-major matrix is a PICA200 perspective projection matrix.
+/// Returns `Some(false)` for standard Y-up/X-right or `Some(true)` for 90°-rotated 3DS top-screen.
+pub fn classify_projection(m: &[[f32; 4]]) -> Option<bool> {
+    if m.len() < 4 {
+        return None;
+    }
+    let [r0, r1, r2, r3] = [m[0], m[1], m[2], m[3]];
+    // Bottom row must be [0, 0, ±1, 0] (allow tiny float24 rounding).
+    if r3[0].abs() > 0.02 || r3[1].abs() > 0.02 || r3[3].abs() > 0.02 || (r3[2].abs() - 1.0).abs() > 0.05 {
+        return None;
+    }
+    // Depth row [0, 0, m22, m23] with valid near/far projection coefficients.
+    if r2[0].abs() > 0.02 || r2[1].abs() > 0.02 || r2[2].abs() < 0.05 || r2[3].abs() < 0.01 {
+        return None;
+    }
+    let finite = r0.iter().chain(r1.iter()).chain(r2.iter()).chain(r3.iter()).all(|v| v.is_finite());
+    if !finite {
+        return None;
+    }
+    let std_diag = (0.15..=8.0).contains(&r0[0].abs())
+        && (0.15..=8.0).contains(&r1[1].abs())
+        && r0[1].abs() < 0.05
+        && r1[0].abs() < 0.05;
+    if std_diag {
+        return Some(false);
+    }
+    let rot_anti = (0.15..=8.0).contains(&r0[1].abs())
+        && (0.15..=8.0).contains(&r1[0].abs())
+        && r0[0].abs() < 0.05
+        && r1[1].abs() < 0.05;
+    rot_anti.then_some(true)
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn is_orthonormal_view(rows: &[[f32; 4]]) -> bool {
+    if rows.len() < 3 {
+        return false;
+    }
+    let a = [rows[0][0], rows[0][1], rows[0][2]];
+    let b = [rows[1][0], rows[1][1], rows[1][2]];
+    let c = [rows[2][0], rows[2][1], rows[2][2]];
+    for v in [a, b, c] {
+        let len2 = dot3(v, v);
+        if !len2.is_finite() || !(0.85..=1.18).contains(&len2) {
+            return false;
+        }
+    }
+    if dot3(a, b).abs() > 0.08 || dot3(a, c).abs() > 0.08 || dot3(b, c).abs() > 0.08 {
+        return false;
+    }
+    rows.iter().all(|r| r.iter().all(|v| v.is_finite() && v.abs() < 500_000.0))
+}
+
+#[inline]
+pub fn mul_mat4_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + m[0][3] * v[3],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + m[1][3] * v[3],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + m[2][3] * v[3],
+        m[3][0] * v[0] + m[3][1] * v[1] + m[3][2] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+fn eval_slot_pair(
+    uniforms: &[[f32; 4]],
+    ps: usize,
+    vs: usize,
+    player_pos: [f32; 3],
+    mut target: CapturedTarget,
+) -> Option<CapturedCamera> {
+    if ps + 4 > uniforms.len() || vs + 3 > uniforms.len() {
+        return None;
+    }
+    let rot90 = classify_projection(&uniforms[ps..ps + 4])?;
+    if !is_orthonormal_view(&uniforms[vs..vs + 3]) {
+        return None;
+    }
+    let proj = [uniforms[ps], uniforms[ps + 1], uniforms[ps + 2], uniforms[ps + 3]];
+    let view = [
+        uniforms[vs],
+        uniforms[vs + 1],
+        uniforms[vs + 2],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let eye = mul_mat4_vec4(&view, [player_pos[0], player_pos[1], player_pos[2], 1.0]);
+    if !eye[2].is_finite() || eye[2] >= -5.0 || eye[2] < -4000.0 {
+        return None;
+    }
+    let clip = mul_mat4_vec4(&proj, eye);
+    let w = clip[3];
+    if !w.is_finite() || w <= 1.0 {
+        return None;
+    }
+    let ndc_x = clip[0] / w;
+    let ndc_y = clip[1] / w;
+    let ndc_z = clip[2] / w;
+    if ndc_x.abs() > 0.55 || ndc_y.abs() > 0.55 || ndc_z < -1.02 || ndc_z > 0.02 {
+        return None;
+    }
+    target.rotated_90 = rot90;
+    Some(CapturedCamera {
+        proj,
+        view,
+        target,
+        score: ndc_x * ndc_x + ndc_y * ndc_y,
+        proj_slot: ps,
+        view_slot: vs,
+    })
+}
+
+/// Builds a model-to-world matrix `T(world + bob) * Ry(yaw) * Rz(tilt) * S(scale) * T(0, -min_y, 0)`.
+pub fn instance_model_matrix(inst: &Scene3DInstance) -> [[f32; 4]; 4] {
+    let (sy, cy) = inst.yaw_rad.sin_cos();
+    let (st, ct) = inst.tilt_rad.sin_cos();
+    let sc = inst.scale;
+    // Rotation Ry(yaw) * Rz(tilt) scaled uniformly by sc
+    let r00 = cy * ct * sc;
+    let r01 = -cy * st * sc;
+    let r02 = sy * sc;
+    let r10 = st * sc;
+    let r11 = ct * sc;
+    let r12 = 0.0f32;
+    let r20 = -sy * ct * sc;
+    let r21 = sy * st * sc;
+    let r22 = cy * sc;
+
+    let min_y = inst.model.min_y;
+    let tx = inst.world_pos[0] - r01 * min_y;
+    let ty = inst.world_pos[1] + inst.bob_y - r11 * min_y;
+    let tz = inst.world_pos[2] - r21 * min_y;
+
+    [
+        [r00, r01, r02, tx],
+        [r10, r11, r12, ty],
+        [r20, r21, r22, tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_standard_and_rotated_3ds_camera_matrices() {
+        let mut uniforms = vec![[0.0f32; 4]; 40];
+        // 90-degree rotated PICA top screen projection at slots 20..24
+        uniforms[20] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[21] = [-1.44, 0.0, 0.0, 0.0];
+        uniforms[22] = [0.0, 0.0, -1.005, -2.0];
+        uniforms[23] = [0.0, 0.0, -1.0, 0.0];
+        // Orthonormal camera view centered looking down onto player at (180, 0, 240) -> eye z = -150
+        uniforms[10] = [1.0, 0.0, 0.0, -180.0];
+        uniforms[11] = [0.0, 0.8, 0.6, -144.0];
+        uniforms[12] = [0.0, -0.6, 0.8, -342.0]; // -0.6*0 + 0.8*240 - 342 = -150
+
+        let mut st = Scene3DState::default();
+        st.hint = Scene3DCameraHint {
+            player_world_pos: [180.0, 0.0, 240.0],
+            enabled: true,
+        };
+        let dummy_model = Arc::new(Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 16.0,
+            max_radius: 8.0,
+        });
+        st.instances.push(Scene3DInstance {
+            model: dummy_model,
+            world_pos: [180.0, 0.0, 224.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+        });
+
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        st.observe_draw(&uniforms, target);
+        let cap = st.captured.expect("should capture player-centered camera");
+        assert_eq!(cap.proj_slot, 20);
+        assert_eq!(cap.view_slot, 10);
+        assert!(cap.target.rotated_90);
+        assert!(cap.score < 0.01);
+    }
+}

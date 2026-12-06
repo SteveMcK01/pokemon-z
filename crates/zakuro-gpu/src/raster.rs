@@ -3505,6 +3505,357 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     Some(stats.written)
 }
 
+#[cfg(feature = "vulkan")]
+pub(crate) fn extract_scene3d_target<M: GpuMemory>(
+    registers: &[u32],
+    memory: &M,
+) -> Option<crate::scene3d::CapturedTarget> {
+    let vp = viewport(registers)?;
+    let (width, height) = buffer_size(registers, vp);
+    if !width.is_multiple_of(8) || !height.is_multiple_of(8) {
+        return None;
+    }
+    if registers[REG_COLOR_BUFFER_WRITE] == 0 {
+        return None;
+    }
+    let depth = DepthStencil::read(registers, memory)?;
+    depth.test?;
+    let color_addr = memory.translate(loc_register(registers, REG_COLOR_BUFFER_ADDRESS));
+    Some(crate::scene3d::CapturedTarget {
+        registers_target_addr: color_addr,
+        registers_depth_addr: depth.addr,
+        color_format_reg: registers[REG_COLOR_BUFFER_FORMAT],
+        depth_format_reg: registers[REG_DEPTH_BUFFER_FORMAT],
+        depth_color_mask_reg: registers[REG_DEPTH_COLOR_MASK],
+        depthmap_enable_reg: registers[REG_DEPTHMAP_ENABLE],
+        depth_range_reg: registers[REG_VIEWPORT_DEPTH_RANGE],
+        depth_near_reg: registers[REG_VIEWPORT_DEPTH_NEAR],
+        viewport_xy_reg: registers[REG_VIEWPORT_XY],
+        viewport_w_reg: registers[REG_VIEWPORT_WIDTH],
+        viewport_h_reg: registers[REG_VIEWPORT_HEIGHT],
+        fb_dims_reg: registers[REG_FRAMEBUFFER_DIMENSIONS],
+        width,
+        height,
+        viewport: vp,
+        upside_down: upside_down(registers),
+        rotated_90: false,
+    })
+}
+
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+fn project_and_draw_placed<M: GpuMemory>(
+    hardware: &mut hardware::Hardware,
+    memory: &mut M,
+    cap: &crate::scene3d::CapturedCamera,
+    regs: &mut [u32],
+    depth_map: DepthMap,
+    tables: &Tables,
+    proctex_tables: &crate::proctex::Tables,
+    fog_table: &crate::fog::Table,
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    colors: &[[f32; 4]],
+    indices: &[u32],
+    model: &[[f32; 4]; 4],
+    tex: &crate::scene3d::Scene3DTexture,
+    alpha_blend: bool,
+    depth_write: bool,
+) -> bool {
+    if positions.is_empty() || indices.len() < 3 {
+        return false;
+    }
+    let t = &cap.target;
+    let color_format = ColorFormat::from_color_buffer((t.color_format_reg >> 16) & 7);
+    let depth_bytes = match t.depth_format_reg & 3 {
+        0 => 2u32,
+        2 => 3u32,
+        _ => 4u32,
+    };
+
+    let mut mask_reg = t.depth_color_mask_reg | 1 | (0xF << 8);
+    if depth_write {
+        mask_reg |= 1 << 12;
+    } else {
+        mask_reg &= !(1 << 12);
+    }
+    regs[REG_DEPTH_COLOR_MASK] = mask_reg;
+    regs[REG_ALPHA_TEST] = if alpha_blend { 0 } else { 1 | (7 << 4) | (24 << 8) };
+    regs[REG_TEXTURE0_DIMENSIONS] = (tex.width << 16) | tex.height;
+    regs[REG_TEXTURE0_PARAMETERS] = (Wrap::Repeat as u32) << 8 | (Wrap::Repeat as u32) << 12 | 0x2;
+
+    let (vx, vy, vw, vh) = t.viewport;
+    let mut placed: Vec<Screen> = Vec::with_capacity(positions.len());
+    let mut valid: Vec<bool> = Vec::with_capacity(positions.len());
+
+    // Transform normal direction [0.35, 0.85, 0.40] lighting in world space.
+    for (i, &pos) in positions.iter().enumerate() {
+        let wp = crate::scene3d::mul_mat4_vec4(model, [pos[0], pos[1], pos[2], 1.0]);
+        let eye = crate::scene3d::mul_mat4_vec4(&cap.view, wp);
+        let clip = crate::scene3d::mul_mat4_vec4(&cap.proj, eye);
+        let w = clip[3];
+        if !w.is_finite() || w <= 0.5 {
+            placed.push(Screen {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                inv_w: 1.0,
+                color_over_w: [0.0; 4],
+                texcoords_over_w: [[0.0; 2]; 3],
+                quaternion_over_w: [0.0; 4],
+                view_over_w: [0.0; 3],
+                texcoord0_w_over_w: 1.0,
+            });
+            valid.push(false);
+            continue;
+        }
+        let inv_w = 1.0 / w;
+        let ndc_x = clip[0] * inv_w;
+        let ndc_y = clip[1] * inv_w;
+        let ndc_z = (clip[2] * inv_w).clamp(-1.0, 0.0);
+
+        let sx = vx + (ndc_x * 0.5 + 0.5) * vw;
+        let sy_raw = vy + (ndc_y * 0.5 + 0.5) * vh;
+        let sy = if t.upside_down { t.height as f32 - sy_raw } else { sy_raw };
+
+        let mut base_c = colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        if let Some(&nrm) = normals.get(i) {
+            let wn = [
+                model[0][0] * nrm[0] + model[0][1] * nrm[1] + model[0][2] * nrm[2],
+                model[1][0] * nrm[0] + model[1][1] * nrm[1] + model[1][2] * nrm[2],
+                model[2][0] * nrm[0] + model[2][1] * nrm[1] + model[2][2] * nrm[2],
+            ];
+            let len = (wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]).sqrt().max(1e-5);
+            let ndl = ((wn[0] / len) * 0.35 + (wn[1] / len) * 0.85 + (wn[2] / len) * 0.40).max(0.0);
+            let shade = (0.72 + 0.28 * ndl).min(1.0);
+            base_c[0] *= shade;
+            base_c[1] *= shade;
+            base_c[2] *= shade;
+        }
+
+        let [u, v] = uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+        // Flip V into PICA top-down decoded texture orientation if needed? Kept consistent with BCH TexCoord0.
+        placed.push(Screen {
+            x: sx,
+            y: sy,
+            z: ndc_z,
+            inv_w,
+            color_over_w: [
+                base_c[0] * inv_w,
+                base_c[1] * inv_w,
+                base_c[2] * inv_w,
+                base_c[3] * inv_w,
+            ],
+            texcoords_over_w: [[u * inv_w, v * inv_w], [0.0; 2], [0.0; 2]],
+            quaternion_over_w: [0.0; 4],
+            view_over_w: [0.0; 3],
+            texcoord0_w_over_w: inv_w,
+        });
+        valid.push(true);
+    }
+
+    let mut tri_indices: Vec<u32> = Vec::with_capacity(indices.len());
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if valid.get(a).copied().unwrap_or(false)
+            && valid.get(b).copied().unwrap_or(false)
+            && valid.get(c).copied().unwrap_or(false)
+        {
+            tri_indices.push(a as u32);
+            tri_indices.push(b as u32);
+            tri_indices.push(c as u32);
+        }
+    }
+    if tri_indices.is_empty() {
+        return false;
+    }
+
+    let bound = BoundTexture {
+        texels: tex.texels.clone(),
+        drawn: None,
+        linear: true,
+        wrap_s: Wrap::Repeat,
+        wrap_t: Wrap::Repeat,
+        width: tex.width,
+        height: tex.height,
+        border: [0.0; 4],
+        replacement: None,
+        levels: 1,
+        lod: Lod {
+            bias: 0,
+            min: 0,
+            max: 0,
+            linear: true,
+            between: false,
+        },
+    };
+    let textures = [Some(bound), None, None];
+    let draw = hardware::Draw {
+        registers: regs,
+        target: t.registers_target_addr,
+        format: color_format,
+        width: t.width,
+        height: t.height,
+        scissor: [0, 0, t.width as i32, t.height as i32],
+        depth: Some((t.registers_depth_addr, depth_bytes)),
+        depth_map,
+        geometry: hardware::Geometry::Placed {
+            vertices: &placed,
+            indices: &tri_indices,
+        },
+        textures: &textures,
+        lighting: None,
+        tables,
+        proctex: false,
+        proctex_tables,
+        fog: false,
+        fog_table,
+    };
+    hardware.draw(memory, &draw).is_ok()
+}
+
+pub(crate) fn flush_scene3d<M: GpuMemory>(
+    memory: &mut M,
+    resources: &mut Resources,
+    scene: &mut crate::scene3d::Scene3DState,
+) -> u32 {
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (memory, resources, scene);
+        0
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        let Some(hardware) = resources.hardware.as_mut() else {
+            return 0;
+        };
+        let light_tables = &resources.light_tables;
+        let proctex_tables = &resources.proctex_tables;
+        let fog_table = &resources.fog_table;
+        let Some(cap) = scene.captured else {
+            return 0;
+        };
+        if scene.instances.is_empty() {
+            return 0;
+        }
+        let t = cap.target;
+        let mut regs = [0u32; 0x300];
+        regs[REG_COLOR_BUFFER_FORMAT] = t.color_format_reg;
+        regs[REG_DEPTH_BUFFER_FORMAT] = t.depth_format_reg;
+        regs[REG_DEPTHMAP_ENABLE] = t.depthmap_enable_reg;
+        regs[REG_VIEWPORT_DEPTH_RANGE] = t.depth_range_reg;
+        regs[REG_VIEWPORT_DEPTH_NEAR] = t.depth_near_reg;
+        regs[REG_VIEWPORT_XY] = t.viewport_xy_reg;
+        regs[REG_VIEWPORT_WIDTH] = t.viewport_w_reg;
+        regs[REG_VIEWPORT_HEIGHT] = t.viewport_h_reg;
+        regs[REG_FRAMEBUFFER_DIMENSIONS] = t.fb_dims_reg;
+        regs[REG_COLOR_BUFFER_WRITE] = 1;
+        regs[REG_DEPTH_STENCIL_WRITE] = 1;
+        regs[REG_FACE_CULLING] = 0; // Double-sided safe rendering
+        regs[REG_COLOR_OPERATION] = 0x0000_0100; // Blend mode active
+        regs[REG_BLEND_FUNC] = 0x7176_0000; // SrcAlpha / OneMinusSrcAlpha
+        regs[REG_TEXTURE_CONFIG] = 1;
+        // TEV Stage 0: Texture(0) * PrimaryColor
+        regs[0x0C0] = 0x0F03_0F03;
+        regs[0x0C2] = 0x0001_0001;
+        // TEV Stages 1..5: Passthrough Previous
+        for &base in &[0x0C8usize, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+            regs[base] = 0x0FFF_0FFF;
+        }
+
+        let depth_map = DepthMap {
+            scale: read_float24(&regs, REG_VIEWPORT_DEPTH_RANGE),
+            offset: read_float24(&regs, REG_VIEWPORT_DEPTH_NEAR),
+            w_buffer: regs[REG_DEPTHMAP_ENABLE] & 1 == 0,
+        };
+
+        // Precompute reusable 12-segment contact shadow fan in unit space
+        let mut sh_pos = Vec::with_capacity(13);
+        let mut sh_col = Vec::with_capacity(13);
+        let mut sh_uv = Vec::with_capacity(13);
+        let mut sh_idx = Vec::with_capacity(36);
+        sh_pos.push([0.0f32, 0.0, 0.0]);
+        sh_col.push([0.0, 0.0, 0.0, 0.42]);
+        sh_uv.push([0.5, 0.5]);
+        for s in 0..12 {
+            let ang = (s as f32) * std::f32::consts::TAU / 12.0;
+            sh_pos.push([ang.cos(), 0.0, ang.sin()]);
+            sh_col.push([0.0, 0.0, 0.0, 0.0]);
+            sh_uv.push([0.5, 0.5]);
+        }
+        for s in 0..12u32 {
+            sh_idx.extend_from_slice(&[0, 1 + s, 1 + ((s + 1) % 12)]);
+        }
+
+        let mut drawn_instances = 0u32;
+        let white_tex = scene.white_tex.clone();
+        for inst in &scene.instances {
+            // 1. Ground contact shadow disc
+            if inst.shadow_radius > 0.1 {
+                let sr = inst.shadow_radius;
+                let sh_mat = [
+                    [sr, 0.0, 0.0, inst.world_pos[0]],
+                    [0.0, 1.0, 0.0, inst.world_pos[1] + 0.18],
+                    [0.0, 0.0, sr, inst.world_pos[2]],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                project_and_draw_placed(
+                    hardware,
+                    memory,
+                    &cap,
+                    &mut regs,
+                    depth_map,
+                    light_tables,
+                    proctex_tables,
+                    fog_table,
+                    &sh_pos,
+                    &[],
+                    &sh_uv,
+                    &sh_col,
+                    &sh_idx,
+                    &sh_mat,
+                    &white_tex,
+                    true,
+                    false,
+                );
+            }
+
+            // 2. 3D Pokémon submeshes
+            let model_mat = crate::scene3d::instance_model_matrix(inst);
+            let mut any_submesh = false;
+            for sm in &inst.model.submeshes {
+                let tex = sm.texture.as_ref().unwrap_or(&white_tex);
+                if project_and_draw_placed(
+                    hardware,
+                    memory,
+                    &cap,
+                    &mut regs,
+                    depth_map,
+                    light_tables,
+                    proctex_tables,
+                    fog_table,
+                    &sm.positions,
+                    &sm.normals,
+                    &sm.uvs,
+                    &[],
+                    &sm.indices,
+                    &model_mat,
+                    tex,
+                    sm.alpha_blend,
+                    !sm.alpha_blend,
+                ) {
+                    any_submesh = true;
+                }
+            }
+            if any_submesh {
+                drawn_instances += 1;
+            }
+        }
+        drawn_instances
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// a lookup on the lookup thread finds the picture a direct one does.

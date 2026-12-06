@@ -1,0 +1,366 @@
+//! Zero-copy all-721 Pokémon 3D model & normal/shiny texture loader from RomFS `a/0/0/7`.
+//!
+//! Uses `Title::romfs_file_location("a/0/0/7")` so the ~500 MiB archive stays backed by the
+//! `Arc<RomImage>` without heap copying, resolving any `(species 1..=721, form, shiny)` in `O(log N)`
+//! via binary search on `pmXXXX_YY` BCH string tags and caching decoded `Scene3DModel`s in memory.
+
+use crate::garc::GarcIndex;
+use crate::pokexy_bch;
+use std::collections::HashMap;
+use std::sync::Arc;
+use zakuro_fs::{RomImage, Title};
+use zakuro_gpu::scene3d::{Scene3DModel, Scene3DSubMesh, Scene3DTexture};
+
+const MAX_CACHED_MODELS: usize = 8;
+
+enum GarcBacking {
+    Image(Arc<RomImage>, usize, usize),
+    #[cfg(test)]
+    Owned(Vec<u8>),
+}
+
+impl GarcBacking {
+    fn slice(&self) -> &[u8] {
+        match self {
+            GarcBacking::Image(img, start, len) => &img.data()[*start..*start + *len],
+            #[cfg(test)]
+            GarcBacking::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+pub struct PokemonModelLibrary {
+    backing: GarcBacking,
+    index: GarcIndex,
+    cache: HashMap<(u16, u8, bool), Option<Arc<Scene3DModel>>>,
+}
+
+impl PokemonModelLibrary {
+    /// Opens `a/0/0/7` zero-copy from the active Pokémon X/Y title RomFS.
+    pub fn open(title: &Title) -> Option<Self> {
+        let (image, garc_start, garc_len) = title.romfs_file_location("a/0/0/7")?;
+        let slice = image.data().get(garc_start..garc_start + garc_len)?;
+        let index = GarcIndex::parse(slice).ok()?;
+        log::info!(
+            "3D Model Library: indexed a/0/0/7 zero-copy ({} entries, {} MiB)",
+            index.entries().len(),
+            garc_len / (1024 * 1024)
+        );
+        Some(Self {
+            backing: GarcBacking::Image(image, garc_start, garc_len),
+            index,
+            cache: HashMap::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_bytes(garc_bytes: Vec<u8>) -> Option<Self> {
+        let index = GarcIndex::parse(&garc_bytes).ok()?;
+        Some(Self {
+            backing: GarcBacking::Owned(garc_bytes),
+            index,
+            cache: HashMap::new(),
+        })
+    }
+
+    fn garc_slice(&self) -> &[u8] {
+        self.backing.slice()
+    }
+
+    fn entry_bytes(&self, idx: usize) -> Option<&[u8]> {
+        self.index.entry_slice(self.garc_slice(), idx)
+    }
+
+    fn nearest_tagged_entry(&self, center: usize) -> Option<(usize, (u16, u8))> {
+        let count = self.index.entries().len();
+        for dist in 0..=10usize {
+            for cand in [center.checked_sub(dist), center.checked_add(dist)]
+                .into_iter()
+                .flatten()
+            {
+                if cand < count {
+                    if let Some(bytes) = self.entry_bytes(cand) {
+                        if let Some(tag) = pokexy_bch::probe_entry_species_tag(bytes) {
+                            return Some((cand, tag));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Binary-searches `a/0/0/7` for `(species, form)`, returning the primary 3D model entry index.
+    fn find_model_entry(&self, species: u16, form: u8) -> Option<usize> {
+        let count = self.index.entries().len();
+        if count == 0 {
+            return None;
+        }
+        let target = (species, form);
+        let mut lo = 0usize;
+        let mut hi = count - 1;
+        let mut hit_idx: Option<usize> = None;
+
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some((found_idx, found_tag)) = self.nearest_tagged_entry(mid) else {
+                // Sparse region with untagged entries: narrow toward center cleanly
+                if mid + 10 >= hi {
+                    break;
+                }
+                lo = mid + 1;
+                continue;
+            };
+            if found_tag == target {
+                hit_idx = Some(found_idx);
+                break;
+            } else if found_tag < target {
+                lo = found_idx.max(mid) + 1;
+            } else {
+                if found_idx.min(mid) == 0 {
+                    break;
+                }
+                hi = found_idx.min(mid) - 1;
+            }
+        }
+
+        // If alternate form wasn't matched directly, retry base form 0 cleanly
+        let hit = match hit_idx {
+            Some(i) => i,
+            None if form != 0 => return self.find_model_entry(species, 0),
+            None => return None,
+        };
+
+        // Walk backward inside the 9-entry block to locate the mesh entry carrying real geometry
+        let mut best_mesh_entry = None;
+        let start = hit.saturating_sub(4);
+        let end = (hit + 3).min(count - 1);
+        for cand in start..=end {
+            if let Some(bytes) = self.entry_bytes(cand) {
+                let mut has_mesh = false;
+                let mut same_sp = false;
+                pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                    if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
+                        if sp == species {
+                            same_sp = true;
+                        }
+                    }
+                    if !pokexy_bch::extract_bch_meshes(bch).is_empty() {
+                        has_mesh = true;
+                    }
+                });
+                if same_sp && has_mesh {
+                    best_mesh_entry = Some(cand);
+                    break;
+                }
+            }
+        }
+        best_mesh_entry
+    }
+
+    /// Loads & caches the real 3D `Scene3DModel` (all meshes + normal or shiny textures) for any
+    /// Pokémon `#001..=#721` from `a/0/0/7`.
+    pub fn load(&mut self, species: u16, form: u8, shiny: bool) -> Option<Arc<Scene3DModel>> {
+        if !(1..=721).contains(&species) {
+            return None;
+        }
+        let key = (species, form, shiny);
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        if self.cache.len() >= MAX_CACHED_MODELS {
+            self.cache.clear();
+        }
+
+        let model = self.load_uncached(species, form, shiny).map(Arc::new);
+        self.cache.insert(key, model.clone());
+        model
+    }
+
+    fn load_uncached(&self, species: u16, form: u8, shiny: bool) -> Option<Scene3DModel> {
+        let model_entry = self.find_model_entry(species, form)?;
+        let count = self.index.entries().len();
+
+        let mut extracted_meshes = Vec::new();
+        let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
+
+        // Entry `k`: geometry BCH (+ embedded textures if any)
+        if let Some(bytes) = self.entry_bytes(model_entry) {
+            pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                extracted_meshes.extend(pokexy_bch::extract_bch_meshes(bch));
+                for (k, v) in pokexy_bch::extract_bch_textures(bch) {
+                    tex_map.insert(k, v);
+                }
+            });
+        }
+        if extracted_meshes.is_empty() {
+            return None;
+        }
+
+        // Entry `k + 1`: normal textures BCH (must belong to same species block!)
+        let mut absorb_tex_entry = |entry_idx: usize| {
+            if entry_idx >= count {
+                return;
+            }
+            if let Some(bytes) = self.entry_bytes(entry_idx) {
+                pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                    if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
+                        if sp != species {
+                            return;
+                        }
+                    }
+                    for (k, v) in pokexy_bch::extract_bch_textures(bch) {
+                        tex_map.insert(k, v);
+                    }
+                });
+            }
+        };
+
+        absorb_tex_entry(model_entry + 1);
+        if shiny {
+            // Entry `k + 2`: shiny textures BCH (overrides normal textures when matched)
+            absorb_tex_entry(model_entry + 2);
+        }
+
+        // Measure overall rest-pose bounding box & drop shadow/outline helper geometry
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_radius = 0.0f32;
+        let mut valid_indices = Vec::new();
+
+        for (i, m) in extracted_meshes.iter().enumerate() {
+            let mat_l = m.material_tex_name.to_ascii_lowercase();
+            if mat_l.contains("shadow") || mat_l.contains("silhouette") || mat_l.contains("outline") {
+                continue;
+            }
+            valid_indices.push(i);
+            for p in &m.positions {
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    min_y = min_y.min(p[1]);
+                    max_y = max_y.max(p[1]);
+                    max_radius = max_radius.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+                }
+            }
+        }
+        if valid_indices.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+            return None;
+        }
+
+        let fallback_tex = tex_map
+            .iter()
+            .find(|(k, _)| k.contains("body"))
+            .or_else(|| tex_map.iter().next())
+            .map(|(_, v)| v.clone());
+
+        let mut submeshes = Vec::with_capacity(valid_indices.len());
+        for i in valid_indices {
+            let m = &extracted_meshes[i];
+            let tex = resolve_texture(&tex_map, &m.material_tex_name).or_else(|| fallback_tex.clone());
+            let lower = m.material_tex_name.to_ascii_lowercase();
+            let alpha_blend = lower.contains("smoke") || lower.contains("flame") || lower.contains("glow");
+            submeshes.push(Scene3DSubMesh {
+                positions: m.positions.clone(),
+                normals: m.normals.clone(),
+                uvs: m.uvs.clone(),
+                indices: m.indices.clone(),
+                texture: tex,
+                alpha_blend,
+            });
+        }
+
+        let height = (max_y - min_y).max(1.0);
+        Some(Scene3DModel {
+            submeshes,
+            min_y,
+            height,
+            max_radius: max_radius.max(1.0),
+        })
+    }
+}
+
+fn resolve_texture(
+    tex_map: &HashMap<String, Scene3DTexture>,
+    mat_tex_name: &str,
+) -> Option<Scene3DTexture> {
+    if mat_tex_name.is_empty() {
+        return None;
+    }
+    let key = mat_tex_name.to_ascii_lowercase();
+    if let Some(t) = tex_map.get(&key) {
+        return Some(t.clone());
+    }
+    // Strip common `1` / `_col` / prefix differences between model & shiny texture packs
+    let stripped = key.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !stripped.is_empty() {
+        if let Some((_, v)) = tex_map.iter().find(|(k, _)| k.starts_with(stripped)) {
+            return Some(v.clone());
+        }
+    }
+    // Match suffix token (`body`, `eye`, `mouth`, `wing`)
+    if let Some(suffix) = key.split('_').last() {
+        if suffix.len() >= 3 {
+            if let Some((_, v)) = tex_map.iter().find(|(k, _)| k.contains(suffix)) {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::garc::tests::build_test_garc;
+    use crate::pokexy_bch::tests::build_synthetic_bch;
+
+    #[test]
+    fn binary_searches_and_loads_normal_and_shiny_pokemon_models() {
+        // Mon 1: Bulbasaur (#001) entries 0 (mesh), 1 (normal), 2 (shiny)
+        let bulba_mesh = build_synthetic_bch("pm0001_00_BodyA1", 0, true);
+        let bulba_norm = build_synthetic_bch("pm0001_00_BodyA1", 0, false);
+        let mut bulba_shiny = build_synthetic_bch("pm0001_00_BodyA1", 0, false);
+        // Distinct green-gold pixel in shiny texture (offset near end of BCH raw)
+        let last = bulba_shiny.len() - 4;
+        bulba_shiny[last..last + 4].copy_from_slice(&[0xFF, 0x10, 0xF0, 0xE0]);
+
+        // Dummy filler entries 3..8 (like animation banks in a 9-entry block)
+        let anim = vec![0xAAu8; 32];
+
+        // Mon 2: Pikachu (#025) entries 9 (mesh), 10 (normal), 11 (shiny)
+        let pika_mesh = build_synthetic_bch("pm0025_00_BodyA1", 0, true);
+        let pika_norm = build_synthetic_bch("pm0025_00_BodyA1", 0, false);
+        let mut pika_shiny = build_synthetic_bch("pm0025_00_BodyA1", 0, false);
+        let p_last = pika_shiny.len() - 4;
+        pika_shiny[p_last..p_last + 4].copy_from_slice(&[0xFF, 0x33, 0x77, 0xDD]);
+
+        let garc = build_test_garc(&[
+            &bulba_mesh,
+            &bulba_norm,
+            &bulba_shiny,
+            &anim,
+            &anim,
+            &anim,
+            &anim,
+            &anim,
+            &anim,
+            &pika_mesh,
+            &pika_norm,
+            &pika_shiny,
+        ]);
+
+        let mut lib = PokemonModelLibrary::from_test_bytes(garc).expect("open test a/0/0/7");
+        let pika = lib.load(25, 0, false).expect("load pikachu normal");
+        assert_eq!(pika.submeshes.len(), 1);
+        assert!(pika.height > 1.0);
+
+        let pika_s = lib.load(25, 0, true).expect("load pikachu shiny");
+        assert_eq!(pika_s.submeshes.len(), 1);
+        let norm_last = *pika.submeshes[0].texture.as_ref().unwrap().texels.last().unwrap();
+        let shiny_last = *pika_s.submeshes[0].texture.as_ref().unwrap().texels.last().unwrap();
+        assert_ne!(norm_last, shiny_last);
+
+        let bulba = lib.load(1, 0, false).expect("load bulbasaur");
+        assert_eq!(bulba.submeshes.len(), 1);
+        assert!(lib.load(999, 0, false).is_none());
+    }
+}

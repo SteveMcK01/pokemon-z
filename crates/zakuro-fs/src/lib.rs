@@ -394,6 +394,22 @@ impl Title {
         self.read_romfs(&entry, 0, usize::try_from(entry.data_size).ok()?)
     }
 
+    /// Zero-copy `(Arc<RomImage>, byte_offset, byte_len)` handle for an un-layered RomFS file so
+    /// large archives like `a/0/0/7` can be sliced on demand without heap copies.
+    pub fn romfs_file_location(&self, rel_path: &str) -> Option<(Arc<RomImage>, usize, usize)> {
+        if let Some(update) = &self.update {
+            if let Some(loc) = update.title.romfs_file_location(rel_path) {
+                return Some(loc);
+            }
+        }
+        let fs = self.romfs.as_ref()?;
+        let entry = fs.lookup(rel_path).ok()?;
+        let abs_off = usize::try_from(fs.file_data_offset(&entry)).ok()?;
+        let len = usize::try_from(entry.data_size).ok()?;
+        let end = abs_off.checked_add(len)?;
+        (end <= self.image.data().len()).then(|| (self.image.clone(), abs_off, len))
+    }
+
     pub fn image(&self) -> &RomImage {
         &self.image
     }

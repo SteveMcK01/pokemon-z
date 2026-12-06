@@ -16,6 +16,7 @@ pub mod pack;
 pub mod raster;
 pub mod registers;
 pub mod renderer;
+pub mod scene3d;
 pub mod shader;
 pub mod state;
 pub mod tev;
@@ -232,6 +233,8 @@ pub struct Gpu {
     /// the vertex work of each draw the walk ahead got to, in order, none
     /// for one it handed out nothing for.
     ahead: std::collections::VecDeque<Option<raster::Handed>>,
+    /// Generic 3D scene injection state (captured camera + follower/wild 3D instances).
+    scene3d: scene3d::Scene3DState,
 }
 
 /// number of external register words we track (0x1EF00000..0x1EF04000).
@@ -269,7 +272,21 @@ impl Gpu {
             scout: None,
             scouting: false,
             ahead: std::collections::VecDeque::new(),
+            scene3d: scene3d::Scene3DState::default(),
         }
+    }
+
+    pub fn set_scene3d(
+        &mut self,
+        hint: scene3d::Scene3DCameraHint,
+        instances: Vec<scene3d::Scene3DInstance>,
+    ) {
+        self.scene3d.hint = hint;
+        self.scene3d.instances = instances;
+    }
+
+    pub fn scene3d_stats(&self) -> scene3d::Scene3DCameraStats {
+        self.scene3d.stats
     }
 
     // -- external registers -------------------------------------------------
@@ -670,10 +687,13 @@ impl Gpu {
     ) {
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
+        self.scene3d.begin_list();
         if self.resources.hands_out() && memory.writes().is_some() {
             self.scout(memory, paddr, size);
         }
         self.run_command_list(memory, renderer, paddr, size);
+        let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
+        self.scene3d.end_list(injected);
         // work the real walk did not take is left undone, or finishes on
         // its own where a thread started on it
         self.ahead.clear();
@@ -1204,6 +1224,12 @@ impl Gpu {
         let handed = self.ahead.pop_front().flatten();
         // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
+        #[cfg(feature = "vulkan")]
+        if !self.scouting && self.scene3d.hint.enabled && !self.scene3d.instances.is_empty() {
+            if let Some(target) = raster::extract_scene3d_target(&self.internal, memory) {
+                self.scene3d.observe_draw(&self.vertex_shader.float_uniforms, target);
+            }
+        }
         let twins = self.resources.twins();
         let between = match self.interpolation.as_mut() {
             Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),

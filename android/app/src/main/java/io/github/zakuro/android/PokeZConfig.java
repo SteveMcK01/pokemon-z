@@ -65,6 +65,7 @@ final class PokeZConfig {
     boolean fastMovement = false;
     boolean grayscaleCustomBoy = true;
     boolean skateboardMode = true;
+    boolean followingPokemon = true;
     int lastPokeballId = 4;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
@@ -123,6 +124,7 @@ final class PokeZConfig {
             cfg.fastMovement = obj.optBoolean("fast_movement", cfg.fastMovement);
             cfg.grayscaleCustomBoy = obj.optBoolean("grayscale_custom_boy", cfg.grayscaleCustomBoy);
             cfg.skateboardMode = obj.optBoolean("skateboard_mode", cfg.skateboardMode);
+            cfg.followingPokemon = obj.optBoolean("following_pokemon", cfg.followingPokemon);
             cfg.lastPokeballId = obj.optInt("last_pokeball_id", cfg.lastPokeballId);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
@@ -162,6 +164,7 @@ final class PokeZConfig {
             obj.put("fast_movement", fastMovement);
             obj.put("grayscale_custom_boy", grayscaleCustomBoy);
             obj.put("skateboard_mode", skateboardMode);
+            obj.put("following_pokemon", followingPokemon);
             obj.put("last_pokeball_id", lastPokeballId);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
@@ -388,6 +391,13 @@ final class PokeZConfig {
         skateboardCheck.setMinHeight(p.dp(46));
         content.addView(skateboardCheck);
 
+        CheckBox followerCheck = new CheckBox(activity);
+        followerCheck.setText("3D Following Pokémon (Gen 1–6 lead party follower, live)");
+        followerCheck.setTextColor(p.ink);
+        followerCheck.setChecked(cfg.followingPokemon);
+        followerCheck.setMinHeight(p.dp(46));
+        content.addView(followerCheck);
+
         CheckBox levelCapCheck = new CheckBox(activity);
         levelCapCheck.setText("Hard Badge Level Caps (Kalos Gym Ace caps, live)");
         levelCapCheck.setTextColor(p.ink);
@@ -556,6 +566,7 @@ final class PokeZConfig {
                     cfg.fastMovement = fastMoveCheck.isChecked();
                     cfg.grayscaleCustomBoy = grayscaleBoyCheck.isChecked();
                     cfg.skateboardMode = skateboardCheck.isChecked();
+                    cfg.followingPokemon = followerCheck.isChecked();
                     cfg.hardLevelCap = levelCapCheck.isChecked();
                     cfg.noRandomEncounters = noEncCheck.isChecked();
                     cfg.disableShinyLock = shinyLockCheck.isChecked();

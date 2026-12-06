@@ -39,9 +39,13 @@ mod pokexy_fashion;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_field;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_follower;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_live;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_map;
+#[cfg(any(target_os = "android", test))]
+mod pokexy_models;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_patches;
 #[cfg(any(target_os = "android", test))]

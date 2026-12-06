@@ -10,6 +10,7 @@ use crate::{
     pokexy_config::{self, PokeZConfig},
     pokexy_fashion,
     pokexy_field,
+    pokexy_follower,
     pokexy_live,
     pokexy_map,
     pokexy_patches::PokeZPatcher,
@@ -613,6 +614,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
+    let mut follower = pokexy_follower::FollowerController::new();
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
@@ -997,6 +999,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     zone_tracker.reset();
                     patcher.reset();
                     field_ctrl.reset();
+                    follower.clear();
                     pokexy_map::clear();
                     pokexy_pc::clear();
                     pokexy_fashion::clear();
@@ -1218,6 +1221,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 if let Some(dir) = files_dir.as_deref().or(data_dir) {
                     crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg, settings.language as u8);
                 }
+                follower.attach_title(title);
             })
             .map_err(|e| e.to_string())?;
             loaded.set_clock_override(pz_cfg.clock_override_hour_min());
@@ -1430,6 +1434,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         ) {
             platform::message(app, &msg);
         }
+        let a_pressed = (configured.buttons.bits() & 1) != 0;
+        follower.sync_before_frame(&mut system.gpu, &pz_cfg, in_battle, a_pressed);
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }

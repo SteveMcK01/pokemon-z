@@ -1,0 +1,287 @@
+//! 3D Following Pokémon controller (Phase 4B) — all 721 Gen 1–6 Pokémon (`#001–#721`).
+//!
+//! Tracks live player `Situation6` world coordinates, builds a smooth arc-length breadcrumb trail
+//! behind the player, loads the lead conscious party Pokémon's real 3D `BCH\0` model and shiny/normal
+//! textures zero-copy from `a/0/0/7`, and feeds a hardware-depth-tested `Scene3DInstance` to Vulkan.
+
+use crate::pokexy_config::PokeZConfig;
+use crate::pokexy_live::{self, SituationPose};
+use crate::pokexy_models::PokemonModelLibrary;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use zakuro_fs::Title;
+use zakuro_gpu::scene3d::{Scene3DCameraHint, Scene3DInstance, Scene3DModel};
+use zakuro_gpu::Gpu;
+
+const TRAIL_CAP: usize = 64;
+const FOLLOW_ARC_DIST: f32 = 17.5;
+const BREADCRUMB_STEP: f32 = 2.0;
+
+pub struct FollowerController {
+    library: Option<PokemonModelLibrary>,
+    trail: VecDeque<[f32; 3]>,
+    last_zone_id: i32,
+    last_player_pos: Option<[f32; 3]>,
+    current_pos: [f32; 3],
+    current_yaw: f32,
+    walk_phase: f32,
+    interact_hop: f32,
+    prev_a_pressed: bool,
+    active_key: Option<(u16, u8, bool)>,
+    active_model: Option<Arc<Scene3DModel>>,
+}
+
+impl Default for FollowerController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FollowerController {
+    pub fn new() -> Self {
+        Self {
+            library: None,
+            trail: VecDeque::with_capacity(TRAIL_CAP),
+            last_zone_id: -1,
+            last_player_pos: None,
+            current_pos: [0.0; 3],
+            current_yaw: 0.0,
+            walk_phase: 0.0,
+            interact_hop: 0.0,
+            prev_a_pressed: false,
+            active_key: None,
+            active_model: None,
+        }
+    }
+
+    pub fn attach_title(&mut self, title: &Title) {
+        self.clear();
+        self.library = PokemonModelLibrary::open(title);
+    }
+
+    pub fn clear(&mut self) {
+        self.trail.clear();
+        self.last_zone_id = -1;
+        self.last_player_pos = None;
+        self.interact_hop = 0.0;
+        self.active_key = None;
+        self.active_model = None;
+    }
+
+    pub fn sync_before_frame(
+        &mut self,
+        gpu: &mut Gpu,
+        cfg: &PokeZConfig,
+        in_battle: bool,
+        a_pressed: bool,
+    ) {
+        if !cfg.following_pokemon || in_battle {
+            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
+            self.prev_a_pressed = a_pressed;
+            return;
+        }
+        let Some(pose) = pokexy_live::live_player_pose() else {
+            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
+            self.prev_a_pressed = a_pressed;
+            return;
+        };
+        let Some((species, form, is_shiny)) = pokexy_live::live_lead_follower_mon() else {
+            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
+            self.prev_a_pressed = a_pressed;
+            return;
+        };
+
+        // Load/cache the real 3D model when party lead changes
+        let key = (species, form, is_shiny);
+        if self.active_key != Some(key) {
+            self.active_key = Some(key);
+            self.active_model = self
+                .library
+                .as_mut()
+                .and_then(|lib| lib.load(species, form, is_shiny));
+        }
+        let Some(model) = self.active_model.as_ref().cloned() else {
+            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
+            self.prev_a_pressed = a_pressed;
+            return;
+        };
+
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        let a_just_pressed = a_pressed && !self.prev_a_pressed;
+        self.prev_a_pressed = a_pressed;
+
+        self.step_pose(&pose, a_just_pressed);
+
+        // Compute natural world scale so any Gen 1-6 Pokémon stands at balanced Kalos overworld size
+        let target_height = (13.0 + (model.height / 95.0).clamp(0.0, 1.0) * 11.0).clamp(13.0, 24.0);
+        let scale = target_height / model.height.max(1.0);
+        let shadow_radius = (model.max_radius * scale * 0.65).clamp(4.5, 11.5);
+
+        let hop_y = if self.interact_hop > 0.0 {
+            (self.interact_hop * std::f32::consts::PI).sin().abs() * 5.0
+        } else {
+            0.0
+        };
+        let walk_bob = self.walk_phase.sin().abs() * 1.6 + hop_y;
+        let tilt_rad = self.walk_phase.sin() * 0.045;
+
+        let hint = Scene3DCameraHint {
+            player_world_pos: p_pos,
+            enabled: true,
+        };
+        let inst = Scene3DInstance {
+            model,
+            world_pos: self.current_pos,
+            yaw_rad: self.current_yaw,
+            scale,
+            bob_y: walk_bob,
+            tilt_rad,
+            shadow_radius,
+        };
+        gpu.set_scene3d(hint, vec![inst]);
+    }
+
+    /// Pure kinematics step for player trail tracking, warp reset, smooth yaw, and hop trigger.
+    pub(crate) fn step_pose(&mut self, pose: &SituationPose, a_just_pressed: bool) {
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        let zone = pose.zone_id as i32;
+        let player_yaw = (pose.rot as f32) * std::f32::consts::TAU / 65536.0;
+
+        let jump_dist = self
+            .last_player_pos
+            .map(|prev| dist_xz(prev, p_pos))
+            .unwrap_or(999.0);
+        if zone != self.last_zone_id || jump_dist > 90.0 {
+            self.trail.clear();
+            let back = [
+                p_pos[0] - player_yaw.sin() * FOLLOW_ARC_DIST,
+                p_pos[1],
+                p_pos[2] - player_yaw.cos() * FOLLOW_ARC_DIST,
+            ];
+            self.trail.push_front(back);
+            self.trail.push_front(p_pos);
+            self.current_pos = back;
+            self.current_yaw = player_yaw;
+            self.last_zone_id = zone;
+            self.last_player_pos = Some(p_pos);
+            return;
+        }
+
+        let moved = self
+            .last_player_pos
+            .map(|prev| dist_xz(prev, p_pos))
+            .unwrap_or(0.0);
+        self.last_player_pos = Some(p_pos);
+
+        if let Some(&front) = self.trail.front() {
+            if dist_xz(front, p_pos) >= BREADCRUMB_STEP {
+                self.trail.push_front(p_pos);
+                while self.trail.len() > TRAIL_CAP {
+                    self.trail.pop_back();
+                }
+            }
+        } else {
+            self.trail.push_front(p_pos);
+        }
+
+        let target = sample_trail_at_distance(&self.trail, FOLLOW_ARC_DIST).unwrap_or(self.current_pos);
+        let dx = target[0] - self.current_pos[0];
+        let dy = target[1] - self.current_pos[1];
+        let dz = target[2] - self.current_pos[2];
+        let rem = (dx * dx + dz * dz).sqrt();
+        if rem > 0.25 {
+            let lerp = if moved > 0.2 { 0.28 } else { 0.16 };
+            self.current_pos[0] += dx * lerp;
+            self.current_pos[1] += dy * lerp;
+            self.current_pos[2] += dz * lerp;
+            let desired_yaw = dx.atan2(dz);
+            self.current_yaw = lerp_angle(self.current_yaw, desired_yaw, 0.22);
+            self.walk_phase = (self.walk_phase + 0.28) % std::f32::consts::TAU;
+        } else {
+            // Gentle idle breathing bob
+            self.walk_phase = (self.walk_phase + 0.06) % std::f32::consts::TAU;
+        }
+
+        if self.interact_hop > 0.0 {
+            self.interact_hop = (self.interact_hop - 0.05).max(0.0);
+        } else if a_just_pressed && dist_xz(p_pos, self.current_pos) <= 28.0 {
+            // Hop cheerfully when player interacts nearby
+            self.interact_hop = 1.0;
+        }
+    }
+}
+
+#[inline]
+fn dist_xz(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dz = a[2] - b[2];
+    (dx * dx + dz * dz).sqrt()
+}
+
+fn lerp_angle(cur: f32, target: f32, t: f32) -> f32 {
+    let mut diff = (target - cur + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    diff *= t;
+    cur + diff
+}
+
+fn sample_trail_at_distance(trail: &VecDeque<[f32; 3]>, want: f32) -> Option<[f32; 3]> {
+    let mut iter = trail.iter();
+    let mut prev = *iter.next()?;
+    let mut acc = 0.0f32;
+    for &cur in iter {
+        let seg = ((cur[0] - prev[0]).powi(2) + (cur[2] - prev[2]).powi(2)).sqrt();
+        if acc + seg >= want && seg > 1e-4 {
+            let f = (want - acc) / seg;
+            return Some([
+                prev[0] + (cur[0] - prev[0]) * f,
+                prev[1] + (cur[1] - prev[1]) * f,
+                prev[2] + (cur[2] - prev[2]) * f,
+            ]);
+        }
+        acc += seg;
+        prev = cur;
+    }
+    Some(prev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follower_tracks_breadcrumb_trail_and_resets_on_zone_warp() {
+        let mut fc = FollowerController::new();
+        let mut pose = SituationPose {
+            zone_id: 1,
+            tile_x: 0.0,
+            tile_y: 0.0,
+            world_x: 100.0,
+            world_y: 0.0,
+            world_z: 100.0,
+            rot: 0,
+        };
+        fc.step_pose(&pose, false);
+        assert_eq!(fc.last_zone_id, 1);
+
+        // Walk forward +X by 40 units in small increments
+        for i in 1..=20 {
+            pose.world_x = 100.0 + (i as f32) * 2.0;
+            fc.step_pose(&pose, false);
+        }
+        assert!(fc.current_pos[0] > 105.0 && fc.current_pos[0] < 138.0);
+
+        // Interact hop near follower
+        pose.world_x = fc.current_pos[0] + 5.0;
+        fc.step_pose(&pose, true);
+        assert!(fc.interact_hop > 0.0);
+
+        // Teleport to a different zone -> snaps cleanly behind player
+        pose.zone_id = 42;
+        pose.world_x = 500.0;
+        pose.world_z = 500.0;
+        fc.step_pose(&pose, false);
+        assert_eq!(fc.last_zone_id, 42);
+        assert!((fc.current_pos[2] - (500.0 - FOLLOW_ARC_DIST)).abs() < 1.0);
+    }
+}

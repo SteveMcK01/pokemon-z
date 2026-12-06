@@ -7,6 +7,9 @@
 //! `H3DSubMesh`, `PICACommandReader`) and `zakuro-gpu/src/texture.rs`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use zakuro_gpu::scene3d::Scene3DTexture;
+use zakuro_gpu::texture::{decode_etc1_texture, decode_texture, sample_texel, TextureFormat};
 
 const MAGIC_BCH: &[u8; 4] = b"BCH\0";
 
@@ -1076,6 +1079,7 @@ struct SubMeshRef {
 
 #[derive(Debug, Clone)]
 struct MeshRef {
+    material_index: u16,
     vertex_offset: usize,
     vertex_stride: usize,
     vertex_count: usize,
@@ -1148,6 +1152,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
             if mh + 0x38 > bch.len() {
                 break;
             }
+            let material_index = u16::from_le_bytes([bch[mh], bch[mh + 1]]);
             let Some(enable_ptr) = hdr.ptr(bch, reloc, mh + 0x08) else {
                 continue;
             };
@@ -1324,6 +1329,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 continue;
             }
             out.push(MeshRef {
+                material_index,
                 vertex_offset,
                 vertex_stride,
                 vertex_count,
@@ -1773,12 +1779,276 @@ fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+// ---------------------------------------------------------------------------
+// Read-Only BCH Model, Texture & `pmXXXX_YY` Metadata Extractor (Phase 4B)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ExtractedBchMesh {
+    pub material_tex_name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+fn parse_model_material_tex0_names(
+    bch: &[u8],
+    hdr: &BchHeader,
+    reloc: &HashMap<u32, u32>,
+    model_struct: usize,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(mats_ptr) = hdr.ptr(bch, reloc, model_struct + 0x34) else {
+        return names;
+    };
+    let Some(count) = read_u32_le(bch, model_struct + 0x38) else {
+        return names;
+    };
+    let (stride, tex0_off) = if hdr.bc >= 0x21 { (0x2Cusize, 0x1Cusize) } else { (0x58usize, 0x48usize) };
+    for i in 0..(count as usize).min(128) {
+        let entry = mats_ptr as usize + i * stride;
+        if entry + stride > bch.len() {
+            break;
+        }
+        let tex0 = hdr.read_cstr(bch, reloc, entry + tex0_off);
+        names.push(tex0);
+    }
+    names
+}
+
+pub fn decode_bch_texture_rgba(bch: &[u8], tex: &BchTextureInfo) -> Option<Scene3DTexture> {
+    let fmt = TextureFormat::from_raw(tex.format as u32);
+    let len = format_byte_len(tex.width, tex.height, tex.format)?;
+    let slice = bch.get(tex.raw_offset..tex.raw_offset + len)?;
+    let rgba = match fmt {
+        TextureFormat::Etc1 | TextureFormat::Etc1A4 => {
+            decode_etc1_texture(slice, fmt, tex.width, tex.height).or_else(|| {
+                let mut v = Vec::with_capacity((tex.width * tex.height) as usize);
+                for y in 0..tex.height {
+                    for x in 0..tex.width {
+                        v.push(sample_texel(slice, fmt, tex.width, x, y));
+                    }
+                }
+                Some(v)
+            })?
+        }
+        _ => decode_texture(slice, fmt, tex.width, tex.height).unwrap_or_else(|| {
+            let mut v = Vec::with_capacity((tex.width * tex.height) as usize);
+            for y in 0..tex.height {
+                for x in 0..tex.width {
+                    v.push(sample_texel(slice, fmt, tex.width, x, y));
+                }
+            }
+            v
+        }),
+    };
+    Some(Scene3DTexture {
+        width: tex.width,
+        height: tex.height,
+        texels: Arc::from(rgba),
+    })
+}
+
+/// Decodes all non-mask textures inside a `BCH\0` keyed by lowercase texture name.
+pub fn extract_bch_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
+    let mut map = HashMap::new();
+    let Some(hdr) = BchHeader::parse(bch) else {
+        return map;
+    };
+    let Some(reloc) = hdr.build_reloc_map(bch) else {
+        return map;
+    };
+    for tex in parse_textures(bch, &hdr, &reloc) {
+        if is_mask_or_helper_texture(&tex.name) {
+            continue;
+        }
+        if let Some(decoded) = decode_bch_texture_rgba(bch, &tex) {
+            map.insert(tex.name.to_ascii_lowercase(), decoded);
+        }
+    }
+    map
+}
+
+/// Extracts all meshes + material diffuse texture names from a `BCH\0` in rest pose.
+pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
+    let Some(hdr) = BchHeader::parse(bch) else {
+        return Vec::new();
+    };
+    let Some(reloc) = hdr.build_reloc_map(bch) else {
+        return Vec::new();
+    };
+    // Collect material Texture0Name list for model 0 (Pokémon models have 1 model).
+    let mat_names = {
+        let dict_base = hdr.contents_addr as usize;
+        hdr.ptr(bch, &reloc, dict_base)
+            .and_then(|models_ptr| hdr.ptr(bch, &reloc, models_ptr as usize))
+            .map(|m_struct| parse_model_material_tex0_names(bch, &hdr, &reloc, m_struct as usize))
+            .unwrap_or_default()
+    };
+
+    let meshes = parse_meshes(bch, &hdr, &reloc);
+    let mut out = Vec::with_capacity(meshes.len());
+    for mesh in meshes {
+        let Some(pos_attr) = mesh.attrs.iter().find(|a| a.name == 0) else {
+            continue;
+        };
+        let nrm_attr = mesh.attrs.iter().find(|a| a.name == 1);
+        let uv_attr = mesh.attrs.iter().find(|a| a.name == 4);
+
+        let mut positions = Vec::with_capacity(mesh.vertex_count);
+        let mut normals = Vec::with_capacity(mesh.vertex_count);
+        let mut uvs = Vec::with_capacity(mesh.vertex_count);
+
+        for vi in 0..mesh.vertex_count {
+            let v_off = mesh.vertex_offset + vi * mesh.vertex_stride;
+            let v_slice = &bch[v_off..v_off + mesh.vertex_stride];
+            let p = read_attr_floats(v_slice, pos_attr);
+            positions.push([
+                p[0] + mesh.pos_offset[0],
+                p[1] + mesh.pos_offset[1],
+                p[2] + mesh.pos_offset[2],
+            ]);
+            if let Some(na) = nrm_attr {
+                let n = read_attr_floats(v_slice, na);
+                normals.push([n[0], n[1], n[2]]);
+            } else {
+                normals.push([0.0, 1.0, 0.0]);
+            }
+            if let Some(ua) = uv_attr {
+                let uv = read_attr_floats(v_slice, ua);
+                uvs.push([uv[0], uv[1]]);
+            } else {
+                uvs.push([0.5, 0.5]);
+            }
+        }
+
+        let mut indices = Vec::new();
+        for sm in &mesh.submeshes {
+            let read_idx = |k: usize| -> u32 {
+                if sm.is_16bit {
+                    u16::from_le_bytes([
+                        bch[sm.index_offset + k * 2],
+                        bch[sm.index_offset + k * 2 + 1],
+                    ]) as u32
+                } else {
+                    bch[sm.index_offset + k] as u32
+                }
+            };
+            match sm.primitive_mode {
+                1 => {
+                    for k in 2..sm.index_count {
+                        let (a, b, c) = if k % 2 == 0 {
+                            (read_idx(k - 2), read_idx(k - 1), read_idx(k))
+                        } else {
+                            (read_idx(k - 1), read_idx(k - 2), read_idx(k))
+                        };
+                        if a != b && b != c && a != c {
+                            indices.extend_from_slice(&[a, b, c]);
+                        }
+                    }
+                }
+                2 => {
+                    for k in 2..sm.index_count {
+                        indices.extend_from_slice(&[read_idx(0), read_idx(k - 1), read_idx(k)]);
+                    }
+                }
+                _ => {
+                    for k in (0..sm.index_count.saturating_sub(2)).step_by(3) {
+                        indices.extend_from_slice(&[read_idx(k), read_idx(k + 1), read_idx(k + 2)]);
+                    }
+                }
+            }
+        }
+        if indices.len() < 3 {
+            continue;
+        }
+        let material_tex_name = mat_names
+            .get(mesh.material_index as usize)
+            .cloned()
+            .unwrap_or_default();
+        out.push(ExtractedBchMesh {
+            material_tex_name,
+            positions,
+            normals,
+            uvs,
+            indices,
+        });
+    }
+    out
+}
+
+/// Scans a BCH string table for `pmXXXX_YY` species tags (e.g., `pm0025_00` -> `(25, 0)`).
+pub fn extract_bch_species_tag(bch: &[u8]) -> Option<(u16, u8)> {
+    let hdr = BchHeader::parse(bch)?;
+    let s_start = hdr.strings_addr as usize;
+    let s_end = s_start + hdr.strings_len as usize;
+    let str_sec = bch.get(s_start..s_end)?;
+    for raw in str_sec.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let bytes = s.as_bytes();
+        for i in 0..bytes.len().saturating_sub(8) {
+            if bytes[i..].starts_with(b"pm")
+                && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_digit())
+                && bytes[i + 6] == b'_'
+                && bytes[i + 7..i + 9].iter().all(|b| b.is_ascii_digit())
+            {
+                if let (Ok(sp), Ok(form)) = (
+                    std::str::from_utf8(&bytes[i + 2..i + 6]).ok()?.parse::<u16>(),
+                    std::str::from_utf8(&bytes[i + 7..i + 9]).ok()?.parse::<u8>(),
+                ) {
+                    if (1..=721).contains(&sp) {
+                        return Some((sp, form));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Unpacks an entry (LZ11 + `PC`/`MM` containers) and returns the first `BCH\0` species tag found.
+pub fn probe_entry_species_tag(entry: &[u8]) -> Option<(u16, u8)> {
+    if entry.first() == Some(&0x11) {
+        let decomp = decompress_lz11(entry, 4 * 1024 * 1024)?;
+        for (s, e) in find_bch_ranges(&decomp) {
+            if let Some(tag) = extract_bch_species_tag(&decomp[s..e]) {
+                return Some(tag);
+            }
+        }
+        return None;
+    }
+    for (s, e) in find_bch_ranges(entry) {
+        if let Some(tag) = extract_bch_species_tag(&entry[s..e]) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// Runs `f` on every decoded `BCH\0` slice inside a possibly LZ11-compressed or `PC`-wrapped entry.
+pub fn visit_entry_bchs<F: FnMut(&[u8])>(entry: &[u8], mut f: F) {
+    if entry.first() == Some(&0x11) {
+        if let Some(decomp) = decompress_lz11(entry, 6 * 1024 * 1024) {
+            for (s, e) in find_bch_ranges(&decomp) {
+                f(&decomp[s..e]);
+            }
+        }
+        return;
+    }
+    for (s, e) in find_bch_ranges(entry) {
+        f(&entry[s..e]);
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Builds a minimal valid `BCH\0` (`bc = 0x21`) with 1 texture and optionally 1 bicycle mesh.
-    fn build_synthetic_bch(tex_name: &str, format: u8, with_mesh: bool) -> Vec<u8> {
+    pub(crate) fn build_synthetic_bch(tex_name: &str, format: u8, with_mesh: bool) -> Vec<u8> {
         let contents_addr = 0x80usize;
         let contents_len = if with_mesh { 0x260usize } else { 0x100usize };
         let strings_addr = contents_addr + contents_len;
@@ -1982,5 +2252,17 @@ mod tests {
             assert!(p[1] >= -0.01 && p[1] <= 1.51, "y out of bounds: {}", p[1]);
             assert!(p[2] >= -2.01 && p[2] <= 2.01, "z out of bounds: {}", p[2]);
         }
+    }
+
+    #[test]
+    fn extracts_meshes_textures_and_species_tag_from_bch() {
+        let bch = build_synthetic_bch("pm0025_00_BodyA1", 0, true);
+        assert_eq!(extract_bch_species_tag(&bch), Some((25, 0)));
+        let texs = extract_bch_textures(&bch);
+        assert!(texs.contains_key("pm0025_00_bodya1"));
+        let meshes = extract_bch_meshes(&bch);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].positions.len(), 120);
+        assert_eq!(meshes[0].indices.len(), 420);
     }
 }

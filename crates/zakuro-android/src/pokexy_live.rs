@@ -20,6 +20,8 @@ static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
 static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
+static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
+static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
 
 const KNOWN_SITUATION_ADDRS: [u32; 2] = [0x08C6_7190, 0x08C6_E884];
 const SITUATION_SCAN_START: u32 = 0x08C6_4000;
@@ -119,6 +121,14 @@ pub fn live_zone_source() -> u8 {
 
 pub fn live_ram_delta() -> i32 {
     LIVE_RAM_DELTA.load(Ordering::Acquire)
+}
+
+pub fn live_player_pose() -> Option<SituationPose> {
+    *LIVE_POSE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn live_lead_follower_mon() -> Option<(u16, u8, bool)> {
+    *LIVE_FOLLOWER_MON.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Immediately updates the cached `LIVE_HUD` party vector from live RAM (used after paused PC swaps).
@@ -355,10 +365,13 @@ pub struct SituationPose {
     pub zone_id: u16,
     pub tile_x: f32,
     pub tile_y: f32,
+    pub world_x: f32,
+    pub world_y: f32,
+    pub world_z: f32,
     pub rot: u16,
 }
 
-/// Validates a 0x100-byte `Situation6` slice and extracts `(zone_id, tile_x, tile_y, rot)`.
+/// Validates a 0x100-byte `Situation6` slice and extracts `(zone_id, world_x/y/z, tile_x/y, rot)`.
 pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
     if buf.len() < 0xF8 {
         return None;
@@ -377,8 +390,9 @@ pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
         return None;
     }
     let x = f32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]);
+    let y = f32::from_le_bytes([buf[0x14], buf[0x15], buf[0x16], buf[0x17]]);
     let z = f32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
-    if !x.is_finite() || !z.is_finite() || x.abs() > 20_000.0 || z.abs() > 20_000.0 {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || x.abs() > 20_000.0 || y.abs() > 5_000.0 || z.abs() > 20_000.0 {
         return None;
     }
     if x == 0.0 && z == 0.0 {
@@ -388,6 +402,9 @@ pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
         zone_id: m1,
         tile_x: (x - 9.0) / 18.0,
         tile_y: (z - 9.0) / 18.0,
+        world_x: x,
+        world_y: y,
+        world_z: z,
         rot: r1,
     })
 }
@@ -689,6 +706,18 @@ impl LiveZoneTracker {
             force_refresh = true;
         }
 
+        if let Some(base) = self.situation_base {
+            if let Some(pose) = check_situation_addr(mem, base) {
+                self.last_pose = Some(pose);
+                *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
+                if pose.zone_id as i32 != live_zone_id() {
+                    self.publish_zone(pose.zone_id as i32, 1);
+                }
+            } else {
+                self.situation_base = None;
+            }
+        }
+
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let interval = if in_battle_scene { 15 } else { 20 };
         if !force_refresh && !self.frame_counter.is_multiple_of(interval) {
@@ -699,6 +728,7 @@ impl LiveZoneTracker {
         if let Some(base) = self.situation_base {
             if let Some(pose) = check_situation_addr(mem, base) {
                 self.last_pose = Some(pose);
+                *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
                 self.publish_zone(pose.zone_id as i32, 1);
             } else {
                 self.situation_base = None;
@@ -776,6 +806,11 @@ impl LiveZoneTracker {
             .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
 
         let party = read_live_overworld_party(mem, delta);
+        let follower_mon = party
+            .iter()
+            .find(|m| !m.is_egg && m.hp > 0 && (1..=721).contains(&m.species))
+            .map(|m| (m.species, m.form, m.is_shiny));
+        *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = follower_mon;
         let dc0 = read_daycare_slot(
             mem,
             1,
@@ -860,6 +895,9 @@ impl LiveZoneTracker {
             zone_id: 0,
             tile_x: 0.0,
             tile_y: 0.0,
+            world_x: 0.0,
+            world_y: 0.0,
+            world_z: 0.0,
             rot: 0,
         });
 
