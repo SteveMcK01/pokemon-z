@@ -342,13 +342,13 @@ impl TouchController {
     ) {
         self.update_layout(ww, wh, safe, cfg);
         let role = self.classify_down(x, y, cfg.touch_visible);
-        if let Some(slot) = self
+        let idx = self
             .fingers
-            .iter_mut()
-            .find(|f| f.active && f.id == id)
-            .or_else(|| self.fingers.iter_mut().find(|f| !f.active))
-        {
-            *slot = TouchFinger {
+            .iter()
+            .position(|f| f.active && f.id == id)
+            .or_else(|| self.fingers.iter().position(|f| !f.active));
+        if let Some(i) = idx {
+            self.fingers[i] = TouchFinger {
                 id,
                 active: true,
                 role,

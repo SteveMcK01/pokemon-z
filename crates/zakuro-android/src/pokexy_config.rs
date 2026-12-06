@@ -48,7 +48,7 @@ impl PokeZConfig {
         self
     }
 
-    pub fn fast_forward_percent(&self) -> u32 {
+    pub fn fast_forward_percent(&self) -> i32 {
         match self.fast_forward_speed {
             0 => 200,
             1 => 300,
