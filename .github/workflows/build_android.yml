@@ -87,6 +87,9 @@ jobs:
             pwsh -NoProfile -File android/app/tests/run-save-archive-tests.ps1
           )
 
+      - name: Run Rust unit tests (zakuro-android)
+        run: cargo +1.95.0 test -p zakuro-android --lib
+
       - name: Build libadrenotools and zakuro-android (arm64-v8a)
         run: |
           (

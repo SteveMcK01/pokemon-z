@@ -1,0 +1,748 @@
+//! PKForge-safe Gen 6 (`SAV6XY`, 415,232 bytes / 0x65600) parser, inspector,
+//! and atomic PC Box / Bag Auto-Sorter with exact BlockInfo6 CRC-16-CCITT recalculation.
+
+use serde::Serialize;
+
+pub const SAV6XY_SIZE: usize = 0x65600;
+const BLOCK_INFO_OFFSET: usize = SAV6XY_SIZE - 0x200; // 0x65400
+const MY_ITEM_OFFSET: usize = 0x00400;
+const MY_ITEM_LEN: usize = 0x00B88;
+const PLAY_TIME_OFFSET: usize = 0x01800;
+const MISC_OFFSET: usize = 0x04200;
+const BOX_LAYOUT_OFFSET: usize = 0x04400;
+const MY_STATUS_OFFSET: usize = 0x14000;
+const PARTY_OFFSET: usize = 0x14200;
+const ENCOUNT_OFFSET: usize = 0x17E00;
+const DAYCARE_OFFSET: usize = 0x1B200;
+const BOX_OFFSET: usize = 0x22600;
+const BOX_LEN: usize = 0x34AD0; // 31 * 30 * 232
+
+const SIZE_6STORED: usize = 0xE8; // 232
+const SIZE_6PARTY: usize = 0x104; // 260
+const BOX_COUNT: usize = 31;
+const BOX_SLOTS: usize = 30;
+const TOTAL_BOX_SLOTS: usize = BOX_COUNT * BOX_SLOTS; // 930
+
+// All 55 blocks from PKHeX `SaveBlockAccessor6XY.cs` -> (offset, length)
+const BLOCKS_XY: [(usize, usize); 55] = [
+    (0x00000, 0x002C8), // 00 Puff
+    (0x00400, 0x00B88), // 01 MyItem
+    (0x01000, 0x0002C), // 02 ItemInfo
+    (0x01200, 0x00038), // 03 GameTime
+    (0x01400, 0x00150), // 04 Situation
+    (0x01600, 0x00004), // 05 RandomGroup
+    (0x01800, 0x00008), // 06 PlayTime
+    (0x01A00, 0x001C0), // 07 Fashion
+    (0x01C00, 0x000BE), // 08 Amie minigames
+    (0x01E00, 0x00024), // 09 Temp vars
+    (0x02000, 0x02100), // 10 FieldMoveModelSave
+    (0x04200, 0x00140), // 11 Misc
+    (0x04400, 0x00440), // 12 BoxLayout
+    (0x04A00, 0x00574), // 13 BattleBox
+    (0x05000, 0x04E28), // 14 PSS1
+    (0x0A000, 0x04E28), // 15 PSS2
+    (0x0F000, 0x04E28), // 16 PSS3
+    (0x14000, 0x00170), // 17 MyStatus
+    (0x14200, 0x0061C), // 18 PokePartySave
+    (0x14A00, 0x00504), // 19 EventWork
+    (0x15000, 0x006A0), // 20 ZukanData
+    (0x15800, 0x00644), // 21 Hologram clips
+    (0x16000, 0x00104), // 22 UnionPokemon
+    (0x16200, 0x00004), // 23 ConfigSave
+    (0x16400, 0x00420), // 24 Amie decoration
+    (0x16A00, 0x00064), // 25 OPower
+    (0x16C00, 0x003F0), // 26 Strength Rocks
+    (0x17000, 0x0070C), // 27 Trainer PR Video
+    (0x17800, 0x00180), // 28 GtsData
+    (0x17A00, 0x00004), // 29 Packed Menu Bits
+    (0x17C00, 0x0000C), // 30 PSS Profile
+    (0x17E00, 0x00048), // 31 Encount
+    (0x18000, 0x00054), // 32 BOSS data
+    (0x18200, 0x00644), // 33 Streetpass
+    (0x18A00, 0x005C8), // 34 LiveMatchData
+    (0x19000, 0x002F8), // 35 MAC Logging
+    (0x19400, 0x01B40), // 36 HallOfFame
+    (0x1B000, 0x001F4), // 37 Maison
+    (0x1B200, 0x001F0), // 38 Daycare
+    (0x1B400, 0x00216), // 39 TrialHouse
+    (0x1B800, 0x00390), // 40 BerryField
+    (0x1BC00, 0x01A90), // 41 MysteryGiftSave
+    (0x1D800, 0x00308), // 42 SubEventLog
+    (0x1DC00, 0x00618), // 43 PokeDiarySave
+    (0x1E400, 0x0025C), // 44 Record
+    (0x1E800, 0x00834), // 45 Friend Safari
+    (0x1F200, 0x00318), // 46 SuperTrain
+    (0x1F600, 0x007D0), // 47 Unused
+    (0x1FE00, 0x00C48), // 48 LinkInfo
+    (0x20C00, 0x00078), // 49 PSS usage
+    (0x20E00, 0x00200), // 50 GameSyncSave
+    (0x21000, 0x00C84), // 51 PSS Icon
+    (0x21E00, 0x00628), // 52 ValidationSave
+    (0x22600, 0x34AD0), // 53 Box
+    (0x57200, 0x0E058), // 54 JPEG
+];
+
+const POUCHES: [(&str, usize, usize); 5] = [
+    ("Items", 0x000, 400),
+    ("Key Items", 0x640, 96),
+    ("TMs / HMs", 0x7C0, 106),
+    ("Medicine", 0x968, 64),
+    ("Berries", 0xA68, 72),
+];
+
+const BLOCK_POSITION: [u8; 128] = [
+    0, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2,
+    0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2,
+    2, 0, 1, 3, 3, 0, 1, 2, 2, 0, 3, 1, 3, 0, 2, 1,
+    1, 2, 0, 3, 1, 3, 0, 2, 2, 1, 0, 3, 3, 1, 0, 2,
+    2, 3, 0, 1, 3, 2, 0, 1, 1, 2, 3, 0, 1, 3, 2, 0,
+    2, 1, 3, 0, 3, 1, 2, 0, 2, 3, 1, 0, 3, 2, 1, 0,
+    0, 1, 2, 3, 0, 1, 3, 2, 0, 2, 1, 3, 0, 3, 1, 2,
+    0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2,
+];
+
+#[cfg(test)]
+const BLOCK_POSITION_INVERT: [u8; 32] = [
+    0, 1, 2, 4, 3, 5, 6, 7, 12, 18, 13, 19, 8, 10, 14, 20,
+    16, 22, 9, 11, 15, 21, 17, 23, 0, 1, 2, 4, 3, 5, 6, 7,
+];
+
+/// Exact PKHeX `Checksums.CRC16_CCITT` algorithm over a slice.
+pub fn crc16_ccitt(data: &[u8]) -> u16 {
+    let mut top: u8 = 0xFF;
+    let mut bot: u8 = 0xFF;
+    for &b in data {
+        let mut x = b ^ top;
+        x ^= x >> 4;
+        top = bot ^ (x >> 3) ^ (x << 4);
+        bot = x ^ (x << 5);
+    }
+    ((top as u16) << 8) | (bot as u16)
+}
+
+fn block_crc_offset(id: usize) -> usize {
+    BLOCK_INFO_OFFSET + 0x14 + (id * 8) + 6
+}
+
+fn update_block_checksum(raw: &mut [u8], id: usize) -> Result<(), String> {
+    let (off, len) = BLOCKS_XY
+        .get(id)
+        .copied()
+        .ok_or_else(|| format!("invalid block id {id}"))?;
+    let crc = crc16_ccitt(&raw[off..off + len]);
+    let chk_off = block_crc_offset(id);
+    raw[chk_off..chk_off + 2].copy_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+pub fn count_invalid_blocks(raw: &[u8]) -> usize {
+    if raw.len() != SAV6XY_SIZE {
+        return BLOCKS_XY.len();
+    }
+    let mut bad = 0usize;
+    for (id, &(off, len)) in BLOCKS_XY.iter().enumerate() {
+        let calc = crc16_ccitt(&raw[off..off + len]);
+        let chk_off = block_crc_offset(id);
+        let stored = u16::from_le_bytes([raw[chk_off], raw[chk_off + 1]]);
+        if calc != stored {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+fn crypt_array(data: &mut [u8], mut seed: u32) {
+    for chunk in data.chunks_exact_mut(2) {
+        seed = seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x0000_6073);
+        let xor = (seed >> 16) as u16;
+        let cur = u16::from_le_bytes([chunk[0], chunk[1]]);
+        chunk.copy_from_slice(&(cur ^ xor).to_le_bytes());
+    }
+}
+
+fn shuffle_blocks_56(data: &mut [u8], sv: usize) {
+    let sv = sv & 31;
+    if sv == 0 {
+        return;
+    }
+    let mut perm = [0u8, 1, 2, 3];
+    let mut slot_of = [0u8, 1, 2, 3];
+    let want = &BLOCK_POSITION[sv * 4..sv * 4 + 4];
+    for i in 0..3usize {
+        let desired = want[i];
+        let j = slot_of[desired as usize] as usize;
+        if j == i {
+            continue;
+        }
+        let a_start = i * 56;
+        let b_start = j * 56;
+        for k in 0..56usize {
+            data.swap(a_start + k, b_start + k);
+        }
+        let block_at_i = perm[i];
+        perm[j] = block_at_i;
+        slot_of[block_at_i as usize] = j as u8;
+    }
+}
+
+pub fn pk6_is_encrypted(data: &[u8]) -> bool {
+    if data.len() < SIZE_6STORED {
+        return false;
+    }
+    let nick_end = u16::from_le_bytes([data[0x58], data[0x59]]);
+    let ot_end = u16::from_le_bytes([data[0xC8], data[0xC9]]);
+    nick_end != 0 || ot_end != 0
+}
+
+pub fn pk6_decrypt_if_needed(data: &mut [u8]) {
+    if data.len() < SIZE_6STORED || !pk6_is_encrypted(data) {
+        return;
+    }
+    let pv = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let sv = ((pv >> 13) & 31) as usize;
+    crypt_array(&mut data[8..SIZE_6STORED], pv);
+    if data.len() > SIZE_6STORED {
+        crypt_array(&mut data[SIZE_6STORED..], pv);
+    }
+    shuffle_blocks_56(&mut data[8..SIZE_6STORED], sv);
+}
+
+#[cfg(test)]
+pub fn pk6_encrypt(data: &mut [u8]) {
+    let pv = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let sv = BLOCK_POSITION_INVERT[((pv >> 13) & 31) as usize] as usize;
+    shuffle_blocks_56(&mut data[8..SIZE_6STORED], sv);
+    crypt_array(&mut data[8..SIZE_6STORED], pv);
+    if data.len() > SIZE_6STORED {
+        crypt_array(&mut data[SIZE_6STORED..], pv);
+    }
+}
+
+pub fn pk6_checksum(data: &[u8]) -> u16 {
+    let mut sum: u16 = 0;
+    for chunk in data[8..SIZE_6STORED].chunks_exact(2) {
+        sum = sum.wrapping_add(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    sum
+}
+
+fn read_utf16_string(slice: &[u8]) -> String {
+    let mut units = Vec::with_capacity(slice.len() / 2);
+    for ch in slice.chunks_exact(2) {
+        let u = u16::from_le_bytes([ch[0], ch[1]]);
+        if u == 0 || u == 0xFFFF {
+            break;
+        }
+        let mapped = match u {
+            0xE07F => 0x0020,
+            0xE08D => 0x2026,
+            0xE08E => 0x2642,
+            0xE08F => 0x2640,
+            other => other,
+        };
+        units.push(mapped);
+    }
+    String::from_utf16_lossy(&units).trim().to_owned()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PartyMonSummary {
+    pub slot: usize,
+    pub species: u16,
+    pub form: u8,
+    pub nickname: String,
+    pub level: u8,
+    pub hp: u16,
+    pub hp_max: u16,
+    pub held_item: u16,
+    pub ability: u8,
+    pub nature: u8,
+    pub moves: [u16; 4],
+    pub ivs: [u8; 6],
+    pub evs: [u8; 6],
+    pub is_shiny: bool,
+    pub is_egg: bool,
+    pub egg_cycles: u8,
+    pub egg_steps: u32,
+    pub egg_steps_flame: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaycareSlotSummary {
+    pub slot: usize,
+    pub occupied: bool,
+    pub exp_gained: u32,
+    pub species: u16,
+    pub nickname: String,
+    pub is_shiny: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PouchCount {
+    pub name: &'static str,
+    pub used: usize,
+    pub capacity: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveSummary {
+    pub valid: bool,
+    pub invalid_blocks: usize,
+    pub game_version: u8,
+    pub ot_name: String,
+    pub tid: u16,
+    pub gender: u8,
+    pub played_hours: u16,
+    pub played_minutes: u8,
+    pub played_seconds: u8,
+    pub money: u32,
+    pub badges: u8,
+    pub bp: u16,
+    pub repel_steps: u8,
+    pub current_box: u8,
+    pub party: Vec<PartyMonSummary>,
+    pub daycare: [DaycareSlotSummary; 2],
+    pub egg_available: bool,
+    pub box_occupied: usize,
+    pub box_capacity: usize,
+    pub bag_pouches: Vec<PouchCount>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SortReport {
+    pub ok: bool,
+    pub message: String,
+    pub moved_or_total: usize,
+}
+
+fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -> Option<PartyMonSummary> {
+    let min_len = if is_party { SIZE_6PARTY } else { SIZE_6STORED };
+    if raw_slice.len() < min_len {
+        return None;
+    }
+    if raw_slice[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut buf = raw_slice[..min_len].to_vec();
+    pk6_decrypt_if_needed(&mut buf);
+    let sanity = u16::from_le_bytes([buf[0x04], buf[0x05]]);
+    let species = u16::from_le_bytes([buf[0x08], buf[0x09]]);
+    if sanity != 0 || species == 0 || species > 721 {
+        return None;
+    }
+    let chk = u16::from_le_bytes([buf[0x06], buf[0x07]]);
+    if chk != pk6_checksum(&buf) {
+        return None;
+    }
+
+    let held_item = u16::from_le_bytes([buf[0x0A], buf[0x0B]]);
+    let tid = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
+    let sid = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
+    let ability = buf[0x14];
+    let pid = u32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
+    let tsv = (tid ^ sid) >> 4;
+    let psv = (((pid >> 16) as u16) ^ (pid as u16)) >> 4;
+    let is_shiny = tsv == psv;
+    let nature = buf[0x1C];
+    let form = buf[0x1D] >> 3;
+    let evs = [buf[0x1E], buf[0x1F], buf[0x20], buf[0x21], buf[0x22], buf[0x23]];
+    let nickname = read_utf16_string(&buf[0x40..0x5A]);
+    let moves = [
+        u16::from_le_bytes([buf[0x5A], buf[0x5B]]),
+        u16::from_le_bytes([buf[0x5C], buf[0x5D]]),
+        u16::from_le_bytes([buf[0x5E], buf[0x5F]]),
+        u16::from_le_bytes([buf[0x60], buf[0x61]]),
+    ];
+    let iv32 = u32::from_le_bytes([buf[0x74], buf[0x75], buf[0x76], buf[0x77]]);
+    let ivs = [
+        (iv32 & 0x1F) as u8,
+        ((iv32 >> 5) & 0x1F) as u8,
+        ((iv32 >> 10) & 0x1F) as u8,
+        ((iv32 >> 15) & 0x1F) as u8,
+        ((iv32 >> 20) & 0x1F) as u8,
+        ((iv32 >> 25) & 0x1F) as u8,
+    ];
+    let is_egg = ((iv32 >> 30) & 1) == 1;
+    let handler = buf[0x93];
+    let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
+    let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
+    let egg_steps = (egg_cycles as u32) * 256;
+    let egg_steps_flame = (egg_cycles as u32) * 128;
+
+    let (level, hp, hp_max) = if is_party {
+        (
+            buf[0xEC],
+            u16::from_le_bytes([buf[0xF0], buf[0xF1]]),
+            u16::from_le_bytes([buf[0xF2], buf[0xF3]]),
+        )
+    } else {
+        (0, 0, 0)
+    };
+
+    Some(PartyMonSummary {
+        slot,
+        species,
+        form,
+        nickname,
+        level,
+        hp,
+        hp_max,
+        held_item,
+        ability,
+        nature,
+        moves,
+        ivs,
+        evs,
+        is_shiny,
+        is_egg,
+        egg_cycles,
+        egg_steps,
+        egg_steps_flame,
+    })
+}
+
+pub fn inspect_save(raw: &[u8]) -> Result<SaveSummary, String> {
+    if raw.len() != SAV6XY_SIZE {
+        return Err(format!(
+            "expected {SAV6XY_SIZE} byte Gen 6 main save, got {} bytes",
+            raw.len()
+        ));
+    }
+
+    let invalid_blocks = count_invalid_blocks(raw);
+    let tid = u16::from_le_bytes([raw[MY_STATUS_OFFSET], raw[MY_STATUS_OFFSET + 1]]);
+    let game_version = raw[MY_STATUS_OFFSET + 4];
+    let gender = raw[MY_STATUS_OFFSET + 5];
+    let ot_name = read_utf16_string(&raw[MY_STATUS_OFFSET + 0x48..MY_STATUS_OFFSET + 0x62]);
+
+    let played_hours = u16::from_le_bytes([raw[PLAY_TIME_OFFSET], raw[PLAY_TIME_OFFSET + 1]]);
+    let played_minutes = raw[PLAY_TIME_OFFSET + 2];
+    let played_seconds = raw[PLAY_TIME_OFFSET + 3];
+
+    let money = u32::from_le_bytes([
+        raw[MISC_OFFSET + 8],
+        raw[MISC_OFFSET + 9],
+        raw[MISC_OFFSET + 10],
+        raw[MISC_OFFSET + 11],
+    ]);
+    let badges = (raw[MISC_OFFSET + 0x0C].count_ones()) as u8;
+    let bp = u16::from_le_bytes([raw[MISC_OFFSET + 0x3C], raw[MISC_OFFSET + 0x3D]]);
+    let repel_steps = raw[ENCOUNT_OFFSET + 2];
+    let current_box = raw[BOX_LAYOUT_OFFSET + 0x43F].min(30);
+
+    let party_count = (raw[PARTY_OFFSET + 6 * SIZE_6PARTY] as usize).min(6);
+    let mut party = Vec::with_capacity(party_count);
+    for slot in 0..party_count {
+        let start = PARTY_OFFSET + slot * SIZE_6PARTY;
+        if let Some(mon) = parse_pk6_summary(slot + 1, &raw[start..start + SIZE_6PARTY], true) {
+            party.push(mon);
+        }
+    }
+
+    let parse_dc = |slot: usize| -> DaycareSlotSummary {
+        let off = DAYCARE_OFFSET + slot * 0xF0;
+        let occupied = raw[off] == 1;
+        let exp_gained = u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+        if occupied {
+            if let Some(m) = parse_pk6_summary(slot + 1, &raw[off + 8..off + 8 + SIZE_6STORED], false) {
+                return DaycareSlotSummary {
+                    slot: slot + 1,
+                    occupied: true,
+                    exp_gained,
+                    species: m.species,
+                    nickname: m.nickname,
+                    is_shiny: m.is_shiny,
+                };
+            }
+        }
+        DaycareSlotSummary {
+            slot: slot + 1,
+            occupied,
+            exp_gained,
+            species: 0,
+            nickname: String::new(),
+            is_shiny: false,
+        }
+    };
+    let daycare = [parse_dc(0), parse_dc(1)];
+    let egg_available = raw[DAYCARE_OFFSET + 0x1E0] == 1;
+
+    let mut box_occupied = 0usize;
+    for slot in 0..TOTAL_BOX_SLOTS {
+        let start = BOX_OFFSET + slot * SIZE_6STORED;
+        if parse_pk6_summary(slot, &raw[start..start + SIZE_6STORED], false).is_some() {
+            box_occupied += 1;
+        }
+    }
+
+    let mut bag_pouches = Vec::with_capacity(POUCHES.len());
+    for &(name, p_off, cap) in &POUCHES {
+        let mut used = 0usize;
+        for i in 0..cap {
+            let e_off = MY_ITEM_OFFSET + p_off + i * 4;
+            let id = u16::from_le_bytes([raw[e_off], raw[e_off + 1]]);
+            let count = u16::from_le_bytes([raw[e_off + 2], raw[e_off + 3]]);
+            if id != 0 && count != 0 {
+                used += 1;
+            }
+        }
+        bag_pouches.push(PouchCount {
+            name,
+            used,
+            capacity: cap,
+        });
+    }
+
+    Ok(SaveSummary {
+        valid: invalid_blocks == 0,
+        invalid_blocks,
+        game_version,
+        ot_name,
+        tid,
+        gender,
+        played_hours,
+        played_minutes,
+        played_seconds,
+        money,
+        badges,
+        bp,
+        repel_steps,
+        current_box,
+        party,
+        daycare,
+        egg_available,
+        box_occupied,
+        box_capacity: TOTAL_BOX_SLOTS,
+        bag_pouches,
+    })
+}
+
+/// Losslessly compacts and sorts all 31 PC Boxes (`mode`: 0=NationalDex, 1=EXP Desc, 2=Shiny First, 3=Compact).
+/// Preserves every occupied 232-byte encrypted PK6 verbatim and updates Block 53 CRC-16-CCITT.
+pub fn sort_pc_boxes(raw: &mut [u8], mode: u8) -> Result<SortReport, String> {
+    if raw.len() != SAV6XY_SIZE {
+        return Err("invalid Gen 6 save size".to_owned());
+    }
+
+    #[derive(Clone)]
+    struct BoxSlot {
+        raw_pk6: [u8; SIZE_6STORED],
+        species: u16,
+        form: u8,
+        exp: u32,
+        is_shiny: bool,
+        is_egg: bool,
+        orig_idx: usize,
+    }
+
+    let mut entries = Vec::new();
+    for idx in 0..TOTAL_BOX_SLOTS {
+        let start = BOX_OFFSET + idx * SIZE_6STORED;
+        let slice = &raw[start..start + SIZE_6STORED];
+        if slice.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let mut tmp = [0u8; SIZE_6STORED];
+        tmp.copy_from_slice(slice);
+        pk6_decrypt_if_needed(&mut tmp);
+        let sanity = u16::from_le_bytes([tmp[0x04], tmp[0x05]]);
+        let species = u16::from_le_bytes([tmp[0x08], tmp[0x09]]);
+        let chk = u16::from_le_bytes([tmp[0x06], tmp[0x07]]);
+        if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&tmp) {
+            return Err(format!("aborted Box sort: slot {idx} failed PK6 integrity check"));
+        }
+        let tid = u16::from_le_bytes([tmp[0x0C], tmp[0x0D]]);
+        let sid = u16::from_le_bytes([tmp[0x0E], tmp[0x0F]]);
+        let exp = u32::from_le_bytes([tmp[0x10], tmp[0x11], tmp[0x12], tmp[0x13]]);
+        let pid = u32::from_le_bytes([tmp[0x18], tmp[0x19], tmp[0x1A], tmp[0x1B]]);
+        let form = tmp[0x1D] >> 3;
+        let iv32 = u32::from_le_bytes([tmp[0x74], tmp[0x75], tmp[0x76], tmp[0x77]]);
+        let is_egg = ((iv32 >> 30) & 1) == 1;
+        let is_shiny = ((tid ^ sid) >> 4) == ((((pid >> 16) as u16) ^ (pid as u16)) >> 4);
+
+        let mut verbatim = [0u8; SIZE_6STORED];
+        verbatim.copy_from_slice(slice);
+        entries.push(BoxSlot {
+            raw_pk6: verbatim,
+            species,
+            form,
+            exp,
+            is_shiny,
+            is_egg,
+            orig_idx: idx,
+        });
+    }
+
+    match mode {
+        0 => entries.sort_by_key(|e| (e.is_egg, e.species, e.form, std::cmp::Reverse(e.exp), e.orig_idx)),
+        1 => entries.sort_by_key(|e| (e.is_egg, std::cmp::Reverse(e.exp), e.species, e.orig_idx)),
+        2 => entries.sort_by_key(|e| (!e.is_shiny, e.is_egg, e.species, std::cmp::Reverse(e.exp), e.orig_idx)),
+        _ => {} // compact only
+    }
+
+    let total = entries.len();
+    for i in 0..TOTAL_BOX_SLOTS {
+        let start = BOX_OFFSET + i * SIZE_6STORED;
+        if let Some(entry) = entries.get(i) {
+            raw[start..start + SIZE_6STORED].copy_from_slice(&entry.raw_pk6);
+        } else {
+            raw[start..start + SIZE_6STORED].fill(0);
+        }
+    }
+    debug_assert_eq!(BOX_LEN, TOTAL_BOX_SLOTS * SIZE_6STORED);
+    update_block_checksum(raw, 53)?;
+
+    let label = match mode {
+        0 => "National Dex",
+        1 => "EXP ↓",
+        2 => "Shiny First",
+        _ => "Compact",
+    };
+    Ok(SortReport {
+        ok: true,
+        message: format!("Sorted {total} Box Pokémon ({label}) & updated Block 53 CRC."),
+        moved_or_total: total,
+    })
+}
+
+/// Losslessly compacts and sorts all 5 Gen 6 Bag pouches (`mode`: 0=ItemID Asc, 1=Quantity Desc, 2=Compact).
+/// Updates Block 1 CRC-16-CCITT atomically.
+pub fn sort_bag(raw: &mut [u8], mode: u8) -> Result<SortReport, String> {
+    if raw.len() != SAV6XY_SIZE {
+        return Err("invalid Gen 6 save size".to_owned());
+    }
+
+    let mut total_items = 0usize;
+    for &(_name, p_off, cap) in &POUCHES {
+        let mut items: Vec<(u16, u16, usize)> = Vec::new();
+        for i in 0..cap {
+            let off = MY_ITEM_OFFSET + p_off + i * 4;
+            let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+            let count = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+            if id != 0 && count != 0 {
+                items.push((id, count, i));
+            }
+        }
+        match mode {
+            0 => items.sort_by_key(|&(id, _cnt, idx)| (id, idx)),
+            1 => items.sort_by_key(|&(id, cnt, idx)| (std::cmp::Reverse(cnt), id, idx)),
+            _ => {}
+        }
+        total_items += items.len();
+        for i in 0..cap {
+            let off = MY_ITEM_OFFSET + p_off + i * 4;
+            if let Some(&(id, cnt, _)) = items.get(i) {
+                raw[off..off + 2].copy_from_slice(&id.to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&cnt.to_le_bytes());
+            } else {
+                raw[off..off + 4].fill(0);
+            }
+        }
+    }
+    let _ = MY_ITEM_LEN;
+    update_block_checksum(raw, 1)?;
+
+    let label = match mode {
+        0 => "Item ID",
+        1 => "Quantity ↓",
+        _ => "Compact",
+    };
+    Ok(SortReport {
+        ok: true,
+        message: format!("Sorted {total_items} Bag stacks across 5 pouches ({label}) & updated Block 1 CRC."),
+        moved_or_total: total_items,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pk6(species: u16, exp: u32, tid: u16, pid: u32, egg_cycles: Option<u8>) -> Vec<u8> {
+        let mut p = vec![0u8; SIZE_6STORED];
+        // Non-zero EncryptionConstant so every shuffle permutation is tested
+        let ec = 0x1234_5678u32.wrapping_add(species as u32 * 0x2000);
+        p[0..4].copy_from_slice(&ec.to_le_bytes());
+        p[0x08..0x0A].copy_from_slice(&species.to_le_bytes());
+        p[0x0C..0x0E].copy_from_slice(&tid.to_le_bytes());
+        p[0x10..0x14].copy_from_slice(&exp.to_le_bytes());
+        p[0x18..0x1C].copy_from_slice(&pid.to_le_bytes());
+        if let Some(cyc) = egg_cycles {
+            let iv32 = (1u32 << 30) | 31; // IsEgg = true
+            p[0x74..0x78].copy_from_slice(&iv32.to_le_bytes());
+            p[0xCA] = cyc;
+        }
+        let nick: Vec<u16> = "Test".encode_utf16().collect();
+        for (i, u) in nick.into_iter().enumerate() {
+            p[0x40 + i * 2..0x42 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let chk = pk6_checksum(&p);
+        p[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pk6_encrypt(&mut p);
+        p
+    }
+
+    #[test]
+    fn crc16_ccitt_matches_standard_vector() {
+        assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+    }
+
+    #[test]
+    fn pk6_crypto_roundtrips_and_sorts_boxes_and_bag_losslessly() {
+        let mut raw = vec![0u8; SAV6XY_SIZE];
+        // Initialize all block CRCs
+        for id in 0..BLOCKS_XY.len() {
+            update_block_checksum(&mut raw, id).unwrap();
+        }
+        assert_eq!(count_invalid_blocks(&raw), 0);
+
+        // Put Bulbasaur (#1, shiny!) in slot 5 and Charmander (#4) in slot 1
+        let tid = 0x1234u16;
+        let shiny_pid = 0x1234_0000u32; // TSV == PSV == 0x123
+        let pk_bulba = make_pk6(1, 500, tid, shiny_pid, None);
+        let pk_char = make_pk6(4, 1500, tid, 0xFFFF_0000, None);
+        raw[BOX_OFFSET + 5 * SIZE_6STORED..BOX_OFFSET + 6 * SIZE_6STORED].copy_from_slice(&pk_bulba);
+        raw[BOX_OFFSET + 1 * SIZE_6STORED..BOX_OFFSET + 2 * SIZE_6STORED].copy_from_slice(&pk_char);
+
+        // Egg in party slot 0
+        let mut egg = make_pk6(133, 0, tid, 1, Some(10));
+        egg.resize(SIZE_6PARTY, 0);
+        raw[PARTY_OFFSET + 6 * SIZE_6PARTY] = 1;
+        raw[PARTY_OFFSET..PARTY_OFFSET + SIZE_6PARTY].copy_from_slice(&egg);
+
+        // Items in Bag
+        raw[MY_ITEM_OFFSET + 8..MY_ITEM_OFFSET + 10].copy_from_slice(&4u16.to_le_bytes());
+        raw[MY_ITEM_OFFSET + 10..MY_ITEM_OFFSET + 12].copy_from_slice(&5u16.to_le_bytes());
+        raw[MY_ITEM_OFFSET..MY_ITEM_OFFSET + 2].copy_from_slice(&17u16.to_le_bytes());
+        raw[MY_ITEM_OFFSET + 2..MY_ITEM_OFFSET + 4].copy_from_slice(&12u16.to_le_bytes());
+
+        for id in 0..BLOCKS_XY.len() {
+            update_block_checksum(&mut raw, id).unwrap();
+        }
+
+        let sum = inspect_save(&raw).unwrap();
+        assert!(sum.valid);
+        assert_eq!(sum.box_occupied, 2);
+        assert_eq!(sum.party.len(), 1);
+        assert!(sum.party[0].is_egg);
+        assert_eq!(sum.party[0].egg_cycles, 10);
+        assert_eq!(sum.party[0].egg_steps, 2560);
+
+        // Sort boxes by EXP desc -> Charmander slot 0, Bulbasaur slot 1
+        let r = sort_pc_boxes(&mut raw, 1).unwrap();
+        assert_eq!(r.moved_or_total, 2);
+        assert_eq!(count_invalid_blocks(&raw), 0);
+        assert_eq!(&raw[BOX_OFFSET..BOX_OFFSET + SIZE_6STORED], pk_char.as_slice());
+        assert_eq!(
+            &raw[BOX_OFFSET + SIZE_6STORED..BOX_OFFSET + 2 * SIZE_6STORED],
+            pk_bulba.as_slice()
+        );
+
+        // Sort bag by ID asc -> item 4 moves before item 17
+        let rb = sort_bag(&mut raw, 0).unwrap();
+        assert_eq!(rb.moved_or_total, 2);
+        assert_eq!(count_invalid_blocks(&raw), 0);
+        assert_eq!(u16::from_le_bytes([raw[MY_ITEM_OFFSET], raw[MY_ITEM_OFFSET + 1]]), 4);
+        assert_eq!(u16::from_le_bytes([raw[MY_ITEM_OFFSET + 4], raw[MY_ITEM_OFFSET + 5]]), 17);
+    }
+}

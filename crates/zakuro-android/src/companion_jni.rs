@@ -1,0 +1,111 @@
+//! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
+
+use crate::{pokexy_save, pokexy_types};
+use jni::{
+    objects::{JObject, JString},
+    sys::{jboolean, jint, jstring},
+    JNIEnv,
+};
+use std::{fs, path::Path};
+
+fn return_json(env: JNIEnv<'_>, text: &str) -> jstring {
+    env.new_string(text)
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
+}
+
+fn error_json(msg: &str) -> String {
+    serde_json::json!({ "ok": false, "error": msg }).to_string()
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("main");
+    let tmp = path.with_file_name(format!("{file_name}.tmp"));
+    fs::write(&tmp, data).map_err(|e| format!("write temp failed: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename failed: {e}")
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeTypeMatchupJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    type1: jint,
+    type2: jint,
+    ability_id: jint,
+    inverse: jboolean,
+) -> jstring {
+    let t1 = u8::try_from(type1).unwrap_or(0);
+    let abl = u16::try_from(ability_id).unwrap_or(0);
+    let json = pokexy_types::type_matchup_json(t1, type2, abl, inverse != 0);
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeInspectSaveJson(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    main_path: JString<'_>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&main_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let raw = match fs::read(&path_str) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_save::inspect_save(&raw) {
+        Ok(sum) => serde_json::to_string(&sum).unwrap_or_else(|e| error_json(&e.to_string())),
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+fn mutate_save(
+    mut env: JNIEnv<'_>,
+    main_path: JString<'_>,
+    mode: jint,
+    op: fn(&mut [u8], u8) -> Result<pokexy_save::SortReport, String>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&main_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let path = Path::new(&path_str);
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let m = u8::try_from(mode).unwrap_or(0);
+    let json = match op(&mut raw, m) {
+        Ok(report) => match write_atomic(path, &raw) {
+            Ok(()) => serde_json::to_string(&report).unwrap_or_else(|e| error_json(&e.to_string())),
+            Err(e) => error_json(&e),
+        },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSortBoxes(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    main_path: JString<'_>,
+    mode: jint,
+) -> jstring {
+    mutate_save(env, main_path, mode, pokexy_save::sort_pc_boxes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSortBag(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    main_path: JString<'_>,
+    mode: jint,
+) -> jstring {
+    mutate_save(env, main_path, mode, pokexy_save::sort_bag)
+}

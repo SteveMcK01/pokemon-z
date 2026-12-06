@@ -1,0 +1,624 @@
+//! ROM-driven Kalos Pokédex, Move, Learnset, Evolution & Encounter extractor.
+//! Reads live from `title.read_romfs_file(...)` AFTER `pokexy_qol::apply_romfs_qol`
+//! so Companion lookup reflects active Trade Evolution Fixes and Gotta Catch 'Em All patches.
+
+use crate::garc::GarcIndex;
+use crate::pokexy_config::PokeZConfig;
+use crate::pokexy_qol::{TITLE_POKEMON_X, TITLE_POKEMON_Y};
+use crate::pokexy_text::{
+    parse_text_file, TEXT_ABILITIES, TEXT_ITEMS, TEXT_LOCATIONS, TEXT_MOVES, TEXT_SPECIES,
+};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 1;
+const MAX_XY_SPECIES: usize = 721;
+const PERSONAL_SIZE: usize = 0x40;
+const MOVE_SIZE: usize = 0x22;
+const EVO_FILE_SIZE: usize = 48;
+const ENC_SLOTS: usize = 94;
+const ENC_BYTES: usize = ENC_SLOTS * 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DexEvo {
+    pub sp: u16,
+    pub m: u16,
+    pub a: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DexMove {
+    pub id: u16,
+    pub name: String,
+    pub t: u8,
+    pub cat: u8,
+    pub pwr: u8,
+    pub acc: u8,
+    pub pp: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DexSpecies {
+    pub id: u16,
+    pub name: String,
+    pub t1: u8,
+    pub t2: u8,
+    pub stats: [u8; 6], // [HP, ATK, DEF, SPE, SPA, SPD]
+    pub abl: [u8; 3],
+    pub hatch: u8,
+    pub catch_rate: u8,
+    pub evos: Vec<DexEvo>,
+    pub learnset: Vec<[u16; 2]>, // [level, move_id]
+    pub zones: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DexZoneSlot {
+    pub method: String,
+    pub sp: u16,
+    pub min: u8,
+    pub max: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DexZone {
+    pub id: u16,
+    pub loc: String,
+    pub slots: Vec<DexZoneSlot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DexCache {
+    pub schema_version: u32,
+    pub title_id: String,
+    pub trade_evo_fixes: bool,
+    pub catch_em_all: bool,
+    pub abilities: Vec<String>,
+    pub items: Vec<String>,
+    pub moves: Vec<DexMove>,
+    pub species: Vec<DexSpecies>,
+    pub zones: Vec<DexZone>,
+}
+
+/// Strict dsdecmp-flavor LZ-0x11 decompressor matching pk3DS; returns `None` to keep raw bytes on mismatch.
+pub fn try_decompress_lz11(input: &[u8]) -> Option<Vec<u8>> {
+    if input.first() != Some(&0x11) || input.len() < 4 {
+        return None;
+    }
+    let mut size = (input[1] as usize) | ((input[2] as usize) << 8) | ((input[3] as usize) << 16);
+    let mut i = 4usize;
+    if size == 0 {
+        if input.len() < 8 {
+            return None;
+        }
+        size = (input[4] as usize)
+            | ((input[5] as usize) << 8)
+            | ((input[6] as usize) << 16)
+            | ((input[7] as usize) << 24);
+        i = 8;
+    }
+    if size == 0 || size > (16 << 20) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(size.min(1 << 20));
+    let mut flags = 0u8;
+    let mut mask = 0u8;
+    while out.len() < size {
+        if mask == 0 {
+            flags = *input.get(i)?;
+            i += 1;
+            mask = 0x80;
+        }
+        let bit_set = (flags & mask) != 0;
+        mask >>= 1;
+        if !bit_set {
+            out.push(*input.get(i)?);
+            i += 1;
+            continue;
+        }
+        let b0 = *input.get(i)?;
+        let (len, disp, advance) = match b0 >> 4 {
+            0 => {
+                let b1 = *input.get(i + 1)?;
+                let b2 = *input.get(i + 2)?;
+                (
+                    (((b0 & 0xF) as usize) << 4 | (b1 >> 4) as usize) + 0x11,
+                    (((b1 & 0xF) as usize) << 8 | b2 as usize) + 1,
+                    3,
+                )
+            }
+            1 => {
+                let b1 = *input.get(i + 1)?;
+                let b2 = *input.get(i + 2)?;
+                let b3 = *input.get(i + 3)?;
+                (
+                    (((b0 & 0xF) as usize) << 12 | (b1 as usize) << 4 | (b2 >> 4) as usize) + 0x111,
+                    (((b2 & 0xF) as usize) << 8 | b3 as usize) + 1,
+                    4,
+                )
+            }
+            s => (
+                (s as usize) + 1,
+                (((b0 & 0xF) as usize) << 8 | (*input.get(i + 1)?) as usize) + 1,
+                2,
+            ),
+        };
+        i += advance;
+        if disp > out.len() || len == 0 || out.len() + len > size + 0x1000 {
+            return None;
+        }
+        let pos = out.len() - disp;
+        for k in 0..len {
+            let b = out[pos + k];
+            out.push(b);
+        }
+    }
+    if input.len().saturating_sub(i) > 7 {
+        return None;
+    }
+    out.truncate(size);
+    Some(out)
+}
+
+fn entry_decoded<'a>(garc: &'a [u8], index: &GarcIndex, entry: usize) -> Option<Cow<'a, [u8]>> {
+    let raw = index.entry_slice(garc, entry)?;
+    if let Some(dec) = try_decompress_lz11(raw) {
+        Some(Cow::Owned(dec))
+    } else {
+        Some(Cow::Borrowed(raw))
+    }
+}
+
+fn load_text_entry(garc: &[u8], index: &GarcIndex, entry: usize) -> Vec<String> {
+    let Some(bytes) = entry_decoded(garc, index, entry) else {
+        return Vec::new();
+    };
+    parse_text_file(&bytes).unwrap_or_default()
+}
+
+fn enc_method_label(slot: usize) -> &'static str {
+    match slot {
+        0..=11 => "Grass",
+        12..=23 => "Yellow Flowers",
+        24..=35 => "Purple Flowers",
+        36..=47 => "Red Flowers",
+        48..=59 => "Rough Terrain",
+        60..=64 => "Surf",
+        65..=69 => "Rock Smash",
+        70..=72 => "Old Rod",
+        73..=75 => "Good Rod",
+        76..=78 => "Super Rod",
+        _ => "Horde",
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct MetaFlags {
+    schema_version: u32,
+    trade_evo_fixes: bool,
+    catch_em_all: bool,
+}
+
+fn cache_path(data_dir: &Path, title_id: u64) -> PathBuf {
+    data_dir
+        .join("companion")
+        .join(format!("{title_id:016X}"))
+        .join("dex_cache.json")
+}
+
+fn existing_cache_matches(path: &Path, cfg: &PokeZConfig) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    // Parse only top header fields quickly without allocating full vectors when unchanged.
+    #[derive(Deserialize)]
+    struct Header {
+        schema_version: u32,
+        trade_evo_fixes: bool,
+        catch_em_all: bool,
+    }
+    serde_json::from_str::<Header>(&text).is_ok_and(|h| {
+        h.schema_version == DEX_CACHE_SCHEMA_VERSION
+            && h.trade_evo_fixes == cfg.trade_evo_fixes
+            && h.catch_em_all == cfg.catch_em_all
+    })
+}
+
+pub struct RawRomGarcs<'a> {
+    pub gametext: &'a [u8],
+    pub personal: &'a [u8],
+    pub evolution: &'a [u8],
+    pub levelup: &'a [u8],
+    pub moves: &'a [u8],
+    pub encdata: Option<&'a [u8]>,
+}
+
+/// Pure buffer-driven builder for `DexCache`, testable cleanly on host without an NCCH image.
+pub fn extract_dex_cache_from_buffers(
+    title_id: u64,
+    cfg: &PokeZConfig,
+    rom: &RawRomGarcs<'_>,
+) -> Result<DexCache, String> {
+    let text_idx = GarcIndex::parse(rom.gametext)?;
+    let move_names = load_text_entry(rom.gametext, &text_idx, TEXT_MOVES);
+    let ability_names = load_text_entry(rom.gametext, &text_idx, TEXT_ABILITIES);
+    let loc_names = load_text_entry(rom.gametext, &text_idx, TEXT_LOCATIONS);
+    let species_names = load_text_entry(rom.gametext, &text_idx, TEXT_SPECIES);
+    let item_names = load_text_entry(rom.gametext, &text_idx, TEXT_ITEMS);
+
+    let personal_idx = GarcIndex::parse(rom.personal)?;
+    let personal_count = personal_idx.entries().len();
+    if personal_count == 0 {
+        return Err("empty personal GARC".to_owned());
+    }
+    let last_personal = entry_decoded(rom.personal, &personal_idx, personal_count - 1);
+    let combined_personal = last_personal
+        .as_ref()
+        .filter(|b| b.len() >= PERSONAL_SIZE * 2 && b.len() % PERSONAL_SIZE == 0)
+        .map(|b| b.as_ref());
+
+    let evo_idx = GarcIndex::parse(rom.evolution)?;
+    let lvl_idx = GarcIndex::parse(rom.levelup)?;
+    let move_idx = GarcIndex::parse(rom.moves)?;
+
+    let max_species = MAX_XY_SPECIES.min(
+        combined_personal
+            .map(|t| t.len() / PERSONAL_SIZE)
+            .unwrap_or(personal_count)
+            .saturating_sub(1),
+    );
+
+    let mut zones = Vec::new();
+    let mut species_zones: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+    if let Some(enc_garc) = rom.encdata {
+        if let Ok(enc_idx) = GarcIndex::parse(enc_garc) {
+            let zonedata = entry_decoded(enc_garc, &enc_idx, 0);
+            for e in 1..enc_idx.entries().len() {
+                let Some(ed_raw) = entry_decoded(enc_garc, &enc_idx, e) else {
+                    continue;
+                };
+                if ed_raw.len() < 0x14 {
+                    continue;
+                }
+                let off = u32::from_le_bytes([ed_raw[0x10], ed_raw[0x11], ed_raw[0x12], ed_raw[0x13]])
+                    as usize
+                    + 0x10;
+                let Some(ed) = ed_raw.get(off..off + ENC_BYTES) else {
+                    continue;
+                };
+
+                let zone_id = (e - 1) as u16;
+                let loc_name = zonedata
+                    .as_ref()
+                    .and_then(|zd| {
+                        let ind = (zone_id as usize) * 56 + 0x1C;
+                        let lo = *zd.get(ind)? as usize;
+                        let hi = (*zd.get(ind + 1)? & 1) as usize;
+                        loc_names.get(lo + (hi << 8)).cloned()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Kalos Zone #{zone_id:03}"));
+
+                let mut merged: BTreeMap<(&'static str, u16), (u8, u8)> = BTreeMap::new();
+                for slot in 0..ENC_SLOTS {
+                    let s_off = slot * 4;
+                    let word = u16::from_le_bytes([ed[s_off], ed[s_off + 1]]);
+                    let sp = word & 0x7FF;
+                    if sp == 0 {
+                        continue;
+                    }
+                    let lo = ed[s_off + 2];
+                    let hi = ed[s_off + 3];
+                    let method = enc_method_label(slot);
+                    merged
+                        .entry((method, sp))
+                        .and_modify(|(cur_lo, cur_hi)| {
+                            *cur_lo = (*cur_lo).min(lo);
+                            *cur_hi = (*cur_hi).max(hi);
+                        })
+                        .or_insert((lo, hi));
+                }
+
+                if merged.is_empty() {
+                    continue;
+                }
+                let mut slots = Vec::with_capacity(merged.len());
+                for ((method, sp), (min, max)) in merged {
+                    species_zones.entry(sp).or_default().push(zone_id);
+                    slots.push(DexZoneSlot {
+                        method: method.to_owned(),
+                        sp,
+                        min,
+                        max,
+                    });
+                }
+                for zs in species_zones.values_mut() {
+                    zs.dedup();
+                }
+                zones.push(DexZone {
+                    id: zone_id,
+                    loc: loc_name,
+                    slots,
+                });
+            }
+        }
+    }
+
+    let mut moves_out = Vec::with_capacity(move_idx.entries().len());
+    for m_id in 1..move_idx.entries().len() {
+        let Some(m_bytes) = entry_decoded(rom.moves, &move_idx, m_id) else {
+            continue;
+        };
+        if m_bytes.len() < MOVE_SIZE {
+            continue;
+        }
+        let name = move_names
+            .get(m_id)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Move #{m_id}"));
+        moves_out.push(DexMove {
+            id: m_id as u16,
+            name,
+            t: m_bytes[0x00],
+            cat: m_bytes[0x02],
+            pwr: m_bytes[0x03],
+            acc: m_bytes[0x04],
+            pp: m_bytes[0x05],
+        });
+    }
+
+    let mut species_out = Vec::with_capacity(max_species);
+    for sp in 1..=max_species {
+        let p_owned;
+        let p_slice: &[u8] = if let Some(table) = combined_personal {
+            let start = sp * PERSONAL_SIZE;
+            &table[start..start + PERSONAL_SIZE]
+        } else {
+            match entry_decoded(rom.personal, &personal_idx, sp) {
+                Some(b) if b.len() >= PERSONAL_SIZE => {
+                    p_owned = b.into_owned();
+                    &p_owned[..PERSONAL_SIZE]
+                }
+                _ => continue,
+            }
+        };
+
+        let mut evos = Vec::new();
+        if let Some(evo_bytes) = entry_decoded(rom.evolution, &evo_idx, sp) {
+            if evo_bytes.len() >= EVO_FILE_SIZE {
+                for slot in 0..8 {
+                    let off = slot * 6;
+                    let m = u16::from_le_bytes([evo_bytes[off], evo_bytes[off + 1]]);
+                    let a = u16::from_le_bytes([evo_bytes[off + 2], evo_bytes[off + 3]]);
+                    let target = u16::from_le_bytes([evo_bytes[off + 4], evo_bytes[off + 5]]);
+                    if m != 0 && target != 0 {
+                        evos.push(DexEvo { sp: target, m, a });
+                    }
+                }
+            }
+        }
+
+        let mut learnset = Vec::new();
+        if let Some(lvl_bytes) = entry_decoded(rom.levelup, &lvl_idx, sp) {
+            for chunk in lvl_bytes.chunks_exact(4) {
+                if chunk == [0xFF, 0xFF, 0xFF, 0xFF] {
+                    break;
+                }
+                let mv = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let lv = u16::from_le_bytes([chunk[2], chunk[3]]);
+                if mv != 0 && mv != 0xFFFF {
+                    learnset.push([lv, mv]);
+                }
+            }
+        }
+
+        let name = species_names
+            .get(sp)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Pokémon #{sp}"));
+        let t1 = p_slice[0x06];
+        let t2 = if p_slice[0x07] == t1 { 255 } else { p_slice[0x07] };
+
+        species_out.push(DexSpecies {
+            id: sp as u16,
+            name,
+            t1,
+            t2,
+            stats: [
+                p_slice[0x00],
+                p_slice[0x01],
+                p_slice[0x02],
+                p_slice[0x03],
+                p_slice[0x04],
+                p_slice[0x05],
+            ],
+            abl: [p_slice[0x18], p_slice[0x19], p_slice[0x1A]],
+            hatch: p_slice[0x13],
+            catch_rate: p_slice[0x08],
+            evos,
+            learnset,
+            zones: species_zones.remove(&(sp as u16)).unwrap_or_default(),
+        });
+    }
+
+    let _meta = MetaFlags {
+        schema_version: DEX_CACHE_SCHEMA_VERSION,
+        trade_evo_fixes: cfg.trade_evo_fixes,
+        catch_em_all: cfg.catch_em_all,
+    };
+
+    Ok(DexCache {
+        schema_version: _meta.schema_version,
+        title_id: format!("{title_id:016X}"),
+        trade_evo_fixes: _meta.trade_evo_fixes,
+        catch_em_all: _meta.catch_em_all,
+        abilities: ability_names.into_iter().take(200).collect(),
+        items: item_names.into_iter().take(760).collect(),
+        moves: moves_out,
+        species: species_out,
+        zones,
+    })
+}
+
+/// Extracts Pokédex/Move/Learnset/Habitat cache directly from active RomFS layers (after QoL patches).
+pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &PokeZConfig) {
+    let pid = title.program_id();
+    if pid != TITLE_POKEMON_X && pid != TITLE_POKEMON_Y {
+        return;
+    }
+    let out_path = cache_path(data_dir, pid);
+    if existing_cache_matches(&out_path, cfg) {
+        return;
+    }
+
+    let (Some(gametext), Some(personal), Some(evolution), Some(levelup), Some(moves)) = (
+        title.read_romfs_file("a/0/7/2"),
+        title.read_romfs_file("a/2/1/8"),
+        title.read_romfs_file("a/2/1/5"),
+        title.read_romfs_file("a/2/1/4"),
+        title.read_romfs_file("a/2/1/2"),
+    ) else {
+        log::warn!("DexCache: missing core X/Y GARCs in RomFS, skipping cache build");
+        return;
+    };
+    let encdata = title.read_romfs_file("a/0/1/2");
+    let raw = RawRomGarcs {
+        gametext: &gametext,
+        personal: &personal,
+        evolution: &evolution,
+        levelup: &levelup,
+        moves: &moves,
+        encdata: encdata.as_deref(),
+    };
+
+    let cache = match extract_dex_cache_from_buffers(pid, cfg, &raw) {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("DexCache: failed to parse RomFS GARCs: {e}");
+            return;
+        }
+    };
+
+    if let Some(parent) = out_path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            log::warn!("DexCache: mkdir failed: {e}");
+            return;
+        }
+    }
+    let tmp_path = out_path.with_extension("json.tmp");
+    match serde_json::to_vec(&cache) {
+        Ok(bytes) => {
+            if let Err(e) = fs::write(&tmp_path, bytes) {
+                log::warn!("DexCache: write tmp failed: {e}");
+                return;
+            }
+            if let Err(e) = fs::rename(&tmp_path, &out_path) {
+                let _ = fs::remove_file(&tmp_path);
+                log::warn!("DexCache: rename failed: {e}");
+            } else {
+                log::info!(
+                    "DexCache: wrote {} species, {} moves, {} zones -> {}",
+                    cache.species.len(),
+                    cache.moves.len(),
+                    cache.zones.len(),
+                    out_path.display()
+                );
+            }
+        }
+        Err(e) => log::warn!("DexCache: serialize failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::garc::tests::build_test_garc;
+    use crate::pokexy_text::tests::build_test_text_file;
+
+    #[test]
+    fn extracts_dex_moves_evos_learnsets_and_zones() {
+        let mut text_entries = vec![build_test_text_file(&["---"]); 97];
+        text_entries[TEXT_MOVES] = build_test_text_file(&["---", "Pound", "Vine Whip"]);
+        text_entries[TEXT_ABILITIES] = build_test_text_file(&["---", "Overgrow", "Chlorophyll"]);
+        text_entries[TEXT_LOCATIONS] = build_test_text_file(&["---", "Route 2"]);
+        text_entries[TEXT_SPECIES] = build_test_text_file(&["---", "Bulbasaur", "Ivysaur"]);
+        text_entries[TEXT_ITEMS] = build_test_text_file(&["---", "Potion"]);
+        let text_refs: Vec<&[u8]> = text_entries.iter().map(Vec::as_slice).collect();
+        let gametext = build_test_garc(&text_refs);
+
+        // Combined personal table with 3 entries (0, Bulbasaur=1, Ivysaur=2)
+        let mut ptable = vec![0u8; PERSONAL_SIZE * 3];
+        let b = &mut ptable[PERSONAL_SIZE..PERSONAL_SIZE * 2];
+        b[0x00..0x06].copy_from_slice(&[45, 49, 49, 45, 65, 65]);
+        b[0x06] = 11; // Grass
+        b[0x07] = 3; // Poison
+        b[0x08] = 45;
+        b[0x13] = 20;
+        b[0x18..0x1B].copy_from_slice(&[1, 1, 2]);
+        let personal = build_test_garc(&[&[0u8; 4], &ptable]);
+
+        let mut evo1 = [0u8; EVO_FILE_SIZE];
+        evo1[0..2].copy_from_slice(&4u16.to_le_bytes());
+        evo1[2..4].copy_from_slice(&16u16.to_le_bytes());
+        evo1[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let evolution = build_test_garc(&[&[0u8; EVO_FILE_SIZE], &evo1, &[0u8; EVO_FILE_SIZE]]);
+
+        let mut lvl1 = Vec::new();
+        lvl1.extend_from_slice(&1u16.to_le_bytes());
+        lvl1.extend_from_slice(&1u16.to_le_bytes());
+        lvl1.extend_from_slice(&2u16.to_le_bytes());
+        lvl1.extend_from_slice(&7u16.to_le_bytes());
+        lvl1.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let levelup = build_test_garc(&[&[0xFF; 4], &lvl1, &[0xFF; 4]]);
+
+        let mut m1 = [0u8; MOVE_SIZE];
+        m1[0x00] = 0; // Normal
+        m1[0x02] = 1; // Physical
+        m1[0x03] = 40;
+        m1[0x04] = 100;
+        m1[0x05] = 35;
+        let moves = build_test_garc(&[&[0u8; MOVE_SIZE], &m1, &m1]);
+
+        let mut zonedata = vec![0u8; 56];
+        zonedata[0x1C] = 1; // metlist[1] = "Route 2"
+        let mut enc1_proper = vec![0u8; 0x20 + ENC_BYTES];
+        enc1_proper[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+        enc1_proper[0x20..0x22].copy_from_slice(&1u16.to_le_bytes()); // Bulbasaur
+        enc1_proper[0x22] = 3;
+        enc1_proper[0x23] = 4;
+        let encdata = build_test_garc(&[&zonedata, &enc1_proper]);
+
+        let cfg = PokeZConfig::default();
+        let cache = extract_dex_cache_from_buffers(
+            TITLE_POKEMON_X,
+            &cfg,
+            &RawRomGarcs {
+                gametext: &gametext,
+                personal: &personal,
+                evolution: &evolution,
+                levelup: &levelup,
+                moves: &moves,
+                encdata: Some(&encdata),
+            },
+        )
+        .expect("extract dex cache");
+
+        assert_eq!(cache.species.len(), 2);
+        let bulba = &cache.species[0];
+        assert_eq!(bulba.name, "Bulbasaur");
+        assert_eq!(bulba.t1, 11);
+        assert_eq!(bulba.t2, 3);
+        assert_eq!(bulba.evos, vec![DexEvo { sp: 2, m: 4, a: 16 }]);
+        assert_eq!(bulba.learnset, vec![[1, 1], [7, 2]]);
+        assert_eq!(bulba.zones, vec![0]);
+        assert_eq!(cache.zones.len(), 1);
+        assert_eq!(cache.zones[0].loc, "Route 2");
+        assert_eq!(cache.zones[0].slots[0].method, "Grass");
+    }
+}

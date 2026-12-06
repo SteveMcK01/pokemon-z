@@ -304,7 +304,7 @@ final class SaveManager {
         }
     }
 
-    private static byte[] readFileBytes(File file) throws IOException {
+    static byte[] readFileBytes(File file) throws IOException {
         try (FileInputStream in = new FileInputStream(file)) {
             return readAllStream(in);
         }
@@ -320,7 +320,7 @@ final class SaveManager {
         return out.toByteArray();
     }
 
-    private static void writeFileAtomic(File dest, byte[] data, long lastModifiedMs) throws IOException {
+    static void writeFileAtomic(File dest, byte[] data, long lastModifiedMs) throws IOException {
         File parent = dest.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs()) {
             throw new IOException("Cannot create directory " + parent);

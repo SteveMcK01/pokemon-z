@@ -11,6 +11,8 @@ mod bridge;
 #[cfg(target_os = "android")]
 mod builder;
 #[cfg(target_os = "android")]
+mod companion_jni;
+#[cfg(target_os = "android")]
 mod crash;
 #[cfg(any(target_os = "android", test))]
 mod driver;
@@ -27,7 +29,15 @@ mod platform;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_config;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_dex;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_qol;
+#[cfg(any(target_os = "android", test))]
+mod pokexy_save;
+#[cfg(any(target_os = "android", test))]
+mod pokexy_text;
+#[cfg(any(target_os = "android", test))]
+mod pokexy_types;
 #[cfg(any(target_os = "android", test))]
 mod pacing;
 #[cfg(any(target_os = "android", test))]

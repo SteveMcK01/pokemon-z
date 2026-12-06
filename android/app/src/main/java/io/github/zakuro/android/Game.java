@@ -264,8 +264,8 @@ public final class Game extends NativeActivity {
         // Two per row in reading order; the index is the case in pauseAction.
         boolean nightly = GameImport.nightly(this);
         String[] entries = nightly
-                ? new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Local wireless room…"}
-                : new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…"};
+                ? new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","Local wireless room…"}
+                : new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…"};
         Palette p=palette;
         android.widget.LinearLayout card=new android.widget.LinearLayout(this);
         card.setOrientation(android.widget.LinearLayout.VERTICAL); card.setPadding(p.dp(24),p.dp(22),p.dp(24),p.dp(22));
@@ -324,9 +324,19 @@ public final class Game extends NativeActivity {
             case 8: confirmRestart(); break;
             case 9: confirmExit(); break;
             case 10: openPokeZSettings(); break;
-            case 11: roomMenu(); break;
+            case 11: openKalosCompanion(); break;
+            case 12: roomMenu(); break;
         }
         return true;
+    }
+    private void openKalosCompanion() {
+        menuOpen = false;
+        PokeZCompanion.show(
+                this,
+                palette,
+                getIntent().getStringExtra("game_id"),
+                true,
+                this::pauseMenu);
     }
     private void openPokeZSettings() {
         menuOpen = false;

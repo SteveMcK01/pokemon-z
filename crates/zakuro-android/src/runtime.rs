@@ -540,9 +540,9 @@ fn apply_touch_actions(
             platform::message(
                 app,
                 if pz_cfg.pip_collapsed {
-                    "PiP HUD collapsed"
+                    "PiP compact HUD on"
                 } else {
-                    "PiP HUD expanded (Phase 2)"
+                    "PiP compact HUD off"
                 },
             );
         }
@@ -1151,6 +1151,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let mut loaded = zakuro_core::loader::load_with_title_hook(&launch.game, config, |title, data_dir| {
                 let mod_dir = data_dir.map(|d| zakuro_core::mods::dir(d, title.program_id()));
                 crate::pokexy_qol::apply_romfs_qol(title, mod_dir.as_deref(), &pz_cfg);
+                if let Some(dir) = files_dir.as_deref().or(data_dir) {
+                    crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg);
+                }
             })
             .map_err(|e| e.to_string())?;
             loaded.set_clock_override(pz_cfg.clock_override_hour_min());
