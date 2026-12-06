@@ -103,7 +103,6 @@ const BLOCK_POSITION: [u8; 128] = [
     0, 2, 3, 1, 0, 3, 2, 1, 1, 0, 2, 3, 1, 0, 3, 2,
 ];
 
-#[cfg(test)]
 const BLOCK_POSITION_INVERT: [u8; 32] = [
     0, 1, 2, 4, 3, 5, 6, 7, 12, 18, 13, 19, 8, 10, 14, 20,
     16, 22, 9, 11, 15, 21, 17, 23, 0, 1, 2, 4, 3, 5, 6, 7,
@@ -209,7 +208,6 @@ pub fn pk6_decrypt_if_needed(data: &mut [u8]) {
     shuffle_blocks_56(&mut data[8..SIZE_6STORED], sv);
 }
 
-#[cfg(test)]
 pub fn pk6_encrypt(data: &mut [u8]) {
     let pv = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let sv = BLOCK_POSITION_INVERT[((pv >> 13) & 31) as usize] as usize;
@@ -218,6 +216,51 @@ pub fn pk6_encrypt(data: &mut [u8]) {
     if data.len() > SIZE_6STORED {
         crypt_array(&mut data[SIZE_6STORED..], pv);
     }
+}
+
+/// Clamps an encrypted party `PK6` (`0x104` bytes) in-place so `exp <= max_exp` and
+/// `stat_level <= max_level`, recomputing `Add16` checksum and preserving encryption/shuffle.
+/// Returns `true` only if `encrypted` was valid non-Egg and actually modified.
+pub fn clamp_party_pk6_exp(encrypted: &mut [u8], max_exp: u32, max_level: u8) -> bool {
+    if encrypted.len() != SIZE_6PARTY {
+        return false;
+    }
+    if encrypted[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return false;
+    }
+    let was_encrypted = pk6_is_encrypted(encrypted);
+    let mut buf = encrypted.to_vec();
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut buf);
+    }
+    let sanity = u16::from_le_bytes([buf[0x04], buf[0x05]]);
+    let species = u16::from_le_bytes([buf[0x08], buf[0x09]]);
+    let chk = u16::from_le_bytes([buf[0x06], buf[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&buf) {
+        return false;
+    }
+    let iv32 = u32::from_le_bytes([buf[0x74], buf[0x75], buf[0x76], buf[0x77]]);
+    if ((iv32 >> 30) & 1) == 1 {
+        return false;
+    }
+    let exp = u32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]);
+    let level = buf[0xEC];
+    if exp <= max_exp && level <= max_level {
+        return false;
+    }
+    if exp > max_exp {
+        buf[0x10..0x14].copy_from_slice(&max_exp.to_le_bytes());
+    }
+    if level > max_level {
+        buf[0xEC] = max_level;
+    }
+    let new_chk = pk6_checksum(&buf);
+    buf[0x06..0x08].copy_from_slice(&new_chk.to_le_bytes());
+    if was_encrypted {
+        pk6_encrypt(&mut buf);
+    }
+    encrypted.copy_from_slice(&buf);
+    true
 }
 
 pub fn pk6_checksum(data: &[u8]) -> u16 {
@@ -254,6 +297,7 @@ pub struct PartyMonSummary {
     pub form: u8,
     pub nickname: String,
     pub level: u8,
+    pub exp: u32,
     pub hp: u16,
     pub hp_max: u16,
     pub held_item: u16,
@@ -343,6 +387,7 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
     let held_item = u16::from_le_bytes([buf[0x0A], buf[0x0B]]);
     let tid = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
     let sid = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
+    let exp = u32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]);
     let ability = buf[0x14];
     let pid = u32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
     let tsv = (tid ^ sid) >> 4;
@@ -390,6 +435,7 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
         form,
         nickname,
         level,
+        exp,
         hp,
         hp_max,
         held_item,
@@ -785,5 +831,31 @@ mod tests {
         assert_eq!(count_invalid_blocks(&raw), 0);
         assert_eq!(u16::from_le_bytes([raw[MY_ITEM_OFFSET], raw[MY_ITEM_OFFSET + 1]]), 4);
         assert_eq!(u16::from_le_bytes([raw[MY_ITEM_OFFSET + 4], raw[MY_ITEM_OFFSET + 5]]), 17);
+    }
+
+    #[test]
+    fn clamp_party_pk6_exp_clamps_overcap_and_preserves_checksum() {
+        let mut party = make_pk6(653, 5000, 0x1122, 0x3344_5566, None);
+        party.resize(SIZE_6PARTY, 0);
+        // Set party level 15 & HP 30/30 before encrypting
+        let mut plain = party.clone();
+        pk6_decrypt_if_needed(&mut plain);
+        plain[0xEC] = 15;
+        plain[0xF0..0xF2].copy_from_slice(&30u16.to_le_bytes());
+        plain[0xF2..0xF4].copy_from_slice(&30u16.to_le_bytes());
+        pk6_encrypt(&mut plain);
+
+        assert!(!clamp_party_pk6_exp(&mut plain, 5000, 15));
+        assert!(clamp_party_pk6_exp(&mut plain, 1728, 12));
+        let summary = parse_pk6_summary(1, &plain, true).expect("valid summary after clamp");
+        assert_eq!(summary.species, 653);
+        assert_eq!(summary.level, 12);
+        assert_eq!(summary.exp, 1728);
+        assert_eq!((summary.hp, summary.hp_max), (30, 30));
+
+        // Egg must never be modified
+        let mut egg = make_pk6(133, 5000, 0x1122, 1, Some(5));
+        egg.resize(SIZE_6PARTY, 0);
+        assert!(!clamp_party_pk6_exp(&mut egg, 1000, 12));
     }
 }

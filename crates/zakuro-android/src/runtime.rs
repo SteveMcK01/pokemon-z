@@ -9,6 +9,7 @@ use crate::{
     platform,
     pokexy_config::{self, PokeZConfig},
     pokexy_live,
+    pokexy_patches::PokeZPatcher,
     sensors::Sensors,
     settings::{Advanced, Binding, Layout, RightStick},
     touch_controls::TouchController,
@@ -606,6 +607,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut one_screen = OneScreenState::default();
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
+    let mut patcher = PokeZPatcher::default();
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
@@ -972,6 +974,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     one_screen.reset();
                     aspect_patcher.reset();
                     zone_tracker.reset();
+                    patcher.reset();
                     active_aspect = None;
                     last_display_key = None;
                     touch_ctrl.clear();
@@ -1350,10 +1353,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
         let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
         active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
-        zone_tracker.sync(
-            &mut system.memory,
-            one_screen.scene() == one_screen::SceneKind::Battle,
-        );
+        let in_battle_scene = one_screen.scene() == one_screen::SceneKind::Battle;
+        let in_battle = in_battle_scene || pokexy_live::live_in_battle();
+        patcher.sync_before_frame(system, &pz_cfg, in_battle);
+        if let Some(msg) = zone_tracker.sync(&mut system.memory, in_battle_scene, &pz_cfg) {
+            platform::message(app, &msg);
+        }
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }
@@ -1363,6 +1368,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let cycles_before = system.cpu.cycles;
         let outcome = system.run_frame();
+        patcher.sync_after_frame(system, &pz_cfg, in_battle);
         let cycles = system.cpu.cycles.saturating_sub(cycles_before);
         stats_cycles += cycles;
         benchmark_cycles += cycles;

@@ -144,3 +144,22 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSortBa
 ) -> jstring {
     mutate_save(env, main_path, mode, pokexy_save::sort_bag)
 }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeApplyRepel(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    item_id: jint,
+) {
+    if let Ok(id) = u16::try_from(item_id) {
+        pokexy_live::request_apply_repel(id);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeDismissRepelPrompt(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_live::dismiss_repel_prompt();
+}

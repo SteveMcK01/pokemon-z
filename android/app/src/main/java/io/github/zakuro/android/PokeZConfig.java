@@ -3,7 +3,9 @@ package io.github.zakuro.android;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
@@ -11,6 +13,7 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
@@ -32,6 +35,12 @@ final class PokeZConfig {
     static final String[] FF_SPEED_NAMES = {"2x", "3x", "4x", "Max"};
     static final String[] SUB_STYLE_NAMES = {"Floating Sheet", "Large Top Split", "Full Swap"};
     static final String[] CLOCK_NAMES = {"System Clock", "Morning (08:00)", "Day (14:00)", "Evening (18:00)", "Mega Hour (20:30)", "Night (22:00)"};
+    static final String[] SHINY_ODDS_NAMES = {
+        "Normal (1/4096)", "2× (1/2048)", "4× (1/1024)", "8× (1/512)", "16× (1/256)", "64× (1/64)", "Always Shiny"
+    };
+    static final String[] REPEL_MODE_NAMES = {
+        "Off (Vanilla)", "Quick Prompt (≤5 steps)", "Auto-Renew (Seamless)"
+    };
 
     int uiTheme = 0; // 0 = Gen 1 Kanto Pokedex (default), 1 = Classic Slate
     boolean touchVisible = true;
@@ -45,6 +54,11 @@ final class PokeZConfig {
     int clockOverride = 0; // 0..5
     boolean tradeEvoFixes = true;
     boolean catchEmAll = true;
+    int shinyOddsMode = 0; // 0..6
+    boolean disableShinyLock = false;
+    boolean noRandomEncounters = false;
+    boolean hardLevelCap = false;
+    int repelMode = 1; // 0..2
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
     String externalSaveUri = "";
@@ -57,6 +71,8 @@ final class PokeZConfig {
         fastForwardSpeed = Math.max(0, Math.min(3, fastForwardSpeed));
         oneScreenSubStyle = Math.max(0, Math.min(2, oneScreenSubStyle));
         clockOverride = Math.max(0, Math.min(5, clockOverride));
+        shinyOddsMode = Math.max(0, Math.min(6, shinyOddsMode));
+        repelMode = Math.max(0, Math.min(2, repelMode));
         if (externalSaveUri == null) externalSaveUri = "";
         if (externalSaveLabel == null) externalSaveLabel = "";
     }
@@ -88,6 +104,11 @@ final class PokeZConfig {
             cfg.clockOverride = obj.optInt("clock_override", cfg.clockOverride);
             cfg.tradeEvoFixes = obj.optBoolean("trade_evo_fixes", cfg.tradeEvoFixes);
             cfg.catchEmAll = obj.optBoolean("catch_em_all", cfg.catchEmAll);
+            cfg.shinyOddsMode = obj.optInt("shiny_odds_mode", cfg.shinyOddsMode);
+            cfg.disableShinyLock = obj.optBoolean("disable_shiny_lock", cfg.disableShinyLock);
+            cfg.noRandomEncounters = obj.optBoolean("no_random_encounters", cfg.noRandomEncounters);
+            cfg.hardLevelCap = obj.optBoolean("hard_level_cap", cfg.hardLevelCap);
+            cfg.repelMode = obj.optInt("repel_mode", cfg.repelMode);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
             cfg.externalSaveUri = obj.optString("external_save_uri", "");
@@ -115,6 +136,11 @@ final class PokeZConfig {
             obj.put("clock_override", clockOverride);
             obj.put("trade_evo_fixes", tradeEvoFixes);
             obj.put("catch_em_all", catchEmAll);
+            obj.put("shiny_odds_mode", shinyOddsMode);
+            obj.put("disable_shiny_lock", disableShinyLock);
+            obj.put("no_random_encounters", noRandomEncounters);
+            obj.put("hard_level_cap", hardLevelCap);
+            obj.put("repel_mode", repelMode);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
             obj.put("external_save_uri", externalSaveUri);
@@ -291,6 +317,69 @@ final class PokeZConfig {
         catchAllCheck.setMinHeight(p.dp(46));
         content.addView(catchAllCheck);
 
+        CheckBox levelCapCheck = new CheckBox(activity);
+        levelCapCheck.setText("Hard Badge Level Caps (Kalos Gym Ace caps, live)");
+        levelCapCheck.setTextColor(p.ink);
+        levelCapCheck.setChecked(cfg.hardLevelCap);
+        levelCapCheck.setMinHeight(p.dp(46));
+        content.addView(levelCapCheck);
+
+        CheckBox noEncCheck = new CheckBox(activity);
+        noEncCheck.setText("No Random Encounters (grass/cave/surf, live)");
+        noEncCheck.setTextColor(p.ink);
+        noEncCheck.setChecked(cfg.noRandomEncounters);
+        noEncCheck.setMinHeight(p.dp(46));
+        content.addView(noEncCheck);
+
+        CheckBox shinyLockCheck = new CheckBox(activity);
+        shinyLockCheck.setText("Remove Shiny Locks (legendaries & gifts, live)");
+        shinyLockCheck.setTextColor(p.ink);
+        shinyLockCheck.setChecked(cfg.disableShinyLock);
+        shinyLockCheck.setMinHeight(p.dp(46));
+        content.addView(shinyLockCheck);
+
+        TextView shinyLabel = new TextView(activity);
+        shinyLabel.setText("Shiny Odds Multiplier (live)");
+        shinyLabel.setTextSize(14);
+        shinyLabel.setTextColor(p.ink);
+        shinyLabel.setPadding(0, p.dp(6), 0, p.dp(2));
+        content.addView(shinyLabel);
+
+        Spinner shinySpinner = new Spinner(activity);
+        ArrayAdapter<String> shinyAdapter = new ArrayAdapter<String>(
+                activity, android.R.layout.simple_spinner_dropdown_item, SHINY_ODDS_NAMES) {
+            @Override
+            public View getView(int pos, View conv, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(pos, conv, parent);
+                tv.setTextColor(p.ink);
+                return tv;
+            }
+        };
+        shinySpinner.setAdapter(shinyAdapter);
+        shinySpinner.setSelection(cfg.shinyOddsMode);
+        content.addView(shinySpinner);
+
+        TextView repelLabel = new TextView(activity);
+        repelLabel.setText("Repel Helper");
+        repelLabel.setTextSize(14);
+        repelLabel.setTextColor(p.ink);
+        repelLabel.setPadding(0, p.dp(6), 0, p.dp(2));
+        content.addView(repelLabel);
+
+        Spinner repelSpinner = new Spinner(activity);
+        ArrayAdapter<String> repelAdapter = new ArrayAdapter<String>(
+                activity, android.R.layout.simple_spinner_dropdown_item, REPEL_MODE_NAMES) {
+            @Override
+            public View getView(int pos, View conv, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(pos, conv, parent);
+                tv.setTextColor(p.ink);
+                return tv;
+            }
+        };
+        repelSpinner.setAdapter(repelAdapter);
+        repelSpinner.setSelection(cfg.repelMode);
+        content.addView(repelSpinner);
+
         TextView clockHeading = new TextView(activity);
         clockHeading.setText("Live RTC Clock Override");
         clockHeading.setTextSize(14);
@@ -390,6 +479,11 @@ final class PokeZConfig {
                     cfg.battleAutoHide = battleAutoHideCheck.isChecked();
                     cfg.tradeEvoFixes = tradeEvoCheck.isChecked();
                     cfg.catchEmAll = catchAllCheck.isChecked();
+                    cfg.hardLevelCap = levelCapCheck.isChecked();
+                    cfg.noRandomEncounters = noEncCheck.isChecked();
+                    cfg.disableShinyLock = shinyLockCheck.isChecked();
+                    cfg.shinyOddsMode = Math.max(0, Math.min(6, shinySpinner.getSelectedItemPosition()));
+                    cfg.repelMode = Math.max(0, Math.min(2, repelSpinner.getSelectedItemPosition()));
                     int checkedClock = clockGroup.getCheckedRadioButtonId() - 0x2400;
                     cfg.clockOverride = Math.max(0, Math.min(5, checkedClock));
                     try {

@@ -13,8 +13,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 2;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 3;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 const MOVE_SIZE: usize = 0x22;
@@ -50,9 +51,94 @@ pub struct DexSpecies {
     pub abl: [u8; 3],
     pub hatch: u8,
     pub catch_rate: u8,
+    #[serde(default)]
+    pub exp_growth: u8,
     pub evos: Vec<DexEvo>,
     pub learnset: Vec<[u16; 2]>, // [level, move_id]
     pub zones: Vec<u16>,
+}
+
+static SPECIES_GROWTH: RwLock<[u8; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
+
+/// Returns the cached Gen 6 EXP growth rate index (`0..=5`) for `species`, defaulting to Medium Fast (`0`).
+pub fn species_growth_rate(species: u16) -> u8 {
+    let idx = species as usize;
+    if idx == 0 || idx > MAX_XY_SPECIES {
+        return 0;
+    }
+    SPECIES_GROWTH
+        .read()
+        .map(|g| g[idx].min(5))
+        .unwrap_or(0)
+}
+
+/// Hardcore Nuzlocke Kalos Gym Ace + Champion level caps keyed by badge count (`0..=8`).
+pub fn kalos_level_cap_for_badges(badges: u8) -> u8 {
+    match badges {
+        0 => 12, // Viola (Vivillon)
+        1 => 25, // Grant (Tyrunt / Amaura)
+        2 => 32, // Korrina (Hawlucha)
+        3 => 34, // Ramos (Gogoat)
+        4 => 37, // Clemont (Heliolisk)
+        5 => 42, // Valerie (Sylveon)
+        6 => 48, // Olympia (Meowstic)
+        7 => 59, // Wulfric (Avalugg)
+        _ => 68, // Diantha (Mega Gardevoir)
+    }
+}
+
+/// Canonical Pokémon EXP threshold at `level` (`1..=100`) for growth rate (`0..=5`).
+pub fn min_exp_for_level(growth: u8, level: u8) -> u32 {
+    let l = level.min(100) as i64;
+    if l <= 1 {
+        return 0;
+    }
+    let n3 = l * l * l;
+    let exp = match growth {
+        // 0: Medium Fast (n^3)
+        0 => n3,
+        // 1: Erratic
+        1 => {
+            if l < 50 {
+                (n3 * (100 - l)) / 50
+            } else if l < 68 {
+                (n3 * (150 - l)) / 100
+            } else if l < 98 {
+                (n3 * ((1911 - 10 * l) / 3)) / 500
+            } else {
+                (n3 * (160 - l)) / 100
+            }
+        }
+        // 2: Fluctuating
+        2 => {
+            if l < 15 {
+                (n3 * (((l + 1) / 3) + 24)) / 50
+            } else if l < 36 {
+                (n3 * (l + 14)) / 50
+            } else {
+                (n3 * ((l / 2) + 32)) / 50
+            }
+        }
+        // 3: Medium Slow (6/5 n^3 - 15 n^2 + 100 n - 140)
+        3 => (6 * n3) / 5 - 15 * l * l + 100 * l - 140,
+        // 4: Fast (4 n^3 / 5)
+        4 => (4 * n3) / 5,
+        // 5: Slow (5 n^3 / 4)
+        5 => (5 * n3) / 4,
+        _ => n3,
+    };
+    exp.max(0) as u32
+}
+
+fn populate_species_growth(species: &[DexSpecies]) {
+    if let Ok(mut guard) = SPECIES_GROWTH.write() {
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) {
+                guard[idx] = s.exp_growth.min(5);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,24 +311,43 @@ fn cache_path(data_dir: &Path, title_id: u64) -> PathBuf {
         .join("dex_cache.json")
 }
 
-fn existing_cache_matches(path: &Path, cfg: &PokeZConfig, language: u8) -> bool {
+fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, language: u8) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    // Parse only top header fields quickly without allocating full vectors when unchanged.
     #[derive(Deserialize)]
-    struct Header {
+    struct GrowthEntry {
+        id: u16,
+        #[serde(default)]
+        exp_growth: u8,
+    }
+    #[derive(Deserialize)]
+    struct PartialCache {
         schema_version: u32,
         language: u8,
         trade_evo_fixes: bool,
         catch_em_all: bool,
+        #[serde(default)]
+        species: Vec<GrowthEntry>,
     }
-    serde_json::from_str::<Header>(&text).is_ok_and(|h| {
-        h.schema_version == DEX_CACHE_SCHEMA_VERSION
-            && h.language == language
-            && h.trade_evo_fixes == cfg.trade_evo_fixes
-            && h.catch_em_all == cfg.catch_em_all
-    })
+    let Ok(c) = serde_json::from_str::<PartialCache>(&text) else {
+        return false;
+    };
+    let matches = c.schema_version == DEX_CACHE_SCHEMA_VERSION
+        && c.language == language
+        && c.trade_evo_fixes == cfg.trade_evo_fixes
+        && c.catch_em_all == cfg.catch_em_all;
+    if matches {
+        if let Ok(mut guard) = SPECIES_GROWTH.write() {
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) {
+                    guard[idx] = s.exp_growth.min(5);
+                }
+            }
+        }
+    }
+    matches
 }
 
 pub struct RawRomGarcs<'a> {
@@ -476,11 +581,14 @@ pub fn extract_dex_cache_from_buffers(
             abl: [p_slice[0x18], p_slice[0x19], p_slice[0x1A]],
             hatch: p_slice[0x13],
             catch_rate: p_slice[0x08],
+            exp_growth: p_slice[0x15].min(5),
             evos,
             learnset,
             zones: species_zones.remove(&(sp as u16)).unwrap_or_default(),
         });
     }
+
+    populate_species_growth(&species_out);
 
     let _meta = MetaFlags {
         schema_version: DEX_CACHE_SCHEMA_VERSION,
@@ -510,7 +618,7 @@ pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &Poke
         return;
     }
     let out_path = cache_path(data_dir, pid);
-    if existing_cache_matches(&out_path, cfg, language) {
+    if hydrate_growth_from_cache_if_matching(&out_path, cfg, language) {
         return;
     }
 
@@ -669,5 +777,31 @@ mod tests {
         assert_eq!(cache.zones.len(), 1);
         assert_eq!(cache.zones[0].loc, "Route 2");
         assert_eq!(cache.zones[0].slots[0].method, "Grass");
+    }
+
+    #[test]
+    fn exp_curves_and_kalos_badge_caps_match_canonical_values() {
+        assert_eq!(kalos_level_cap_for_badges(0), 12);
+        assert_eq!(kalos_level_cap_for_badges(1), 25);
+        assert_eq!(kalos_level_cap_for_badges(2), 32);
+        assert_eq!(kalos_level_cap_for_badges(3), 34);
+        assert_eq!(kalos_level_cap_for_badges(4), 37);
+        assert_eq!(kalos_level_cap_for_badges(5), 42);
+        assert_eq!(kalos_level_cap_for_badges(6), 48);
+        assert_eq!(kalos_level_cap_for_badges(7), 59);
+        assert_eq!(kalos_level_cap_for_badges(8), 68);
+
+        for g in 0..=5 {
+            assert_eq!(min_exp_for_level(g, 1), 0);
+        }
+        assert_eq!(min_exp_for_level(0, 100), 1_000_000);
+        assert_eq!(min_exp_for_level(1, 100), 600_000);
+        assert_eq!(min_exp_for_level(2, 100), 1_640_000);
+        assert_eq!(min_exp_for_level(3, 100), 1_059_860);
+        assert_eq!(min_exp_for_level(4, 100), 800_000);
+        assert_eq!(min_exp_for_level(5, 100), 1_250_000);
+
+        assert_eq!(min_exp_for_level(0, 12), 1728);
+        assert_eq!(min_exp_for_level(3, 12), 972);
     }
 }

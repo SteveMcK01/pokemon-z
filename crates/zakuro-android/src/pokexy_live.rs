@@ -2,13 +2,18 @@
 //! Uses checksum-validated PK6 parsing (`pokexy_save::parse_pk6_summary`) and verified
 //! `PokeReader` / `Multi-PokemonFramework` X/Y memory addresses so mismatched memory never renders garbage.
 
+use crate::pokexy_config::PokeZConfig;
+use crate::pokexy_dex::kalos_level_cap_for_badges;
 use crate::pokexy_save::{self, DaycareSlotSummary, PartyMonSummary};
 use serde::Serialize;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, Ordering};
 use std::sync::RwLock;
 
 static LIVE_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static LIVE_ZONE_SOURCE: AtomicU8 = AtomicU8::new(0);
+static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
+static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
+static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
 
 const KNOWN_SITUATION_ADDRS: [u32; 2] = [0x08C6_7190, 0x08C6_E884];
@@ -30,10 +35,28 @@ const DAYCARE_2_FLAG_ADDR: u32 = 0x08C8_0034;
 const DAYCARE_2_PK6_ADDR: u32 = 0x08C8_003C;
 const DAYCARE_EGG_READY_ADDR: u32 = 0x08C8_0124;
 
+const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
+const ITEMS_POUCH_ADDR: u32 = 0x08C6_7564;
+const ITEMS_POUCH_SLOTS: usize = 400;
+const ITEMS_POUCH_LEN: usize = ITEMS_POUCH_SLOTS * 4;
+const ENCOUNT_REPEL_ITEM_ADDR: u32 = 0x08C7_D238;
+const ENCOUNT_REPEL_STEPS_ADDR: u32 = 0x08C7_D23A;
+const ZUKAN_PTR_ADDR: u32 = 0x08CC_8D4C;
+
+pub const ITEM_REPEL: u16 = 79;
+pub const ITEM_SUPER_REPEL: u16 = 76;
+pub const ITEM_MAX_REPEL: u16 = 77;
+
 const STRIDE_PARTY_RAM: u32 = 0x1E4;
 const SIZE_6PARTY: usize = 0x104;
 const SIZE_6STORED: usize = 0xE8;
 const BTL_POKE_SIZE: usize = 0x160;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LiveBagItem {
+    pub id: u16,
+    pub qty: u16,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LiveBattleMove {
@@ -60,6 +83,15 @@ pub struct LiveHudSnapshot {
     pub party: Vec<PartyMonSummary>,
     pub daycare: [DaycareSlotSummary; 2],
     pub egg_available: bool,
+    pub badges: u8,
+    pub level_cap: u8,
+    pub hard_level_cap: bool,
+    pub repel_steps: u8,
+    pub repel_item: u16,
+    pub repel_prompt: bool,
+    pub repel_counts: [u16; 3],
+    pub pokeballs: Vec<LiveBagItem>,
+    pub enemy_caught: Option<bool>,
 }
 
 pub fn live_zone_id() -> i32 {
@@ -68,6 +100,97 @@ pub fn live_zone_id() -> i32 {
 
 pub fn live_zone_source() -> u8 {
     LIVE_ZONE_SOURCE.load(Ordering::Acquire)
+}
+
+pub fn live_in_battle() -> bool {
+    LIVE_IN_BATTLE.load(Ordering::Acquire)
+}
+
+pub fn request_apply_repel(item_id: u16) {
+    PENDING_REPEL_ITEM.store(item_id, Ordering::Release);
+}
+
+pub fn dismiss_repel_prompt() {
+    DISMISS_REPEL_FLAG.store(true, Ordering::Release);
+}
+
+pub fn repel_steps_for_item(item_id: u16) -> Option<u8> {
+    match item_id {
+        ITEM_REPEL => Some(100),
+        ITEM_SUPER_REPEL => Some(200),
+        ITEM_MAX_REPEL => Some(250),
+        _ => None,
+    }
+}
+
+pub fn repel_item_name(item_id: u16) -> &'static str {
+    match item_id {
+        ITEM_REPEL => "Repel",
+        ITEM_SUPER_REPEL => "Super Repel",
+        ITEM_MAX_REPEL => "Max Repel",
+        _ => "Repel",
+    }
+}
+
+pub fn is_pokeball_item(item_id: u16) -> bool {
+    (1..=16).contains(&item_id) || (492..=500).contains(&item_id) || item_id == 576
+}
+
+fn pokeball_priority(item_id: u16) -> u8 {
+    match item_id {
+        15 => 0, // Quick Ball
+        13 => 1, // Dusk Ball
+        2 => 2,  // Ultra Ball
+        3 => 3,  // Great Ball
+        4 => 4,  // Poke Ball
+        10 => 5, // Timer Ball
+        9 => 6,  // Repeat Ball
+        6 => 7,  // Net Ball
+        7 => 8,  // Dive Ball
+        8 => 9,  // Nest Ball
+        1 => 10, // Master Ball
+        _ => 20,
+    }
+}
+
+pub fn parse_items_pouch(raw: &[u8]) -> Option<Vec<(u16, u16)>> {
+    if raw.len() < ITEMS_POUCH_LEN {
+        return None;
+    }
+    let mut out = Vec::new();
+    for chunk in raw[..ITEMS_POUCH_LEN].chunks_exact(4) {
+        let id = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let qty = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if id > 750 || qty > 999 {
+            return None;
+        }
+        if id != 0 && qty != 0 {
+            out.push((id, qty));
+        }
+    }
+    Some(out)
+}
+
+pub fn consume_item_from_pouch(raw: &mut [u8], item_id: u16) -> Option<u16> {
+    if raw.len() < ITEMS_POUCH_LEN || item_id == 0 {
+        return None;
+    }
+    for i in 0..ITEMS_POUCH_SLOTS {
+        let off = i * 4;
+        let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        if id == item_id && qty > 0 {
+            let rem = qty - 1;
+            if rem > 0 {
+                raw[off + 2..off + 4].copy_from_slice(&rem.to_le_bytes());
+            } else {
+                raw.copy_within((off + 4)..ITEMS_POUCH_LEN, off);
+                raw[ITEMS_POUCH_LEN - 4..ITEMS_POUCH_LEN].fill(0);
+            }
+            return Some(rem);
+        }
+    }
+    None
 }
 
 pub fn live_hud_json() -> String {
@@ -81,6 +204,15 @@ pub fn live_hud_json() -> String {
             "party": [],
             "daycare": [],
             "egg_available": false,
+            "badges": 0,
+            "level_cap": 12,
+            "hard_level_cap": false,
+            "repel_steps": 0,
+            "repel_item": 0,
+            "repel_prompt": false,
+            "repel_counts": [0, 0, 0],
+            "pokeballs": [],
+            "enemy_caught": null,
         })
         .to_string(),
     }
@@ -89,6 +221,9 @@ pub fn live_hud_json() -> String {
 pub fn clear_live_zone() {
     LIVE_ZONE_ID.store(-1, Ordering::Release);
     LIVE_ZONE_SOURCE.store(0, Ordering::Release);
+    LIVE_IN_BATTLE.store(false, Ordering::Release);
+    PENDING_REPEL_ITEM.store(0, Ordering::Release);
+    DISMISS_REPEL_FLAG.store(false, Ordering::Release);
     *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -242,6 +377,72 @@ pub struct LiveZoneTracker {
     frame_counter: u32,
     scan_cooldown: u32,
     last_logged_zone: i32,
+    prev_repel_steps: u8,
+    last_repel_item: u16,
+    repel_prompt: bool,
+    dismissed_repel_cycle: bool,
+}
+
+fn read_zukan_caught_live(mem: &mut zakuro_core::memory::Memory, species: u16) -> Option<bool> {
+    if species == 0 || species > 721 {
+        return None;
+    }
+    let ptr = read_u32(mem, ZUKAN_PTR_ADDR)?;
+    if !(0x0800_0000..0x08DF_0000).contains(&ptr) {
+        return None;
+    }
+    let idx = (species - 1) as u32;
+    let byte = read_u8(mem, ptr.wrapping_add(0x0C + (idx >> 3)))?;
+    Some((byte & (1u8 << (idx & 7))) != 0)
+}
+
+fn apply_repel_from_ram(mem: &mut zakuro_core::memory::Memory, item_id: u16) -> Option<u16> {
+    let steps = repel_steps_for_item(item_id)?;
+    if !mem.is_readable(ITEMS_POUCH_ADDR, ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(ITEMS_POUCH_ADDR, ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(ENCOUNT_REPEL_ITEM_ADDR, 3)
+    {
+        return None;
+    }
+    let mut raw = vec![0u8; ITEMS_POUCH_LEN];
+    mem.read_bytes(ITEMS_POUCH_ADDR, &mut raw);
+    parse_items_pouch(&raw)?;
+    let rem = consume_item_from_pouch(&mut raw, item_id)?;
+    mem.write_bytes(ITEMS_POUCH_ADDR, &raw);
+    let mut header = [0u8; 3];
+    header[0..2].copy_from_slice(&item_id.to_le_bytes());
+    header[2] = steps;
+    mem.write_bytes(ENCOUNT_REPEL_ITEM_ADDR, &header);
+    Some(rem)
+}
+
+fn read_items_pouch_summary(
+    mem: &mut zakuro_core::memory::Memory,
+) -> ([u16; 3], Vec<LiveBagItem>, bool) {
+    if !mem.is_readable(ITEMS_POUCH_ADDR, ITEMS_POUCH_LEN as u32) {
+        return ([0, 0, 0], Vec::new(), false);
+    }
+    let mut raw = vec![0u8; ITEMS_POUCH_LEN];
+    mem.read_bytes(ITEMS_POUCH_ADDR, &mut raw);
+    let Some(items) = parse_items_pouch(&raw) else {
+        return ([0, 0, 0], Vec::new(), false);
+    };
+    let mut repel_counts = [0u16; 3];
+    let mut balls = Vec::new();
+    for (id, qty) in items {
+        match id {
+            ITEM_REPEL => repel_counts[0] = repel_counts[0].saturating_add(qty),
+            ITEM_SUPER_REPEL => repel_counts[1] = repel_counts[1].saturating_add(qty),
+            ITEM_MAX_REPEL => repel_counts[2] = repel_counts[2].saturating_add(qty),
+            _ => {}
+        }
+        if is_pokeball_item(id) {
+            balls.push(LiveBagItem { id, qty });
+        }
+    }
+    balls.sort_by_key(|b| (pokeball_priority(b.id), b.id));
+    balls.truncate(6);
+    (repel_counts, balls, true)
 }
 
 impl LiveZoneTracker {
@@ -250,11 +451,39 @@ impl LiveZoneTracker {
         clear_live_zone();
     }
 
-    pub fn sync(&mut self, mem: &mut zakuro_core::memory::Memory, in_battle_scene: bool) {
+    pub fn sync(
+        &mut self,
+        mem: &mut zakuro_core::memory::Memory,
+        in_battle_scene: bool,
+        cfg: &PokeZConfig,
+    ) -> Option<String> {
+        let mut toast: Option<String> = None;
+        let pending_item = PENDING_REPEL_ITEM.swap(0, Ordering::AcqRel);
+        let dismissed_now = DISMISS_REPEL_FLAG.swap(false, Ordering::AcqRel);
+        let mut force_refresh = false;
+
+        if pending_item != 0 {
+            if let Some(rem) = apply_repel_from_ram(mem, pending_item) {
+                self.last_repel_item = pending_item;
+                self.repel_prompt = false;
+                self.dismissed_repel_cycle = false;
+                toast = Some(format!(
+                    "Used {} (×{rem} left)",
+                    repel_item_name(pending_item)
+                ));
+                force_refresh = true;
+            }
+        }
+        if dismissed_now {
+            self.repel_prompt = false;
+            self.dismissed_repel_cycle = true;
+            force_refresh = true;
+        }
+
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let interval = if in_battle_scene { 15 } else { 20 };
-        if !self.frame_counter.is_multiple_of(interval) {
-            return;
+        if !force_refresh && !self.frame_counter.is_multiple_of(interval) {
+            return toast;
         }
 
         // 1) Active Kalos zone update
@@ -305,9 +534,10 @@ impl LiveZoneTracker {
             }
         }
 
-        // 2) Live Battle, Party & Day Care snapshot
+        // 2) Live Battle, Party, Bag, Badges, Repel & Day Care snapshot
         let flag_in_battle = read_u32(mem, BATTLE_FLAG_ADDR) == Some(0x0004_0001);
         let in_battle = in_battle_scene || flag_in_battle;
+        LIVE_IN_BATTLE.store(in_battle, Ordering::Release);
 
         let mut player_battler = None;
         let mut enemy_battler = None;
@@ -328,14 +558,87 @@ impl LiveZoneTracker {
                 .cloned()
                 .or_else(|| enemies.into_iter().next());
         }
+        let enemy_caught = enemy_battler
+            .as_ref()
+            .and_then(|e| read_zukan_caught_live(mem, e.species));
 
         let party = read_party_array(mem, PARTY_BASE_ADDR);
         let dc0 = read_daycare_slot(mem, 1, DAYCARE_1_FLAG_ADDR, DAYCARE_1_PK6_ADDR);
         let dc1 = read_daycare_slot(mem, 2, DAYCARE_2_FLAG_ADDR, DAYCARE_2_PK6_ADDR);
         let egg_available = read_u8(mem, DAYCARE_EGG_READY_ADDR) == Some(1);
 
+        let badges = read_u8(mem, MISC_BADGES_ADDR)
+            .map(|b| b.count_ones() as u8)
+            .unwrap_or(0);
+        let level_cap = kalos_level_cap_for_badges(badges);
+
+        let (mut repel_counts, pokeballs, bag_valid) = read_items_pouch_summary(mem);
+        let mut repel_item = read_u16(mem, ENCOUNT_REPEL_ITEM_ADDR)
+            .filter(|&id| repel_steps_for_item(id).is_some())
+            .unwrap_or(0);
+        let mut repel_steps = if cfg.no_random_encounters {
+            read_u8(mem, ENCOUNT_REPEL_STEPS_ADDR).unwrap_or(0)
+        } else {
+            read_u8(mem, ENCOUNT_REPEL_STEPS_ADDR).unwrap_or(0)
+        };
+        if repel_item != 0 {
+            self.last_repel_item = repel_item;
+        }
+        if repel_steps > 5 {
+            self.dismissed_repel_cycle = false;
+            self.repel_prompt = false;
+        }
+
+        let zone_id = live_zone_id();
+        let repel_total: u32 =
+            repel_counts[0] as u32 + repel_counts[1] as u32 + repel_counts[2] as u32;
+        if cfg.repel_mode == 0 || in_battle || zone_id <= 0 || !bag_valid || repel_total == 0 {
+            self.repel_prompt = false;
+        } else if cfg.repel_mode == 2 {
+            self.repel_prompt = false;
+            if self.prev_repel_steps > 1 && repel_steps <= 1 {
+                let preferred = [
+                    self.last_repel_item,
+                    ITEM_MAX_REPEL,
+                    ITEM_SUPER_REPEL,
+                    ITEM_REPEL,
+                ]
+                .into_iter()
+                .find(|&id| match id {
+                    ITEM_REPEL => repel_counts[0] > 0,
+                    ITEM_SUPER_REPEL => repel_counts[1] > 0,
+                    ITEM_MAX_REPEL => repel_counts[2] > 0,
+                    _ => false,
+                });
+                if let Some(chosen) = preferred {
+                    if let Some(rem) = apply_repel_from_ram(mem, chosen) {
+                        repel_item = chosen;
+                        repel_steps = repel_steps_for_item(chosen).unwrap_or(100);
+                        match chosen {
+                            ITEM_REPEL => repel_counts[0] = rem,
+                            ITEM_SUPER_REPEL => repel_counts[1] = rem,
+                            ITEM_MAX_REPEL => repel_counts[2] = rem,
+                            _ => {}
+                        }
+                        self.last_repel_item = chosen;
+                        toast = Some(format!(
+                            "Auto-renewed {} (×{rem} left)",
+                            repel_item_name(chosen)
+                        ));
+                    }
+                }
+            }
+        } else if cfg.repel_mode == 1 && !self.dismissed_repel_cycle {
+            if (1..=5).contains(&repel_steps)
+                || (self.prev_repel_steps > 0 && repel_steps == 0)
+            {
+                self.repel_prompt = true;
+            }
+        }
+        self.prev_repel_steps = repel_steps;
+
         let snapshot = LiveHudSnapshot {
-            zone_id: live_zone_id(),
+            zone_id,
             zone_source: live_zone_source(),
             in_battle,
             player_battler,
@@ -343,8 +646,22 @@ impl LiveZoneTracker {
             party,
             daycare: [dc0, dc1],
             egg_available,
+            badges,
+            level_cap,
+            hard_level_cap: cfg.hard_level_cap,
+            repel_steps,
+            repel_item: if repel_item != 0 {
+                repel_item
+            } else {
+                self.last_repel_item
+            },
+            repel_prompt: self.repel_prompt,
+            repel_counts,
+            pokeballs,
+            enemy_caught,
         };
         *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+        toast
     }
 
     fn publish_zone(&mut self, zone: i32, src: u8) {
@@ -398,5 +715,31 @@ mod tests {
         assert_eq!(parsed.moves.len(), 2);
         assert_eq!(parsed.moves[0], LiveBattleMove { id: 10, pp: 34, pp_max: 35 });
         assert_eq!(parsed.moves[1], LiveBattleMove { id: 52, pp: 25, pp_max: 25 });
+    }
+
+    #[test]
+    fn parses_and_consumes_items_pouch_with_compaction() {
+        let mut raw = vec![0u8; ITEMS_POUCH_LEN];
+        raw[0..2].copy_from_slice(&ITEM_MAX_REPEL.to_le_bytes());
+        raw[2..4].copy_from_slice(&1u16.to_le_bytes());
+        raw[4..6].copy_from_slice(&15u16.to_le_bytes()); // Quick Ball
+        raw[6..8].copy_from_slice(&5u16.to_le_bytes());
+
+        let parsed = parse_items_pouch(&raw).expect("valid pouch");
+        assert_eq!(parsed, vec![(ITEM_MAX_REPEL, 1), (15, 5)]);
+        assert!(is_pokeball_item(15));
+        assert!(!is_pokeball_item(ITEM_MAX_REPEL));
+        assert_eq!(repel_steps_for_item(ITEM_REPEL), Some(100));
+        assert_eq!(repel_steps_for_item(ITEM_SUPER_REPEL), Some(200));
+        assert_eq!(repel_steps_for_item(ITEM_MAX_REPEL), Some(250));
+
+        assert_eq!(consume_item_from_pouch(&mut raw, 15), Some(4));
+        assert_eq!(consume_item_from_pouch(&mut raw, ITEM_MAX_REPEL), Some(0));
+        let after = parse_items_pouch(&raw).expect("compacted pouch");
+        assert_eq!(after, vec![(15, 4)]);
+
+        // Invalid corrupted item id rejects safely
+        raw[0..2].copy_from_slice(&999u16.to_le_bytes());
+        assert_eq!(parse_items_pouch(&raw), None);
     }
 }

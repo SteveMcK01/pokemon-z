@@ -47,6 +47,8 @@ final class PokeZCompanion {
     static native String nativeInspectSaveJson(String mainPath);
     private static native String nativeSortBoxes(String mainPath, int mode);
     private static native String nativeSortBag(String mainPath, int mode);
+    static native void nativeApplyRepel(int itemId);
+    static native void nativeDismissRepelPrompt();
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;
@@ -339,6 +341,10 @@ final class PokeZCompanion {
                         JSONArray liveDc = live.optJSONArray("daycare");
                         if (liveDc != null && liveDc.length() == 2) saveSummary.put("daycare", liveDc);
                         saveSummary.put("egg_available", live.optBoolean("egg_available"));
+                        saveSummary.put("badges", live.optInt("badges", saveSummary.optInt("badges")));
+                        saveSummary.put("repel_steps", live.optInt("repel_steps", saveSummary.optInt("repel_steps")));
+                        saveSummary.put("level_cap", live.optInt("level_cap", 12));
+                        saveSummary.put("hard_level_cap", live.optBoolean("hard_level_cap", false));
                     }
                 }
             } catch (Exception ignored) {
@@ -943,6 +949,10 @@ final class PokeZCompanion {
         int badges = saveSummary.optInt("badges");
         int cap = OBEDIENCE_CAPS[Math.max(0, Math.min(8, badges))];
         tr.addView(label(String.format(Locale.ROOT, "%s  (ID %05d)  ·  Badges: %d/8 (Obedience Lv %d)", ot, tid, badges, cap), 14, p.ink, true));
+        if (saveSummary.optBoolean("hard_level_cap")) {
+            int nuzCap = saveSummary.optInt("level_cap", 12);
+            tr.addView(label(String.format(Locale.ROOT, "Badge Level Cap Active: Lv.%d (%d/8 Badges)", nuzCap, badges), 13, KALOS_GOLD, true));
+        }
         tr.addView(label(String.format(Locale.ROOT, "Play Time: %d:%02d:%02d  ·  Money: ₽%,d  ·  BP: %d  ·  Repel: %d steps",
                 saveSummary.optInt("played_hours"), saveSummary.optInt("played_minutes"), saveSummary.optInt("played_seconds"),
                 saveSummary.optLong("money"), saveSummary.optInt("bp"), saveSummary.optInt("repel_steps")), 12, p.muted, false));

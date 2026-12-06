@@ -26,6 +26,13 @@ pub struct PokeZConfig {
     pub clock_override: u8,
     pub trade_evo_fixes: bool,
     pub catch_em_all: bool,
+    /// 0 = Normal, 1 = 2x, 2 = 4x, 3 = 8x, 4 = 16x, 5 = 64x, 6 = Always Shiny
+    pub shiny_odds_mode: u8,
+    pub disable_shiny_lock: bool,
+    pub no_random_encounters: bool,
+    pub hard_level_cap: bool,
+    /// 0 = Off (Vanilla), 1 = Quick Prompt (<=5 steps), 2 = Auto-Renew
+    pub repel_mode: u8,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
     pub external_save_uri: String,
@@ -47,6 +54,11 @@ impl Default for PokeZConfig {
             clock_override: 0,
             trade_evo_fixes: true,
             catch_em_all: true,
+            shiny_odds_mode: 0,
+            disable_shiny_lock: false,
+            no_random_encounters: false,
+            hard_level_cap: false,
+            repel_mode: 1,
             pip_enabled: true,
             pip_collapsed: true,
             external_save_uri: String::new(),
@@ -63,6 +75,8 @@ impl PokeZConfig {
         self.fast_forward_speed = self.fast_forward_speed.min(3);
         self.one_screen_sub_style = self.one_screen_sub_style.min(2);
         self.clock_override = self.clock_override.min(5);
+        self.shiny_odds_mode = self.shiny_odds_mode.min(6);
+        self.repel_mode = self.repel_mode.min(2);
         self
     }
 
@@ -149,6 +163,11 @@ mod tests {
             clock_override: 9,
             trade_evo_fixes: true,
             catch_em_all: false,
+            shiny_odds_mode: 9,
+            disable_shiny_lock: true,
+            no_random_encounters: true,
+            hard_level_cap: true,
+            repel_mode: 9,
             pip_enabled: true,
             pip_collapsed: false,
             external_save_uri: "content://tree/abc".to_owned(),
@@ -161,6 +180,11 @@ mod tests {
         assert_eq!(cfg.fast_forward_percent(), 400);
         assert_eq!(cfg.one_screen_sub_style, 2);
         assert_eq!(cfg.clock_override_hour_min(), Some((22, 0)));
+        assert_eq!(cfg.shiny_odds_mode, 6);
+        assert_eq!(cfg.repel_mode, 2);
+        assert!(cfg.disable_shiny_lock);
+        assert!(cfg.no_random_encounters);
+        assert!(cfg.hard_level_cap);
 
         cfg.save(&dir).unwrap();
         let loaded = PokeZConfig::load(&dir);

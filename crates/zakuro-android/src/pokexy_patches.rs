@@ -1,0 +1,431 @@
+//! Live ARM32 runtime patcher for Pokémon X/Y `.text` hooks and AOT code invalidation.
+//! Every patch verifies its exact expected original instruction (or byte signature) before writing
+//! via `write32_privileged` and calls `recompiled::Library::check` so modified functions run
+//! cleanly in the interpreter while leaving the rest of `title.so` running at full AOT speed.
+
+use crate::pokexy_config::PokeZConfig;
+use crate::pokexy_dex::{kalos_level_cap_for_badges, min_exp_for_level, species_growth_rate};
+use crate::pokexy_save::{self, clamp_party_pk6_exp};
+use zakuro_core::memory::Memory;
+use zakuro_core::System;
+
+const PAGE_SIZE: u32 = 0x1000;
+const PARTY_BASE_ADDR: u32 = 0x08CE_1CF8;
+const STRIDE_PARTY_RAM: u32 = 0x1E4;
+const SIZE_6PARTY: usize = 0x104;
+const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
+const ENCOUNT_REPEL_STEPS_ADDR: u32 = 0x08C7_D23A;
+
+// Verified Gen 6 Shiny Reroll signature (kwsch/pk3DS ShinyRate.cs):
+// Target instruction is 4 bytes before the signature: `ldrb r0, [r4, #0x23]` = 0xE5D40023.
+const SHINY_REROLL_SIG: [u8; 12] = [
+    0x01, 0x50, 0x85, 0xE2, 0x05, 0x00, 0x50, 0xE1, 0xDE, 0xFF, 0xFF, 0xCA,
+];
+const SHINY_REROLL_ORIG: u32 = 0xE5D4_0023;
+
+// Verified Gen 6 Always Shiny signature (kwsch/pk3DS ShinyRate.cs / Multi-PokemonFramework):
+// Target instruction is the branch at match+12: `beq +0x78` (0x0A00001C -> 0xEA00001C).
+const ALWAYS_SHINY_SIG: [u8; 16] = [
+    0x00, 0x20, 0x22, 0xE0, 0x02, 0x30, 0x21, 0xE2, 0x03, 0x20, 0x92, 0xE1, 0x1C, 0x00, 0x00, 0x0A,
+];
+const ALWAYS_SHINY_ORIG: u32 = 0x0A00_001C;
+const ALWAYS_SHINY_PATCH: u32 = 0xEA00_001C;
+
+const ARM_NOP: u32 = 0xE1A0_0000;
+const ARM_BX_LR: u32 = 0xE12F_FF1E;
+const ARM_MOV_R0_0: u32 = 0xE3A0_0000;
+
+// Verified XY 1.5 addresses (only armed if original opcode matches).
+const NO_ENCOUNTERS_ADDR: u32 = 0x0043_6AC8;
+const NO_ENCOUNTERS_ORIG: u32 = 0xE350_0000; // cmp r0, #0
+const EXP_HOOK_ADDR: u32 = 0x0017_5FB0;
+const EXP_HOOK_ORIG: u32 = 0xE1D0_02B2; // ldrh r0, [r0, #0x22]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookSite {
+    pub addr: u32,
+    pub original: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScannedHooks {
+    pub shiny_reroll: Option<HookSite>,
+    pub always_shiny: Option<HookSite>,
+    pub shiny_lock: Option<HookSite>,
+    pub no_encounters: Option<HookSite>,
+    pub exp_hook: Option<HookSite>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+    let b = buf.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Scans an in-memory `.text` image beginning at virtual `base_addr` for verified X/Y hooks.
+pub fn scan_text_hooks(base_addr: u32, text: &[u8]) -> ScannedHooks {
+    let mut out = ScannedHooks::default();
+
+    if let Some(pos) = find_bytes(text, &SHINY_REROLL_SIG) {
+        if let Some(off) = pos.checked_sub(4) {
+            if let Some(orig) = read_u32_le(text, off) {
+                if orig == SHINY_REROLL_ORIG {
+                    out.shiny_reroll = Some(HookSite {
+                        addr: base_addr.wrapping_add(off as u32),
+                        original: orig,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(pos) = find_bytes(text, &ALWAYS_SHINY_SIG) {
+        let off = pos + 12;
+        if let Some(orig) = read_u32_le(text, off) {
+            if orig == ALWAYS_SHINY_ORIG {
+                let always_addr = base_addr.wrapping_add(off as u32);
+                out.always_shiny = Some(HookSite {
+                    addr: always_addr,
+                    original: orig,
+                });
+                if let Some(lock_off) = off.checked_sub(0x14) {
+                    if let Some(lock_orig) = read_u32_le(text, lock_off) {
+                        if lock_orig != 0 && lock_orig != ARM_NOP {
+                            out.shiny_lock = Some(HookSite {
+                                addr: base_addr.wrapping_add(lock_off as u32),
+                                original: lock_orig,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (target, expected, dst) in [
+        (NO_ENCOUNTERS_ADDR, NO_ENCOUNTERS_ORIG, &mut out.no_encounters),
+        (EXP_HOOK_ADDR, EXP_HOOK_ORIG, &mut out.exp_hook),
+    ] {
+        if let Some(off) = target.checked_sub(base_addr).map(|d| d as usize) {
+            if let Some(orig) = read_u32_le(text, off) {
+                if orig == expected {
+                    *dst = Some(HookSite {
+                        addr: target,
+                        original: orig,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Maps `PokeZConfig::shiny_odds_mode` (`1..=5`) into an ARM32 `mov r0, #rerolls` word.
+pub fn shiny_reroll_word(mode: u8) -> Option<u32> {
+    let rerolls: u32 = match mode {
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        5 => 64,
+        _ => return None,
+    };
+    Some(0xE3A0_0000 | rerolls)
+}
+
+#[derive(Default)]
+struct PatchSlot {
+    site: Option<HookSite>,
+    applied: Option<u32>,
+}
+
+impl PatchSlot {
+    fn sync(&mut self, mem: &mut Memory, desired: Option<u32>) -> bool {
+        let Some(site) = self.site else {
+            return false;
+        };
+        let target = desired.unwrap_or(site.original);
+        let cur = self.applied.unwrap_or(site.original);
+        if cur == target {
+            return false;
+        }
+        if !mem.write32_privileged(site.addr, target) {
+            return false;
+        }
+        self.applied = if target == site.original {
+            None
+        } else {
+            Some(target)
+        };
+        true
+    }
+}
+
+#[derive(Default)]
+pub struct PokeZPatcher {
+    scanned: bool,
+    shiny_reroll: PatchSlot,
+    always_shiny: PatchSlot,
+    shiny_lock: PatchSlot,
+    no_encounters: PatchSlot,
+    exp_hook: PatchSlot,
+    repel_fallback_active: bool,
+    was_in_battle: bool,
+    pre_battle_levels: [u8; 6],
+    frame_counter: u32,
+}
+
+impl PokeZPatcher {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn ensure_scanned(&mut self, system: &mut System) {
+        if self.scanned {
+            return;
+        }
+        let Some(title) = system.title.as_ref() else {
+            return;
+        };
+        let text = &title.exheader.text;
+        let base = text.address;
+        let len = text.num_pages.saturating_mul(PAGE_SIZE);
+        if len < 0x1000 || !system.memory.is_readable(base, len) {
+            return;
+        }
+        let mut buf = vec![0u8; len as usize];
+        system.memory.read_bytes(base, &mut buf);
+        let found = scan_text_hooks(base, &buf);
+        self.shiny_reroll.site = found.shiny_reroll;
+        self.always_shiny.site = found.always_shiny;
+        self.shiny_lock.site = found.shiny_lock;
+        self.no_encounters.site = found.no_encounters;
+        self.exp_hook.site = found.exp_hook;
+        self.scanned = true;
+        log::info!(
+            "PokeZPatcher scanned .text 0x{base:08X}+0x{len:X}: shiny_reroll={}, always_shiny={}, shiny_lock={}, no_encounters={}, exp_hook={}",
+            found.shiny_reroll.is_some(),
+            found.always_shiny.is_some(),
+            found.shiny_lock.is_some(),
+            found.no_encounters.is_some(),
+            found.exp_hook.is_some(),
+        );
+    }
+
+    fn read_party_levels(mem: &mut Memory) -> ([u8; 6], u8, bool) {
+        let mut levels = [0u8; 6];
+        let badges = if mem.is_readable(MISC_BADGES_ADDR, 1) {
+            let mut b = [0u8; 1];
+            mem.read_bytes(MISC_BADGES_ADDR, &mut b);
+            b[0].count_ones() as u8
+        } else {
+            0
+        };
+        let badge_cap = kalos_level_cap_for_badges(badges);
+        let mut buf = [0u8; SIZE_6PARTY];
+        let mut any_non_egg = false;
+        for i in 0..6usize {
+            let addr = PARTY_BASE_ADDR.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr, SIZE_6PARTY as u32) {
+                break;
+            }
+            mem.read_bytes(addr, &mut buf);
+            if let Some(mon) = pokexy_save::parse_pk6_summary(i + 1, &buf, true) {
+                if !mon.is_egg {
+                    any_non_egg = true;
+                    levels[i] = mon.level;
+                }
+            }
+        }
+        (levels, badge_cap, any_non_egg)
+    }
+
+    pub fn sync_before_frame(&mut self, system: &mut System, cfg: &PokeZConfig, in_battle: bool) {
+        self.ensure_scanned(system);
+        if !self.scanned {
+            return;
+        }
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
+        let want_reroll = shiny_reroll_word(cfg.shiny_odds_mode);
+        let want_always = (cfg.shiny_odds_mode == 6).then_some(ALWAYS_SHINY_PATCH);
+        let want_lock = cfg.disable_shiny_lock.then_some(ARM_NOP);
+        let want_no_enc = cfg.no_random_encounters.then_some(ARM_BX_LR);
+
+        let mut dirty = false;
+        dirty |= self.shiny_reroll.sync(&mut system.memory, want_reroll);
+        dirty |= self.always_shiny.sync(&mut system.memory, want_always);
+        dirty |= self.shiny_lock.sync(&mut system.memory, want_lock);
+        dirty |= self.no_encounters.sync(&mut system.memory, want_no_enc);
+
+        // Fallback if `.text` No-Encounters offset didn't match (e.g. non-1.5 build): sustain Repel.
+        if self.no_encounters.site.is_none()
+            && system.memory.is_writable(ENCOUNT_REPEL_STEPS_ADDR, 1)
+        {
+            if cfg.no_random_encounters && !in_battle {
+                if self.frame_counter.is_multiple_of(15) {
+                    system.memory.write_bytes(ENCOUNT_REPEL_STEPS_ADDR, &[250]);
+                    self.repel_fallback_active = true;
+                }
+            } else if self.repel_fallback_active {
+                system.memory.write_bytes(ENCOUNT_REPEL_STEPS_ADDR, &[0]);
+                self.repel_fallback_active = false;
+            }
+        }
+
+        // Snapshot pre-battle levels periodically in overworld; evaluate Hard Cap during battle.
+        let mut want_exp_zero: Option<u32> = None;
+        if !in_battle {
+            if self.frame_counter.is_multiple_of(20) || self.was_in_battle {
+                let (levels, _, _) = Self::read_party_levels(&mut system.memory);
+                self.pre_battle_levels = levels;
+            }
+        } else if cfg.hard_level_cap {
+            let (levels, badge_cap, any_non_egg) = Self::read_party_levels(&mut system.memory);
+            if any_non_egg {
+                let mut all_capped = true;
+                for i in 0..6usize {
+                    if levels[i] > 0 && levels[i] < badge_cap.max(self.pre_battle_levels[i]) {
+                        all_capped = false;
+                        break;
+                    }
+                }
+                if all_capped {
+                    want_exp_zero = Some(ARM_MOV_R0_0);
+                }
+            }
+        }
+        dirty |= self.exp_hook.sync(&mut system.memory, want_exp_zero);
+
+        if dirty {
+            if let Some(lib) = system.recompiled.as_mut() {
+                if lib.checks_itself() {
+                    let stale = lib.check(&mut system.memory);
+                    log::info!(
+                        "PokeZPatcher refreshed AOT table after .text patch ({stale} functions run in interpreter)"
+                    );
+                } else {
+                    log::warn!("PokeZPatcher: AOT library lacks origin checks; rebuild title.so for patch verification");
+                }
+            }
+        }
+    }
+
+    pub fn sync_after_frame(&mut self, system: &mut System, cfg: &PokeZConfig, in_battle: bool) {
+        if cfg.hard_level_cap && (in_battle || self.was_in_battle) {
+            let badges = if system.memory.is_readable(MISC_BADGES_ADDR, 1) {
+                let mut b = [0u8; 1];
+                system.memory.read_bytes(MISC_BADGES_ADDR, &mut b);
+                b[0].count_ones() as u8
+            } else {
+                0
+            };
+            let badge_cap = kalos_level_cap_for_badges(badges);
+            let mut buf = [0u8; SIZE_6PARTY];
+            for i in 0..6usize {
+                let addr = PARTY_BASE_ADDR.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+                if !system.memory.is_readable(addr, SIZE_6PARTY as u32)
+                    || !system.memory.is_writable(addr, SIZE_6PARTY as u32)
+                {
+                    break;
+                }
+                system.memory.read_bytes(addr, &mut buf);
+                if let Some(mon) = pokexy_save::parse_pk6_summary(i + 1, &buf, true) {
+                    if mon.is_egg {
+                        continue;
+                    }
+                    let eff_cap = badge_cap.max(self.pre_battle_levels[i]);
+                    let max_exp = min_exp_for_level(species_growth_rate(mon.species), eff_cap);
+                    if mon.level > eff_cap || mon.exp > max_exp {
+                        if clamp_party_pk6_exp(&mut buf, max_exp, eff_cap) {
+                            system.memory.write_bytes(addr, &buf);
+                        }
+                    }
+                }
+            }
+        }
+        self.was_in_battle = in_battle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_shiny_reroll_always_shiny_and_lock_in_text_slice() {
+        let base = 0x0010_0000u32;
+        let mut text = vec![0u8; 0x50_0000];
+
+        // Place shiny reroll at 0x0014_F680 (target 0x14_F67C = SHINY_REROLL_ORIG)
+        let rr_off = 0x0004_F680usize;
+        text[rr_off - 4..rr_off].copy_from_slice(&SHINY_REROLL_ORIG.to_le_bytes());
+        text[rr_off..rr_off + SHINY_REROLL_SIG.len()].copy_from_slice(&SHINY_REROLL_SIG);
+
+        // Place shiny lock & always shiny at 0x0014_F690 and 0x0014_F6A4
+        let alw_off = 0x0004_F6A4usize;
+        text[alw_off - 0x14..alw_off - 0x10].copy_from_slice(&0x1A00_0005u32.to_le_bytes());
+        text[alw_off - 12..alw_off + 4].copy_from_slice(&ALWAYS_SHINY_SIG);
+
+        // Place no_encounters & exp_hook
+        let no_enc_off = (NO_ENCOUNTERS_ADDR - base) as usize;
+        text[no_enc_off..no_enc_off + 4].copy_from_slice(&NO_ENCOUNTERS_ORIG.to_le_bytes());
+        let exp_off = (EXP_HOOK_ADDR - base) as usize;
+        text[exp_off..exp_off + 4].copy_from_slice(&EXP_HOOK_ORIG.to_le_bytes());
+
+        let hooks = scan_text_hooks(base, &text);
+        assert_eq!(
+            hooks.shiny_reroll,
+            Some(HookSite {
+                addr: 0x0014_F67C,
+                original: SHINY_REROLL_ORIG
+            })
+        );
+        assert_eq!(
+            hooks.always_shiny,
+            Some(HookSite {
+                addr: 0x0014_F6A4,
+                original: ALWAYS_SHINY_ORIG
+            })
+        );
+        assert_eq!(
+            hooks.shiny_lock,
+            Some(HookSite {
+                addr: 0x0014_F690,
+                original: 0x1A00_0005
+            })
+        );
+        assert_eq!(
+            hooks.no_encounters,
+            Some(HookSite {
+                addr: NO_ENCOUNTERS_ADDR,
+                original: NO_ENCOUNTERS_ORIG
+            })
+        );
+        assert_eq!(
+            hooks.exp_hook,
+            Some(HookSite {
+                addr: EXP_HOOK_ADDR,
+                original: EXP_HOOK_ORIG
+            })
+        );
+    }
+
+    #[test]
+    fn scans_empty_or_mismatched_text_safely() {
+        let zeros = vec![0u8; 0x2000];
+        assert_eq!(scan_text_hooks(0x0010_0000, &zeros), ScannedHooks::default());
+        assert_eq!(shiny_reroll_word(0), None);
+        assert_eq!(shiny_reroll_word(1), Some(0xE3A0_0002));
+        assert_eq!(shiny_reroll_word(4), Some(0xE3A0_0010));
+        assert_eq!(shiny_reroll_word(5), Some(0xE3A0_0040));
+        assert_eq!(shiny_reroll_word(6), None);
+    }
+}
