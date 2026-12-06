@@ -802,6 +802,6 @@ mod tests {
         assert_eq!(min_exp_for_level(5, 100), 1_250_000);
 
         assert_eq!(min_exp_for_level(0, 12), 1728);
-        assert_eq!(min_exp_for_level(3, 12), 972);
+        assert_eq!(min_exp_for_level(3, 12), 973);
     }
 }
