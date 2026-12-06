@@ -103,14 +103,6 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeInspec
     return_json(env, &json)
 }
 
-#[no_mangle]
-pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
-    env: JNIEnv<'_>,
-    _: JObject<'_>,
-) -> jstring {
-    return_json(env, &pokexy_custom_boy::status_json())
-}
-
 fn mutate_save(
     mut env: JNIEnv<'_>,
     main_path: JString<'_>,
@@ -134,14 +126,6 @@ fn mutate_save(
         Err(e) => error_json(&e),
     };
     return_json(env, &json)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
-    env: JNIEnv<'_>,
-    _: JObject<'_>,
-) -> jstring {
-    return_json(env, &pokexy_custom_boy::status_json())
 }
 
 #[no_mangle]
@@ -335,14 +319,6 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeIn
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
-    env: JNIEnv<'_>,
-    _: JObject<'_>,
-) -> jstring {
-    return_json(env, &pokexy_custom_boy::status_json())
-}
-
-#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeApplySaveFashion(
     mut env: JNIEnv<'_>,
     _: JObject<'_>,
@@ -373,14 +349,6 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeAp
         Err(e) => error_json(&e),
     };
     return_json(env, &json)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeCustomAssetsStatusJson(
-    env: JNIEnv<'_>,
-    _: JObject<'_>,
-) -> jstring {
-    return_json(env, &pokexy_custom_boy::status_json())
 }
 
 #[no_mangle]
