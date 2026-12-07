@@ -915,6 +915,7 @@ final class PokeZFashionDialog {
         String customSummary = "Grayscale 3D Assets: Ready (loaded at ROM boot)";
         String followerSummary = "";
         String wildSummary = "";
+        String spriteSummary = "";
         if (gameRunning) {
             try {
                 JSONObject st = new JSONObject(nativeCustomAssetsStatusJson());
@@ -927,6 +928,8 @@ final class PokeZFashionDialog {
                 if (!fs.isEmpty()) followerSummary = "3D Follower: " + fs;
                 String ws = st.optString("wild_status", "");
                 if (!ws.isEmpty()) wildSummary = "3D Wilds: " + ws;
+                String ss = st.optString("sprite_status", "");
+                if (!ss.isEmpty()) spriteSummary = "2D Sprites: " + ss;
             } catch (Exception ignored) {
             }
         }
@@ -942,6 +945,11 @@ final class PokeZFashionDialog {
             TextView wildStatusTv = label(wildSummary, 11, KALOS_BLUE, false);
             wildStatusTv.setPadding(0, dp(2), 0, 0);
             c.addView(wildStatusTv);
+        }
+        if (!spriteSummary.isEmpty()) {
+            TextView spriteStatusTv = label(spriteSummary, 11, KALOS_BLUE, false);
+            spriteStatusTv.setPadding(0, dp(2), 0, 0);
+            c.addView(spriteStatusTv);
         }
 
         if (gameRunning) {
