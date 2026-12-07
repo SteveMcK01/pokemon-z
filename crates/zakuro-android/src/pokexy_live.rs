@@ -1963,14 +1963,15 @@ mod tests {
 
         // Lock onto flat Field actor while cam_probe was discovered >40u away (cam_probe_y_bias == 0)
         ram.write_vec3(0x0848_0020, [369.0, 0.0, 477.0]);
-        let (_, rot_north, src) = tracker.poll_live_pos(&mut ram, 0, sit, 2, 1.17).unwrap();
+        let (_, _, src) = tracker.poll_live_pos(&mut ram, 0, sit, 2, 1.17).unwrap();
         assert_eq!(src, "Field");
 
         // Climb +6.0 onto bridge with NO alt_grounded actor: must add relative cam_dy (+6.0) to locked_init_y (0), NOT jump to cam[1] (24.0)!
         ram.write_vec3(0x0848_0020, [369.0, 0.0, 459.0]);
         ram.write_vec3(0x0850_080C, [500.0, 24.0, 459.0]);
-        let (p_bridge, _, _) = tracker.poll_live_pos(&mut ram, 0, sit, 3, 1.17).unwrap();
+        let (p_bridge, rot_north, _) = tracker.poll_live_pos(&mut ram, 0, sit, 3, 1.17).unwrap();
         assert!((p_bridge[1] - 6.0).abs() < 0.01, "expected bridge y=6, got {}", p_bridge[1]);
+        assert_eq!(rot_north, 32768);
 
         // Seamless zone border transition (zone 259 -> 260) within 60u: keep locked_addr & last_rot intact even if sit.rot is stale 0!
         sit.zone_id = 260;
