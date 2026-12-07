@@ -971,7 +971,12 @@ impl PokemonAnimator {
                     } else {
                         [1.0, 0.0, 0.0, 0.0]
                     };
-                    if wt.iter().sum::<f32>() <= 1e-6 {
+                    let sum: f32 = wt.iter().sum();
+                    if sum > 1e-6 {
+                        for v in &mut wt {
+                            *v /= sum;
+                        }
+                    } else {
                         wt = [1.0, 0.0, 0.0, 0.0];
                     }
                     bone_wt.push(wt);
@@ -1918,5 +1923,59 @@ mod tests {
         let expected_q = axis_angle_half_to_quat(0.0, half_ry, 0.0);
         assert!((out[0].rot[1] - expected_q[1]).abs() < 1e-4);
         assert!((out[0].rot[3] - expected_q[3]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_skinning_normalizes_unnormalized_weights_without_doubling_position() {
+        let bones = vec![
+            BchBone {
+                name: "Origin".to_owned(),
+                flags: 0,
+                parent: -1,
+                scale: [1.0, 1.0, 1.0],
+                rotation: [0.0; 3],
+                translation: [0.0; 3],
+                inv_bind: identity_3x4(),
+            },
+            BchBone {
+                name: "Head".to_owned(),
+                flags: 0,
+                parent: 0,
+                scale: [1.0, 1.0, 1.0],
+                rotation: [0.0; 3],
+                translation: [0.0, 5.0, 0.0],
+                inv_bind: [
+                    1.0, 0.0, 0.0, 0.0, //
+                    0.0, 1.0, 0.0, -5.0, //
+                    0.0, 0.0, 1.0, 0.0,
+                ],
+            },
+        ];
+        // Simulates a single-bone eye submesh whose BoneWeight had unnormalized trailing W=1.0
+        let skinned = ExtractedBchSkinnedModel {
+            bones,
+            meshes: vec![ExtractedSkinnedMesh {
+                material_tex_name: String::new(),
+                bind_positions: vec![[0.0, 5.0, 1.0], [0.5, 5.0, 1.0], [0.0, 5.5, 1.0]],
+                bind_normals: vec![[0.0, 0.0, 1.0]; 3],
+                uvs: vec![[0.0, 0.0]; 3],
+                bone_indices: vec![[0, 1, 1, 1]; 3],
+                bone_weights: vec![[1.0, 0.0, 0.0, 1.0]; 3],
+                weight_elements: 4,
+                submeshes: vec![ExtractedSkinnedSubMesh {
+                    skinning: 1,
+                    bone_palette: vec![1, 0],
+                    indices: vec![0, 1, 2],
+                }],
+                wrap_s: 2,
+                wrap_t: 2,
+            }],
+        };
+
+        let anim = PokemonAnimator::build(&skinned, &[None], &[false], None, None, None)
+            .expect("animator");
+        let f0 = anim.rest_snapshot();
+        assert!((f0.submeshes[0].positions[0][1] - 5.0).abs() < 1e-4);
+        assert!((f0.submeshes[0].positions[0][2] - 1.0).abs() < 1e-4);
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! Spawns animated wild Pokémon on matching live Kalos Cartography habitat tiles (tall grass,
 //! yellow/purple/red flowers, rough cave/sand terrain, and Surf water with Flying-type hover vs
-//! partial submersion), syncs live Shiny Odds Multiplier, triggers battles on contact or `A`,
-//! and emits `WildEncounterCommand` to `PokeZPatcher` (`DllField.cro` + live `ZO` table sync).
+//! partial submersion), scales effective spawn density by available habitat space, syncs live Shiny
+//! Odds Multiplier, triggers battles cleanly on physical contact, and emits `WildEncounterCommand`
+//! to `PokeZPatcher` (`DllField.cro` / `.text` + live `ZO` table sync).
 
 use crate::pokexy_anim::PokemonAnimator;
 use crate::pokexy_config::PokeZConfig;
@@ -11,15 +12,17 @@ use crate::pokexy_dex::{self, DexZoneSlot};
 use crate::pokexy_live::SituationPose;
 use crate::pokexy_map;
 use crate::pokexy_models::PokemonModelLibrary;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel};
 
 const TILE_SIZE: f32 = 18.0;
 const TILE_HALF: f32 = 9.0;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
-const MIN_WILD_SEPARATION: f32 = 42.0;
-const CONTACT_TRIGGER_DIST: f32 = 15.0;
-const INTERACT_TRIGGER_DIST: f32 = 26.0;
+const MIN_WILD_SEPARATION: f32 = 54.0;
+const CONTACT_TRIGGER_DIST: f32 = 17.5;
+const ENGAGE_CANCEL_DIST: f32 = 40.0;
+const MAX_PATCH_BFS_TILES: usize = 160;
 const OFFSCREEN_DESPAWN_DIST: f32 = 260.0;
 const OFFSCREEN_GRACE_FRAMES: u32 = 420; // ~7 seconds at 60 FPS
 const SPAWN_COOLDOWN_FRAMES: u32 = 25;
@@ -72,6 +75,62 @@ pub fn compatible_habitat(a: u8, b: u8) -> bool {
     a == b
         || (matches!(a, 3 | 4) && matches!(b, 3 | 4))
         || (matches!(a, 14 | 15) && matches!(b, 14 | 15))
+}
+
+/// Scales effective wild spawn limit smoothly with available compatible habitat tiles so tiny
+/// patches (e.g. Route 2 entrance) do not feel overcrowded while large areas reach `max_density`.
+pub fn space_scaled_spawn_limit(habitat_tiles: usize, max_density: usize) -> usize {
+    if habitat_tiles == 0 || max_density == 0 {
+        return 0;
+    }
+    let by_space = match habitat_tiles {
+        0 => 0,
+        1..=22 => 1,
+        23..=44 => 2,
+        45..=70 => 3,
+        71..=100 => 4,
+        101..=135 => 5,
+        _ => 6,
+    };
+    by_space.min(max_density)
+}
+
+fn count_connected_patch_tiles<P: WildDataProvider>(
+    provider: &mut P,
+    start_tx: i32,
+    start_ty: i32,
+    base_tile: u8,
+    wilds: &[ActiveWild],
+) -> (usize, usize) {
+    let mut visited = HashSet::with_capacity(64);
+    let mut queue = VecDeque::with_capacity(64);
+    visited.insert((start_tx, start_ty));
+    queue.push_back((start_tx, start_ty));
+
+    while let Some((tx, ty)) = queue.pop_front() {
+        if visited.len() >= MAX_PATCH_BFS_TILES {
+            break;
+        }
+        for n in [(tx + 1, ty), (tx - 1, ty), (tx, ty + 1), (tx, ty - 1)] {
+            if visited.len() >= MAX_PATCH_BFS_TILES {
+                break;
+            }
+            if !visited.contains(&n) && compatible_habitat(base_tile, provider.tile_at(n.0, n.1)) {
+                visited.insert(n);
+                queue.push_back(n);
+            }
+        }
+    }
+
+    let wilds_in_patch = wilds
+        .iter()
+        .filter(|w| {
+            compatible_habitat(base_tile, w.habitat_tile)
+                && visited.contains(&world_to_tile(w.world_pos[0], w.world_pos[2]))
+        })
+        .count();
+
+    (visited.len(), wilds_in_patch)
 }
 
 #[inline]
@@ -214,7 +273,9 @@ pub struct WildOverworldController {
     rng_state: u64,
     frame_tick: u32,
     next_id: u32,
-    prev_a_pressed: bool,
+    last_scan_tile: Option<(i32, i32, u16)>,
+    cached_nearby_tiles: usize,
+    cached_has_explicit: bool,
     hook_label: &'static str,
 }
 
@@ -239,7 +300,9 @@ impl WildOverworldController {
             rng_state: 0x5A17_C0DE_4C3D_1234,
             frame_tick: 0,
             next_id: 1,
-            prev_a_pressed: false,
+            last_scan_tile: None,
+            cached_nearby_tiles: 0,
+            cached_has_explicit: false,
             hook_label: "Init",
         }
     }
@@ -255,7 +318,9 @@ impl WildOverworldController {
         self.engaged_id = None;
         self.pending_trigger = None;
         self.frame_tick = 0;
-        self.prev_a_pressed = false;
+        self.last_scan_tile = None;
+        self.cached_nearby_tiles = 0;
+        self.cached_has_explicit = false;
         set_status("Waiting for overworld".to_owned());
     }
 
@@ -265,13 +330,10 @@ impl WildOverworldController {
         pose: Option<SituationPose>,
         cfg: &PokeZConfig,
         in_battle: bool,
-        a_pressed: bool,
         hook_label: &'static str,
     ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>) {
-        let a_just_pressed = a_pressed && !self.prev_a_pressed;
-        self.prev_a_pressed = a_pressed;
         let mut provider = LiveWildProvider { library };
-        self.step_with_provider(&mut provider, pose, cfg, in_battle, a_just_pressed, hook_label)
+        self.step_with_provider(&mut provider, pose, cfg, in_battle, hook_label)
     }
 
     pub(crate) fn step_with_provider<P: WildDataProvider>(
@@ -280,7 +342,6 @@ impl WildOverworldController {
         pose: Option<SituationPose>,
         cfg: &PokeZConfig,
         in_battle: bool,
-        a_just_pressed: bool,
         hook_label: &'static str,
     ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>) {
         self.frame_tick = self.frame_tick.wrapping_add(1);
@@ -331,6 +392,9 @@ impl WildOverworldController {
             self.pending_trigger = None;
             self.engaged_id = None;
             self.has_ground_ref = false;
+            self.last_scan_tile = None;
+            self.cached_nearby_tiles = 0;
+            self.cached_has_explicit = false;
             self.active_zone = pose.zone_id as i32;
             self.spawn_cooldown = 15;
         }
@@ -364,23 +428,54 @@ impl WildOverworldController {
 
         let mut toast: Option<String> = None;
 
-        // Detect whether this zone's nearby neighborhood has dedicated encounter tiles (`3..=8 | 14 | 15`).
-        // If not (e.g., an interior cave whose GR floor classifies as `1`), allow spawning on tile `1`.
-        let mut has_explicit_habitat_nearby = false;
-        if has_map && self.wilds.len() < density && self.spawn_cooldown == 0 {
-            'scan: for dy in -12..=12 {
-                for dx in -12..=12 {
-                    let t = provider.tile_at(ptx + dx, pty + dy);
-                    if matches!(t, 3..=8 | 14 | 15) {
-                        has_explicit_habitat_nearby = true;
-                        break 'scan;
+        // Detect nearby habitat footprint (cached per player tile) so effective spawn cap scales
+        // smoothly with available grass/flower/water/terrain space.
+        if has_map {
+            let scan_key = (ptx, pty, pose.zone_id);
+            if self.last_scan_tile != Some(scan_key) {
+                let mut has_explicit = false;
+                let mut explicit_matching_tiles = 0usize;
+                let mut cave_floor_tiles = 0usize;
+                let cave_has_slot = slots
+                    .iter()
+                    .any(|s| s.method == "Grass" || s.method == "Rough Terrain");
+
+                for dy in -11..=11 {
+                    for dx in -11..=11 {
+                        let t = provider.tile_at(ptx + dx, pty + dy);
+                        let methods = tile_to_methods(t);
+                        if !methods.is_empty() {
+                            has_explicit = true;
+                            if slots.iter().any(|s| methods.contains(&s.method.as_str())) {
+                                explicit_matching_tiles += 1;
+                            }
+                        } else if t == 1 {
+                            cave_floor_tiles += 1;
+                        }
                     }
                 }
+                self.cached_has_explicit = has_explicit;
+                self.cached_nearby_tiles = if has_explicit {
+                    explicit_matching_tiles
+                } else if cave_has_slot {
+                    cave_floor_tiles
+                } else {
+                    0
+                };
+                self.last_scan_tile = Some(scan_key);
             }
+        } else {
+            self.last_scan_tile = None;
+            self.cached_has_explicit = false;
+            self.cached_nearby_tiles = 0;
         }
 
-        // 1. Spawn up to `density` wilds (max 1 model load per SPAWN_COOLDOWN_FRAMES)
-        if has_map && self.wilds.len() < density && self.spawn_cooldown == 0 {
+        let has_explicit_habitat_nearby = self.cached_has_explicit;
+        let nearby_habitat_tiles = self.cached_nearby_tiles;
+        let effective_cap = space_scaled_spawn_limit(nearby_habitat_tiles, density);
+
+        // 1. Spawn up to `effective_cap` wilds (max 1 model load per SPAWN_COOLDOWN_FRAMES)
+        if has_map && self.wilds.len() < effective_cap && self.spawn_cooldown == 0 {
             self.spawn_cooldown = SPAWN_COOLDOWN_FRAMES;
             if let Some((w, spawn_toast)) = self.try_spawn_wild(
                 provider,
@@ -388,6 +483,7 @@ impl WildOverworldController {
                 ptx,
                 pty,
                 &slots,
+                density,
                 cfg.shiny_odds_mode,
                 has_explicit_habitat_nearby,
             ) {
@@ -500,7 +596,7 @@ impl WildOverworldController {
             i += 1;
         }
 
-        // 3. Evaluate contact / A-button wild battle initiation & active trigger command
+        // 3. Evaluate physical-contact wild battle initiation & active trigger command
         let default_cmd = if cfg.no_random_encounters {
             WildEncounterCommand::Vanilla
         } else {
@@ -509,25 +605,36 @@ impl WildOverworldController {
 
         let mut cmd = default_cmd;
         if !cfg.no_random_encounters && self.post_battle_cooldown == 0 {
-            if let Some((trig, ttl)) = self.pending_trigger.as_mut() {
-                if *ttl > 0 {
-                    *ttl -= 1;
-                    cmd = *trig;
-                } else {
+            let mut cleared_stale = false;
+            if let Some(eid) = self.engaged_id {
+                let still_close = self
+                    .wilds
+                    .iter()
+                    .find(|w| w.id == eid)
+                    .is_some_and(|w| dist_xz(w.world_pos, p_pos) <= ENGAGE_CANCEL_DIST);
+                if !still_close && self.pending_trigger.is_some() {
                     self.pending_trigger = None;
                     self.engaged_id = None;
+                    cleared_stale = true;
                 }
-            } else {
+            }
+            if !cleared_stale {
+                if let Some((trig, ttl)) = self.pending_trigger.as_mut() {
+                    if *ttl > 0 {
+                        *ttl -= 1;
+                        cmd = *trig;
+                    } else {
+                        self.pending_trigger = None;
+                        self.engaged_id = None;
+                    }
+                }
+            }
+            if self.pending_trigger.is_none() {
                 let mut best_idx: Option<usize> = None;
                 let mut best_dist = f32::INFINITY;
                 for (idx, w) in self.wilds.iter().enumerate() {
                     let d = dist_xz(w.world_pos, p_pos);
-                    let max_d = if a_just_pressed {
-                        INTERACT_TRIGGER_DIST
-                    } else {
-                        CONTACT_TRIGGER_DIST
-                    };
-                    if d <= max_d && d < best_dist {
+                    if d <= CONTACT_TRIGGER_DIST && d < best_dist {
                         best_dist = d;
                         best_idx = Some(idx);
                     }
@@ -610,7 +717,7 @@ impl WildOverworldController {
                 String::new()
             };
             set_status(format!(
-                "{}/{density} active{sh_tag} · {} pool · {}{trig_tag}",
+                "{}/{effective_cap} active (max {density}, {nearby_habitat_tiles}t){sh_tag} · {} pool · {}{trig_tag}",
                 self.wilds.len(),
                 slots.len(),
                 self.hook_label,
@@ -628,6 +735,7 @@ impl WildOverworldController {
         ptx: i32,
         pty: i32,
         slots: &[DexZoneSlot],
+        max_density: usize,
         shiny_odds_mode: u8,
         has_explicit_habitat_nearby: bool,
     ) -> Option<(ActiveWild, Option<String>)> {
@@ -669,6 +777,11 @@ impl WildOverworldController {
                 .iter()
                 .any(|other| dist_xz(other.world_pos, cand_pos) < MIN_WILD_SEPARATION)
             {
+                continue;
+            }
+            let (patch_tiles, wilds_in_patch) =
+                count_connected_patch_tiles(provider, tx, ty, tile, &self.wilds);
+            if wilds_in_patch >= space_scaled_spawn_limit(patch_tiles, max_density) {
                 continue;
             }
             chosen = Some((tx, ty, tile, matching));
@@ -750,7 +863,7 @@ mod tests {
 
     struct FakeWildProvider {
         encounters: Vec<(u16, Vec<DexZoneSlot>)>,
-        grass_rect: (i32, i32, i32, i32),
+        grass_rects: Vec<(i32, i32, i32, i32)>,
         water_rect: Option<(i32, i32, i32, i32)>,
         flying_species: Vec<u16>,
         has_map: bool,
@@ -776,7 +889,7 @@ mod tests {
                         },
                     ],
                 )],
-                grass_rect: (0, 0, 35, 35),
+                grass_rects: vec![(0, 0, 35, 35)],
                 water_rect: None,
                 flying_species: vec![16],
                 has_map: true,
@@ -799,9 +912,10 @@ mod tests {
                     return 8;
                 }
             }
-            let (gx0, gy0, gx1, gy1) = self.grass_rect;
-            if (gx0..=gx1).contains(&tx) && (gy0..=gy1).contains(&ty) {
-                return 3;
+            for &(gx0, gy0, gx1, gy1) in &self.grass_rects {
+                if (gx0..=gx1).contains(&tx) && (gy0..=gy1).contains(&ty) {
+                    return 3;
+                }
             }
             1
         }
@@ -862,7 +976,7 @@ mod tests {
         let mut last_insts = Vec::new();
         for _ in 0..90 {
             let (insts, cmd, toast) =
-                ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, false, "CRO+RAM");
+                ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
             assert_eq!(cmd, WildEncounterCommand::Suppress);
             if let Some(t) = toast {
                 assert!(t.contains("★ Shiny Species#653"));
@@ -890,7 +1004,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
         for _ in 0..70 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 2);
 
@@ -908,12 +1022,12 @@ mod tests {
             rot: 0,
         };
         let (_insts, cmd, _) =
-            ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, false, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, false, "CRO+RAM");
         assert!(matches!(cmd, WildEncounterCommand::Trigger { species: 653, is_shiny: true, .. }));
         assert_eq!(ctrl.engaged_id, Some(w0_id));
 
         // Battle begins -> engaged wild despawns, second wild stays queued for return
-        ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, true, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, true, "CRO+RAM");
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].id, w1_id);
 
@@ -929,7 +1043,7 @@ mod tests {
             rot: 0,
         };
         let (insts_after, cmd_after, _) =
-            ctrl.step_with_provider(&mut prov, Some(overlap_w1), &cfg, false, true, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(overlap_w1), &cfg, false, "CRO+RAM");
         assert!(!insts_after.is_empty());
         assert_eq!(cmd_after, WildEncounterCommand::Suppress);
     }
@@ -947,7 +1061,7 @@ mod tests {
                     max: 5,
                 }],
             )],
-            grass_rect: (0, 0, 1, 1),
+            grass_rects: vec![(0, 0, 1, 1)],
             water_rect: Some((0, 0, 35, 35)),
             flying_species: vec![16],
             has_map: true,
@@ -956,7 +1070,7 @@ mod tests {
         cfg.overworld_wild_density = 1;
         let pose = pose_at_tile(300, 18.0, 18.0, 10.0);
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert!(ctrl.wilds[0].is_water && ctrl.wilds[0].is_flying);
@@ -975,10 +1089,115 @@ mod tests {
             }],
         )];
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose_new_zone), &cfg, false, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose_new_zone), &cfg, false, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].species, 129);
         assert!((ctrl.wilds[0].base_y - 7.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn small_patch_caps_spawn_limit_below_configured_density() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            // 6x3 = 18 tiles (similar to Route 2 entrance patch)
+            grass_rects: vec![(7, 14, 12, 16)],
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 6;
+
+        let pose = pose_at_tile(260, 10.0, 10.0, 0.0);
+        for _ in 0..250 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+    }
+
+    #[test]
+    fn two_patches_enforce_per_patch_area_cap_independently() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            // Small patch: 6x3 = 18 tiles (cap 1); Medium patch: 8x5 = 40 tiles (cap 2)
+            grass_rects: vec![(12, 19, 17, 21), (11, 4, 18, 8)],
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 6;
+
+        let pose = pose_at_tile(260, 15.0, 15.0, 0.0);
+        for _ in 0..500 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        let in_small = ctrl
+            .wilds
+            .iter()
+            .filter(|w| {
+                let (tx, ty) = world_to_tile(w.world_pos[0], w.world_pos[2]);
+                (12..=17).contains(&tx) && (19..=21).contains(&ty)
+            })
+            .count();
+        let in_medium = ctrl
+            .wilds
+            .iter()
+            .filter(|w| {
+                let (tx, ty) = world_to_tile(w.world_pos[0], w.world_pos[2]);
+                (11..=18).contains(&tx) && (4..=8).contains(&ty)
+            })
+            .count();
+        assert_eq!(in_small, 1);
+        assert_eq!(in_medium, 2);
+        assert_eq!(ctrl.wilds.len(), 3);
+    }
+
+    #[test]
+    fn battle_triggers_only_on_contact_not_mid_range() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        let w_pos = ctrl.wilds[0].world_pos;
+
+        // 22.0u away: beyond CONTACT_TRIGGER_DIST (17.5u), must suppress rather than trigger
+        let mid_pose = SituationPose {
+            zone_id: 260,
+            tile_x: (w_pos[0] + 22.0 - TILE_HALF) / TILE_SIZE,
+            tile_y: (w_pos[2] - TILE_HALF) / TILE_SIZE,
+            world_x: w_pos[0] + 22.0,
+            world_y: 0.0,
+            world_z: w_pos[2],
+            rot: 0,
+        };
+        let (_insts, cmd_mid, _) =
+            ctrl.step_with_provider(&mut prov, Some(mid_pose), &cfg, false, "CRO+RAM");
+        assert_eq!(cmd_mid, WildEncounterCommand::Suppress);
+        assert!(ctrl.pending_trigger.is_none());
+
+        // 16.0u away: running into the wild triggers encounter immediately
+        let near_pose = SituationPose {
+            world_x: w_pos[0] + 16.0,
+            ..mid_pose
+        };
+        let (_insts, cmd_near, _) =
+            ctrl.step_with_provider(&mut prov, Some(near_pose), &cfg, false, "CRO+RAM");
+        assert!(matches!(cmd_near, WildEncounterCommand::Trigger { .. }));
+        assert!(ctrl.pending_trigger.is_some());
+
+        // Walking past ENGAGE_CANCEL_DIST (40.0u) cancels the armed trigger
+        let far_pose = SituationPose {
+            world_x: w_pos[0] + 45.0,
+            ..mid_pose
+        };
+        let (_insts, cmd_far, _) =
+            ctrl.step_with_provider(&mut prov, Some(far_pose), &cfg, false, "CRO+RAM");
+        assert_eq!(cmd_far, WildEncounterCommand::Suppress);
+        assert!(ctrl.pending_trigger.is_none());
+        assert!(ctrl.engaged_id.is_none());
     }
 }

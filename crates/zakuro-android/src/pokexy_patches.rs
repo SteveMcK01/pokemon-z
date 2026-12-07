@@ -72,6 +72,7 @@ const DLLFIELD_ENC_CANDIDATES: [(u32, u32); 3] = [
     (0x080C_79B0, 0x080C_79B8), // Pokémon Y v1.5
     (0x0072_C9B0, 0x0072_C9B8), // Pokémon X/Y v1.0
 ];
+const TEXT_ENC_V10_ADDR: u32 = 0x0072_C9B0;
 
 // Active zone ZO encounter table pointer in RAM (`Battle.cpp` InitPokemon):
 const LIVE_ZO_ENC_PTR_ADDR: u32 = 0x08CE_C564;
@@ -92,6 +93,7 @@ pub struct ScannedHooks {
     pub exp_hook: Option<HookSite>,
     pub no_outlines_0: Option<HookSite>,
     pub no_outlines_1: Option<HookSite>,
+    pub text_enc_site: Option<HookSite>,
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -176,6 +178,17 @@ pub fn scan_text_hooks(base_addr: u32, text: &[u8]) -> ScannedHooks {
                     original: NO_OUTLINES_ORIG_1,
                 });
                 break;
+            }
+        }
+    }
+
+    if let Some(off) = TEXT_ENC_V10_ADDR.checked_sub(base_addr).map(|d| d as usize) {
+        if let Some(orig) = read_u32_le(text, off) {
+            if orig != 0 && read_u32_le(text, off + 8) == Some(DLLFIELD_ENC_CHECK_WORD) {
+                out.text_enc_site = Some(HookSite {
+                    addr: TEXT_ENC_V10_ADDR,
+                    original: orig,
+                });
             }
         }
     }
@@ -299,6 +312,8 @@ pub struct PokeZPatcher {
     speed_applied: bool,
     dllfield_enc_site: Option<HookSite>,
     dllfield_enc_applied: Option<u32>,
+    text_enc_site: Option<HookSite>,
+    text_enc_applied: Option<u32>,
     enc_table_backup: Option<(u32, Vec<u8>)>,
     enc_table_target: Option<(u16, u8, u8)>,
     wild_force_shiny_frames: u8,
@@ -316,7 +331,7 @@ impl PokeZPatcher {
     }
 
     pub fn wild_hook_status(&self) -> &'static str {
-        if self.dllfield_enc_site.is_some() {
+        if self.dllfield_enc_site.is_some() || self.text_enc_site.is_some() {
             "CRO+RAM"
         } else if self.dllfield_base.is_some() {
             "RAM"
@@ -422,15 +437,17 @@ impl PokeZPatcher {
         self.exp_hook.site = found.exp_hook;
         self.no_outlines_0.site = found.no_outlines_0;
         self.no_outlines_1.site = found.no_outlines_1;
+        self.text_enc_site = found.text_enc_site;
         self.scanned = true;
         log::info!(
-            "PokeZPatcher scanned .text 0x{base:08X}+0x{len:X}: shiny_reroll={}, always_shiny={}, shiny_lock={}, no_encounters={}, exp_hook={}, no_outlines={}",
+            "PokeZPatcher scanned .text 0x{base:08X}+0x{len:X}: shiny_reroll={}, always_shiny={}, shiny_lock={}, no_encounters={}, exp_hook={}, no_outlines={}, text_enc={}",
             found.shiny_reroll.is_some(),
             found.always_shiny.is_some(),
             found.shiny_lock.is_some(),
             found.no_encounters.is_some(),
             found.exp_hook.is_some(),
             found.no_outlines_0.is_some(),
+            found.text_enc_site.is_some(),
         );
     }
 
@@ -519,6 +536,29 @@ impl PokeZPatcher {
         dirty |= self.no_encounters.sync(&mut system.memory, want_no_enc);
         dirty |= self.no_outlines_0.sync(&mut system.memory, want_no_outlines);
         dirty |= self.no_outlines_1.sync(&mut system.memory, want_no_outlines);
+
+        if self.dllfield_enc_site.is_none() {
+            if let Some(site) = self.text_enc_site {
+                let desired = if in_battle {
+                    site.original
+                } else {
+                    match wild_cmd {
+                        WildEncounterCommand::Vanilla => site.original,
+                        WildEncounterCommand::Suppress => DLLFIELD_ENC_SUPPRESS,
+                        WildEncounterCommand::Trigger { .. } => DLLFIELD_ENC_INSTANT,
+                    }
+                };
+                let cur = self.text_enc_applied.unwrap_or(site.original);
+                if cur != desired && system.memory.write32_privileged(site.addr, desired) {
+                    self.text_enc_applied = if desired == site.original {
+                        None
+                    } else {
+                        Some(desired)
+                    };
+                    dirty = true;
+                }
+            }
+        }
 
         // Fallback if `.text` No-Encounters offset didn't match (e.g. non-1.5 build): sustain Repel.
         let repel_addr = addr_with_delta(ENCOUNT_REPEL_STEPS_ADDR, live_ram_delta());
@@ -912,5 +952,24 @@ mod tests {
         assert_eq!(&table[0..4], &[expected_word[0], expected_word[1], 18, 18]);
         assert_eq!(&table[4..8], &[0, 0, 0, 0]);
         assert_eq!(&table[8..12], &[expected_word[0], expected_word[1], 18, 18]);
+    }
+
+    #[test]
+    fn scans_v10_text_encounter_hook_fallback() {
+        let base = 0x0072_0000u32;
+        let mut text = vec![0u8; 0x1_0000];
+        let patch_off = (TEXT_ENC_V10_ADDR - base) as usize;
+        text[patch_off..patch_off + 4].copy_from_slice(&0xE3A0_B010u32.to_le_bytes());
+        text[patch_off + 8..patch_off + 12]
+            .copy_from_slice(&DLLFIELD_ENC_CHECK_WORD.to_le_bytes());
+
+        let hooks = scan_text_hooks(base, &text);
+        assert_eq!(
+            hooks.text_enc_site,
+            Some(HookSite {
+                addr: TEXT_ENC_V10_ADDR,
+                original: 0xE3A0_B010,
+            })
+        );
     }
 }

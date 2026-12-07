@@ -1458,7 +1458,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             pose,
             &pz_cfg,
             in_battle,
-            a_pressed,
             patcher.wild_hook_status(),
         );
         instances.extend(w_insts);

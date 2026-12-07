@@ -1385,17 +1385,19 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                         vertex_stride = ((cmd.param >> 16) & 0xFF) as usize;
                         attr_count_buf0 = ((cmd.param >> 28) & 0xF) as usize;
                     }
-                    0x0232 => fixed_slot = (cmd.param as usize) % 12,
+                    0x0232 => fixed_slot = cmd.param as usize,
                     0x0233..=0x0235 => {
-                        let s = (cmd.reg - 0x0233) as usize;
-                        fixed_f24[fixed_slot][s] = cmd.param;
-                        if s == 2 {
-                            fixed_vecs[fixed_slot] = decode_f24_vec4(
-                                fixed_f24[fixed_slot][0],
-                                fixed_f24[fixed_slot][1],
-                                fixed_f24[fixed_slot][2],
-                            );
-                            fixed_known |= 1u16 << fixed_slot;
+                        if fixed_slot < 12 {
+                            let s = (cmd.reg - 0x0233) as usize;
+                            fixed_f24[fixed_slot][s] = cmd.param;
+                            if s == 2 {
+                                fixed_vecs[fixed_slot] = decode_f24_vec4(
+                                    fixed_f24[fixed_slot][0],
+                                    fixed_f24[fixed_slot][1],
+                                    fixed_f24[fixed_slot][2],
+                                );
+                                fixed_known |= 1u16 << fixed_slot;
+                            }
                         }
                     }
                     0x0242 => attr_total = (cmd.param as usize + 1).min(12),
@@ -1451,6 +1453,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 let name = ((buf_perm >> (perm_idx * 4)) & 0xF) as u8;
                 let fmt = ((buf_formats >> (perm_idx * 4)) & 0xF) as u8;
                 let format = fmt & 3;
+                let format = if name == 8 && format == 0 { 1 } else { format };
                 let elements = (fmt >> 2) + 1;
                 if perm_idx >= 12 {
                     // PICA200 explicit buffer alignment padding nibble (0xC..=0xF = 4..=16 bytes)
@@ -1484,14 +1487,8 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 cur_off += attr_size(format, elements);
             }
 
-            let mut fixed_bone_indices = [0u8; 4];
+            let mut fixed_bone_indices = [0u8, 1, 2, 3];
             let mut fixed_bone_weights = [1.0f32, 0.0, 0.0, 0.0];
-            let raw_ws = uniforms[8][3];
-            let weight_scale = if raw_ws == 0.0 || !raw_ws.is_finite() {
-                1.0
-            } else {
-                raw_ws
-            };
             for slot in 0..12 {
                 if (fixed_known & (1u16 << slot)) != 0 {
                     let name = ((buf_perm >> (slot * 4)) & 0xF) as u8;
@@ -1501,9 +1498,10 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                                 fixed_vecs[slot][k].round().clamp(0.0, 255.0) as u8;
                         }
                     } else if name == 8 {
-                        for k in 0..4 {
-                            fixed_bone_weights[k] = fixed_vecs[slot][k] * weight_scale;
+                        for k in 0..3 {
+                            fixed_bone_weights[k] = fixed_vecs[slot][k];
                         }
+                        fixed_bone_weights[3] = 0.0;
                     }
                 }
             }
@@ -2714,7 +2712,7 @@ pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel>
         let nrm_attr = mesh.attrs.iter().find(|a| a.name == 1);
         let bone_idx_attr = mesh.attrs.iter().find(|a| a.name == 7);
         let bone_wt_attr = mesh.attrs.iter().find(|a| a.name == 8);
-        let weight_elements = bone_wt_attr.map_or(4u8, |wa| wa.elements.clamp(1, 4));
+        let weight_elements = bone_wt_attr.map_or(3u8, |wa| wa.elements.clamp(1, 4));
         let mat_info = mats.get(mesh.material_index as usize);
         let want_uv_attr = mat_info.map_or(4u8, |m| 4 + m.src_coord);
         let uv_attr = mesh
@@ -2776,7 +2774,12 @@ pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel>
                     *w = 0.0;
                 }
             }
-            if b_wt.iter().sum::<f32>() <= 1e-6 {
+            let sum: f32 = b_wt.iter().sum();
+            if sum > 1e-6 {
+                for w in &mut b_wt {
+                    *w /= sum;
+                }
+            } else {
                 b_wt = [1.0, 0.0, 0.0, 0.0];
             }
             bone_weights.push(b_wt);
@@ -4065,5 +4068,91 @@ pub(crate) mod tests {
         assert_eq!(skinned.meshes[0].submeshes[0].bone_palette, vec![0, 1]);
         assert!((skinned.meshes[0].bone_weights[0][0] - (64.0 / 255.0)).abs() < 1e-4);
         assert!((skinned.meshes[0].bone_weights[0][1] - (191.0 / 255.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fixed_bone_weight_ignores_w_component_and_weight_scale() {
+        let mut buf = build_synthetic_skinned_bch();
+        let write_cmd = |b: &mut Vec<u8>, off: usize, reg: u16, param: u32| {
+            b[off..off + 4].copy_from_slice(&param.to_le_bytes());
+            b[off + 4..off + 8].copy_from_slice(&(((0xFu32) << 16) | (reg as u32)).to_le_bytes());
+        };
+        let put32 = |b: &mut Vec<u8>, off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let putf32 = |b: &mut Vec<u8>, off: usize, v: f32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Rewrite mesh EnableCommands into unused end of commands section or extend enable_len safely.
+        // Instead, rebuild commands cleanly right inside the same layout with fixed BoneIndex + BoneWeight.
+        let contents_addr = 0x80usize;
+        let commands_addr = 0x440usize;
+        let raw_addr = 0x540usize;
+        let mesh_rel = 0x1A0u32;
+        let sub_rel = 0x200u32;
+        let ms = contents_addr + mesh_rel as usize;
+        let sb = contents_addr + sub_rel as usize;
+
+        // Place enable commands at commands_addr (34 words = 136 bytes) and submesh commands at +144
+        buf[commands_addr..raw_addr].fill(0);
+        put32(&mut buf, ms + 0x0C, 34); // enable_len = 34 words
+        put32(&mut buf, sb + 0x2C, 144);
+
+        // VSH uniform 8 (w = 0.01 weight_scale) - must NOT scale fixed BoneWeight!
+        write_cmd(&mut buf, commands_addr, 0x02C0, 0x8000_0008);
+        putf32(&mut buf, commands_addr + 8, 0.01);
+        put32(&mut buf, commands_addr + 12, (0xFu32 << 16) | 0x02C1);
+
+        // 3 total attrs: slot 0 = Position (buffer), slot 1 = BoneIndex (fixed), slot 2 = BoneWeight (fixed)
+        write_cmd(&mut buf, commands_addr + 16, 0x0242, 2);
+        // BufferFormats: slot 0 pos(f32x3 = 0xB), plus fixed flags bits 49 & 50 set -> high word bits 17 & 18
+        write_cmd(&mut buf, commands_addr + 24, 0x0201, 0xB);
+        write_cmd(&mut buf, commands_addr + 32, 0x0202, (1 << 17) | (1 << 18));
+        // Permutation: slot0=0(Pos), slot1=7(BoneIndex), slot2=8(BoneWeight)
+        write_cmd(&mut buf, commands_addr + 40, 0x02BB, 0u32 | (7u32 << 4) | (8u32 << 8));
+        write_cmd(&mut buf, commands_addr + 48, 0x0204, 0); // buf0 slot0 = perm 0
+        // Note: buf_base/vert_offset already relocated by build_synthetic_skinned_bch at +40, so re-point 0x0203 directly to raw_addr and patch relocs.
+        write_cmd(&mut buf, commands_addr + 56, 0x0205, (16u32 << 16) | (1 << 28));
+        // Fixed attr slot 1 (BoneIndex): PICAVectorFloat24(1.0, 0.0, 0.0, 0.0) -> w0=0, w1=0, w2=0x003F_0000
+        write_cmd(&mut buf, commands_addr + 64, 0x0232, 1);
+        write_cmd(&mut buf, commands_addr + 72, 0x0233, 0);
+        write_cmd(&mut buf, commands_addr + 80, 0x0234, 0);
+        write_cmd(&mut buf, commands_addr + 88, 0x0235, 0x003F_0000);
+        // Fixed attr slot 2 (BoneWeight): PICAVectorFloat24(1.0, 0.0, 0.0, 1.0) -> w0=0x3F00_0000, w1=0, w2=0x003F_0000
+        write_cmd(&mut buf, commands_addr + 96, 0x0232, 2);
+        write_cmd(&mut buf, commands_addr + 104, 0x0233, 0x3F00_0000);
+        write_cmd(&mut buf, commands_addr + 112, 0x0234, 0);
+        write_cmd(&mut buf, commands_addr + 120, 0x0235, 0x003F_0000);
+        // Vertex buffer offset (cmd word 32 at byte 128) and submesh commands at byte 144
+        write_cmd(&mut buf, commands_addr + 128, 0x0203, 0);
+        write_cmd(&mut buf, commands_addr + 144, 0x0227, 0x40u32 | 0x8000_0000);
+        write_cmd(&mut buf, commands_addr + 152, 0x0228, 3);
+
+        // Update the two command->raw_data relocations at the end of `buf`
+        let reloc_len = u32::from_le_bytes(buf[0x2C..0x30].try_into().unwrap()) as usize;
+        let reloc_addr = u32::from_le_bytes(buf[0x18..0x1C].try_into().unwrap()) as usize;
+        for ri in 0..(reloc_len / 4) {
+            let roff = reloc_addr + ri * 4;
+            let val = u32::from_le_bytes(buf[roff..roff + 4].try_into().unwrap());
+            let src = val >> 29;
+            let tgt = (val >> 25) & 0xF;
+            if src == 2 && tgt == 6 {
+                // old byte 40 -> new byte 128
+                put32(&mut buf, roff, (2 << 29) | (6 << 25) | (128 >> 2));
+            } else if src == 2 && tgt == 7 {
+                // old byte 72 -> new byte 144
+                put32(&mut buf, roff, (2 << 29) | (7 << 25) | (144 >> 2));
+            }
+        }
+
+        let skinned = extract_bch_skinned_model(&buf).expect("skinned model with fixed attrs");
+        assert_eq!(skinned.meshes.len(), 1);
+        assert_eq!(skinned.meshes[0].weight_elements, 3);
+        assert_eq!(skinned.meshes[0].bone_indices[0], [1, 0, 0, 0]);
+        assert!((skinned.meshes[0].bone_weights[0][0] - 1.0).abs() < 1e-4);
+        assert!(skinned.meshes[0].bone_weights[0][1].abs() < 1e-6);
+        assert!(skinned.meshes[0].bone_weights[0][2].abs() < 1e-6);
+        assert!(skinned.meshes[0].bone_weights[0][3].abs() < 1e-6);
     }
 }
