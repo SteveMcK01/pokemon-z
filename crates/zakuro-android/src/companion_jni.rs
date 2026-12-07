@@ -2,11 +2,11 @@
 
 use crate::{
     pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map, pokexy_pc,
-    pokexy_save, pokexy_sm_anim, pokexy_types,
+    pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
-    sys::{jboolean, jfloat, jint, jstring},
+    sys::{jboolean, jfloat, jint, jintArray, jstring},
     JNIEnv,
 };
 use std::{fs, path::Path};
@@ -294,6 +294,120 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUiActi
 ) {
     if let Ok(code) = u32::try_from(action_code) {
         pokexy_field::request_ui_action(code);
+    }
+}
+
+fn return_sprite_argb(
+    env: JNIEnv<'_>,
+    decoded: Option<(u32, u32, Vec<u32>)>,
+) -> jintArray {
+    let Some((w, h, pixels)) = decoded else {
+        return std::ptr::null_mut();
+    };
+    let mut packed = Vec::with_capacity(2 + pixels.len());
+    packed.push(w as jint);
+    packed.push(h as jint);
+    for px in pixels {
+        packed.push(px as jint);
+    }
+    let Ok(arr) = env.new_int_array(packed.len() as jint) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_int_array_region(&arr, 0, &packed).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemonSpriteArgb(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    species_id: jint,
+) -> jintArray {
+    let decoded = u16::try_from(species_id)
+        .ok()
+        .and_then(pokexy_sprites::decode_pokemon_icon_argb);
+    return_sprite_argb(env, decoded)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeItemSpriteArgb(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    item_id: jint,
+) -> jintArray {
+    let decoded = u16::try_from(item_id)
+        .ok()
+        .and_then(pokexy_sprites::decode_item_icon_argb);
+    return_sprite_argb(env, decoded)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveBagJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_live::live_bag_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRequestLiveBag(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_live::request_live_bag();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSwapPartySlots(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    slot_a: jint,
+    slot_b: jint,
+) {
+    if let (Ok(a), Ok(b)) = (usize::try_from(slot_a), usize::try_from(slot_b)) {
+        pokexy_live::request_swap_party(a, b);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeQuickHealParty(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    party_slot: jint,
+) {
+    if let Ok(slot) = usize::try_from(party_slot) {
+        pokexy_live::request_quick_heal(slot);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUseBagItem(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    pouch_idx: jint,
+    item_id: jint,
+    party_slot: jint,
+) {
+    if let (Ok(p), Ok(id), Ok(slot)) = (
+        u8::try_from(pouch_idx),
+        u16::try_from(item_id),
+        usize::try_from(party_slot),
+    ) {
+        pokexy_live::request_use_bag_item(p, id, slot);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSetPartyHeldItem(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    party_slot: jint,
+    item_id: jint,
+) {
+    if let (Ok(slot), Ok(id)) = (usize::try_from(party_slot), u16::try_from(item_id)) {
+        pokexy_live::request_set_held_item(slot, id);
     }
 }
 

@@ -43,10 +43,10 @@ final class PokeZCompanion {
     static native int nativeLiveZoneId();
     static native String nativeLiveHudJson();
     static native float nativeMoveEffectiveness(int moveType, int defType1, int defType2, int defAbility, boolean inverse);
-    private static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
+    static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
     static native String nativeInspectSaveJson(String mainPath);
-    private static native String nativeSortBoxes(String mainPath, int mode);
-    private static native String nativeSortBag(String mainPath, int mode);
+    static native String nativeSortBoxes(String mainPath, int mode);
+    static native String nativeSortBag(String mainPath, int mode);
     static native void nativeApplyRepel(int itemId);
     static native void nativeDismissRepelPrompt();
     static native String nativeZoneMapJson();
@@ -61,6 +61,14 @@ final class PokeZCompanion {
     static native int nativeUiStateBits();
     static native void nativeSetRawBottomScreen(boolean show);
     static native void nativeUiAction(int actionCode);
+    static native int[] nativePokemonSpriteArgb(int speciesId);
+    static native int[] nativeItemSpriteArgb(int itemId);
+    static native String nativeLiveBagJson();
+    static native void nativeRequestLiveBag();
+    static native void nativeSwapPartySlots(int slotA, int slotB);
+    static native void nativeQuickHealParty(int partySlot);
+    static native void nativeUseBagItem(int pouchIdx, int itemId, int partySlot);
+    static native void nativeSetPartyHeldItem(int partySlot, int itemId);
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;

@@ -11,7 +11,7 @@ use crate::pokexy_field::{self, ActiveFieldBorrowSummary};
 use crate::pokexy_save::{self, DaycareSlotSummary, PartyMonSummary};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 static LIVE_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static LIVE_ZONE_SOURCE: AtomicU8 = AtomicU8::new(0);
@@ -50,6 +50,7 @@ const DAYCARE_2_PK6_ADDR: u32 = 0x08C8_003C;
 const DAYCARE_EGG_READY_ADDR: u32 = 0x08C8_0124;
 
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
+const MISC_MONEY_ADDR: u32 = MISC_BADGES_ADDR - 4; // 0x08C6_A6AC
 pub(crate) const ITEMS_POUCH_ADDR: u32 = 0x08C6_7564;
 const ITEMS_POUCH_SLOTS: usize = 400;
 const ITEMS_POUCH_LEN: usize = ITEMS_POUCH_SLOTS * 4;
@@ -59,6 +60,12 @@ const KEY_ITEMS_POUCH_LEN: usize = KEY_ITEMS_POUCH_SLOTS * 4;
 pub const TMHM_POUCH_ADDR: u32 = ITEMS_POUCH_ADDR + 0x7C0; // 0x08C6_7D24
 const TMHM_POUCH_SLOTS: usize = 106;
 const TMHM_POUCH_LEN: usize = TMHM_POUCH_SLOTS * 4;
+const MEDICINE_POUCH_ADDR: u32 = ITEMS_POUCH_ADDR + 0x968;
+const MEDICINE_POUCH_SLOTS: usize = 64;
+const MEDICINE_POUCH_LEN: usize = MEDICINE_POUCH_SLOTS * 4;
+const BERRIES_POUCH_ADDR: u32 = ITEMS_POUCH_ADDR + 0xA68;
+const BERRIES_POUCH_SLOTS: usize = 72;
+const BERRIES_POUCH_LEN: usize = BERRIES_POUCH_SLOTS * 4;
 const ENCOUNT_REPEL_ITEM_ADDR: u32 = 0x08C7_D238;
 const ENCOUNT_REPEL_STEPS_ADDR: u32 = 0x08C7_D23A;
 const ZUKAN_PTR_ADDR: u32 = 0x08CC_8D4C;
@@ -95,6 +102,29 @@ pub struct LivePlayerBattler {
     pub moves: Vec<LiveBattleMove>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LiveBagSnapshot {
+    pub valid: bool,
+    pub in_battle: bool,
+    pub items: Vec<LiveBagItem>,
+    pub medicine: Vec<LiveBagItem>,
+    pub tmhm: Vec<LiveBagItem>,
+    pub berries: Vec<LiveBagItem>,
+    pub key_items: Vec<LiveBagItem>,
+}
+
+static LIVE_BAG_JSON: RwLock<String> = RwLock::new(String::new());
+static PENDING_MENU_CMD: Mutex<Option<MenuRamCommand>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Copy)]
+enum MenuRamCommand {
+    RefreshBag,
+    SwapParty { slot_a: usize, slot_b: usize },
+    QuickHealParty { party_slot: usize },
+    UseBagItem { pouch: u8, item_id: u16, party_slot: usize },
+    SetPartyHeldItem { party_slot: usize, item_id: u16 },
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveHudSnapshot {
     pub zone_id: i32,
@@ -112,6 +142,9 @@ pub struct LiveHudSnapshot {
     pub egg_available: bool,
     pub badges: u8,
     pub badge_mask: u8,
+    pub money: u32,
+    pub trainer_name: String,
+    pub trainer_tid: u16,
     pub owned_field_items: u16,
     pub active_field_borrow: Option<ActiveFieldBorrowSummary>,
     pub level_cap: u8,
@@ -262,29 +295,31 @@ fn pokeball_priority(item_id: u16) -> u8 {
     }
 }
 
-pub fn parse_items_pouch(raw: &[u8]) -> Option<Vec<(u16, u16)>> {
-    if raw.len() < ITEMS_POUCH_LEN {
+pub fn parse_pouch_slice(raw: &[u8], slots: usize) -> Option<Vec<LiveBagItem>> {
+    let need = slots * 4;
+    if raw.len() < need {
         return None;
     }
     let mut out = Vec::new();
-    for chunk in raw[..ITEMS_POUCH_LEN].chunks_exact(4) {
+    for chunk in raw[..need].chunks_exact(4) {
         let id = u16::from_le_bytes([chunk[0], chunk[1]]);
         let qty = u16::from_le_bytes([chunk[2], chunk[3]]);
         if id > 750 || qty > 999 {
             return None;
         }
         if id != 0 && qty != 0 {
-            out.push((id, qty));
+            out.push(LiveBagItem { id, qty });
         }
     }
     Some(out)
 }
 
-pub fn consume_item_from_pouch(raw: &mut [u8], item_id: u16) -> Option<u16> {
-    if raw.len() < ITEMS_POUCH_LEN || item_id == 0 {
+pub fn consume_item_from_pouch_slots(raw: &mut [u8], slots: usize, item_id: u16) -> Option<u16> {
+    let need = slots * 4;
+    if raw.len() < need || item_id == 0 {
         return None;
     }
-    for i in 0..ITEMS_POUCH_SLOTS {
+    for i in 0..slots {
         let off = i * 4;
         let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
         let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
@@ -293,13 +328,49 @@ pub fn consume_item_from_pouch(raw: &mut [u8], item_id: u16) -> Option<u16> {
             if rem > 0 {
                 raw[off + 2..off + 4].copy_from_slice(&rem.to_le_bytes());
             } else {
-                raw.copy_within((off + 4)..ITEMS_POUCH_LEN, off);
-                raw[ITEMS_POUCH_LEN - 4..ITEMS_POUCH_LEN].fill(0);
+                raw.copy_within((off + 4)..need, off);
+                raw[need - 4..need].fill(0);
             }
             return Some(rem);
         }
     }
     None
+}
+
+pub fn add_item_to_pouch_slots(raw: &mut [u8], slots: usize, item_id: u16, count: u16) -> bool {
+    let need = slots * 4;
+    if raw.len() < need || item_id == 0 || count == 0 {
+        return false;
+    }
+    let mut first_empty: Option<usize> = None;
+    for i in 0..slots {
+        let off = i * 4;
+        let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        if id == item_id && qty > 0 {
+            let next = qty.saturating_add(count).min(999);
+            raw[off + 2..off + 4].copy_from_slice(&next.to_le_bytes());
+            return true;
+        }
+        if id == 0 && qty == 0 && first_empty.is_none() {
+            first_empty = Some(off);
+        }
+    }
+    if let Some(off) = first_empty {
+        raw[off..off + 2].copy_from_slice(&item_id.to_le_bytes());
+        raw[off + 2..off + 4].copy_from_slice(&count.min(999).to_le_bytes());
+        return true;
+    }
+    false
+}
+
+pub fn parse_items_pouch(raw: &[u8]) -> Option<Vec<(u16, u16)>> {
+    parse_pouch_slice(raw, ITEMS_POUCH_SLOTS)
+        .map(|items| items.into_iter().map(|i| (i.id, i.qty)).collect())
+}
+
+pub fn consume_item_from_pouch(raw: &mut [u8], item_id: u16) -> Option<u16> {
+    consume_item_from_pouch_slots(raw, ITEMS_POUCH_SLOTS, item_id)
 }
 
 /// Moves `ball_id` into the first Poké Ball slot of the live `Items` pouch so Battle -> Bag -> Poké Balls
@@ -376,6 +447,9 @@ pub fn live_hud_json() -> String {
         "egg_available": false,
         "badges": 0,
         "badge_mask": 0,
+        "money": 0,
+        "trainer_name": "",
+        "trainer_tid": 0,
         "owned_field_items": 0,
         "active_field_borrow": null,
         "level_cap": 12,
@@ -390,6 +464,57 @@ pub fn live_hud_json() -> String {
     .to_string()
 }
 
+pub fn live_bag_json() -> String {
+    let cached = LIVE_BAG_JSON.read().unwrap_or_else(|e| e.into_inner());
+    if !cached.is_empty() {
+        return cached.clone();
+    }
+    serde_json::json!({
+        "valid": false,
+        "in_battle": false,
+        "items": [],
+        "medicine": [],
+        "tmhm": [],
+        "berries": [],
+        "key_items": [],
+    })
+    .to_string()
+}
+
+pub fn request_live_bag() {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuRamCommand::RefreshBag);
+}
+
+pub fn request_swap_party(slot_a: usize, slot_b: usize) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::SwapParty { slot_a, slot_b });
+}
+
+pub fn request_quick_heal(party_slot: usize) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::QuickHealParty { party_slot });
+}
+
+pub fn request_use_bag_item(pouch: u8, item_id: u16, party_slot: usize) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuRamCommand::UseBagItem {
+        pouch,
+        item_id,
+        party_slot,
+    });
+}
+
+pub fn request_set_held_item(party_slot: usize, item_id: u16) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::SetPartyHeldItem { party_slot, item_id });
+}
+
+pub fn has_pending_menu_command() -> bool {
+    PENDING_MENU_CMD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
 pub fn clear_live_zone() {
     LIVE_ZONE_ID.store(-1, Ordering::Release);
     LIVE_ZONE_SOURCE.store(0, Ordering::Release);
@@ -399,6 +524,8 @@ pub fn clear_live_zone() {
     DISMISS_REPEL_FLAG.store(false, Ordering::Release);
     *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_HUD_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
+    LIVE_BAG_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -1622,6 +1749,10 @@ impl LiveZoneTracker {
 
         let badge_mask = read_u8(mem, addr_with_delta(MISC_BADGES_ADDR, delta)).unwrap_or(0);
         let badges = badge_mask.count_ones() as u8;
+        let money = read_u32(mem, addr_with_delta(MISC_MONEY_ADDR, delta))
+            .filter(|&m| m <= 9_999_999)
+            .unwrap_or(0);
+        let (trainer_name, trainer_tid) = read_live_trainer_identity(mem, delta);
         let owned_field_items = read_owned_field_items_mask(mem, delta);
         let active_field_borrow = pokexy_field::active_borrow_summary();
         let level_cap = kalos_level_cap_for_badges(badges);
@@ -1717,6 +1848,9 @@ impl LiveZoneTracker {
             egg_available,
             badges,
             badge_mask,
+            money,
+            trainer_name,
+            trainer_tid,
             owned_field_items,
             active_field_borrow,
             level_cap,
@@ -1743,6 +1877,399 @@ impl LiveZoneTracker {
         if zone != self.last_logged_zone {
             self.last_logged_zone = zone;
             log::info!("Radar: active zone updated -> {zone} (src={src})");
+        }
+    }
+}
+
+fn read_live_trainer_identity(mem: &mut zakuro_core::memory::Memory, delta: i32) -> (String, u16) {
+    let base = addr_with_delta(crate::pokexy_fashion::MY_STATUS_RAM_V15, delta);
+    if !mem.is_readable(base, 0x62) {
+        return (String::new(), 0);
+    }
+    let mut buf = [0u8; 0x62];
+    mem.read_bytes(base, &mut buf);
+    let tid = u16::from_le_bytes([buf[0], buf[1]]);
+    let name = pokexy_save::read_utf16_string(&buf[0x48..0x62]);
+    (name, tid)
+}
+
+fn read_pouch_from_ram(
+    mem: &mut zakuro_core::memory::Memory,
+    base_addr: u32,
+    delta: i32,
+    slots: usize,
+) -> Option<Vec<LiveBagItem>> {
+    let addr = addr_with_delta(base_addr, delta);
+    let len = slots * 4;
+    if !mem.is_readable(addr, len as u32) {
+        return None;
+    }
+    let mut raw = vec![0u8; len];
+    mem.read_bytes(addr, &mut raw);
+    parse_pouch_slice(&raw, slots)
+}
+
+fn refresh_bag_snapshot(mem: &mut zakuro_core::memory::Memory, in_battle: bool) {
+    let delta = live_ram_delta();
+    let items = read_pouch_from_ram(mem, ITEMS_POUCH_ADDR, delta, ITEMS_POUCH_SLOTS);
+    let valid = items.is_some();
+    let snap = LiveBagSnapshot {
+        valid,
+        in_battle,
+        items: items.unwrap_or_default(),
+        medicine: read_pouch_from_ram(mem, MEDICINE_POUCH_ADDR, delta, MEDICINE_POUCH_SLOTS)
+            .unwrap_or_default(),
+        tmhm: read_pouch_from_ram(mem, TMHM_POUCH_ADDR, delta, TMHM_POUCH_SLOTS)
+            .unwrap_or_default(),
+        berries: read_pouch_from_ram(mem, BERRIES_POUCH_ADDR, delta, BERRIES_POUCH_SLOTS)
+            .unwrap_or_default(),
+        key_items: read_pouch_from_ram(mem, KEY_ITEMS_POUCH_ADDR, delta, KEY_ITEMS_POUCH_SLOTS)
+            .unwrap_or_default(),
+    };
+    if let Ok(json) = serde_json::to_string(&snap) {
+        *LIVE_BAG_JSON.write().unwrap_or_else(|e| e.into_inner()) = json;
+    }
+}
+
+fn pouch_meta(pouch: u8) -> Option<(u32, usize)> {
+    match pouch {
+        0 => Some((ITEMS_POUCH_ADDR, ITEMS_POUCH_SLOTS)),
+        1 => Some((MEDICINE_POUCH_ADDR, MEDICINE_POUCH_SLOTS)),
+        2 => Some((TMHM_POUCH_ADDR, TMHM_POUCH_SLOTS)),
+        3 => Some((BERRIES_POUCH_ADDR, BERRIES_POUCH_SLOTS)),
+        4 => Some((KEY_ITEMS_POUCH_ADDR, KEY_ITEMS_POUCH_SLOTS)),
+        _ => None,
+    }
+}
+
+fn consume_live_pouch_item(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    pouch: u8,
+    item_id: u16,
+) -> Option<u16> {
+    let (base, slots) = pouch_meta(pouch)?;
+    let addr = addr_with_delta(base, delta);
+    let len = slots * 4;
+    if !mem.is_readable(addr, len as u32) || !mem.is_writable(addr, len as u32) {
+        return None;
+    }
+    let mut raw = vec![0u8; len];
+    mem.read_bytes(addr, &mut raw);
+    parse_pouch_slice(&raw, slots)?;
+    let rem = consume_item_from_pouch_slots(&mut raw, slots, item_id)?;
+    mem.write_bytes(addr, &raw);
+    Some(rem)
+}
+
+fn add_live_pouch_item(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    item_id: u16,
+) -> bool {
+    if item_id == 0 {
+        return true;
+    }
+    let preferred_pouch = if (17..=52).contains(&item_id) || item_id == 504 {
+        1
+    } else if (149..=212).contains(&item_id) || (686..=688).contains(&item_id) {
+        3
+    } else {
+        0
+    };
+    for pouch in [preferred_pouch, 0u8] {
+        let Some((base, slots)) = pouch_meta(pouch) else {
+            continue;
+        };
+        let addr = addr_with_delta(base, delta);
+        let len = slots * 4;
+        if !mem.is_readable(addr, len as u32) || !mem.is_writable(addr, len as u32) {
+            continue;
+        }
+        let mut raw = vec![0u8; len];
+        mem.read_bytes(addr, &mut raw);
+        if parse_pouch_slice(&raw, slots).is_none() {
+            continue;
+        }
+        if add_item_to_pouch_slots(&mut raw, slots, item_id, 1) {
+            mem.write_bytes(addr, &raw);
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `(hp_delta, full_hp, cure_status, revive, label)` for usable healing/status/berry items.
+fn medicine_effect(item_id: u16) -> Option<(u16, bool, bool, bool, &'static str)> {
+    Some(match item_id {
+        17 => (20, false, false, false, "Potion"),
+        18 => (0, false, true, false, "Antidote"),
+        19 => (0, false, true, false, "Burn Heal"),
+        20 => (0, false, true, false, "Ice Heal"),
+        21 => (0, false, true, false, "Awakening"),
+        22 => (0, false, true, false, "Paralyze Heal"),
+        23 => (0, true, true, false, "Full Restore"),
+        24 => (0, true, false, false, "Max Potion"),
+        25 => (200, false, false, false, "Hyper Potion"),
+        26 => (50, false, false, false, "Super Potion"),
+        27 => (0, false, true, false, "Full Heal"),
+        28 => (0, false, true, true, "Revive"),
+        29 => (0, true, true, true, "Max Revive"),
+        30 => (50, false, false, false, "Fresh Water"),
+        31 => (60, false, false, false, "Soda Pop"),
+        32 => (80, false, false, false, "Lemonade"),
+        33 => (100, false, false, false, "Moomoo Milk"),
+        34 => (50, false, false, false, "Energy Powder"),
+        35 => (200, false, false, false, "Energy Root"),
+        36 => (0, false, true, false, "Heal Powder"),
+        37 => (0, true, true, true, "Revival Herb"),
+        155 => (10, false, false, false, "Oran Berry"),
+        158 => (50, false, false, false, "Sitrus Berry"),
+        504 => (20, false, false, false, "Sweet Heart"),
+        _ => return None,
+    })
+}
+
+/// Processes queued native Menu Hub commands (Bag refresh, Party swap, Quick Heal, Use Item, Give/Take Held Item).
+/// Runs cleanly from `runtime.rs` even while the Android native dialog has paused emulation.
+pub fn process_menu_commands(
+    mem: &mut zakuro_core::memory::Memory,
+    in_battle: bool,
+) -> Option<String> {
+    let cmd = PENDING_MENU_CMD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()?;
+    let delta = live_ram_delta();
+    let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
+
+    match cmd {
+        MenuRamCommand::RefreshBag => {
+            refresh_bag_snapshot(mem, in_battle);
+            None
+        }
+        MenuRamCommand::SwapParty { slot_a, slot_b } => {
+            if in_battle {
+                return Some("Cannot reorder party during battle".to_owned());
+            }
+            if slot_a == slot_b || slot_a >= 6 || slot_b >= 6 {
+                return None;
+            }
+            let addr_a = party_base.wrapping_add((slot_a as u32) * STRIDE_PARTY_RAM);
+            let addr_b = party_base.wrapping_add((slot_b as u32) * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr_a, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_writable(addr_a, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_readable(addr_b, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_writable(addr_b, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+            {
+                return Some("Party RAM not ready yet".to_owned());
+            }
+            let mut buf_a = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            let mut buf_b = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(addr_a, &mut buf_a);
+            mem.read_bytes(addr_b, &mut buf_b);
+            let Some(mon_a) = pokexy_save::parse_live_ram_party_slot(slot_a + 1, &buf_a) else {
+                return Some("First slot is empty".to_owned());
+            };
+            let Some(mon_b) = pokexy_save::parse_live_ram_party_slot(slot_b + 1, &buf_b) else {
+                return Some("Target slot is empty".to_owned());
+            };
+            if slot_a == 0 && mon_b.is_egg && mon_b.hp == 0 {
+                // Keep valid party invariant even with lead swap
+            }
+            if (slot_a == 0 && (mon_b.is_egg || mon_b.hp == 0))
+                || (slot_b == 0 && (mon_a.is_egg || mon_a.hp == 0))
+            {
+                let others_conscious = (0..6).any(|idx| {
+                    if idx == slot_a || idx == slot_b {
+                        return false;
+                    }
+                    let addr = party_base.wrapping_add((idx as u32) * STRIDE_PARTY_RAM);
+                    if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32) {
+                        return false;
+                    }
+                    let mut tmp = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+                    mem.read_bytes(addr, &mut tmp);
+                    pokexy_save::parse_live_ram_party_slot(idx + 1, &tmp)
+                        .is_some_and(|m| !m.is_egg && m.hp > 0)
+                });
+                if !others_conscious {
+                    return Some("Keep at least one conscious Pokémon healthy".to_owned());
+                }
+            }
+            mem.write_bytes(addr_a, &buf_b);
+            mem.write_bytes(addr_b, &buf_a);
+            refresh_party_only(mem);
+            Some(format!("Swapped {} ↔ {}", mon_a.nickname, mon_b.nickname))
+        }
+        MenuRamCommand::QuickHealParty { party_slot } => {
+            if in_battle {
+                return Some("Use Bag items via Battle menu during combat".to_owned());
+            }
+            if party_slot >= 6 {
+                return None;
+            }
+            let addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_writable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+            {
+                return Some("Party RAM not ready yet".to_owned());
+            }
+            let mut slot_buf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(addr, &mut slot_buf);
+            let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &slot_buf) else {
+                return Some("Selected slot is empty".to_owned());
+            };
+            if mon.is_egg {
+                return Some("Eggs cannot be healed".to_owned());
+            }
+            let med = read_pouch_from_ram(mem, MEDICINE_POUCH_ADDR, delta, MEDICINE_POUCH_SLOTS)
+                .unwrap_or_default();
+            let priority = if mon.hp == 0 {
+                &[29u16, 28, 37][..]
+            } else {
+                &[17u16, 155, 30, 26, 31, 32, 33, 25, 24, 23, 34, 35][..]
+            };
+            let Some(&chosen_id) = priority
+                .iter()
+                .find(|&&id| med.iter().any(|i| i.id == id && i.qty > 0))
+            else {
+                return Some(if mon.hp == 0 {
+                    "No Revive items in Medicine pouch".to_owned()
+                } else {
+                    "No HP Potions in Medicine pouch".to_owned()
+                });
+            };
+            let Some((hp_delta, full_hp, cure_status, revive, label)) = medicine_effect(chosen_id) else {
+                return None;
+            };
+            match pokexy_save::heal_live_party_slot(
+                &mut slot_buf,
+                hp_delta,
+                full_hp,
+                cure_status,
+                revive,
+            ) {
+                Ok(true) => {
+                    if consume_live_pouch_item(mem, delta, 1, chosen_id).is_none() {
+                        return Some("Failed to consume medicine item".to_owned());
+                    }
+                    mem.write_bytes(addr, &slot_buf);
+                    refresh_party_only(mem);
+                    refresh_bag_snapshot(mem, in_battle);
+                    Some(format!("Used {label} on {}", mon.nickname))
+                }
+                Ok(false) => Some(format!("{} is already at full health", mon.nickname)),
+                Err(e) => Some(e),
+            }
+        }
+        MenuRamCommand::UseBagItem {
+            pouch,
+            item_id,
+            party_slot,
+        } => {
+            if in_battle {
+                return Some("Use items from Battle Bag during combat".to_owned());
+            }
+            if repel_steps_for_item(item_id).is_some() {
+                if let Some(rem) = apply_repel_from_ram(mem, delta, item_id) {
+                    refresh_bag_snapshot(mem, in_battle);
+                    return Some(format!(
+                        "Applied {} (×{rem} left)",
+                        repel_item_name(item_id)
+                    ));
+                }
+                return Some("Repel could not be applied right now".to_owned());
+            }
+            let Some((hp_delta, full_hp, cure_status, revive, label)) = medicine_effect(item_id) else {
+                return Some("Tap 'Open 3DS Bag' to use TMs or Key Items".to_owned());
+            };
+            if party_slot >= 6 {
+                return Some("Select a party Pokémon first".to_owned());
+            }
+            let addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_writable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+            {
+                return Some("Party RAM not ready yet".to_owned());
+            }
+            let mut slot_buf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(addr, &mut slot_buf);
+            let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &slot_buf) else {
+                return Some("Selected party slot is empty".to_owned());
+            };
+            match pokexy_save::heal_live_party_slot(
+                &mut slot_buf,
+                hp_delta,
+                full_hp,
+                cure_status,
+                revive,
+            ) {
+                Ok(true) => {
+                    if consume_live_pouch_item(mem, delta, pouch, item_id).is_none() {
+                        return Some("Item not found in selected pouch".to_owned());
+                    }
+                    mem.write_bytes(addr, &slot_buf);
+                    refresh_party_only(mem);
+                    refresh_bag_snapshot(mem, in_battle);
+                    Some(format!("Used {label} on {}", mon.nickname))
+                }
+                Ok(false) => Some(format!("{label} would have no effect on {}", mon.nickname)),
+                Err(e) => Some(e),
+            }
+        }
+        MenuRamCommand::SetPartyHeldItem {
+            party_slot,
+            item_id,
+        } => {
+            if in_battle {
+                return Some("Cannot change held items during battle".to_owned());
+            }
+            if party_slot >= 6 {
+                return None;
+            }
+            let addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+            if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+                || !mem.is_writable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+            {
+                return Some("Party RAM not ready yet".to_owned());
+            }
+            let mut slot_buf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(addr, &mut slot_buf);
+            let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &slot_buf) else {
+                return Some("Selected party slot is empty".to_owned());
+            };
+            if mon.is_egg {
+                return Some("Eggs cannot hold items".to_owned());
+            }
+            if mon.held_item == item_id {
+                return None;
+            }
+            if item_id != 0 {
+                let consumed = consume_live_pouch_item(mem, delta, 0, item_id)
+                    .or_else(|| consume_live_pouch_item(mem, delta, 1, item_id))
+                    .or_else(|| consume_live_pouch_item(mem, delta, 3, item_id));
+                if consumed.is_none() {
+                    return Some("Selected item not found in Items/Medicine/Berries".to_owned());
+                }
+            }
+            let Some(old_item) = pokexy_save::patch_live_party_slot_held_item(&mut slot_buf, item_id) else {
+                if item_id != 0 {
+                    add_live_pouch_item(mem, delta, item_id);
+                }
+                return Some("Could not update held item".to_owned());
+            };
+            mem.write_bytes(addr, &slot_buf);
+            if old_item != 0 {
+                add_live_pouch_item(mem, delta, old_item);
+            }
+            refresh_party_only(mem);
+            refresh_bag_snapshot(mem, in_battle);
+            Some(if item_id == 0 {
+                format!("Took held item back from {}", mon.nickname)
+            } else {
+                format!("Updated {}'s held item", mon.nickname)
+            })
         }
     }
 }
@@ -2186,5 +2713,30 @@ mod tests {
         assert_eq!(btl.moves.len(), 4);
         assert_eq!(btl.moves[0].id, 52);
         assert_eq!(btl.moves[0].pp_max, 0);
+    }
+
+    #[test]
+    fn add_and_consume_pouch_slots_roundtrips_cleanly() {
+        let mut pouch = vec![0u8; ITEMS_POUCH_LEN];
+        assert!(add_item_to_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 17, 3));
+        assert!(add_item_to_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 4, 5));
+        assert!(add_item_to_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 17, 2));
+        let parsed = parse_pouch_slice(&pouch, ITEMS_POUCH_SLOTS).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                LiveBagItem { id: 17, qty: 5 },
+                LiveBagItem { id: 4, qty: 5 },
+            ]
+        );
+        assert_eq!(
+            consume_item_from_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 17),
+            Some(4)
+        );
+        for _ in 0..4 {
+            consume_item_from_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 17);
+        }
+        let parsed2 = parse_pouch_slice(&pouch, ITEMS_POUCH_SLOTS).unwrap();
+        assert_eq!(parsed2, vec![LiveBagItem { id: 4, qty: 5 }]);
     }
 }

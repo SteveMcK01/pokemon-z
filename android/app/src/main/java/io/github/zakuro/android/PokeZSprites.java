@@ -1,0 +1,301 @@
+package io.github.zakuro.android;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.LruCache;
+import android.view.View;
+import android.widget.ImageView;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * BYOD in-game sprite cache (a/0/9/3 Pokemon mini-sprites + a/0/9/4 Item icons)
+ * and 6-Stat Radar Hexagon widget for Screen 06 (Pokemon Summary).
+ */
+final class PokeZSprites {
+    private static final int MAX_CACHE_ENTRIES = 256;
+    private static final LruCache<Integer, Bitmap> POKEMON_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
+    private static final LruCache<Integer, Bitmap> ITEM_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
+    private static final Set<Integer> MISSING_MONS = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<Integer> MISSING_ITEMS = Collections.synchronizedSet(new HashSet<>());
+    private static final ExecutorService LOADER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "pokez-sprite-decode");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    private PokeZSprites() {}
+
+    static void clearCache() {
+        POKEMON_CACHE.evictAll();
+        ITEM_CACHE.evictAll();
+        MISSING_MONS.clear();
+        MISSING_ITEMS.clear();
+    }
+
+    static Bitmap pokemonBitmap(int speciesId) {
+        if (speciesId <= 0) return null;
+        Bitmap cached = POKEMON_CACHE.get(speciesId);
+        if (cached != null) return cached;
+        if (MISSING_MONS.contains(speciesId)) return null;
+        int[] packed;
+        try {
+            packed = PokeZCompanion.nativePokemonSpriteArgb(speciesId);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
+        Bitmap bmp = decodePacked(packed);
+        if (bmp != null) {
+            POKEMON_CACHE.put(speciesId, bmp);
+        } else {
+            MISSING_MONS.add(speciesId);
+        }
+        return bmp;
+    }
+
+    static Bitmap itemBitmap(int itemId) {
+        if (itemId <= 0) return null;
+        Bitmap cached = ITEM_CACHE.get(itemId);
+        if (cached != null) return cached;
+        if (MISSING_ITEMS.contains(itemId)) return null;
+        int[] packed;
+        try {
+            packed = PokeZCompanion.nativeItemSpriteArgb(itemId);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
+        Bitmap bmp = decodePacked(packed);
+        if (bmp != null) {
+            ITEM_CACHE.put(itemId, bmp);
+        } else {
+            MISSING_ITEMS.add(itemId);
+        }
+        return bmp;
+    }
+
+    private static Bitmap decodePacked(int[] packed) {
+        if (packed == null || packed.length < 3) return null;
+        int w = packed[0];
+        int h = packed[1];
+        if (w <= 0 || h <= 0 || packed.length < 2 + w * h) return null;
+        return Bitmap.createBitmap(packed, 2, w, w, h, Bitmap.Config.ARGB_8888);
+    }
+
+    static ImageView pokemonIconView(Context ctx, int speciesId, int sizeDp, int fallbackTint) {
+        float d = ctx.getResources().getDisplayMetrics().density;
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int px = Math.round(sizeDp * d);
+        iv.setLayoutParams(new android.widget.LinearLayout.LayoutParams(px, px));
+        bindPokemonIcon(iv, speciesId, fallbackTint);
+        return iv;
+    }
+
+    static void bindPokemonIcon(ImageView iv, int speciesId, int fallbackTint) {
+        iv.setTag(speciesId);
+        Bitmap cached = speciesId > 0 ? POKEMON_CACHE.get(speciesId) : null;
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            iv.setBackground(null);
+            return;
+        }
+        GradientDrawable placeholder = new GradientDrawable();
+        placeholder.setShape(GradientDrawable.OVAL);
+        placeholder.setColor((fallbackTint & 0x00FFFFFF) | 0x33000000);
+        placeholder.setStroke(2, (fallbackTint & 0x00FFFFFF) | 0x88000000);
+        iv.setImageDrawable(null);
+        iv.setBackground(placeholder);
+
+        if (speciesId <= 0 || MISSING_MONS.contains(speciesId)) return;
+        LOADER.execute(() -> {
+            Bitmap bmp = pokemonBitmap(speciesId);
+            if (bmp == null) return;
+            MAIN.post(() -> {
+                Object tag = iv.getTag();
+                if (tag instanceof Integer && (Integer) tag == speciesId) {
+                    iv.setImageBitmap(bmp);
+                    iv.setBackground(null);
+                }
+            });
+        });
+    }
+
+    static ImageView itemIconView(Context ctx, int itemId, int sizeDp) {
+        float d = ctx.getResources().getDisplayMetrics().density;
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int px = Math.round(sizeDp * d);
+        iv.setLayoutParams(new android.widget.LinearLayout.LayoutParams(px, px));
+        bindItemIcon(iv, itemId);
+        return iv;
+    }
+
+    static void bindItemIcon(ImageView iv, int itemId) {
+        iv.setTag(itemId);
+        Bitmap cached = itemId > 0 ? ITEM_CACHE.get(itemId) : null;
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            iv.setBackground(null);
+            return;
+        }
+        GradientDrawable placeholder = new GradientDrawable();
+        placeholder.setCornerRadius(10f);
+        placeholder.setColor(0x3338bdf8);
+        placeholder.setStroke(2, 0x6638bdf8);
+        iv.setImageDrawable(null);
+        iv.setBackground(placeholder);
+
+        if (itemId <= 0 || MISSING_ITEMS.contains(itemId)) return;
+        LOADER.execute(() -> {
+            Bitmap bmp = itemBitmap(itemId);
+            if (bmp == null) return;
+            MAIN.post(() -> {
+                Object tag = iv.getTag();
+                if (tag instanceof Integer && (Integer) tag == itemId) {
+                    iv.setImageBitmap(bmp);
+                    iv.setBackground(null);
+                }
+            });
+        });
+    }
+
+    /**
+     * 6-Axis Kalos Hexagon Radar Chart for [HP, Atk, Def, Sp.Atk, Sp.Def, Speed].
+     */
+    static final class StatRadarView extends View {
+        private static final String[] AXES = {"HP", "Atk", "Def", "SpA", "SpD", "Spe"};
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint spokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint valuePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        private int[] values = {60, 60, 60, 60, 60, 60};
+        private int maxScale = 160;
+        private int accentColor = 0xff38bdf8;
+
+        StatRadarView(Context ctx) {
+            super(ctx);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setColor(0x3894a3b8);
+            ringPaint.setStrokeWidth(Math.max(1f, d));
+
+            spokePaint.setStyle(Paint.Style.STROKE);
+            spokePaint.setColor(0x28cbd5e1);
+            spokePaint.setStrokeWidth(Math.max(1f, d * 0.8f));
+
+            fillPaint.setStyle(Paint.Style.FILL);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeWidth(Math.max(2f, d * 1.8f));
+
+            dotPaint.setStyle(Paint.Style.FILL);
+
+            labelPaint.setColor(0xff94a3b8);
+            labelPaint.setTextSize(10f * d);
+            labelPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            labelPaint.setTextAlign(Paint.Align.CENTER);
+
+            valuePaint.setColor(0xfff8fafc);
+            valuePaint.setTextSize(11f * d);
+            valuePaint.setTypeface(Typeface.DEFAULT_BOLD);
+            valuePaint.setTextAlign(Paint.Align.CENTER);
+        }
+
+        void setStats(int[] stats6, int maxScaleValue, int accentArgb) {
+            if (stats6 != null && stats6.length >= 6) {
+                this.values = new int[]{
+                    stats6[0], stats6[1], stats6[2], stats6[4], stats6[5], stats6[3]
+                };
+                // Input order can be standard Pokédex/PK6 [HP,Atk,Def,Spe,SpA,SpD] -> display clockwise:
+                // Top=HP, TopR=Atk, BotR=Def, Bot=Spe, BotL=SpD, TopL=SpA
+                this.values = new int[]{
+                    stats6[0], stats6[1], stats6[2], stats6[3], stats6[5], stats6[4]
+                };
+            }
+            this.maxScale = Math.max(31, maxScaleValue);
+            this.accentColor = accentArgb;
+            fillPaint.setColor((accentArgb & 0x00FFFFFF) | 0x55000000);
+            strokePaint.setColor(accentArgb | 0xFF000000);
+            dotPaint.setColor(0xffffffff);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            float d = getResources().getDisplayMetrics().density;
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float radius = Math.min(w, h) * 0.30f;
+
+            // 3 concentric hexagonal rings
+            for (int ring = 1; ring <= 3; ring++) {
+                float r = radius * (ring / 3f);
+                path.reset();
+                for (int i = 0; i < 6; i++) {
+                    double ang = -Math.PI * 0.5 + i * (Math.PI / 3.0);
+                    float x = cx + (float) Math.cos(ang) * r;
+                    float y = cy + (float) Math.sin(ang) * r;
+                    if (i == 0) path.moveTo(x, y);
+                    else path.lineTo(x, y);
+                }
+                path.close();
+                canvas.drawPath(path, ringPaint);
+            }
+
+            // Spokes + Labels
+            String[] labels = {"HP", "Atk", "Def", "Spe", "SpD", "SpA"};
+            for (int i = 0; i < 6; i++) {
+                double ang = -Math.PI * 0.5 + i * (Math.PI / 3.0);
+                float cos = (float) Math.cos(ang);
+                float sin = (float) Math.sin(ang);
+                canvas.drawLine(cx, cy, cx + cos * radius, cy + sin * radius, spokePaint);
+
+                float lx = cx + cos * (radius + 20f * d);
+                float ly = cy + sin * (radius + 17f * d);
+                canvas.drawText(labels[i], lx, ly - 2f * d, labelPaint);
+                canvas.drawText(String.format(Locale.ROOT, "%d", values[i]), lx, ly + 10f * d, valuePaint);
+            }
+
+            // Stat polygon
+            path.reset();
+            float[] px = new float[6];
+            float[] py = new float[6];
+            for (int i = 0; i < 6; i++) {
+                double ang = -Math.PI * 0.5 + i * (Math.PI / 3.0);
+                float frac = Math.max(0.10f, Math.min(1.0f, values[i] / (float) maxScale));
+                px[i] = cx + (float) Math.cos(ang) * radius * frac;
+                py[i] = cy + (float) Math.sin(ang) * radius * frac;
+                if (i == 0) path.moveTo(px[i], py[i]);
+                else path.lineTo(px[i], py[i]);
+            }
+            path.close();
+            canvas.drawPath(path, fillPaint);
+            canvas.drawPath(path, strokePaint);
+
+            for (int i = 0; i < 6; i++) {
+                canvas.drawCircle(px[i], py[i], 3.2f * d, dotPaint);
+            }
+        }
+    }
+}

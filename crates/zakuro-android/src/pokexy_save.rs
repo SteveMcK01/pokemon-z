@@ -496,6 +496,115 @@ pub fn clamp_live_ram_party_slot_exp(raw_slot: &mut [u8], max_exp: u32, max_leve
     changed
 }
 
+/// Safely heals HP / status / fainted state inside a `0x174`-byte live RAM party slot,
+/// updating encrypted stats tails (`+0x158` and `+0xE8` if present) without touching `PK6` checksum.
+pub fn heal_live_party_slot(
+    raw_slot: &mut [u8],
+    hp_delta: u16,
+    full_hp: bool,
+    cure_status: bool,
+    revive: bool,
+) -> Result<bool, String> {
+    if raw_slot.len() < LIVE_PARTY_SLOT_LEN {
+        return Err("Live party slot buffer truncated".to_owned());
+    }
+    let mon = parse_live_ram_party_slot(1, raw_slot)
+        .ok_or_else(|| "Selected party slot is empty or invalid".to_owned())?;
+    if mon.is_egg {
+        return Err("Eggs cannot use medicine".to_owned());
+    }
+    if mon.hp_max == 0 {
+        return Err("Invalid max HP on party slot".to_owned());
+    }
+    let was_encrypted = pk6_is_encrypted(&raw_slot[..SIZE_6STORED]);
+    let pv = u32::from_le_bytes([raw_slot[0], raw_slot[1], raw_slot[2], raw_slot[3]]);
+    let mut changed = false;
+
+    for tail_off in [LIVE_STATS_OFFSET, SIZE_6STORED] {
+        let mut tail = raw_slot[tail_off..tail_off + LIVE_STATS_LEN].to_vec();
+        let enc = if tail_off == LIVE_STATS_OFFSET {
+            was_encrypted
+        } else {
+            pk6_is_encrypted_tail_likely(&tail)
+        };
+        if enc {
+            crypt_array(&mut tail, pv);
+        }
+        let lv = tail[4];
+        let hp = u16::from_le_bytes([tail[8], tail[9]]);
+        let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
+        if !(1..=100).contains(&lv) || !(1..=999).contains(&hp_max) || hp > hp_max {
+            continue;
+        }
+        let status = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let next_hp = if hp == 0 {
+            if revive {
+                if full_hp {
+                    hp_max
+                } else {
+                    (hp_max / 2).max(1)
+                }
+            } else {
+                0
+            }
+        } else if full_hp {
+            hp_max
+        } else {
+            hp.saturating_add(hp_delta).min(hp_max)
+        };
+        let next_status = if cure_status || (revive && hp == 0) {
+            0
+        } else {
+            status
+        };
+        if next_hp != hp || next_status != status {
+            tail[0..4].copy_from_slice(&next_status.to_le_bytes());
+            tail[8..10].copy_from_slice(&next_hp.to_le_bytes());
+            if enc {
+                crypt_array(&mut tail, pv);
+            }
+            raw_slot[tail_off..tail_off + LIVE_STATS_LEN].copy_from_slice(&tail);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Replaces the held item (`0x0A..0x0C`) inside an active party `PK6` slot with valid encryption & checksum.
+/// Returns `Some(previous_item_id)` on success, refusing Eggs or invalid slots.
+pub fn patch_live_party_slot_held_item(raw_slot: &mut [u8], new_item: u16) -> Option<u16> {
+    if raw_slot.len() < SIZE_6STORED || raw_slot[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let was_encrypted = pk6_is_encrypted(&raw_slot[..SIZE_6STORED]);
+    let mut stored = raw_slot[..SIZE_6STORED].to_vec();
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut stored);
+    }
+    let sanity = u16::from_le_bytes([stored[0x04], stored[0x05]]);
+    let species = u16::from_le_bytes([stored[0x08], stored[0x09]]);
+    let chk = u16::from_le_bytes([stored[0x06], stored[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&stored) {
+        return None;
+    }
+    let iv32 = u32::from_le_bytes([stored[0x74], stored[0x75], stored[0x76], stored[0x77]]);
+    if ((iv32 >> 30) & 1) == 1 {
+        return None;
+    }
+    let old_item = u16::from_le_bytes([stored[0x0A], stored[0x0B]]);
+    if old_item == new_item {
+        return Some(old_item);
+    }
+    stored[0x0A..0x0C].copy_from_slice(&new_item.to_le_bytes());
+    let new_chk = pk6_checksum(&stored);
+    stored[0x06..0x08].copy_from_slice(&new_chk.to_le_bytes());
+    if was_encrypted {
+        pk6_encrypt(&mut stored);
+    }
+    raw_slot[..SIZE_6STORED].copy_from_slice(&stored);
+    Some(old_item)
+}
+
 /// Converts a 232-byte encrypted stored `PK6` into a full `0x174`-byte live RAM party slot.
 pub fn build_live_party_slot_from_stored(
     stored_pk6: &[u8],
@@ -1314,5 +1423,38 @@ mod tests {
         let mut egg = make_pk6(133, 0, 0x1234, 1, Some(5));
         egg.resize(LIVE_PARTY_SLOT_LEN, 0);
         assert_eq!(patch_live_party_slot_move(&mut egg, 3, 15, 15), None);
+    }
+
+    #[test]
+    fn heal_and_held_item_patch_preserve_live_slot_checksum_and_stats() {
+        let stored = make_pk6(658, 125_000, 0x1234, 0x89AB_CDEF, None);
+        let mut live_slot = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        build_live_party_slot_from_stored(&stored, [72, 95, 67, 122, 103, 71], 3, &mut live_slot)
+            .expect("build live slot");
+
+        // Drop HP to 20 and verify heal restores HP without corrupting PK6
+        let pv = u32::from_le_bytes([live_slot[0], live_slot[1], live_slot[2], live_slot[3]]);
+        let mut tail = live_slot[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].to_vec();
+        crypt_array(&mut tail, pv);
+        tail[8..10].copy_from_slice(&20u16.to_le_bytes());
+        crypt_array(&mut tail, pv);
+        live_slot[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].copy_from_slice(&tail);
+
+        assert!(heal_live_party_slot(&mut live_slot, 50, false, true, false).unwrap());
+        let after_partial = parse_live_ram_party_slot(1, &live_slot).unwrap();
+        assert_eq!(after_partial.hp, 70);
+
+        assert!(heal_live_party_slot(&mut live_slot, 0, true, false, false).unwrap());
+        let after_full = parse_live_ram_party_slot(1, &live_slot).unwrap();
+        assert_eq!(after_full.hp, after_full.hp_max);
+
+        // Give Oran Berry (155), then take back (0)
+        assert_eq!(patch_live_party_slot_held_item(&mut live_slot, 155), Some(0));
+        let with_item = parse_live_ram_party_slot(1, &live_slot).unwrap();
+        assert_eq!(with_item.held_item, 155);
+        assert_eq!(with_item.hp, after_full.hp_max);
+
+        assert_eq!(patch_live_party_slot_held_item(&mut live_slot, 0), Some(155));
+        assert_eq!(parse_live_ram_party_slot(1, &live_slot).unwrap().held_item, 0);
     }
 }

@@ -762,6 +762,28 @@ impl FieldAndBattleController {
                     self.macro_queue.clear();
                     self.macro_queue.extend(build_button_tap_macro(PadState::B));
                 }
+                48 => {
+                    crate::one_screen::request_x_menu_open(false);
+                    crate::one_screen::request_raw_bottom(true);
+                    toast = Some("Opened classic 3DS PSS screen".to_owned());
+                }
+                49 => {
+                    crate::one_screen::request_x_menu_open(false);
+                    crate::one_screen::request_raw_bottom(true);
+                    toast = Some("Opened classic 3DS Pokémon-Amie — use top arrows if needed".to_owned());
+                }
+                50 => {
+                    crate::one_screen::request_x_menu_open(false);
+                    crate::one_screen::request_raw_bottom(true);
+                    toast = Some("Opened classic 3DS Super Training — use top arrows if needed".to_owned());
+                }
+                51 if !in_battle => {
+                    crate::one_screen::request_x_menu_open(false);
+                    crate::one_screen::request_raw_bottom(true);
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_button_tap_macro(PadState::X));
+                    toast = Some("Classic 3DS screen open — tap Save to save your game".to_owned());
+                }
                 _ => {}
             }
         }

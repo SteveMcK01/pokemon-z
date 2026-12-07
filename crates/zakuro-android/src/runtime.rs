@@ -1007,6 +1007,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     pokexy_map::clear();
                     pokexy_pc::clear();
                     pokexy_fashion::clear();
+                    crate::pokexy_sprites::clear();
                     active_aspect = None;
                     last_display_key = None;
                     prev_open_battle_tap = false;
@@ -1170,7 +1171,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     pokexy_live::live_player_pose().map(|p| (p.tile_x, p.tile_y)),
                 );
             }
-            if pokexy_pc::has_pending_command() {
+            if pokexy_pc::has_pending_command() || pokexy_live::has_pending_menu_command() {
                 let _ = field_ctrl.restore_active_borrow(
                     &mut sys.memory,
                     pokexy_live::live_in_battle(),
@@ -1180,6 +1181,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 &mut sys.memory,
                 pokexy_live::live_in_battle(),
                 pokexy_live::live_zone_id(),
+            ) {
+                platform::message(app, &msg);
+            }
+            if let Some(msg) = pokexy_live::process_menu_commands(
+                &mut sys.memory,
+                pokexy_live::live_in_battle(),
             ) {
                 platform::message(app, &msg);
             }
@@ -1230,6 +1237,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 if let Some(dir) = files_dir.as_deref().or(data_dir) {
                     crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg, settings.language as u8);
                 }
+                crate::pokexy_sprites::attach_title(title);
                 follower.attach_title(title, files_dir.as_deref().or(data_dir));
             })
             .map_err(|e| e.to_string())?;
@@ -1447,6 +1455,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             prev_open_battle_tap = open_tap;
         } else {
             prev_open_battle_tap = false;
+        }
+        if pokexy_live::has_pending_menu_command() {
+            let _ = field_ctrl.restore_active_borrow(&mut system.memory, in_battle);
+            if let Some(msg) = pokexy_live::process_menu_commands(&mut system.memory, in_battle) {
+                platform::message(app, &msg);
+            }
         }
         let user_active = !configured.buttons.is_empty() || configured.touch.is_some();
         let raw_bottom_visible = one_screen.bottom_visible(&pz_cfg);

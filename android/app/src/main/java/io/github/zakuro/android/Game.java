@@ -237,11 +237,12 @@ public final class Game extends NativeActivity {
             @Override public void openCompanion(int initialTab) { openCompanionDirect(initialTab); }
             @Override public void openWardrobe() { openWardrobeDirect(); }
             @Override public void openSettings() { openSettingsDirect(); }
+            @Override public void openMenuHub(int initialTab, boolean openedByXButton) { openMenuHubDirect(initialTab, openedByXButton); }
         });
         panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.START, true, -2, -2, dp(8), dp(34));
         panel(pokezHud.repelBannerView(), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(8));
-        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.END, false, -2, -2, dp(12), dp(54));
-        panel(pokezHud.xMenuView(), android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL, false, -2, -2, dp(12), 0);
+        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(52));
+        panel(pokezHud.xMenuView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(52));
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);
             String[] labels={"L","↑","↓","←","→","Select","Start","Y","X","B","A","R","ZL","ZR","L3","R3"};
@@ -417,6 +418,60 @@ public final class Game extends NativeActivity {
                     if (pokezHud != null) pokezHud.reloadConfig();
                 },
                 () -> nativeCommand(RESUME));
+    }
+    private void openMenuHubDirect(int initialTab, boolean openedByXButton) {
+        if (menuOpen) return;
+        nativeCommand(PAUSE);
+        PokeZMenuHub.show(
+                this,
+                palette,
+                getIntent().getStringExtra("game_id"),
+                initialTab,
+                new PokeZMenuHub.HubCallbacks() {
+                    @Override public void onDismiss() {
+                        if (openedByXButton) PokeZCompanion.nativeUiAction(46);
+                        nativeCommand(RESUME);
+                    }
+                    @Override public void onOpenCompanion(int tab) {
+                        if (openedByXButton) PokeZCompanion.nativeUiAction(46);
+                        PokeZCompanion.show(Game.this, palette, getIntent().getStringExtra("game_id"), true, tab, () -> nativeCommand(RESUME));
+                    }
+                    @Override public void onOpenWardrobe() {
+                        if (openedByXButton) PokeZCompanion.nativeUiAction(46);
+                        PokeZFashionDialog.show(
+                                Game.this,
+                                palette,
+                                getIntent().getStringExtra("game_id"),
+                                true,
+                                () -> {
+                                    nativeReloadPokeZConfig();
+                                    if (pokezHud != null) pokezHud.reloadConfig();
+                                },
+                                () -> nativeCommand(RESUME));
+                    }
+                    @Override public void onOpenSettings() {
+                        if (openedByXButton) PokeZCompanion.nativeUiAction(46);
+                        PokeZConfig.showSettingsDialog(
+                                Game.this,
+                                palette,
+                                () -> {
+                                    nativeReloadPokeZConfig();
+                                    if (pokezHud != null) pokezHud.reloadConfig();
+                                    nativeCommand(RESUME);
+                                },
+                                () -> nativeCommand(RESUME),
+                                null,
+                                null);
+                    }
+                    @Override public void onClassic3dsAction(int uiActionCode) {
+                        if (uiActionCode == 51 && openedByXButton) {
+                            PokeZCompanion.nativeSetRawBottomScreen(true);
+                        } else {
+                            PokeZCompanion.nativeUiAction(uiActionCode);
+                        }
+                        nativeCommand(RESUME);
+                    }
+                });
     }
     private void openSettingsDirect() {
         if (menuOpen) return;
