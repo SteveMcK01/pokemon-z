@@ -53,6 +53,9 @@ pub struct Scene3DCameraHint {
 pub struct Scene3DCameraStats {
     pub locked: bool,
     pub draws_scanned: u32,
+    pub proj_seen: u32,
+    pub view_seen: u32,
+    pub mode: u8,
     pub last_proj_slot: u8,
     pub last_view_slot: u8,
     pub instances_drawn: u32,
@@ -83,8 +86,10 @@ pub(crate) struct CapturedTarget {
 pub(crate) struct CapturedCamera {
     pub(crate) proj: [[f32; 4]; 4],
     pub(crate) view: [[f32; 4]; 4],
+    pub(crate) world_offset: [f32; 3],
     pub(crate) target: CapturedTarget,
     pub(crate) score: f32,
+    pub(crate) mode: u8,
     pub(crate) proj_slot: usize,
     pub(crate) view_slot: usize,
 }
@@ -92,9 +97,11 @@ pub(crate) struct CapturedCamera {
 pub(crate) struct Scene3DState {
     pub(crate) hint: Scene3DCameraHint,
     pub(crate) instances: Vec<Scene3DInstance>,
-    pub(crate) last_slots: Option<(usize, usize)>,
+    pub(crate) last_slots: Option<(usize, usize, u8)>,
     pub(crate) captured: Option<CapturedCamera>,
     pub(crate) draws_scanned: u32,
+    pub(crate) proj_seen: u32,
+    pub(crate) view_seen: u32,
     pub(crate) stats: Scene3DCameraStats,
     pub(crate) white_tex: Scene3DTexture,
 }
@@ -108,6 +115,8 @@ impl Default for Scene3DState {
             last_slots: None,
             captured: None,
             draws_scanned: 0,
+            proj_seen: 0,
+            view_seen: 0,
             stats: Scene3DCameraStats::default(),
             white_tex: Scene3DTexture {
                 width: 8,
@@ -122,14 +131,23 @@ impl Scene3DState {
     pub(crate) fn begin_list(&mut self) {
         self.captured = None;
         self.draws_scanned = 0;
+        self.proj_seen = 0;
+        self.view_seen = 0;
     }
 
     pub(crate) fn end_list(&mut self, drawn: u32) {
+        // Ignore 2D bottom-screen / non-3D command lists so top-screen camera stats stay intact
+        if self.draws_scanned == 0 && self.captured.is_none() {
+            return;
+        }
         if let Some(cap) = &self.captured {
-            self.last_slots = Some((cap.proj_slot, cap.view_slot));
+            self.last_slots = Some((cap.proj_slot, cap.view_slot, cap.mode));
             self.stats = Scene3DCameraStats {
                 locked: true,
                 draws_scanned: self.draws_scanned,
+                proj_seen: self.proj_seen,
+                view_seen: self.view_seen,
+                mode: cap.mode,
                 last_proj_slot: cap.proj_slot as u8,
                 last_view_slot: cap.view_slot as u8,
                 instances_drawn: drawn,
@@ -138,6 +156,9 @@ impl Scene3DState {
             self.stats = Scene3DCameraStats {
                 locked: false,
                 draws_scanned: self.draws_scanned,
+                proj_seen: self.proj_seen,
+                view_seen: self.view_seen,
+                mode: 0,
                 last_proj_slot: 0,
                 last_view_slot: 0,
                 instances_drawn: 0,
@@ -146,7 +167,7 @@ impl Scene3DState {
     }
 
     /// Inspects a 3D top-screen draw's float uniforms and registers to capture the active overworld
-    /// `Projection` and `View` matrices cleanly (supports both standard & 90°-rotated 3DS matrices).
+    /// `Projection` and `View` (or combined `ViewProj`) matrices cleanly.
     pub(crate) fn observe_draw(
         &mut self,
         uniforms: &[[f32; 4]],
@@ -155,7 +176,9 @@ impl Scene3DState {
         if !self.hint.enabled || self.instances.is_empty() {
             return;
         }
-        if target.width < 200 || target.height < 360 || target.viewport.2 < 180.0 || target.viewport.3 < 300.0 {
+        let short_side = target.width.min(target.height);
+        let long_side = target.width.max(target.height);
+        if short_side < 200 || long_side < 360 || target.viewport.2.max(target.viewport.3) < 300.0 {
             return;
         }
         self.draws_scanned += 1;
@@ -163,9 +186,14 @@ impl Scene3DState {
             return;
         }
 
-        // Fast path: check cached (proj_slot, view_slot) first
-        if let Some((ps, vs)) = self.last_slots {
-            if let Some(cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
+        // Fast path: check cached (proj_slot, view_slot, mode) first
+        if let Some((ps, vs, mode)) = self.last_slots {
+            let cap = if mode == 3 {
+                eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target)
+            } else {
+                eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
+            };
+            if let Some(cap) = cap {
                 if self.captured.is_none_or(|c| cap.score < c.score) {
                     self.captured = Some(cap);
                 }
@@ -187,22 +215,36 @@ impl Scene3DState {
             }
             s += 1;
         }
-        if proj_len == 0 {
-            return;
-        }
+        self.proj_seen = self.proj_seen.max(proj_len as u32);
 
         // Scan 3-row orthonormal View matrix candidates
+        let mut views_found = 0u32;
         let max_view = uniforms.len().saturating_sub(3);
-        for vs in 0..=max_view {
-            if !is_orthonormal_view(&uniforms[vs..vs + 3]) {
-                continue;
-            }
-            for &(ps, rot90) in proj_candidates[..proj_len].iter().flatten() {
-                if vs >= ps && vs < ps + 4 {
+        if proj_len > 0 {
+            for vs in 0..=max_view {
+                if !is_orthonormal_view(&uniforms[vs..vs + 3]) {
                     continue;
                 }
-                if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
-                    cap.target.rotated_90 = rot90;
+                views_found += 1;
+                for &(ps, rot90) in proj_candidates[..proj_len].iter().flatten() {
+                    if vs >= ps && vs < ps + 4 {
+                        continue;
+                    }
+                    if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
+                        cap.target.rotated_90 = rot90;
+                        if self.captured.is_none_or(|c| cap.score < c.score) {
+                            self.captured = Some(cap);
+                        }
+                    }
+                }
+            }
+        }
+        self.view_seen = self.view_seen.max(views_found);
+
+        // Fallback: scan for combined 4x4 ViewProj matrices when separate Proj + View weren't matched
+        if self.captured.is_none() {
+            for ps in 0..=max_slot {
+                if let Some(cap) = eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target) {
                     if self.captured.is_none_or(|c| cap.score < c.score) {
                         self.captured = Some(cap);
                     }
@@ -219,8 +261,8 @@ pub fn classify_projection(m: &[[f32; 4]]) -> Option<bool> {
         return None;
     }
     let [r0, r1, r2, r3] = [m[0], m[1], m[2], m[3]];
-    // Bottom row must be [0, 0, ±1, 0] (allow tiny float24 rounding).
-    if r3[0].abs() > 0.02 || r3[1].abs() > 0.02 || r3[3].abs() > 0.02 || (r3[2].abs() - 1.0).abs() > 0.05 {
+    // Bottom row must be [0, 0, ±1, 0] (allow float24 rounding).
+    if r3[0].abs() > 0.02 || r3[1].abs() > 0.02 || r3[3].abs() > 0.02 || (r3[2].abs() - 1.0).abs() > 0.15 {
         return None;
     }
     // Depth row [0, 0, m22, m23] with valid near/far projection coefficients.
@@ -231,15 +273,15 @@ pub fn classify_projection(m: &[[f32; 4]]) -> Option<bool> {
     if !finite {
         return None;
     }
-    let std_diag = (0.15..=8.0).contains(&r0[0].abs())
-        && (0.15..=8.0).contains(&r1[1].abs())
+    let std_diag = (0.08..=32.0).contains(&r0[0].abs())
+        && (0.08..=32.0).contains(&r1[1].abs())
         && r0[1].abs() < 0.05
         && r1[0].abs() < 0.05;
     if std_diag {
         return Some(false);
     }
-    let rot_anti = (0.15..=8.0).contains(&r0[1].abs())
-        && (0.15..=8.0).contains(&r1[0].abs())
+    let rot_anti = (0.08..=32.0).contains(&r0[1].abs())
+        && (0.08..=32.0).contains(&r1[0].abs())
         && r0[0].abs() < 0.05
         && r1[1].abs() < 0.05;
     rot_anti.then_some(true)
@@ -278,6 +320,16 @@ pub fn mul_mat4_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+fn candidate_world_offsets(player_pos: [f32; 3]) -> [(u8, [f32; 3]); 3] {
+    let chunk_ox = (player_pos[0] / 720.0).floor() * 720.0;
+    let chunk_oz = (player_pos[2] / 720.0).floor() * 720.0;
+    [
+        (1, [0.0, 0.0, 0.0]),
+        (2, [chunk_ox, 0.0, chunk_oz]),
+        (2, [chunk_ox + 360.0, 0.0, chunk_oz + 360.0]),
+    ]
+}
+
 fn eval_slot_pair(
     uniforms: &[[f32; 4]],
     ps: usize,
@@ -299,30 +351,113 @@ fn eval_slot_pair(
         uniforms[vs + 2],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let eye = mul_mat4_vec4(&view, [player_pos[0], player_pos[1], player_pos[2], 1.0]);
-    if !eye[2].is_finite() || eye[2] >= -5.0 || eye[2] < -4000.0 {
+    let sign_z = proj[3][2];
+    let mut best: Option<CapturedCamera> = None;
+    for (mode, offset) in candidate_world_offsets(player_pos) {
+        let rel = [
+            player_pos[0] - offset[0],
+            player_pos[1] - offset[1],
+            player_pos[2] - offset[2],
+            1.0,
+        ];
+        let eye = mul_mat4_vec4(&view, rel);
+        if !eye[2].is_finite() {
+            continue;
+        }
+        let depth_ok = if sign_z < 0.0 {
+            eye[2] <= -2.0 && eye[2] >= -12_000.0
+        } else {
+            eye[2] >= 2.0 && eye[2] <= 12_000.0
+        };
+        if !depth_ok {
+            continue;
+        }
+        let clip = mul_mat4_vec4(&proj, eye);
+        let w = clip[3];
+        if !w.is_finite() || w <= 1.0 {
+            continue;
+        }
+        let ndc_x = clip[0] / w;
+        let ndc_y = clip[1] / w;
+        let ndc_z = clip[2] / w;
+        if ndc_x.abs() > 0.85 || ndc_y.abs() > 0.85 || ndc_z < -1.05 || ndc_z > 0.05 {
+            continue;
+        }
+        target.rotated_90 = rot90;
+        let score = (mode as f32 - 1.0) * 0.25 + ndc_x * ndc_x + ndc_y * ndc_y;
+        if best.is_none_or(|b| score < b.score) {
+            best = Some(CapturedCamera {
+                proj,
+                view,
+                world_offset: offset,
+                target,
+                score,
+                mode,
+                proj_slot: ps,
+                view_slot: vs,
+            });
+        }
+    }
+    best
+}
+
+fn eval_combined_vp(
+    uniforms: &[[f32; 4]],
+    ps: usize,
+    player_pos: [f32; 3],
+    target: CapturedTarget,
+) -> Option<CapturedCamera> {
+    if ps + 4 > uniforms.len() {
         return None;
     }
-    let clip = mul_mat4_vec4(&proj, eye);
-    let w = clip[3];
-    if !w.is_finite() || w <= 1.0 {
+    let m = [uniforms[ps], uniforms[ps + 1], uniforms[ps + 2], uniforms[ps + 3]];
+    if m.iter().flatten().any(|v| !v.is_finite()) {
         return None;
     }
-    let ndc_x = clip[0] / w;
-    let ndc_y = clip[1] / w;
-    let ndc_z = clip[2] / w;
-    if ndc_x.abs() > 0.55 || ndc_y.abs() > 0.55 || ndc_z < -1.02 || ndc_z > 0.02 {
+    let w_dir = [m[3][0], m[3][1], m[3][2]];
+    let len2 = dot3(w_dir, w_dir);
+    if !(0.85..=1.18).contains(&len2) {
         return None;
     }
-    target.rotated_90 = rot90;
-    Some(CapturedCamera {
-        proj,
-        view,
-        target,
-        score: ndc_x * ndc_x + ndc_y * ndc_y,
-        proj_slot: ps,
-        view_slot: vs,
-    })
+    let mut best: Option<CapturedCamera> = None;
+    for (_, offset) in candidate_world_offsets(player_pos) {
+        let rel = [
+            player_pos[0] - offset[0],
+            player_pos[1] - offset[1],
+            player_pos[2] - offset[2],
+            1.0,
+        ];
+        let clip = mul_mat4_vec4(&m, rel);
+        let w = clip[3];
+        if !w.is_finite() || !(2.0..=12_000.0).contains(&w) {
+            continue;
+        }
+        let ndc_x = clip[0] / w;
+        let ndc_y = clip[1] / w;
+        let ndc_z = clip[2] / w;
+        if ndc_x.abs() > 0.85 || ndc_y.abs() > 0.85 || ndc_z < -1.05 || ndc_z > 0.05 {
+            continue;
+        }
+        let score = 0.6 + ndc_x * ndc_x + ndc_y * ndc_y;
+        if best.is_none_or(|b| score < b.score) {
+            best = Some(CapturedCamera {
+                proj: m,
+                view: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                world_offset: offset,
+                target,
+                score,
+                mode: 3,
+                proj_slot: ps,
+                view_slot: ps,
+            });
+        }
+    }
+    best
 }
 
 /// Builds a model-to-world matrix `T(world + bob) * Ry(yaw) * Rz(tilt) * S(scale) * T(0, -min_y, 0)`.
@@ -415,7 +550,25 @@ mod tests {
         let cap = st.captured.expect("should capture player-centered camera");
         assert_eq!(cap.proj_slot, 20);
         assert_eq!(cap.view_slot, 10);
+        assert_eq!(cap.mode, 1);
         assert!(cap.target.rotated_90);
         assert!(cap.score < 0.01);
+
+        // Telephoto FOV (f=12) + chunk-local View offset (7920, 0, 8640) -> mode 2
+        let mut chunk_u = vec![[0.0f32; 4]; 40];
+        chunk_u[20] = [0.0, 12.0, 0.0, 0.0];
+        chunk_u[21] = [-7.2, 0.0, 0.0, 0.0];
+        chunk_u[22] = [0.0, 0.0, -1.005, -2.0];
+        chunk_u[23] = [0.0, 0.0, -1.0, 0.0];
+        // Chunk-local player at (8307 - 7920 = 387, 0, 8721 - 8640 = 81)
+        chunk_u[10] = [1.0, 0.0, 0.0, -387.0];
+        chunk_u[11] = [0.0, 0.8, 0.6, -48.6];
+        chunk_u[12] = [0.0, -0.6, 0.8, -214.8]; // 0.8*81 - 214.8 = -150
+        st.hint.player_world_pos = [8307.0, 0.0, 8721.0];
+        st.begin_list();
+        st.observe_draw(&chunk_u, target);
+        let ccap = st.captured.expect("should capture chunk-local telephoto camera");
+        assert_eq!(ccap.mode, 2);
+        assert_eq!(ccap.world_offset, [7920.0, 0.0, 8640.0]);
     }
 }

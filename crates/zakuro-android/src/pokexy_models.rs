@@ -32,6 +32,7 @@ impl GarcBacking {
 pub struct PokemonModelLibrary {
     backing: GarcBacking,
     index: GarcIndex,
+    found_entries: HashMap<(u16, u8), Option<usize>>,
     cache: HashMap<(u16, u8, bool), Option<Arc<Scene3DModel>>>,
 }
 
@@ -49,8 +50,13 @@ impl PokemonModelLibrary {
         Some(Self {
             backing: GarcBacking::Image(image, garc_start, garc_len),
             index,
+            found_entries: HashMap::new(),
             cache: HashMap::new(),
         })
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.index.entries().len()
     }
 
     #[cfg(test)]
@@ -59,6 +65,7 @@ impl PokemonModelLibrary {
         Some(Self {
             backing: GarcBacking::Owned(garc_bytes),
             index,
+            found_entries: HashMap::new(),
             cache: HashMap::new(),
         })
     }
@@ -73,7 +80,7 @@ impl PokemonModelLibrary {
 
     fn nearest_tagged_entry(&self, center: usize) -> Option<(usize, (u16, u8))> {
         let count = self.index.entries().len();
-        for dist in 0..=10usize {
+        for dist in 0..=45usize {
             for cand in [center.checked_sub(dist), center.checked_add(dist)]
                 .into_iter()
                 .flatten()
@@ -90,8 +97,38 @@ impl PokemonModelLibrary {
         None
     }
 
-    /// Binary-searches `a/0/0/7` for `(species, form)`, returning the primary 3D model entry index.
-    fn find_model_entry(&self, species: u16, form: u8) -> Option<usize> {
+    fn find_mesh_entry_around(&self, hit: usize, species: u16) -> Option<usize> {
+        let count = self.index.entries().len();
+        let start = hit.saturating_sub(4);
+        let end = (hit + 3).min(count - 1);
+        for cand in start..=end {
+            if let Some(bytes) = self.entry_bytes(cand) {
+                let mut has_mesh = false;
+                let mut same_sp = false;
+                pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                    if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
+                        if sp == species {
+                            same_sp = true;
+                        }
+                    }
+                    if !pokexy_bch::extract_bch_meshes(bch).is_empty() {
+                        has_mesh = true;
+                    }
+                });
+                if same_sp && has_mesh {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    /// Binary-searches `a/0/0/7` for `(species, form)`, with a strided fallback scan so every
+    /// species `#001..=#721` resolves reliably regardless of untagged header or form gaps.
+    fn find_model_entry(&mut self, species: u16, form: u8) -> Option<usize> {
+        if let Some(&cached) = self.found_entries.get(&(species, form)) {
+            return cached;
+        }
         let count = self.index.entries().len();
         if count == 0 {
             return None;
@@ -104,7 +141,6 @@ impl PokemonModelLibrary {
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             let Some((found_idx, found_tag)) = self.nearest_tagged_entry(mid) else {
-                // Sparse region with untagged entries: narrow toward center cleanly
                 if mid + 10 >= hi {
                     break;
                 }
@@ -124,38 +160,29 @@ impl PokemonModelLibrary {
             }
         }
 
-        // If alternate form wasn't matched directly, retry base form 0 cleanly
-        let hit = match hit_idx {
-            Some(i) => i,
-            None if form != 0 => return self.find_model_entry(species, 0),
-            None => return None,
-        };
-
-        // Walk backward inside the 9-entry block to locate the mesh entry carrying real geometry
-        let mut best_mesh_entry = None;
-        let start = hit.saturating_sub(4);
-        let end = (hit + 3).min(count - 1);
-        for cand in start..=end {
-            if let Some(bytes) = self.entry_bytes(cand) {
-                let mut has_mesh = false;
-                let mut same_sp = false;
-                pokexy_bch::visit_entry_bchs(bytes, |bch| {
-                    if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
-                        if sp == species {
-                            same_sp = true;
+        let mut res = hit_idx.and_then(|hit| self.find_mesh_entry_around(hit, species));
+        if res.is_none() && form != 0 {
+            res = self.find_model_entry(species, 0);
+        }
+        if res.is_none() {
+            // Bounded strided fallback scan across a/0/0/7 entries
+            let mut idx = 0usize;
+            while idx < count {
+                if let Some(bytes) = self.entry_bytes(idx) {
+                    if let Some((sp, f)) = pokexy_bch::probe_entry_species_tag(bytes) {
+                        if sp == species && (f == form || f == 0) {
+                            if let Some(found) = self.find_mesh_entry_around(idx, species) {
+                                res = Some(found);
+                                break;
+                            }
                         }
                     }
-                    if !pokexy_bch::extract_bch_meshes(bch).is_empty() {
-                        has_mesh = true;
-                    }
-                });
-                if same_sp && has_mesh {
-                    best_mesh_entry = Some(cand);
-                    break;
                 }
+                idx += 3;
             }
         }
-        best_mesh_entry
+        self.found_entries.insert((species, form), res);
+        res
     }
 
     /// Loads & caches the real 3D `Scene3DModel` (all meshes + normal or shiny textures) for any
@@ -177,23 +204,35 @@ impl PokemonModelLibrary {
         model
     }
 
-    fn load_uncached(&self, species: u16, form: u8, shiny: bool) -> Option<Scene3DModel> {
-        let model_entry = self.find_model_entry(species, form)?;
+    fn load_uncached(&mut self, species: u16, form: u8, shiny: bool) -> Option<Scene3DModel> {
+        let Some(model_entry) = self.find_model_entry(species, form) else {
+            log::warn!(
+                "3D Follower: no model entry matched species=#{species:03} form={form} in {} entries",
+                self.index.entries().len()
+            );
+            return None;
+        };
         let count = self.index.entries().len();
 
         let mut extracted_meshes = Vec::new();
         let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
 
-        // Entry `k`: geometry BCH (+ embedded textures if any)
+        // Entry `k`: geometry BCH (first BCH with meshes = High-Poly) + embedded textures if any
         if let Some(bytes) = self.entry_bytes(model_entry) {
             pokexy_bch::visit_entry_bchs(bytes, |bch| {
-                extracted_meshes.extend(pokexy_bch::extract_bch_meshes(bch));
+                if extracted_meshes.is_empty() {
+                    let meshes = pokexy_bch::extract_bch_meshes(bch);
+                    if !meshes.is_empty() {
+                        extracted_meshes = meshes;
+                    }
+                }
                 for (k, v) in pokexy_bch::extract_bch_textures(bch) {
                     tex_map.insert(k, v);
                 }
             });
         }
         if extracted_meshes.is_empty() {
+            log::warn!("3D Follower: entry {model_entry} for #{species:03} yielded 0 meshes");
             return None;
         }
 
@@ -269,6 +308,13 @@ impl PokemonModelLibrary {
         }
 
         let height = (max_y - min_y).max(1.0);
+        let vert_count: usize = submeshes.iter().map(|s| s.positions.len()).sum();
+        log::info!(
+            "3D Follower: loaded #{species:03} f{form} (entry {model_entry}) -> {} submeshes, {} verts, {} textures, h={height:.1}",
+            submeshes.len(),
+            vert_count,
+            tex_map.len()
+        );
         Some(Scene3DModel {
             submeshes,
             min_y,

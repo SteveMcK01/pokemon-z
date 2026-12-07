@@ -221,23 +221,20 @@ fn parse_gf_container_ranges(buf: &[u8]) -> Option<Vec<(usize, usize)>> {
         }
         offsets.push(off);
     }
-    if offsets.last().copied().unwrap_or(0) != buf.len() {
-        // Gen 6 containers end at padded container length (within <= 4 bytes of buf.len())
-        if offsets.last().copied().unwrap_or(0) + 4 < buf.len() {
-            return None;
-        }
-    }
     let mut out = Vec::with_capacity(count);
     for w in offsets.windows(2) {
         if w[1] > w[0] {
             out.push((w[0], w[1]));
         }
     }
+    if out.is_empty() {
+        return None;
+    }
     Some(out)
 }
 
 /// Finds all byte ranges `(start, end)` containing `BCH\0` assets inside a raw entry or
-/// GameFreak mini-container (`PC`/`MM`/`CM`/`GR`, up to depth 2).
+/// GameFreak mini-container (`PC`/`MM`/`CM`/`GR`, up to depth 3).
 pub fn find_bch_ranges(buf: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     collect_bch_ranges(buf, 0, 0, &mut out);
@@ -249,7 +246,7 @@ fn collect_bch_ranges(slice: &[u8], base: usize, depth: usize, out: &mut Vec<(us
         out.push((base, base + slice.len()));
         return;
     }
-    if depth >= 2 {
+    if depth >= 3 {
         return;
     }
     if let Some(children) = parse_gf_container_ranges(slice) {
@@ -1978,7 +1975,7 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
     out
 }
 
-/// Scans a BCH string table for `pmXXXX_YY` species tags (e.g., `pm0025_00` -> `(25, 0)`).
+/// Scans a BCH string table for `pmXXXX_YY` or `pmXXX_YY` species tags (case-insensitive).
 pub fn extract_bch_species_tag(bch: &[u8]) -> Option<(u16, u8)> {
     let hdr = BchHeader::parse(bch)?;
     let s_start = hdr.strings_addr as usize;
@@ -1989,18 +1986,24 @@ pub fn extract_bch_species_tag(bch: &[u8]) -> Option<(u16, u8)> {
             continue;
         };
         let bytes = s.as_bytes();
-        for i in 0..bytes.len().saturating_sub(8) {
-            if bytes[i..].starts_with(b"pm")
-                && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_digit())
-                && bytes[i + 6] == b'_'
-                && bytes[i + 7..i + 9].iter().all(|b| b.is_ascii_digit())
-            {
-                if let (Ok(sp), Ok(form)) = (
-                    std::str::from_utf8(&bytes[i + 2..i + 6]).ok()?.parse::<u16>(),
-                    std::str::from_utf8(&bytes[i + 7..i + 9]).ok()?.parse::<u8>(),
-                ) {
-                    if (1..=721).contains(&sp) {
-                        return Some((sp, form));
+        for i in 0..bytes.len().saturating_sub(7) {
+            if !bytes[i].eq_ignore_ascii_case(&b'p') || !bytes[i + 1].eq_ignore_ascii_case(&b'm') {
+                continue;
+            }
+            for digits in [4usize, 3usize] {
+                let us = i + 2 + digits;
+                if us + 2 < bytes.len()
+                    && bytes[i + 2..us].iter().all(|b| b.is_ascii_digit())
+                    && bytes[us] == b'_'
+                    && bytes[us + 1..us + 3].iter().all(|b| b.is_ascii_digit())
+                {
+                    if let (Ok(sp), Ok(form)) = (
+                        std::str::from_utf8(&bytes[i + 2..us]).ok()?.parse::<u16>(),
+                        std::str::from_utf8(&bytes[us + 1..us + 3]).ok()?.parse::<u8>(),
+                    ) {
+                        if (1..=721).contains(&sp) {
+                            return Some((sp, form));
+                        }
                     }
                 }
             }
@@ -2264,5 +2267,16 @@ pub(crate) mod tests {
         assert_eq!(meshes.len(), 1);
         assert_eq!(meshes[0].positions.len(), 120);
         assert_eq!(meshes[0].indices.len(), 420);
+
+        // Verify GF `PC` container with 128-byte trailing alignment padding still unpacks cleanly
+        let mut pc = Vec::new();
+        pc.extend_from_slice(b"PC");
+        pc.extend_from_slice(&1u16.to_le_bytes());
+        pc.extend_from_slice(&0x10u32.to_le_bytes());
+        pc.extend_from_slice(&((0x10 + bch.len()) as u32).to_le_bytes());
+        pc.resize(0x10, 0);
+        pc.extend_from_slice(&bch);
+        pc.resize(pc.len() + 128, 0);
+        assert_eq!(probe_entry_species_tag(&pc), Some((25, 0)));
     }
 }

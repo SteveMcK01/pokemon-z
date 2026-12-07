@@ -10,6 +10,7 @@ use std::sync::RwLock;
 
 static LIVE_ZONE_MAP: RwLock<Option<ZoneMapSnapshot>> = RwLock::new(None);
 static CACHED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
+static CACHED_CHUNK_KEY: AtomicI32 = AtomicI32::new(-1);
 static REQUESTED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -73,6 +74,7 @@ pub fn request_zone_map(zone_id: i32) {
 
 pub fn clear() {
     CACHED_ZONE_ID.store(-1, Ordering::Release);
+    CACHED_CHUNK_KEY.store(-1, Ordering::Release);
     REQUESTED_ZONE_ID.store(-1, Ordering::Release);
     *LIVE_ZONE_MAP.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -174,19 +176,29 @@ fn classify_warp_kind(dest_name: &str) -> &'static str {
 }
 
 fn zone_display_name(zone_id: u16, zonedata: Option<&[u8]>, zone_names: &[String]) -> String {
-    if let Some(name) = zone_names.get(zone_id as usize).filter(|s| !s.is_empty()) {
+    if let Some(name) = zone_names
+        .get(zone_id as usize)
+        .filter(|s| !s.is_empty() && !s.starts_with("Kalos Zone #"))
+    {
         return name.clone();
     }
     if let Some(zd) = zonedata {
         let off = (zone_id as usize) * 56 + 0x1C;
         if let (Some(&lo), Some(&hi_raw)) = (zd.get(off), zd.get(off + 1)) {
-            let parent = (lo as usize) | (((hi_raw & 1) as usize) << 8);
-            if let Some(name) = zone_names.get(parent).filter(|s| !s.is_empty()) {
+            let parent = (u16::from_le_bytes([lo, hi_raw]) & 0x03FF) as usize;
+            if let Some(name) = zone_names
+                .get(parent)
+                .filter(|s| !s.is_empty() && !s.starts_with("Kalos Zone #"))
+            {
                 return name.clone();
             }
         }
     }
-    format!("Kalos Zone #{zone_id:03}")
+    zone_names
+        .get(zone_id as usize)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("Kalos Zone #{zone_id:03}"))
 }
 
 fn dir_from_npc(face_dir: u16, deg: f32) -> u8 {
@@ -329,6 +341,19 @@ pub fn extract_zone_map_from_garcs(
     map_gr: &[u8],
     zone_names: &[String],
 ) -> Option<ZoneMapSnapshot> {
+    extract_zone_map_from_garcs_centered(zone_id, encdata, map_matrix, map_gr, zone_names, None)
+}
+
+/// Extracts a `ZoneMapSnapshot` using the true `MapMatrix` stride (never clamped to 16) and,
+/// for large seamless Kalos overworld matrices, a 5×5 chunk window centered near `player_tile`.
+pub fn extract_zone_map_from_garcs_centered(
+    zone_id: u16,
+    encdata: &[u8],
+    map_matrix: &[u8],
+    map_gr: &[u8],
+    zone_names: &[String],
+    player_tile: Option<(f32, f32)>,
+) -> Option<ZoneMapSnapshot> {
     let enc_idx = GarcIndex::parse(encdata).ok()?;
     let zonedata = entry_decoded(encdata, &enc_idx, 0);
     let zo_raw = entry_decoded(encdata, &enc_idx, zone_id as usize + 1)?;
@@ -362,16 +387,103 @@ pub fn extract_zone_map_from_garcs(
     if mm0.len() < 8 {
         return None;
     }
-    let mw = (u16::from_le_bytes([mm0[4], mm0[5]]) as usize).clamp(1, 16);
-    let mh = (u16::from_le_bytes([mm0[6], mm0[7]]) as usize).clamp(1, 16);
-    let gw = mw * 40;
-    let gh = mh * 40;
+    let real_mw = u16::from_le_bytes([mm0[4], mm0[5]]) as usize;
+    let real_mh = u16::from_le_bytes([mm0[6], mm0[7]]) as usize;
+    if real_mw == 0 || real_mh == 0 || real_mw > 64 || real_mh > 64 {
+        return None;
+    }
+
+    let max_tile_x = (real_mw * 40) as f32;
+    let max_tile_y = (real_mh * 40) as f32;
+    let (cx0, cx1, cy0, cy1) = if real_mw <= 5 && real_mh <= 5 {
+        (0, real_mw - 1, 0, real_mh - 1)
+    } else {
+        let valid_player = player_tile.filter(|(px, py)| {
+            px.is_finite()
+                && py.is_finite()
+                && *px >= 0.0
+                && *px < max_tile_x
+                && *py >= 0.0
+                && *py < max_tile_y
+        });
+        let focus = if let Some((px, py)) = valid_player {
+            (px, py)
+        } else {
+            let mut sum_x = 0.0f32;
+            let mut sum_y = 0.0f32;
+            let mut cnt = 0usize;
+            for w in &warps {
+                if (0.0..max_tile_x).contains(&w.x) && (0.0..max_tile_y).contains(&w.y) {
+                    sum_x += w.x;
+                    sum_y += w.y;
+                    cnt += 1;
+                }
+            }
+            for t in &trainers {
+                let (tx, ty) = (t.x as f32, t.y as f32);
+                if tx < max_tile_x && ty < max_tile_y {
+                    sum_x += tx;
+                    sum_y += ty;
+                    cnt += 1;
+                }
+            }
+            for it in &items {
+                let (ix, iy) = (it.x as f32, it.y as f32);
+                if ix < max_tile_x && iy < max_tile_y {
+                    sum_x += ix;
+                    sum_y += iy;
+                    cnt += 1;
+                }
+            }
+            for n in &npcs {
+                let (nx, ny) = (n.x as f32, n.y as f32);
+                if nx < max_tile_x && ny < max_tile_y {
+                    sum_x += nx;
+                    sum_y += ny;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                (sum_x / cnt as f32, sum_y / cnt as f32)
+            } else {
+                let mut first_valid = (20.0f32, 20.0f32);
+                'outer: for cy in 0..real_mh {
+                    for cx in 0..real_mw {
+                        let pos = 8 + (cy * real_mw + cx) * 2;
+                        if let Some(id_bytes) = mm0.get(pos..pos + 2) {
+                            let gr_id = u16::from_le_bytes([id_bytes[0], id_bytes[1]]);
+                            if gr_id != 0xFFFF {
+                                first_valid = (cx as f32 * 40.0 + 20.0, cy as f32 * 40.0 + 20.0);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                first_valid
+            }
+        };
+        let pcx = ((focus.0.max(0.0) as usize) / 40).min(real_mw - 1);
+        let pcy = ((focus.1.max(0.0) as usize) / 40).min(real_mh - 1);
+        (
+            pcx.saturating_sub(2),
+            (pcx + 2).min(real_mw - 1),
+            pcy.saturating_sub(2),
+            (pcy + 2).min(real_mh - 1),
+        )
+    };
+
+    let win_chunks_x = cx1 - cx0 + 1;
+    let win_chunks_y = cy1 - cy0 + 1;
+    let gw = win_chunks_x * 40;
+    let gh = win_chunks_y * 40;
+    let base_tile_x = cx0 * 40;
+    let base_tile_y = cy0 * 40;
     let mut grid = vec![0u8; gw * gh];
 
     let gr_idx = GarcIndex::parse(map_gr).ok()?;
-    for cy in 0..mh {
-        for cx in 0..mw {
-            let pos = 8 + (cy * mw + cx) * 2;
+    for cy in cy0..=cy1 {
+        for cx in cx0..=cx1 {
+            let pos = 8 + (cy * real_mw + cx) * 2;
             let Some(id_bytes) = mm0.get(pos..pos + 2) else {
                 continue;
             };
@@ -399,8 +511,8 @@ pub fn extract_zone_map_from_garcs(
                     let Some(t) = tile_hdr.get(t_off..t_off + 4) else {
                         continue;
                     };
-                    let gx = cx * 40 + tx;
-                    let gy = cy * 40 + ty;
+                    let gx = (cx - cx0) * 40 + tx;
+                    let gy = (cy - cy0) * 40 + ty;
                     grid[gy * gw + gx] = classify_xy_tile(t[0], t[1], t[2], t[3]);
                 }
             }
@@ -424,7 +536,7 @@ pub fn extract_zone_map_from_garcs(
         }
     }
 
-    // Tight crop around non-void tiles & map entities with 2-tile padding
+    // Tight crop around non-void tiles, player tile (if inside window), & warps inside window
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (gw, gh, 0usize, 0usize);
     for y in 0..gh {
         for x in 0..gw {
@@ -436,13 +548,27 @@ pub fn extract_zone_map_from_garcs(
             }
         }
     }
+    if let Some((px, py)) = player_tile {
+        if px.is_finite() && py.is_finite() {
+            let lpx = px.floor() as isize - base_tile_x as isize;
+            let lpy = py.floor() as isize - base_tile_y as isize;
+            if lpx >= 0 && lpx < gw as isize && lpy >= 0 && lpy < gh as isize {
+                min_x = min_x.min(lpx as usize);
+                min_y = min_y.min(lpy as usize);
+                max_x = max_x.max(lpx as usize);
+                max_y = max_y.max(lpy as usize);
+            }
+        }
+    }
     for w in &warps {
-        let wx = (w.x.floor() as isize).clamp(0, (gw - 1) as isize) as usize;
-        let wy = (w.y.floor() as isize).clamp(0, (gh - 1) as isize) as usize;
-        min_x = min_x.min(wx);
-        min_y = min_y.min(wy);
-        max_x = max_x.max(wx);
-        max_y = max_y.max(wy);
+        let lwx = w.x.floor() as isize - base_tile_x as isize;
+        let lwy = w.y.floor() as isize - base_tile_y as isize;
+        if lwx >= 0 && lwx < gw as isize && lwy >= 0 && lwy < gh as isize {
+            min_x = min_x.min(lwx as usize);
+            min_y = min_y.min(lwy as usize);
+            max_x = max_x.max(lwx as usize);
+            max_y = max_y.max(lwy as usize);
+        }
     }
     if min_x > max_x || min_y > max_y {
         min_x = 0;
@@ -473,8 +599,8 @@ pub fn extract_zone_map_from_garcs(
         zone_id,
         name,
         map_matrix: matrix_id,
-        origin_x: min_x as u16,
-        origin_y: min_y as u16,
+        origin_x: (base_tile_x + min_x) as u16,
+        origin_y: (base_tile_y + min_y) as u16,
         width: crop_w as u16,
         height: crop_h as u16,
         tiles_hex,
@@ -485,11 +611,25 @@ pub fn extract_zone_map_from_garcs(
     })
 }
 
-/// Refreshes the cached overhead cartography map when active `zone_id` changes or a zone is requested.
-pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32) {
+/// Refreshes the cached overhead cartography map when active `zone_id` or player 40×40 chunk changes.
+pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Option<(f32, f32)>) {
     let req = REQUESTED_ZONE_ID.swap(-1, Ordering::AcqRel);
     let target = if req >= 0 { req } else { active_zone };
-    if target < 0 || CACHED_ZONE_ID.load(Ordering::Acquire) == target {
+    if target < 0 {
+        return;
+    }
+    let chunk_key = match player_tile {
+        Some((px, py)) if px.is_finite() && py.is_finite() && px >= 0.0 && py >= 0.0 => {
+            let cx = ((px as i32) / 40).clamp(0, 255);
+            let cy = ((py as i32) / 40).clamp(0, 255);
+            (cx << 8) | cy
+        }
+        _ => -1,
+    };
+    if req < 0
+        && CACHED_ZONE_ID.load(Ordering::Acquire) == target
+        && (chunk_key < 0 || CACHED_CHUNK_KEY.load(Ordering::Acquire) == chunk_key)
+    {
         return;
     }
     let Some(encdata) = title.romfs_file_slice("a/0/1/2") else {
@@ -502,13 +642,20 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32) {
         return;
     };
     let zone_names = cached_zone_names();
-    if let Some(snap) =
-        extract_zone_map_from_garcs(target as u16, encdata, map_matrix, map_gr, &zone_names)
-    {
+    if let Some(snap) = extract_zone_map_from_garcs_centered(
+        target as u16,
+        encdata,
+        map_matrix,
+        map_gr,
+        &zone_names,
+        player_tile,
+    ) {
         CACHED_ZONE_ID.store(target, Ordering::Release);
+        CACHED_CHUNK_KEY.store(chunk_key, Ordering::Release);
         *LIVE_ZONE_MAP.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
     } else {
         CACHED_ZONE_ID.store(target, Ordering::Release);
+        CACHED_CHUNK_KEY.store(chunk_key, Ordering::Release);
     }
 }
 
@@ -630,5 +777,61 @@ mod tests {
         assert_eq!(tile_at(gx, gy_water), 8);
         // Adjacent border cell at (6,4) upgraded from void 0 -> wall 2
         assert_eq!(tile_at(gx, gy_grass - 1), 2);
+    }
+
+    #[test]
+    fn extracts_windowed_map_from_large_overworld_matrix_with_true_stride() {
+        // Large 20x20 Kalos-scale MapMatrix (real_mw = 20 > 16) with active chunk at (11, 12)
+        // covering tile (461, 484) = chunk local (21, 4)
+        let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        for y in 0..40usize {
+            for x in 0..40usize {
+                if (19..=23).contains(&x) && (2..=6).contains(&y) {
+                    gr0.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]); // Walkable ground
+                } else {
+                    gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0x01]); // Void
+                }
+            }
+        }
+        let gr_mini = pack_mini(*b"GR", &[&gr0]);
+        let map_gr = build_test_garc(&[&gr_mini]);
+
+        let mw = 20usize;
+        let mh = 20usize;
+        let mut mm0 = vec![0xFFu8; 8 + mw * mh * 2];
+        mm0[4..6].copy_from_slice(&(mw as u16).to_le_bytes());
+        mm0[6..8].copy_from_slice(&(mh as u16).to_le_bytes());
+        let target_pos = 8 + (12 * mw + 11) * 2;
+        mm0[target_pos..target_pos + 2].copy_from_slice(&0u16.to_le_bytes());
+        let mm_mini = pack_mini(*b"MM", &[&mm0]);
+        let map_matrix = build_test_garc(&[&mm_mini]);
+
+        let mut zd0 = [0u8; 0x38];
+        zd0[4..6].copy_from_slice(&0u16.to_le_bytes());
+        let ent = vec![0u8; 12];
+        let zo = pack_mini(*b"ZO", &[&zd0, &ent]);
+        let zonedata = vec![0u8; 0x38 * 2];
+        let encdata = build_test_garc(&[&zonedata, &zo]);
+
+        let names = vec!["Lumiose City".to_owned()];
+        let snap = extract_zone_map_from_garcs_centered(
+            0,
+            &encdata,
+            &map_matrix,
+            &map_gr,
+            &names,
+            Some((461.0, 484.0)),
+        )
+        .expect("extract large matrix map");
+
+        assert!(snap.origin_x <= 461 && 461 < snap.origin_x + snap.width);
+        assert!(snap.origin_y <= 484 && 484 < snap.origin_y + snap.height);
+        let lx = (461 - snap.origin_x) as usize;
+        let ly = (484 - snap.origin_y) as usize;
+        let idx = (ly * snap.width as usize + lx) * 2;
+        let tile = u8::from_str_radix(&snap.tiles_hex[idx..idx + 2], 16).unwrap();
+        assert_eq!(tile, 1);
     }
 }

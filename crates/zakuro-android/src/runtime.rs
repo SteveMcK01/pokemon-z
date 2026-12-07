@@ -1159,7 +1159,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         if let Some(sys) = system.as_mut() {
             if let Some(title) = sys.title.as_ref() {
-                pokexy_map::sync_zone_map(title, pokexy_live::live_zone_id());
+                pokexy_map::sync_zone_map(
+                    title,
+                    pokexy_live::live_zone_id(),
+                    pokexy_live::live_player_pose().map(|p| (p.tile_x, p.tile_y)),
+                );
             }
             if pokexy_pc::has_pending_command() {
                 let _ = field_ctrl.restore_active_borrow(

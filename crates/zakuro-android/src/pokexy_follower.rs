@@ -8,7 +8,7 @@ use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_live::{self, SituationPose};
 use crate::pokexy_models::PokemonModelLibrary;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use zakuro_fs::Title;
 use zakuro_gpu::scene3d::{Scene3DCameraHint, Scene3DInstance, Scene3DModel};
 use zakuro_gpu::Gpu;
@@ -16,6 +16,21 @@ use zakuro_gpu::Gpu;
 const TRAIL_CAP: usize = 64;
 const FOLLOW_ARC_DIST: f32 = 17.5;
 const BREADCRUMB_STEP: f32 = 2.0;
+
+static FOLLOWER_STATUS: RwLock<String> = RwLock::new(String::new());
+
+pub fn status_summary() -> String {
+    let s = FOLLOWER_STATUS.read().unwrap_or_else(|e| e.into_inner());
+    if s.is_empty() {
+        "Waiting for overworld".to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+fn set_status(msg: String) {
+    *FOLLOWER_STATUS.write().unwrap_or_else(|e| e.into_inner()) = msg;
+}
 
 pub struct FollowerController {
     library: Option<PokemonModelLibrary>,
@@ -29,6 +44,7 @@ pub struct FollowerController {
     prev_a_pressed: bool,
     active_key: Option<(u16, u8, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
+    status_tick: u32,
 }
 
 impl Default for FollowerController {
@@ -51,12 +67,19 @@ impl FollowerController {
             prev_a_pressed: false,
             active_key: None,
             active_model: None,
+            status_tick: 0,
         }
     }
 
     pub fn attach_title(&mut self, title: &Title) {
         self.clear();
         self.library = PokemonModelLibrary::open(title);
+        let n = self.library.as_ref().map_or(0, |l| l.entry_count());
+        set_status(if n > 0 {
+            format!("Library indexed ({n} entries)")
+        } else {
+            "a/0/0/7 library missing".to_owned()
+        });
     }
 
     pub fn clear(&mut self) {
@@ -66,6 +89,8 @@ impl FollowerController {
         self.interact_hop = 0.0;
         self.active_key = None;
         self.active_model = None;
+        self.status_tick = 0;
+        set_status("Waiting for overworld".to_owned());
     }
 
     pub fn sync_before_frame(
@@ -75,19 +100,39 @@ impl FollowerController {
         in_battle: bool,
         a_pressed: bool,
     ) {
-        if !cfg.following_pokemon || in_battle {
+        self.status_tick = self.status_tick.wrapping_add(1);
+        let update_diag = self.status_tick.is_multiple_of(30);
+
+        if !cfg.following_pokemon {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
+            if update_diag {
+                set_status("Disabled in Settings".to_owned());
+            }
+            return;
+        }
+        if in_battle {
+            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
+            self.prev_a_pressed = a_pressed;
+            if update_diag {
+                set_status("Hidden in battle".to_owned());
+            }
             return;
         }
         let Some(pose) = pokexy_live::live_player_pose() else {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
+            if update_diag {
+                set_status("No Situation6 pose yet".to_owned());
+            }
             return;
         };
         let Some((species, form, is_shiny)) = pokexy_live::live_lead_follower_mon() else {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
+            if update_diag {
+                set_status("No conscious Party mon yet".to_owned());
+            }
             return;
         };
 
@@ -103,8 +148,32 @@ impl FollowerController {
         let Some(model) = self.active_model.as_ref().cloned() else {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
+            let n = self.library.as_ref().map_or(0, |l| l.entry_count());
+            set_status(format!("No 3D model for #{species:03} f{form} (lib={n})"));
             return;
         };
+
+        if update_diag {
+            let st = gpu.scene3d_stats();
+            let sm = model.submeshes.len();
+            let vc: usize = model.submeshes.iter().map(|s| s.positions.len()).sum();
+            let tc = model.submeshes.iter().filter(|s| s.texture.is_some()).count();
+            let cam = if st.locked {
+                format!(
+                    "Cam LOCK m{} P:c{} V:c{} drew {}",
+                    st.mode, st.last_proj_slot, st.last_view_slot, st.instances_drawn
+                )
+            } else {
+                format!(
+                    "Cam NONE (d={} p={} v={})",
+                    st.draws_scanned, st.proj_seen, st.view_seen
+                )
+            };
+            set_status(format!(
+                "#{species:03}{} ({sm}m/{vc}v/{tc}t) · {cam}",
+                if is_shiny { "★" } else { "" }
+            ));
+        }
 
         let p_pos = [pose.world_x, pose.world_y, pose.world_z];
         let a_just_pressed = a_pressed && !self.prev_a_pressed;

@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 4;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 5;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -489,6 +489,18 @@ pub struct RawRomGarcs<'a> {
     pub encdata: Option<&'a [u8]>,
 }
 
+fn resolve_parent_loc_name(zd: &[u8], ind: usize, loc_names: &[String], zone_id: usize) -> String {
+    let name = zd.get(ind..ind + 2).and_then(|b| {
+        let parent = (u16::from_le_bytes([b[0], b[1]]) & 0x03FF) as usize;
+        loc_names
+            .get(parent)
+            .filter(|s| !s.is_empty())
+            .or_else(|| loc_names.get(parent & !1).filter(|s| !s.is_empty()))
+            .cloned()
+    });
+    name.unwrap_or_else(|| format!("Kalos Zone #{zone_id:03}"))
+}
+
 /// Pure buffer-driven builder for `DexCache`, testable cleanly on host without an NCCH image.
 pub fn extract_dex_cache_from_buffers(
     title_id: u64,
@@ -536,15 +548,7 @@ pub fn extract_dex_cache_from_buffers(
                 zone_names.reserve(zcount);
                 for z in 0..zcount {
                     let ind = z * 56 + 0x1C;
-                    let name = zd
-                        .get(ind)
-                        .and_then(|&lo| {
-                            let hi = (*zd.get(ind + 1)? & 1) as usize;
-                            loc_names.get((lo as usize) + (hi << 8)).cloned()
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("Kalos Zone #{z:03}"));
-                    zone_names.push(name);
+                    zone_names.push(resolve_parent_loc_name(zd, ind, &loc_names, z));
                 }
             }
             for e in 1..enc_idx.entries().len() {
@@ -564,13 +568,7 @@ pub fn extract_dex_cache_from_buffers(
                 let zone_id = (e - 1) as u16;
                 let loc_name = zonedata
                     .as_ref()
-                    .and_then(|zd| {
-                        let ind = (zone_id as usize) * 56 + 0x1C;
-                        let lo = *zd.get(ind)? as usize;
-                        let hi = (*zd.get(ind + 1)? & 1) as usize;
-                        loc_names.get(lo + (hi << 8)).cloned()
-                    })
-                    .filter(|s| !s.is_empty())
+                    .map(|zd| resolve_parent_loc_name(zd, (zone_id as usize) * 56 + 0x1C, &loc_names, zone_id as usize))
                     .unwrap_or_else(|| format!("Kalos Zone #{zone_id:03}"));
 
                 let mut merged: BTreeMap<(&'static str, u16), (u8, u8)> = BTreeMap::new();

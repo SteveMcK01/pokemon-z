@@ -52,11 +52,11 @@ final class PokeZFashionDialog {
     private static final int[] CONTACT_COLOR_IDS = {0, 1, 2, 3, 4};
     private static final String[] CONTACT_COLOR_NAMES = {"Brown", "Hazel", "Standard", "Green", "Blue"};
 
-    // Male (Calem) curated non-glitched IDs from PKHeX TrainerFashion6.cs
-    private static final int[] M_HAIR_STYLE_IDS = {0, 1, 2, 3, 4};
-    private static final String[] M_HAIR_STYLE_NAMES = {"Default", "Medium", "Medium Perm", "Short", "Very Short"};
-    private static final int[] M_HAIR_FRONT_IDS = {0, 1};
-    private static final String[] M_HAIR_FRONT_NAMES = {"Default", "Standard Fringe"};
+    // Male (Calem) curated non-glitched IDs from PKHeX TrainerFashion6.cs (ID 0 is Bald under hats)
+    private static final int[] M_HAIR_STYLE_IDS = {1, 2, 3, 4};
+    private static final String[] M_HAIR_STYLE_NAMES = {"Medium", "Medium Perm", "Short", "Very Short"};
+    private static final int[] M_HAIR_FRONT_IDS = {1};
+    private static final String[] M_HAIR_FRONT_NAMES = {"Default Hair"};
 
     private static final int[] M_HAT_IDS = {
         0, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23
@@ -517,7 +517,7 @@ final class PokeZFashionDialog {
         selectById(spSkin, SKIN_IDS, 1);           // Light-tan skin
         selectById(spHairColor, HAIR_COLOR_IDS, 1);// Brown hair
         selectById(spHairStyle, M_HAIR_STYLE_IDS, 1); // Medium shaggy
-        selectById(spHairFront, M_HAIR_FRONT_IDS, 0); // Default fringe
+        selectById(spHairFront, M_HAIR_FRONT_IDS, 1); // Default hair under beanie (0 = bald)
         selectById(spHat, M_HAT_IDS, 18);          // Knit Cap -> Forest Green Beanie
         selectById(spHatAcc, M_HAT_ACC_IDS, 0);    // None
         selectById(spTop, M_TOP_IDS, 19);          // Hoodie -> Charcoal + White Drawstrings
@@ -694,8 +694,8 @@ final class PokeZFashionDialog {
         out.put("contacts", cbContacts != null && cbContacts.isChecked());
         out.put("contact_color", selectedId(spContactColor, CONTACT_COLOR_IDS));
         if (curGender == 0) {
-            out.put("hair_style", selectedId(spHairStyle, M_HAIR_STYLE_IDS));
-            out.put("hair_front", selectedId(spHairFront, M_HAIR_FRONT_IDS));
+            out.put("hair_style", Math.max(1, selectedId(spHairStyle, M_HAIR_STYLE_IDS)));
+            out.put("hair_front", Math.max(1, selectedId(spHairFront, M_HAIR_FRONT_IDS)));
             out.put("hat", selectedId(spHat, M_HAT_IDS));
             out.put("hat_accessory", selectedId(spHatAcc, M_HAT_ACC_IDS));
             out.put("top", selectedId(spTop, M_TOP_IDS));
@@ -862,6 +862,7 @@ final class PokeZFashionDialog {
         skateboardCb.setOnClickListener(v -> saveLiveFlags.run());
 
         String customSummary = "Grayscale 3D Assets: Ready (loaded at ROM boot)";
+        String followerSummary = "";
         if (gameRunning) {
             try {
                 JSONObject st = new JSONObject(nativeCustomAssetsStatusJson());
@@ -870,12 +871,19 @@ final class PokeZFashionDialog {
                         + st.optInt("custom_boy_garcs_patched") + " GARCs) · "
                         + st.optInt("skateboard_models_patched") + " Skateboard 3D · "
                         + st.optInt("skateboard_texts_patched") + " text files";
+                String fs = st.optString("follower_status", "");
+                if (!fs.isEmpty()) followerSummary = "3D Follower: " + fs;
             } catch (Exception ignored) {
             }
         }
         TextView customStatusTv = label(customSummary, 11, KALOS_GOLD, false);
         customStatusTv.setPadding(0, dp(4), 0, 0);
         c.addView(customStatusTv);
+        if (!followerSummary.isEmpty()) {
+            TextView followerStatusTv = label(followerSummary, 11, KALOS_BLUE, false);
+            followerStatusTv.setPadding(0, dp(2), 0, 0);
+            c.addView(followerStatusTv);
+        }
 
         if (gameRunning) {
             Button cheatBtn = new Button(activity);

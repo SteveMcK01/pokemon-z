@@ -3574,7 +3574,7 @@ fn project_and_draw_placed<M: GpuMemory>(
         _ => 4u32,
     };
 
-    let mut mask_reg = t.depth_color_mask_reg | 1 | (0xF << 8);
+    let mut mask_reg = (t.depth_color_mask_reg & !(0x7 << 4)) | 1 | (5 << 4) | (0xF << 8);
     if depth_write {
         mask_reg |= 1 << 12;
     } else {
@@ -3592,7 +3592,13 @@ fn project_and_draw_placed<M: GpuMemory>(
     // Transform normal direction [0.35, 0.85, 0.40] lighting in world space.
     for (i, &pos) in positions.iter().enumerate() {
         let wp = crate::scene3d::mul_mat4_vec4(model, [pos[0], pos[1], pos[2], 1.0]);
-        let eye = crate::scene3d::mul_mat4_vec4(&cap.view, wp);
+        let rel = [
+            wp[0] - cap.world_offset[0],
+            wp[1] - cap.world_offset[1],
+            wp[2] - cap.world_offset[2],
+            1.0,
+        ];
+        let eye = crate::scene3d::mul_mat4_vec4(&cap.view, rel);
         let clip = crate::scene3d::mul_mat4_vec4(&cap.proj, eye);
         let w = clip[3];
         if !w.is_finite() || w <= 0.5 {

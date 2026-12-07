@@ -43,17 +43,16 @@ pub struct CustomAssetsStatus {
     pub custom_boy_garcs_patched: usize,
     pub skateboard_models_patched: usize,
     pub skateboard_texts_patched: usize,
+    pub follower_status: String,
 }
 
 static STATUS: RwLock<Option<CustomAssetsStatus>> = RwLock::new(None);
 
 pub fn status_json() -> String {
     let guard = STATUS.read().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some(st) => serde_json::to_string(st).unwrap_or_else(|_| "{}".to_owned()),
-        None => serde_json::to_string(&CustomAssetsStatus::default())
-            .unwrap_or_else(|_| "{}".to_owned()),
-    }
+    let mut st = guard.clone().unwrap_or_default();
+    st.follower_status = crate::pokexy_follower::status_summary();
+    serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_owned())
 }
 
 /// Scans XY clothing/overworld GARCs & English GameText/StoryText using zero-copy RomFS slices

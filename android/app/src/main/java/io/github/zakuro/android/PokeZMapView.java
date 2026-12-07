@@ -54,6 +54,7 @@ final class PokeZMapView extends View {
     private boolean hasPlayer;
     private int playerRot;
 
+    private boolean miniMode = false;
     private boolean showExits = true, showTrainers = true, showItems = true, showNpcs = true;
     private float zoom = 14f;
     private float panX, panY;
@@ -118,6 +119,17 @@ final class PokeZMapView extends View {
 
     void setOnPoiSelectedListener(OnPoiSelectedListener l) {
         this.listener = l;
+    }
+
+    void setMiniMode(boolean mini) {
+        this.miniMode = mini;
+        if (mini) {
+            this.zoom = dp(6);
+            this.panX = 0f;
+            this.panY = 0f;
+            this.initializedCenter = true;
+        }
+        invalidate();
     }
 
     void setFilters(boolean exits, boolean trainersVisible, boolean items, boolean npcs) {
@@ -232,12 +244,20 @@ final class PokeZMapView extends View {
             }
         }
         if (!initializedCenter) {
-            zoom = dp(10);
+            zoom = dp(miniMode ? 6 : 10);
             panX = 0f;
             panY = 0f;
             initializedCenter = true;
         }
         invalidate();
+    }
+
+    private boolean playerInExtractedBounds() {
+        return hasPlayer
+                && playerX >= originX - 8
+                && playerX <= originX + mapW + 8
+                && playerY >= originY - 8
+                && playerY <= originY + mapH + 8;
     }
 
     @Override
@@ -247,14 +267,18 @@ final class PokeZMapView extends View {
         if (mapW <= 0 || mapH <= 0 || tiles.length < mapW * mapH) {
             fillPaint.setColor(0xff94a3b8);
             textPaint.setColor(0xff94a3b8);
-            canvas.drawText("Enter overworld zone to render Kalos map.", dp(14), getHeight() * 0.5f, textPaint);
+            canvas.drawText(miniMode ? "Loading Kalos map..." : "Enter overworld zone to render Kalos map.",
+                    dp(10), getHeight() * 0.5f, textPaint);
             return;
         }
 
-        float focusX = hasPlayer ? (playerX - originX) : (mapW * 0.5f);
-        float focusY = hasPlayer ? (playerY - originY) : (mapH * 0.5f);
-        float baseLeft = getWidth() * 0.5f - focusX * zoom + panX;
-        float baseTop = getHeight() * 0.5f - focusY * zoom + panY;
+        boolean inBounds = playerInExtractedBounds();
+        float focusX = inBounds ? (playerX - originX) : (mapW * 0.5f);
+        float focusY = inBounds ? (playerY - originY) : (mapH * 0.5f);
+        float pxPan = miniMode ? 0f : panX;
+        float pyPan = miniMode ? 0f : panY;
+        float baseLeft = getWidth() * 0.5f - focusX * zoom + pxPan;
+        float baseTop = getHeight() * 0.5f - focusY * zoom + pyPan;
 
         int x0 = Math.max(0, (int) Math.floor(-baseLeft / zoom) - 1);
         int y0 = Math.max(0, (int) Math.floor(-baseTop / zoom) - 1);
@@ -360,7 +384,18 @@ final class PokeZMapView extends View {
                     py + (float) Math.cos(ang) * rad * 0.7f, rad * 0.36f, fillPaint);
         }
 
-        // Legend bar overlay
+        // Legend bar overlay (compact in miniMode)
+        if (miniMode) {
+            if (hasPlayer) {
+                fillPaint.setColor(0xaa0f172a);
+                canvas.drawRect(0, 0, getWidth(), dp(15), fillPaint);
+                textPaint.setColor(0xffcbd5e1);
+                textPaint.setTextSize(dp(8.5f));
+                canvas.drawText(String.format(java.util.Locale.ROOT, "(%.0f, %.0f)", playerX, playerY),
+                        dp(6), dp(11), textPaint);
+            }
+            return;
+        }
         fillPaint.setColor(0xb00f172a);
         canvas.drawRect(0, 0, getWidth(), dp(20), fillPaint);
         textPaint.setColor(0xffe2e8f0);
@@ -373,7 +408,7 @@ final class PokeZMapView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (mapW <= 0 || mapH <= 0) return false;
+        if (miniMode || mapW <= 0 || mapH <= 0) return false;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 getParent().requestDisallowInterceptTouchEvent(true);
@@ -409,8 +444,9 @@ final class PokeZMapView extends View {
     }
 
     private void pickNearestPoi(float sx, float sy) {
-        float focusX = hasPlayer ? (playerX - originX) : (mapW * 0.5f);
-        float focusY = hasPlayer ? (playerY - originY) : (mapH * 0.5f);
+        boolean inBounds = playerInExtractedBounds();
+        float focusX = inBounds ? (playerX - originX) : (mapW * 0.5f);
+        float focusY = inBounds ? (playerY - originY) : (mapH * 0.5f);
         float baseLeft = getWidth() * 0.5f - focusX * zoom + panX;
         float baseTop = getHeight() * 0.5f - focusY * zoom + panY;
 

@@ -70,15 +70,15 @@ static AUTO_EQUIPPED_ONCE: AtomicBool = AtomicBool::new(false);
 
 /// Exact Pokémon Grayscale Custom Boy outfit preset mapped onto XY Male (`Calem`) `TrainerFashion6`:
 /// Forest Green Knit Cap (`hat=18`), Dark Charcoal Hoodie w/ White Drawstrings (`top=19`),
-/// Light Skin (`1`), Shaggy Medium Brown Hair (`1`/`1`), Green/Teal Lenses (`3`),
-/// Cuffed Blue Jeans (`bottom=5`), Black Skate Sneakers (`shoes=9`), No Bag (`bag=0`).
+/// Light Skin (`1`), Medium Brown Hair (`hair_style=1`, `hair_front=1` — note `0` is Bald in XY!),
+/// Green/Teal Lenses (`3`), Cuffed Blue Jeans (`bottom=5`), Black Skate Sneakers (`shoes=9`), No Bag (`bag=0`).
 pub fn grayscale_custom_boy_fields() -> FashionFields {
     FashionFields {
         gender: 0,
         skin: 1,
         hair_color: 1,
         hair_style: 1,
-        hair_front: 0,
+        hair_front: 1,
         hat: 18,
         hat_accessory: 0,
         top: 19,
@@ -318,6 +318,28 @@ pub fn maybe_auto_equip_grayscale_boy(
         return None;
     }
     let cur = decode_fashion(&ms[TRAINER_FASHION_OFFSET..TRAINER_FASHION_OFFSET + 16], 0);
+    // Auto-repair legacy Grayscale beanie saves that had hair_front/hair_style == 0 (Bald in XY):
+    if cur.hat == 18 && (cur.hair_front == 0 || cur.hair_style == 0) {
+        let mut repaired = cur;
+        if repaired.hair_front == 0 {
+            repaired.hair_front = 1;
+        }
+        if repaired.hair_style == 0 {
+            repaired.hair_style = 1;
+        }
+        let encoded = encode_fashion(&ms[TRAINER_FASHION_OFFSET..TRAINER_FASHION_OFFSET + 16], &repaired);
+        mem.write_bytes(base + TRAINER_FASHION_OFFSET as u32, &encoded);
+        AUTO_EQUIPPED_ONCE.store(true, Ordering::Release);
+        *LIVE_FASHION.write().unwrap_or_else(|e| e.into_inner()) = Some(FashionSnapshot {
+            ok: true,
+            trainer_name: ot,
+            gender: 0,
+            boutique_unlocked: false,
+            safe_to_edit: true,
+            fields: decode_fashion(&encoded, 0),
+        });
+        return Some("Restored hair under Grayscale beanie! Step through a doorway to refresh 3D model.".to_owned());
+    }
     // Only auto-upgrade from default starting outfit (red/blue/black logo cap + starting zipped jacket);
     // skip pajamas (top=10) during Vaniville intro and skip already-customized wardrobes.
     if cur.top != 1 || !(2..=4).contains(&cur.hat) {
@@ -545,6 +567,10 @@ mod tests {
         assert_eq!(snap.fields, outfit);
 
         let boy = grayscale_custom_boy_fields();
+        assert_eq!(boy.hair_front, 1);
+        assert_eq!(boy.hair_style, 1);
+        assert_eq!(boy.hat, 18);
+        assert_eq!(boy.top, 19);
         let raw_boy = encode_fashion(&[0u8; 16], &boy);
         assert_eq!(decode_fashion(&raw_boy, 0), boy);
     }
