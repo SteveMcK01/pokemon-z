@@ -113,6 +113,45 @@ final class PokeZHudOverlay {
         renderRepelBanner();
     }
 
+    boolean isLiveMapActive() {
+        boolean inBattle = lastLiveObj != null && lastLiveObj.optBoolean("in_battle");
+        return cfg.pipEnabled && !cfg.pipCollapsed && pipScreen == 0 && dexReady && !inBattle;
+    }
+
+    /** High-frequency minimap update (~120 ms) while MAP PiP tab is open so dot & chunks follow smoothly. */
+    void tickMapFast() {
+        if (!isLiveMapActive()) return;
+        String raw = PokeZCompanion.nativeLiveHudJson();
+        if (raw != null && !raw.equals(lastLiveJson)) {
+            lastLiveJson = raw;
+            try {
+                lastLiveObj = new JSONObject(raw);
+            } catch (Exception ignored) {
+            }
+        }
+        int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
+        String mapRaw = PokeZCompanion.nativeZoneMapJson();
+        if (mapRaw != null && !mapRaw.equals(lastMapJson)) {
+            lastMapJson = mapRaw;
+            try {
+                lastMapObj = new JSONObject(mapRaw);
+                pipMapView.setMapData(lastMapObj);
+            } catch (Exception ignored) {
+            }
+        }
+        if (zoneId >= 0 && (lastMapObj == null || lastMapObj.optInt("zone_id", -1) != zoneId)) {
+            PokeZCompanion.nativeRequestZoneMap(zoneId);
+        }
+        if (lastLiveObj != null) {
+            pipMapView.updatePlayer(
+                    (float) lastLiveObj.optDouble("player_tx"),
+                    (float) lastLiveObj.optDouble("player_ty"),
+                    lastLiveObj.optInt("player_rot"),
+                    zoneId >= 0);
+        }
+        updatePipMapHeader();
+    }
+
     void tick() {
         if (!dexReady && System.currentTimeMillis() - lastDexCheckMs > 3000L) {
             lastDexCheckMs = System.currentTimeMillis();

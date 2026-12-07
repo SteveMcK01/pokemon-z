@@ -120,7 +120,45 @@ impl PokemonModelLibrary {
                 }
             }
         }
+        // Fallback: walk backward from `hit` in case the mesh BCH doesn't repeat the pmXXXX tag
+        let back_start = hit.saturating_sub(3);
+        for cand in (back_start..=hit.min(count - 1)).rev() {
+            if let Some(bytes) = self.entry_bytes(cand) {
+                let mut has_mesh = false;
+                pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                    if !pokexy_bch::extract_bch_meshes(bch).is_empty() {
+                        has_mesh = true;
+                    }
+                });
+                if has_mesh {
+                    return Some(cand);
+                }
+            }
+        }
         None
+    }
+
+    /// Compact probe summary when a species fails to load (used once in UI diagnostics).
+    pub fn debug_probe_summary(&self, _species: u16) -> String {
+        let count = self.index.entries().len();
+        let hex4 = |idx: usize| -> String {
+            match self.entry_bytes(idx) {
+                Some(b) if b.len() >= 4 => format!("{:02X}{:02X}{:02X}{:02X}", b[0], b[1], b[2], b[3]),
+                Some(b) => format!("len{}", b.len()),
+                None => "none".to_owned(),
+            }
+        };
+        let mut tags = 0usize;
+        let mut bchs = 0usize;
+        for idx in 0..count.min(40) {
+            if let Some(bytes) = self.entry_bytes(idx) {
+                if pokexy_bch::probe_entry_species_tag(bytes).is_some() {
+                    tags += 1;
+                }
+                pokexy_bch::visit_entry_bchs(bytes, |_| bchs += 1);
+            }
+        }
+        format!("e0={} e9={} bch={bchs} tags={tags}", hex4(0), hex4(9))
     }
 
     /// Binary-searches `a/0/0/7` for `(species, form)`, with a strided fallback scan so every

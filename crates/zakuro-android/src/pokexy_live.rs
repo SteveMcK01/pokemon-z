@@ -25,6 +25,9 @@ static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
 static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
 
 const KNOWN_SITUATION_ADDRS: [u32; 2] = [0x08C6_7190, 0x08C6_E884];
+/// Live `Situation6` struct in XY v1.5 RAM (`+0x02` current `zone_id`, `+0x06` rot, `+0x10/+0x14/+0x18` X/Y/Z).
+/// On XY v1.0 (`delta = -0x10`), this resolves to `0x08C6_709C` (`+0x02 = 0x08C6_709E`).
+pub const LIVE_SITUATION_V15: u32 = 0x08C6_70AC;
 const SITUATION_SCAN_START: u32 = 0x08C6_4000;
 const SITUATION_SCAN_END: u32 = 0x08C6_E000;
 const WARP_MAGIC_ADDR: u32 = 0x0880_3C20;
@@ -423,28 +426,27 @@ pub struct SituationPose {
     pub rot: u16,
 }
 
-/// Validates a 0x100-byte `Situation6` slice and extracts `(zone_id, world_x/y/z, tile_x/y, rot)`.
-pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
-    if buf.len() < 0xF8 {
+/// Parses the live head (`0x20` bytes) of `Situation6` (`0x08C6_70AC` v1.5 / `0x08C6_709C` v1.0)
+/// WITHOUT requiring `+0xF4` backup equality so indoor/outdoor zone transitions & live XYZ always track.
+pub fn parse_live_situation_head(buf: &[u8]) -> Option<SituationPose> {
+    if buf.len() < 0x1C {
         return None;
     }
     let m1 = u16::from_le_bytes([buf[0x02], buf[0x03]]);
     if m1 == 0 || m1 > MAX_XY_ZONE_ID {
         return None;
     }
-    let m2 = u16::from_le_bytes([buf[0xF4], buf[0xF5]]);
-    if m1 != m2 {
-        return None;
-    }
-    let r1 = u16::from_le_bytes([buf[0x06], buf[0x07]]);
-    let r2 = u16::from_le_bytes([buf[0xF6], buf[0xF7]]);
-    if r1 != r2 {
-        return None;
-    }
+    let rot = u16::from_le_bytes([buf[0x06], buf[0x07]]);
     let x = f32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]);
     let y = f32::from_le_bytes([buf[0x14], buf[0x15], buf[0x16], buf[0x17]]);
     let z = f32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() || x.abs() > 20_000.0 || y.abs() > 5_000.0 || z.abs() > 20_000.0 {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !z.is_finite()
+        || x.abs() > 20_000.0
+        || y.abs() > 5_000.0
+        || z.abs() > 20_000.0
+    {
         return None;
     }
     if x == 0.0 && z == 0.0 {
@@ -457,8 +459,22 @@ pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
         world_x: x,
         world_y: y,
         world_z: z,
-        rot: r1,
+        rot,
     })
+}
+
+/// Validates a 0x100-byte `Situation6` slice and extracts `(zone_id, world_x/y/z, tile_x/y, rot)`.
+pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
+    if buf.len() < 0xF8 {
+        return None;
+    }
+    let pose = parse_live_situation_head(buf)?;
+    let m2 = u16::from_le_bytes([buf[0xF4], buf[0xF5]]);
+    let r2 = u16::from_le_bytes([buf[0xF6], buf[0xF7]]);
+    if pose.zone_id != m2 || pose.rot != r2 {
+        return None;
+    }
+    Some(pose)
 }
 
 /// Validates a 0x100-byte `Situation6` slice where offsets match `PKHeX/Situation6.cs`.
@@ -505,6 +521,27 @@ fn check_situation_addr(mem: &mut zakuro_core::memory::Memory, base: u32) -> Opt
     let mut buf = [0u8; 0xF8];
     mem.read_bytes(base, &mut buf);
     parse_situation_slice(&buf)
+}
+
+fn read_live_situation_direct(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+) -> Option<(u32, SituationPose)> {
+    for addr in [
+        addr_with_delta(LIVE_SITUATION_V15, delta),
+        LIVE_SITUATION_V15,
+        LIVE_SITUATION_V15.wrapping_sub(0x10),
+    ] {
+        if !mem.is_readable(addr, 0x20) {
+            continue;
+        }
+        let mut buf = [0u8; 0x20];
+        mem.read_bytes(addr, &mut buf);
+        if let Some(pose) = parse_live_situation_head(&buf) {
+            return Some((addr, pose));
+        }
+    }
+    None
 }
 
 fn probe_party_slot0_valid(mem: &mut zakuro_core::memory::Memory, base: u32) -> bool {
@@ -766,7 +803,17 @@ impl LiveZoneTracker {
             force_refresh = true;
         }
 
-        if let Some(base) = self.situation_base {
+        if let Some((addr, pose)) = read_live_situation_direct(mem, delta) {
+            if self.situation_base != Some(addr) {
+                log::info!("Radar: locked live Situation6 at 0x{addr:08X} (zone {})", pose.zone_id);
+                self.situation_base = Some(addr);
+            }
+            self.last_pose = Some(pose);
+            *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
+            if pose.zone_id as i32 != live_zone_id() {
+                self.publish_zone(pose.zone_id as i32, 1);
+            }
+        } else if let Some(base) = self.situation_base {
             if let Some(pose) = check_situation_addr(mem, base) {
                 self.last_pose = Some(pose);
                 *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
@@ -779,19 +826,38 @@ impl LiveZoneTracker {
         }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        // Push smooth real-time coordinate updates into cached LIVE_HUD between full refreshes
+        if self.frame_counter.is_multiple_of(4) {
+            if let Some(pose) = self.last_pose {
+                if let Ok(mut guard) = LIVE_HUD.write() {
+                    if let Some(snap) = guard.as_mut() {
+                        if snap.zone_id != pose.zone_id as i32
+                            || (snap.player_tx - pose.tile_x).abs() >= 0.10
+                            || (snap.player_ty - pose.tile_y).abs() >= 0.10
+                            || snap.player_rot != pose.rot
+                        {
+                            snap.zone_id = pose.zone_id as i32;
+                            snap.player_tx = pose.tile_x;
+                            snap.player_ty = pose.tile_y;
+                            snap.player_rot = pose.rot;
+                        }
+                    }
+                }
+            }
+        }
+
         let interval = if in_battle_scene { 15 } else { 20 };
         if !force_refresh && !self.frame_counter.is_multiple_of(interval) {
             return toast;
         }
 
         // 1) Active Kalos zone update
-        if let Some(base) = self.situation_base {
-            if let Some(pose) = check_situation_addr(mem, base) {
+        if self.situation_base.is_none() {
+            if let Some((addr, pose)) = read_live_situation_direct(mem, delta) {
+                self.situation_base = Some(addr);
                 self.last_pose = Some(pose);
-                *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
+                log::info!("Radar: locked live Situation6 at 0x{addr:08X} (zone {})", pose.zone_id);
                 self.publish_zone(pose.zone_id as i32, 1);
-            } else {
-                self.situation_base = None;
             }
         }
         if self.situation_base.is_none() {
@@ -1028,6 +1094,13 @@ mod tests {
 
         buf[0xF4] = 99;
         assert_eq!(match_situation_slice(&buf), None);
+
+        // Live Situation6 head still reads updated indoor zone even when +0xF4 backup differs
+        buf[0x02..0x04].copy_from_slice(&359u16.to_le_bytes());
+        let live_pose = parse_live_situation_head(&buf).expect("live situation head");
+        assert_eq!(live_pose.zone_id, 359);
+        assert!((live_pose.tile_x - 20.0).abs() < 0.01);
+        assert!((live_pose.tile_y - 27.0).abs() < 0.01);
     }
 
     #[test]

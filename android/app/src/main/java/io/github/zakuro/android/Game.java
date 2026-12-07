@@ -171,6 +171,14 @@ public final class Game extends NativeActivity {
             hud.postDelayed(this, 1000);
         }
     };
+    private final Runnable mapTick = new Runnable() {
+        public void run() {
+            if (pokezHud != null && !menuOpen && !isFinishing() && pokezHud.isLiveMapActive()) {
+                pokezHud.tickMapFast();
+            }
+            hud.postDelayed(this, 120);
+        }
+    };
     public void updateNativeStats(String text) { runOnUiThread(() -> nativeStats = text == null ? "" : text); }
     /** The game's software keyboard: buttons one per line, left to right, the last confirms. */
     public void showKeyboard(String hint, String text, int maxLength, String buttons, boolean refused) { runOnUiThread(() -> {
@@ -257,6 +265,7 @@ public final class Game extends NativeActivity {
         inputManager=(android.hardware.input.InputManager)getSystemService(INPUT_SERVICE);
         inputManager.registerInputDeviceListener(inputListener,hud); updateTouchVisibility();
         hud.post(clock);
+        hud.post(mapTick);
     }
     @Override public void onBackPressed() { pauseMenu(); }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -543,6 +552,7 @@ public final class Game extends NativeActivity {
             registerReceiver(batteryReceiver,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)); batteryRegistered=true;
         }
         hud.removeCallbacks(clock); hud.post(clock);
+        hud.removeCallbacks(mapTick); hud.post(mapTick);
     }
     /** True when the stored settings differ from the running ones only in what the Java HUD draws. */
     private static boolean onlyHudChanged(GameSettings running, GameSettings stored) {

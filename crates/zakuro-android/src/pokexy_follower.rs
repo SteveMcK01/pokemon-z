@@ -149,7 +149,12 @@ impl FollowerController {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
             let n = self.library.as_ref().map_or(0, |l| l.entry_count());
-            set_status(format!("No 3D model for #{species:03} f{form} (lib={n})"));
+            let probe = self
+                .library
+                .as_ref()
+                .map(|l| l.debug_probe_summary(species))
+                .unwrap_or_default();
+            set_status(format!("No 3D model #{species:03} f{form} (lib={n} {probe})"));
             return;
         };
 

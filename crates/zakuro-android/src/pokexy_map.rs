@@ -2,7 +2,7 @@
 //! Uses zero-copy RomFS slicing + strict bounds checks so only the active zone's tiles and entities are decoded.
 
 use crate::garc::GarcIndex;
-use crate::pokexy_dex::{cached_zone_names, try_decompress_lz11};
+use crate::pokexy_dex::{cached_loc_names, cached_zone_names, try_decompress_lz11};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -175,12 +175,24 @@ fn classify_warp_kind(dest_name: &str) -> &'static str {
     }
 }
 
-fn zone_display_name(zone_id: u16, zonedata: Option<&[u8]>, zone_names: &[String]) -> String {
+fn zone_display_name(
+    zone_id: u16,
+    zo0: Option<&[u8]>,
+    zonedata: Option<&[u8]>,
+    zone_names: &[String],
+    loc_names: &[String],
+) -> String {
     if let Some(name) = zone_names
         .get(zone_id as usize)
         .filter(|s| !s.is_empty() && !s.starts_with("Kalos Zone #"))
     {
         return name.clone();
+    }
+    if let Some(zd0) = zo0.filter(|b| b.len() >= 0x1E) {
+        let parent = (u16::from_le_bytes([zd0[0x1C], zd0[0x1D]]) & 0x03FF) as usize;
+        if let Some(name) = loc_names.get(parent).filter(|s| !s.is_empty()) {
+            return name.clone();
+        }
     }
     if let Some(zd) = zonedata {
         let off = (zone_id as usize) * 56 + 0x1C;
@@ -190,6 +202,9 @@ fn zone_display_name(zone_id: u16, zonedata: Option<&[u8]>, zone_names: &[String
                 .get(parent)
                 .filter(|s| !s.is_empty() && !s.starts_with("Kalos Zone #"))
             {
+                return name.clone();
+            }
+            if let Some(name) = loc_names.get(parent).filter(|s| !s.is_empty()) {
                 return name.clone();
             }
         }
@@ -317,7 +332,7 @@ fn parse_zone_entities(
         if !(0.0..1024.0).contains(&tx) || !(0.0..1024.0).contains(&ty) {
             continue;
         }
-        let dest_name = zone_display_name(dest_zone, zonedata, zone_names);
+        let dest_name = zone_display_name(dest_zone, None, zonedata, zone_names, &[]);
         let kind = classify_warp_kind(&dest_name);
         warps.push(MapWarp {
             x: tx,
@@ -594,7 +609,8 @@ pub fn extract_zone_map_from_garcs_centered(
         }
     }
 
-    let name = zone_display_name(zone_id, zonedata.as_deref(), zone_names);
+    let loc_names = cached_loc_names();
+    let name = zone_display_name(zone_id, Some(zd_entry), zonedata.as_deref(), zone_names, &loc_names);
     Some(ZoneMapSnapshot {
         zone_id,
         name,

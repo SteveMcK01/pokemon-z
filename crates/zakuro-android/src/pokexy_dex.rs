@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 6;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -75,6 +75,11 @@ static SPECIES_BASE_STATS: RwLock<[[u8; 6]; MAX_XY_SPECIES + 1]> =
     RwLock::new([[50; 6]; MAX_XY_SPECIES + 1]);
 static SPECIES_FIELD_MASK: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static LOC_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+pub fn cached_loc_names() -> Vec<String> {
+    LOC_NAMES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Extracts the 9-bit Kalos field-move compatibility bitmask from `PersonalInfoXY` (`0x28..0x38`) and level-up moves.
 pub fn extract_field_hm_mask(personal_slice: &[u8], learnset: &[[u16; 2]]) -> u16 {
@@ -216,7 +221,7 @@ pub fn min_exp_for_level(growth: u8, level: u8) -> u32 {
     exp.max(0) as u32
 }
 
-fn populate_species_cache(species: &[DexSpecies], zone_names: &[String]) {
+fn populate_species_cache(species: &[DexSpecies], zone_names: &[String], loc_names: &[String]) {
     if let Ok(mut guard) = SPECIES_GROWTH.write() {
         for s in species {
             let idx = s.id as usize;
@@ -243,6 +248,9 @@ fn populate_species_cache(species: &[DexSpecies], zone_names: &[String]) {
     }
     if let Ok(mut guard) = ZONE_NAMES.write() {
         *guard = zone_names.to_vec();
+    }
+    if let Ok(mut guard) = LOC_NAMES.write() {
+        *guard = loc_names.to_vec();
     }
 }
 
@@ -284,6 +292,8 @@ pub struct DexCache {
     pub abilities: Vec<String>,
     pub items: Vec<String>,
     pub zone_names: Vec<String>,
+    #[serde(default)]
+    pub loc_names: Vec<String>,
     pub moves: Vec<DexMove>,
     pub species: Vec<DexSpecies>,
     pub zones: Vec<DexZone>,
@@ -439,6 +449,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         #[serde(default)]
         zone_names: Vec<String>,
         #[serde(default)]
+        loc_names: Vec<String>,
+        #[serde(default)]
         species: Vec<GrowthEntry>,
     }
     let Ok(c) = serde_json::from_str::<PartialCache>(&text) else {
@@ -475,6 +487,9 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         }
         if let Ok(mut guard) = ZONE_NAMES.write() {
             *guard = c.zone_names;
+        }
+        if let Ok(mut guard) = LOC_NAMES.write() {
+            *guard = c.loc_names;
         }
     }
     matches
@@ -542,7 +557,14 @@ pub fn extract_dex_cache_from_buffers(
     let mut species_zones: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
     if let Some(enc_garc) = rom.encdata {
         if let Ok(enc_idx) = GarcIndex::parse(enc_garc) {
-            let zonedata = entry_decoded(enc_garc, &enc_idx, 0);
+            let n_entries = enc_idx.entries().len();
+            let is_master_zonedata = |b: &[u8]| {
+                !b.starts_with(b"ZO") && b.len() >= 56 && b.len() % 56 == 0
+            };
+            let zonedata = [0usize, n_entries.saturating_sub(1)]
+                .into_iter()
+                .filter_map(|idx| entry_decoded(enc_garc, &enc_idx, idx))
+                .find(|b| is_master_zonedata(b));
             if let Some(zd) = zonedata.as_ref() {
                 let zcount = zd.len() / 56;
                 zone_names.reserve(zcount);
@@ -551,7 +573,7 @@ pub fn extract_dex_cache_from_buffers(
                     zone_names.push(resolve_parent_loc_name(zd, ind, &loc_names, z));
                 }
             }
-            for e in 1..enc_idx.entries().len() {
+            for e in 1..n_entries {
                 let Some(ed_raw) = entry_decoded(enc_garc, &enc_idx, e) else {
                     continue;
                 };
@@ -718,7 +740,7 @@ pub fn extract_dex_cache_from_buffers(
         });
     }
 
-    populate_species_cache(&species_out, &zone_names);
+    populate_species_cache(&species_out, &zone_names, &loc_names);
 
     let _meta = MetaFlags {
         schema_version: DEX_CACHE_SCHEMA_VERSION,
@@ -735,6 +757,7 @@ pub fn extract_dex_cache_from_buffers(
         abilities: ability_names.into_iter().take(200).collect(),
         items: item_names.into_iter().take(760).collect(),
         zone_names,
+        loc_names,
         moves: moves_out,
         species: species_out,
         zones,

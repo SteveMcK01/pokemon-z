@@ -332,7 +332,7 @@ impl BchHeader {
             (raw_ext_addr, raw_ext_len),
             (reloc_addr, reloc_len),
         ] {
-            if a as u64 + l as u64 > len {
+            if l > 0 && a as u64 + l as u64 > len {
                 return None;
             }
         }
@@ -367,6 +367,19 @@ impl BchHeader {
         }
     }
 
+    fn section_addr_for_reloc(&self, source_sec: u32, target_sec: u32) -> u32 {
+        // Index16 high bit applies only when relocating into GPU command buffers (source 2 / 3),
+        // not when Contents pointers (source 0) reference RawData/RawExt (Ohana3DS BCH.cs).
+        if !matches!(source_sec, 2 | 3) {
+            return match target_sec {
+                7 => self.raw_data_addr,
+                12 => self.raw_ext_addr,
+                _ => self.section_addr(target_sec),
+            };
+        }
+        self.section_addr(target_sec)
+    }
+
     fn legacy_reloc_diff(&self, target: u32) -> i32 {
         // SPICA `H3DRelocator.GetLegacyRelocDiff`:
         // RawDataVertex == 6, CommandsSrc == 3
@@ -395,7 +408,10 @@ impl BchHeader {
             }
             let slot = self.section_addr(source_raw).wrapping_add(ptr_addr);
             if let Some(raw_val) = read_u32_le(bch, slot as usize) {
-                map.insert(slot, raw_val.wrapping_add(self.section_addr(target)));
+                map.insert(
+                    slot,
+                    raw_val.wrapping_add(self.section_addr_for_reloc(source_raw, target)),
+                );
             }
         }
         Some(map)
@@ -1156,12 +1172,8 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
             let Some(enable_len) = read_u32_le(bch, mh + 0x0C) else {
                 continue;
             };
-            let Some(sub_ptr) = hdr.ptr(bch, reloc, mh + 0x10) else {
-                continue;
-            };
-            let Some(sub_count) = read_u32_le(bch, mh + 0x14) else {
-                continue;
-            };
+            let sub_ptr = hdr.ptr(bch, reloc, mh + 0x10);
+            let sub_count = read_u32_le(bch, mh + 0x14).unwrap_or(0);
 
             // Parse EnableCommands (SPICA `H3DMesh.Deserialize` + `PICACommandReader`)
             let mut vertex_offset = 0usize;
@@ -1259,64 +1271,105 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 cur_off += attr_size(format, elements);
             }
 
-            // Parse SubMeshes (stride = 0x34)
+            // Parse SubMeshes (stride = 0x34), or legacy bc=0x07 faces table when sub_count == 0
             let mut submeshes = Vec::new();
             let mut max_vertex_idx = 0usize;
-            for si in 0..(sub_count as usize).min(64) {
-                let sm = sub_ptr as usize + si * 0x34;
-                if sm + 0x34 > bch.len() {
-                    break;
-                }
-                let Some(sm_cmd_ptr) = hdr.ptr(bch, reloc, sm + 0x2C) else {
-                    continue;
-                };
-                let Some(sm_cmd_len) = read_u32_le(bch, sm + 0x30) else {
-                    continue;
-                };
-                let mut idx_raw = 0u32;
-                let mut idx_count = 0usize;
-                let mut prim_mode = 0u8;
-                for cmd in parse_pica_commands(bch, sm_cmd_ptr as usize, sm_cmd_len as usize) {
-                    match cmd.reg {
-                        0x0227 => {
-                            idx_raw = hdr
-                                .ptr(bch, reloc, cmd.slot_byte_offset)
-                                .unwrap_or(cmd.param);
+            if let Some(sub_ptr) = sub_ptr.filter(|_| sub_count > 0) {
+                for si in 0..(sub_count as usize).min(64) {
+                    let sm = sub_ptr as usize + si * 0x34;
+                    if sm + 0x34 > bch.len() {
+                        break;
+                    }
+                    let Some(sm_cmd_ptr) = hdr.ptr(bch, reloc, sm + 0x2C) else {
+                        continue;
+                    };
+                    let Some(sm_cmd_len) = read_u32_le(bch, sm + 0x30) else {
+                        continue;
+                    };
+                    let mut idx_raw = 0u32;
+                    let mut idx_count = 0usize;
+                    let mut prim_mode = 0u8;
+                    for cmd in parse_pica_commands(bch, sm_cmd_ptr as usize, sm_cmd_len as usize) {
+                        match cmd.reg {
+                            0x0227 => {
+                                idx_raw = hdr
+                                    .ptr(bch, reloc, cmd.slot_byte_offset)
+                                    .unwrap_or(cmd.param);
+                            }
+                            0x0228 => idx_count = cmd.param as usize,
+                            0x025E => prim_mode = (cmd.param >> 8) as u8,
+                            _ => {}
                         }
-                        0x0228 => idx_count = cmd.param as usize,
-                        0x025E => prim_mode = (cmd.param >> 8) as u8,
-                        _ => {}
+                    }
+                    let is_16bit = (idx_raw >> 31) != 0;
+                    let index_offset = (idx_raw & 0x7FFF_FFFF) as usize;
+                    let elem_bytes = if is_16bit { 2 } else { 1 };
+                    if index_offset == 0
+                        || idx_count == 0
+                        || index_offset + idx_count * elem_bytes > bch.len()
+                    {
+                        continue;
+                    }
+                    let mut local_max = 0usize;
+                    for k in 0..idx_count {
+                        let v = if is_16bit {
+                            u16::from_le_bytes([
+                                bch[index_offset + k * 2],
+                                bch[index_offset + k * 2 + 1],
+                            ]) as usize
+                        } else {
+                            bch[index_offset + k] as usize
+                        };
+                        local_max = local_max.max(v);
+                    }
+                    max_vertex_idx = max_vertex_idx.max(local_max);
+                    submeshes.push(SubMeshRef {
+                        index_offset,
+                        index_count: idx_count,
+                        is_16bit,
+                        primitive_mode: prim_mode,
+                        max_index: local_max,
+                    });
+                }
+            } else {
+                // Pokémon X/Y (bc = 0x07) legacy faces table following the 0x38 mesh headers
+                let legacy_row = meshes_ptr as usize + (mesh_count as usize) * 0x38 + idx * 0x1C;
+                if legacy_row + 0x18 <= bch.len() {
+                    if let (Some(faces_ptr), Some(faces_count)) = (
+                        hdr.ptr(bch, reloc, legacy_row + 0x10),
+                        read_u32_le(bch, legacy_row + 0x14),
+                    ) {
+                        for fi in 0..(faces_count as usize).min(64) {
+                            let fe = faces_ptr as usize + fi * 8;
+                            let Some(idx_raw) = hdr.ptr(bch, reloc, fe) else {
+                                continue;
+                            };
+                            let Some(idx_count) = read_u32_le(bch, fe + 4).map(|v| v as usize) else {
+                                continue;
+                            };
+                            let index_offset = (idx_raw & 0x7FFF_FFFF) as usize;
+                            if index_offset == 0 || idx_count == 0 || index_offset + idx_count * 2 > bch.len() {
+                                continue;
+                            }
+                            let mut local_max = 0usize;
+                            for k in 0..idx_count {
+                                let v = u16::from_le_bytes([
+                                    bch[index_offset + k * 2],
+                                    bch[index_offset + k * 2 + 1],
+                                ]) as usize;
+                                local_max = local_max.max(v);
+                            }
+                            max_vertex_idx = max_vertex_idx.max(local_max);
+                            submeshes.push(SubMeshRef {
+                                index_offset,
+                                index_count: idx_count,
+                                is_16bit: true,
+                                primitive_mode: 0,
+                                max_index: local_max,
+                            });
+                        }
                     }
                 }
-                let is_16bit = (idx_raw >> 31) != 0;
-                let index_offset = (idx_raw & 0x7FFF_FFFF) as usize;
-                let elem_bytes = if is_16bit { 2 } else { 1 };
-                if index_offset == 0
-                    || idx_count == 0
-                    || index_offset + idx_count * elem_bytes > bch.len()
-                {
-                    continue;
-                }
-                let mut local_max = 0usize;
-                for k in 0..idx_count {
-                    let v = if is_16bit {
-                        u16::from_le_bytes([
-                            bch[index_offset + k * 2],
-                            bch[index_offset + k * 2 + 1],
-                        ]) as usize
-                    } else {
-                        bch[index_offset + k] as usize
-                    };
-                    local_max = local_max.max(v);
-                }
-                max_vertex_idx = max_vertex_idx.max(local_max);
-                submeshes.push(SubMeshRef {
-                    index_offset,
-                    index_count: idx_count,
-                    is_16bit,
-                    primitive_mode: prim_mode,
-                    max_index: local_max,
-                });
             }
             if submeshes.is_empty() {
                 continue;
@@ -2012,38 +2065,53 @@ pub fn extract_bch_species_tag(bch: &[u8]) -> Option<(u16, u8)> {
     None
 }
 
-/// Unpacks an entry (LZ11 + `PC`/`MM` containers) and returns the first `BCH\0` species tag found.
-pub fn probe_entry_species_tag(entry: &[u8]) -> Option<(u16, u8)> {
-    if entry.first() == Some(&0x11) {
-        let decomp = decompress_lz11(entry, 4 * 1024 * 1024)?;
-        for (s, e) in find_bch_ranges(&decomp) {
-            if let Some(tag) = extract_bch_species_tag(&decomp[s..e]) {
-                return Some(tag);
+fn visit_bch_recursive<F: FnMut(&[u8]) -> bool>(slice: &[u8], depth: usize, f: &mut F) -> bool {
+    if slice.starts_with(MAGIC_BCH) {
+        return f(slice);
+    }
+    if depth >= 4 {
+        return false;
+    }
+    if slice.first() == Some(&0x11) {
+        if let Some(decomp) = decompress_lz11(slice, 6 * 1024 * 1024) {
+            return visit_bch_recursive(&decomp, depth + 1, f);
+        }
+        return false;
+    }
+    if let Some(children) = parse_gf_container_ranges(slice) {
+        for (s, e) in children {
+            if visit_bch_recursive(&slice[s..e], depth + 1, f) {
+                return true;
             }
         }
-        return None;
+        return false;
     }
-    for (s, e) in find_bch_ranges(entry) {
-        if let Some(tag) = extract_bch_species_tag(&entry[s..e]) {
-            return Some(tag);
+    if slice.len() > 0x80 && slice[0x80..].starts_with(MAGIC_BCH) {
+        return f(&slice[0x80..]);
+    }
+    false
+}
+
+/// Unpacks an entry (recursive LZ11 + `PC`/`MM` containers + 0x80 header) and returns the first `BCH\0` species tag.
+pub fn probe_entry_species_tag(entry: &[u8]) -> Option<(u16, u8)> {
+    let mut found = None;
+    visit_bch_recursive(entry, 0, &mut |bch| {
+        if let Some(tag) = extract_bch_species_tag(bch) {
+            found = Some(tag);
+            true
+        } else {
+            false
         }
-    }
-    None
+    });
+    found
 }
 
 /// Runs `f` on every decoded `BCH\0` slice inside a possibly LZ11-compressed or `PC`-wrapped entry.
 pub fn visit_entry_bchs<F: FnMut(&[u8])>(entry: &[u8], mut f: F) {
-    if entry.first() == Some(&0x11) {
-        if let Some(decomp) = decompress_lz11(entry, 6 * 1024 * 1024) {
-            for (s, e) in find_bch_ranges(&decomp) {
-                f(&decomp[s..e]);
-            }
-        }
-        return;
-    }
-    for (s, e) in find_bch_ranges(entry) {
-        f(&entry[s..e]);
-    }
+    visit_bch_recursive(entry, 0, &mut |bch| {
+        f(bch);
+        false
+    });
 }
 
 #[cfg(test)]
@@ -2278,5 +2346,17 @@ pub(crate) mod tests {
         pc.extend_from_slice(&bch);
         pc.resize(pc.len() + 128, 0);
         assert_eq!(probe_entry_species_tag(&pc), Some((25, 0)));
+
+        // Verify GF `PC` container holding an LZ11-compressed Fennekin (#653) BCH child unpacks cleanly
+        let fen = build_synthetic_bch("pm0653_00_BodyA1", 0, true);
+        let fen_lz = compress_lz11(&fen);
+        let mut pc_lz = Vec::new();
+        pc_lz.extend_from_slice(b"PC");
+        pc_lz.extend_from_slice(&1u16.to_le_bytes());
+        pc_lz.extend_from_slice(&0x10u32.to_le_bytes());
+        pc_lz.extend_from_slice(&((0x10 + fen_lz.len()) as u32).to_le_bytes());
+        pc_lz.resize(0x10, 0);
+        pc_lz.extend_from_slice(&fen_lz);
+        assert_eq!(probe_entry_species_tag(&pc_lz), Some((653, 0)));
     }
 }
