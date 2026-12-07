@@ -1285,7 +1285,7 @@ mod tests {
                 bone_weights: vec![
                     [0.5, 0.5, 0.0, 0.0],
                     [0.5, 0.5, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
                 ],
                 weight_elements: 2,
                 submeshes: vec![

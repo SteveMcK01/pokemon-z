@@ -3873,8 +3873,9 @@ pub(crate) mod tests {
         let putf32 = |buf: &mut Vec<u8>, off: usize, v: f32| {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
         };
-        let add_reloc = |relocs: &mut Vec<u32>, src: u32, dst: u32, off: u32| {
-            relocs.push((dst << 29) | (src << 25) | (off >> 2));
+        let add_reloc = |relocs: &mut Vec<u32>, src: u32, tgt: u32, byte_off: u32| {
+            let addr = if tgt == 1 { byte_off } else { byte_off >> 2 };
+            relocs.push((src << 29) | (tgt << 25) | (addr & 0x01FF_FFFF));
         };
         let write_cmd = |buf: &mut Vec<u8>, off: usize, reg: u16, param: u32| {
             put32(buf, off, param);
@@ -3901,7 +3902,7 @@ pub(crate) mod tests {
         let mut relocs = Vec::new();
 
         buf[0..4].copy_from_slice(b"BCH\0");
-        buf[4] = 0x08; // backwardCompatibility < 0x21
+        buf[4] = 0x07; // XY bc = 0x07 (legacy_reloc_diff == 0)
         put32(&mut buf, 0x08, contents_addr as u32);
         put32(&mut buf, 0x0C, strings_addr as u32);
         put32(&mut buf, 0x10, commands_addr as u32);
@@ -3916,10 +3917,11 @@ pub(crate) mod tests {
         let strs = b"Root\0Child\0BodyTex\0";
         buf[strings_addr..strings_addr + strs.len()].copy_from_slice(strs);
 
-        put32(&mut buf, contents_addr, 4);
+        put32(&mut buf, contents_addr, 8);
         add_reloc(&mut relocs, 0, 0, 0);
-        put32(&mut buf, contents_addr + 4, model_rel);
-        add_reloc(&mut relocs, 0, 0, 4);
+        put32(&mut buf, contents_addr + 4, 1);
+        put32(&mut buf, contents_addr + 8, model_rel);
+        add_reloc(&mut relocs, 0, 0, 8);
 
         let m_abs = contents_addr + model_rel as usize;
         put32(&mut buf, m_abs + 0x34, mat_rel);
@@ -3970,7 +3972,7 @@ pub(crate) mod tests {
         let ms = contents_addr + mesh_rel as usize;
         put32(&mut buf, ms + 0x08, 0);
         add_reloc(&mut relocs, 0, 2, mesh_rel + 0x08);
-        put32(&mut buf, ms + 0x0C, 18);
+        put32(&mut buf, ms + 0x0C, 16);
         put32(&mut buf, ms + 0x10, sub_rel);
         add_reloc(&mut relocs, 0, 0, mesh_rel + 0x10);
         put32(&mut buf, ms + 0x14, 1);
