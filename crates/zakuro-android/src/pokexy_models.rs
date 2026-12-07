@@ -472,9 +472,10 @@ impl PokemonModelLibrary {
             pk_pack.as_ref(),
         )?;
         log::info!(
-            "3D Follower: animated #{species:03} f{form} (entry {model_entry}) -> bones={} clips={} skeletal={}",
+            "3D Follower: animated #{species:03} f{form} (entry {model_entry}) -> bones={} pb_clips={} pk_clips={} skeletal={}",
             skinned.bones.len(),
-            anim.clip_count,
+            pb_pack.as_ref().map_or(0, |p| p.motions.len()),
+            pk_pack.as_ref().map_or(0, |p| p.motions.len()),
             anim.has_skeletal_clips()
         );
         Some(anim)
@@ -849,9 +850,9 @@ mod tests {
 
         let f0 = anim.rest_snapshot();
         let p0 = f0.submeshes[0].positions[0];
-        let mut moved = anim.step(true, 1.0);
+        let mut moved = anim.step(true);
         for _ in 0..4 {
-            moved = anim.step(true, 1.4);
+            moved = anim.step(true);
         }
         assert_eq!(moved.submeshes.len(), f0.submeshes.len());
         let p1 = moved.submeshes[0].positions[0];

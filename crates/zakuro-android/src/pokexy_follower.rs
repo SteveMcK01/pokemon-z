@@ -42,6 +42,7 @@ pub struct FollowerController {
     current_pos: [f32; 3],
     current_yaw: f32,
     walk_phase: f32,
+    walk_bob_blend: f32,
     is_walking: bool,
     interact_hop: f32,
     prev_a_pressed: bool,
@@ -68,6 +69,7 @@ impl FollowerController {
             current_pos: [0.0; 3],
             current_yaw: 0.0,
             walk_phase: 0.0,
+            walk_bob_blend: 0.0,
             is_walking: false,
             interact_hop: 0.0,
             prev_a_pressed: false,
@@ -94,6 +96,7 @@ impl FollowerController {
         self.trail.clear();
         self.last_zone_id = -1;
         self.last_player_pos = None;
+        self.walk_bob_blend = 0.0;
         self.interact_hop = 0.0;
         self.active_key = None;
         self.active_model = None;
@@ -192,14 +195,15 @@ impl FollowerController {
             }
         }
 
-        let (model, has_skeletal, clips) = if let Some(anim) = self.active_animator.as_mut() {
+        let (model, has_skeletal, has_cheer, clips) = if let Some(anim) = self.active_animator.as_mut() {
             (
-                anim.step(self.is_walking, self.walk_phase),
+                anim.step(self.is_walking),
                 anim.has_skeletal_clips(),
+                anim.has_cheer_clip(),
                 anim.clip_count,
             )
         } else {
-            (static_model, false, 0)
+            (static_model, false, false, 0)
         };
 
         if update_diag {
@@ -235,25 +239,20 @@ impl FollowerController {
         let scale = target_height / model.height.max(1.0);
         let shadow_radius = (model.max_radius * scale * 0.65).clamp(4.5, 11.5);
 
+        let target_bob = if self.is_walking { 1.0 } else { 0.0 };
+        self.walk_bob_blend += (target_bob - self.walk_bob_blend) * 0.18;
         let hop_y = if self.interact_hop > 0.0 {
             (self.interact_hop * std::f32::consts::PI).sin().abs() * 5.0
         } else {
             0.0
         };
-        let (walk_bob, tilt_rad) = if has_skeletal {
-            let b = if self.is_walking {
-                self.walk_phase.sin().abs() * 0.20 + hop_y * 0.35
-            } else {
-                hop_y * 0.35
-            };
-            (b, 0.0)
-        } else if self.is_walking {
-            (
-                self.walk_phase.sin().abs() * 1.15 + hop_y,
-                self.walk_phase.sin() * 0.04,
-            )
+        let base_hop = if has_cheer { hop_y * 0.25 } else { hop_y };
+        let trot_bob = self.walk_phase.sin().abs() * 0.65 * self.walk_bob_blend;
+        let walk_bob = trot_bob + base_hop;
+        let tilt_rad = if has_skeletal {
+            0.0
         } else {
-            (hop_y, 0.0)
+            self.walk_phase.sin() * 0.03 * self.walk_bob_blend
         };
 
         let hint = Scene3DCameraHint {

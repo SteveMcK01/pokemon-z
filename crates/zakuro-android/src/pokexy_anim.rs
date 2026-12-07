@@ -14,6 +14,8 @@ use zakuro_gpu::scene3d::{Scene3DModel, Scene3DSubMesh, Scene3DTexture};
 /// GameFreak stores GF1 Hermite slopes scaled at 30 ticks/s (matching SPICA `SlopeScale = 1/30f`).
 const GF1_SLOPE_SCALE: f32 = 1.0 / 30.0;
 const MAX_BONES: usize = 256;
+/// `H3DBoneFlags.IsSegmentScaleCompensate` (`1u << 22`, Maya-style uniform segment scale inheritance).
+const H3D_BONE_FLAG_SEGMENT_SCALE_COMPENSATE: u32 = 1u32 << 22;
 
 #[derive(Debug, Clone)]
 pub enum MotCurve {
@@ -456,114 +458,6 @@ impl ResolvedMotion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalkBoneRole {
-    None,
-    Waist,
-    Chest,
-    Head,
-    Tail,
-    LegLeft,
-    LegRight,
-    ArmLeft,
-    ArmRight,
-    EarLeft,
-    EarRight,
-}
-
-fn detect_side(lower: &str) -> Option<bool> {
-    // Returns Some(true) for left, Some(false) for right
-    let is_left = lower.starts_with("l_")
-        || lower.starts_with("l")
-            && (lower.contains("thigh")
-                || lower.contains("leg")
-                || lower.contains("foot")
-                || lower.contains("arm")
-                || lower.contains("hand")
-                || lower.contains("wing")
-                || lower.contains("ear"))
-        || lower.contains("_l_")
-        || lower.ends_with("_l")
-        || lower.contains("left");
-    let is_right = lower.starts_with("r_")
-        || lower.starts_with("r")
-            && (lower.contains("thigh")
-                || lower.contains("leg")
-                || lower.contains("foot")
-                || lower.contains("arm")
-                || lower.contains("hand")
-                || lower.contains("wing")
-                || lower.contains("ear"))
-        || lower.contains("_r_")
-        || lower.ends_with("_r")
-        || lower.contains("right");
-    match (is_left, is_right) {
-        (true, false) => Some(true),
-        (false, true) => Some(false),
-        _ => None,
-    }
-}
-
-fn classify_walk_bone(name: &str) -> WalkBoneRole {
-    if name.is_empty() {
-        return WalkBoneRole::None;
-    }
-    let lower = name.to_ascii_lowercase();
-    if lower == "origin" || lower == "root" || lower == "model" || lower.starts_with("pm") {
-        return WalkBoneRole::None;
-    }
-    if lower.contains("thigh")
-        || lower.contains("uleg")
-        || lower.contains("hind")
-        || lower.contains("hip")
-        || lower.contains("leg")
-        || lower.contains("shin")
-        || lower.contains("calf")
-        || lower.contains("foot")
-        || lower.contains("ankle")
-        || lower.contains("paw")
-    {
-        return match detect_side(&lower) {
-            Some(true) => WalkBoneRole::LegLeft,
-            Some(false) => WalkBoneRole::LegRight,
-            None => WalkBoneRole::None,
-        };
-    }
-    if lower.contains("arm")
-        || lower.contains("shoulder")
-        || lower.contains("forearm")
-        || lower.contains("hand")
-        || lower.contains("wing")
-        || lower.contains("fin")
-    {
-        return match detect_side(&lower) {
-            Some(true) => WalkBoneRole::ArmLeft,
-            Some(false) => WalkBoneRole::ArmRight,
-            None => WalkBoneRole::None,
-        };
-    }
-    if lower.contains("ear") || lower.contains("feeler") || lower.contains("antenna") {
-        return match detect_side(&lower) {
-            Some(true) => WalkBoneRole::EarLeft,
-            Some(false) => WalkBoneRole::EarRight,
-            None => WalkBoneRole::None,
-        };
-    }
-    if lower.contains("waist") || lower.contains("pelvis") || lower.contains("center") {
-        return WalkBoneRole::Waist;
-    }
-    if lower.contains("spine") || lower.contains("chest") || lower.contains("torso") || lower.contains("body") {
-        return WalkBoneRole::Chest;
-    }
-    if lower.contains("head") || lower.contains("neck") {
-        return WalkBoneRole::Head;
-    }
-    if lower.contains("tail") {
-        return WalkBoneRole::Tail;
-    }
-    WalkBoneRole::None
-}
-
 #[derive(Debug, Clone)]
 struct PreparedSkinMesh {
     bind_pos: Vec<[f32; 3]>,
@@ -577,14 +471,15 @@ struct PreparedSkinMesh {
 
 #[derive(Debug, Clone)]
 struct SkinBoneMeta {
+    flags: u32,
     parent: i16,
     rest_trs: [f32; 9],
     inv_bind: [f32; 12],
-    walk_role: WalkBoneRole,
 }
 
-/// Animated 3D Pokémon instance holding bind-pose skinning buffers, pre-resolved `GF1` clips,
-/// anatomical walk-cycle layering, and reusable scratch arrays for zero-churn 30 Hz skinning.
+/// Animated 3D Pokémon instance holding bind-pose skinning buffers, pre-resolved in-game
+/// `GF1` battle (`PB`) and Pokémon-Amie (`PK`) clips, and reusable scratch arrays for
+/// zero-churn 30 Hz CPU skinning across all 721 Gen 1–6 Pokémon.
 #[derive(Debug, Clone)]
 pub struct PokemonAnimator {
     bones: Vec<SkinBoneMeta>,
@@ -647,6 +542,20 @@ fn identity_3x4() -> [f32; 12] {
     ]
 }
 
+fn pick_amie_cheer(pack: &Gf1MotionPack) -> Option<&Gf1Motion> {
+    for &cand in &[2u16, 3, 4, 5, 6, 7] {
+        if let Some(m) = pack.find_slot(cand) {
+            if m.frames_count >= 12 {
+                return Some(m);
+            }
+        }
+    }
+    pack.motions
+        .iter()
+        .find(|m| m.slot != 1 && m.frames_count >= 12)
+        .or_else(|| pack.motions.iter().find(|m| m.frames_count >= 4))
+}
+
 fn pick_cheer_clip<'a>(pack: &'a Gf1MotionPack, exclude_slot: Option<u16>) -> Option<&'a Gf1Motion> {
     for &cand in &[4u16, 5, 6, 2, 3, 7] {
         if exclude_slot == Some(cand) {
@@ -688,10 +597,10 @@ impl PokemonAnimator {
                 b.scale[2],
             ];
             bone_metas.push(SkinBoneMeta {
+                flags: b.flags,
                 parent: b.parent,
                 rest_trs: trs,
                 inv_bind: b.inv_bind,
-                walk_role: classify_walk_bone(&b.name),
             });
             rest_trs.push(trs);
         }
@@ -792,9 +701,9 @@ impl PokemonAnimator {
             })
             .or_else(|| pk_pack.and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty())));
 
-        let cheer_raw = pb_pack
-            .and_then(|p| pick_cheer_clip(p, idle_slot_picked))
-            .or_else(|| pk_pack.and_then(|p| pick_cheer_clip(p, None)));
+        let cheer_raw = pk_pack
+            .and_then(pick_amie_cheer)
+            .or_else(|| pb_pack.and_then(|p| pick_cheer_clip(p, idle_slot_picked)));
 
         let idle_clip = idle_raw
             .filter(|_| !skinned.bones.is_empty())
@@ -849,7 +758,7 @@ impl PokemonAnimator {
         };
 
         // Evaluate initial frame (idle frame 0 or rest pose) and capture grounded bounding box once
-        anim.skin_current_pose(0.0);
+        anim.skin_current_pose();
         let (min_y, max_y, max_r) = compute_bounds(&anim.working_model.submeshes);
         anim.base_min_y = min_y;
         anim.base_height = (max_y - min_y).max(0.01);
@@ -866,6 +775,10 @@ impl PokemonAnimator {
         self.idle_clip.is_some()
     }
 
+    pub fn has_cheer_clip(&self) -> bool {
+        self.cheer_clip.is_some()
+    }
+
     pub fn rest_snapshot(&self) -> Arc<Scene3DModel> {
         Arc::clone(&self.last_snapshot)
     }
@@ -878,10 +791,14 @@ impl PokemonAnimator {
         }
     }
 
-    /// Advances skeletal playback and updates the skinned `Scene3DModel` snapshot at 30 Hz.
-    pub fn step(&mut self, is_walking: bool, walk_phase: f32) -> Arc<Scene3DModel> {
+    /// Advances real in-game skeletal playback (`PB` battle idle / `PK` Amie cheer) at 30 Hz.
+    pub fn step(&mut self, is_walking: bool) -> Arc<Scene3DModel> {
         let target_walk = if is_walking { 1.0 } else { 0.0 };
         self.walk_blend += (target_walk - self.walk_blend) * 0.20;
+
+        if !self.has_skeletal_clips() && !self.cheer_active && self.cheer_blend <= 0.0 {
+            return Arc::clone(&self.last_snapshot);
+        }
 
         self.frame_div = self.frame_div.wrapping_add(1);
         let forced = self.force_pose;
@@ -913,23 +830,23 @@ impl PokemonAnimator {
             self.cheer_blend = (self.cheer_blend - 0.16).max(0.0);
         }
 
-        self.skin_current_pose(walk_phase);
+        self.skin_current_pose();
         self.last_snapshot = Arc::new(self.working_model.clone());
         Arc::clone(&self.last_snapshot)
     }
 
-    fn skin_current_pose(&mut self, walk_phase: f32) {
+    fn skin_current_pose(&mut self) {
         if self.bones.is_empty() {
             return;
         }
 
-        // 1. Evaluate base pose (idle clip or rest TRS)
+        // 1. Evaluate base pose (in-game idle clip or rest TRS — never custom per-bone overrides)
         self.blend_trs.copy_from_slice(&self.rest_trs);
         if let Some(idle) = &self.idle_clip {
             idle.apply_at(self.idle_frame, &mut self.blend_trs);
         }
 
-        // 2. Smoothly cross-fade cheer/interact clip if active
+        // 2. Smoothly cross-fade in-game Amie/battle cheer clip if active
         if self.cheer_blend > 0.005 {
             if let Some(cheer) = &self.cheer_clip {
                 self.cheer_trs.copy_from_slice(&self.rest_trs);
@@ -938,60 +855,7 @@ impl PokemonAnimator {
             }
         }
 
-        // 3. Layer anatomical walk motion onto limbs/waist/head/tail/ears when walking
-        let wb = self.walk_blend * (1.0 - self.cheer_blend * 0.8);
-        if wb > 0.01 {
-            let s = walk_phase.sin();
-            let c = walk_phase.cos();
-            let s2 = (walk_phase * 2.0).sin();
-            for (bi, meta) in self.bones.iter().enumerate() {
-                let trs = &mut self.blend_trs[bi];
-                match meta.walk_role {
-                    WalkBoneRole::Waist => {
-                        trs[1] += s2.abs() * 0.35 * wb;
-                        trs[3] += 0.06 * wb;
-                        trs[5] += s * 0.04 * wb;
-                    }
-                    WalkBoneRole::Chest => {
-                        trs[3] += 0.05 * wb;
-                        trs[4] += s * 0.04 * wb;
-                    }
-                    WalkBoneRole::Head => {
-                        trs[3] -= s2 * 0.04 * wb;
-                        trs[4] -= s * 0.03 * wb;
-                    }
-                    WalkBoneRole::Tail => {
-                        trs[3] += c * 0.10 * wb;
-                        trs[4] += s * 0.16 * wb;
-                    }
-                    WalkBoneRole::LegLeft => {
-                        trs[3] += s * 0.38 * wb;
-                    }
-                    WalkBoneRole::LegRight => {
-                        trs[3] -= s * 0.38 * wb;
-                    }
-                    WalkBoneRole::ArmLeft => {
-                        trs[3] -= s * 0.24 * wb;
-                        trs[5] += c * 0.06 * wb;
-                    }
-                    WalkBoneRole::ArmRight => {
-                        trs[3] += s * 0.24 * wb;
-                        trs[5] -= c * 0.06 * wb;
-                    }
-                    WalkBoneRole::EarLeft => {
-                        trs[3] += s2 * 0.08 * wb;
-                        trs[5] += c * 0.06 * wb;
-                    }
-                    WalkBoneRole::EarRight => {
-                        trs[3] += s2 * 0.08 * wb;
-                        trs[5] -= c * 0.06 * wb;
-                    }
-                    WalkBoneRole::None => {}
-                }
-            }
-        }
-
-        // 4. Forward kinematics + skinning matrices (handling IsWorldSpace flags cleanly)
+        // 3. Forward kinematics + skinning matrices (exact 3DS IsSegmentScaleCompensate + IsWorldSpace)
         let active_motion = if self.cheer_blend > 0.5 {
             self.cheer_clip.as_ref()
         } else {
@@ -999,15 +863,40 @@ impl PokemonAnimator {
         };
         for (bi, meta) in self.bones.iter().enumerate() {
             let t = &self.blend_trs[bi];
-            let local = trs_to_3x4([t[6], t[7], t[8]], [t[3], t[4], t[5]], [t[0], t[1], t[2]]);
-            let is_world = active_motion
-                .and_then(|m| m.world_space_flags.get(bi).copied())
-                .unwrap_or(false);
-            let wm = if !is_world && meta.parent >= 0 && (meta.parent as usize) < bi {
-                mul_3x4(&self.world_mats[meta.parent as usize], &local)
+            let trans = [t[0], t[1], t[2]];
+            let rot = [t[3], t[4], t[5]];
+            let scale = [t[6], t[7], t[8]];
+            let has_parent = meta.parent >= 0 && (meta.parent as usize) < bi;
+            let parent_idx = meta.parent as usize;
+
+            let local = if has_parent && (meta.flags & H3D_BONE_FLAG_SEGMENT_SCALE_COMPENSATE) != 0 {
+                let ps = &self.blend_trs[parent_idx][6..9];
+                let mut rs = trs_to_3x4(scale, rot, [0.0; 3]);
+                for r in 0..3 {
+                    let inv = if ps[r].abs() > 1e-6 { 1.0 / ps[r] } else { 1.0 };
+                    rs[r * 4] *= inv;
+                    rs[r * 4 + 1] *= inv;
+                    rs[r * 4 + 2] *= inv;
+                    rs[r * 4 + 3] = trans[r];
+                }
+                rs
+            } else {
+                trs_to_3x4(scale, rot, trans)
+            };
+
+            let mut wm = if has_parent {
+                mul_3x4(&self.world_mats[parent_idx], &local)
             } else {
                 local
             };
+            let is_world = active_motion
+                .and_then(|m| m.world_space_flags.get(bi).copied())
+                .unwrap_or(false);
+            if is_world {
+                wm[3] = trans[0];
+                wm[7] = trans[1];
+                wm[11] = trans[2];
+            }
             self.world_mats[bi] = wm;
             self.skin_mats[bi] = mul_3x4(&wm, &meta.inv_bind);
         }
@@ -1246,21 +1135,21 @@ mod tests {
     }
 
     #[test]
-    fn skins_smooth_and_rigid_vertices_with_inv_bind_and_walk_layer() {
-        // Two bones: Origin (0, rest=I) and Child (1, ty=2.0, inv_bind ty=-2.0)
+    fn skins_smooth_rigid_and_segment_scale_compensate_with_gf1_clip() {
+        // Two bones: Origin (0, scaleY=2.0) and Child (1, SegmentScaleCompensate, ty=2.0, inv_bind ty=-2.0)
         let bones = vec![
             BchBone {
                 name: "Origin".to_owned(),
                 flags: 0,
                 parent: -1,
-                scale: [1.0, 1.0, 1.0],
+                scale: [1.0, 2.0, 1.0],
                 rotation: [0.0; 3],
                 translation: [0.0; 3],
                 inv_bind: identity_3x4(),
             },
             BchBone {
-                name: "L_Leg".to_owned(),
-                flags: 0,
+                name: "Child".to_owned(),
+                flags: H3D_BONE_FLAG_SEGMENT_SCALE_COMPENSATE,
                 parent: 0,
                 scale: [1.0, 1.0, 1.0],
                 rotation: [0.0; 3],
@@ -1272,7 +1161,6 @@ mod tests {
                 ],
             },
         ];
-        // Build clip rotating L_Leg not at all, translating L_Leg to y=4.0 (so delta +2.0 over inv_bind -2.0)
         let skinned = ExtractedBchSkinnedModel {
             bones,
             meshes: vec![ExtractedSkinnedMesh {
@@ -1280,7 +1168,6 @@ mod tests {
                 bind_positions: vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 3.0, 0.0]],
                 bind_normals: vec![[0.0, 1.0, 0.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
-                // Vertex 2 is 1 unit above L_Leg pivot [0,2,0], plus rigid submesh (skinning == 2)
                 bone_indices: vec![[0, 1, 0, 0], [0, 1, 0, 0], [1, 0, 0, 0]],
                 bone_weights: vec![
                     [0.5, 0.5, 0.0, 0.0],
@@ -1305,27 +1192,43 @@ mod tests {
             }],
         };
 
-        let mut animator =
-            PokemonAnimator::build(&skinned, &[None], &[false], None, None).expect("animator");
-        assert!(!animator.has_skeletal_clips());
-        // Rest frame 0: smooth v2 stays at [0, 3, 0]; rigid submesh transforms local [0,2,0] by world[L_Leg] (+2y -> y=4.0)
-        let rest = animator.rest_snapshot();
-        assert!((rest.submeshes[0].positions[2][1] - 3.0).abs() < 1e-4);
-        assert!((rest.submeshes[0].positions[3][1] - 4.0).abs() < 1e-4);
+        let pb = Gf1MotionPack {
+            _skeleton: Vec::new(),
+            motions: vec![Gf1Motion {
+                slot: 1,
+                frames_count: 10,
+                bones: vec![Gf1BoneTrack {
+                    name: "Child".to_owned(),
+                    is_world_space: false,
+                    channels: [
+                        Some(MotCurve::Linear(vec![(0.0, 0.0), (10.0, 4.0)])),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                }],
+            }],
+        };
+        let mut animator = PokemonAnimator::build(&skinned, &[None], &[false], Some(&pb), None)
+            .expect("animator");
+        assert!(animator.has_skeletal_clips());
 
-        // Walking engages anatomical L_Leg rotation -> v2 (above L_Leg pivot) swings off bind position!
+        // Frame 0: SegmentScaleCompensate keeps child local +1y under parent scaleY=2 at 4.0 + 1.0 = 5.0 (NOT 6.0!),
+        // and rigid submesh transforms local [0,2,0] by world[Child] without inv_bind -> 4.0 + 2.0 = 6.0.
+        let f0 = animator.rest_snapshot();
+        assert!((f0.submeshes[0].positions[2][1] - 5.0).abs() < 1e-4);
+        assert!((f0.submeshes[0].positions[3][1] - 6.0).abs() < 1e-4);
+
+        // Advancing real GF1 clip moves smooth vertex 2 along Child's animated Linear Tx track
         for _ in 0..4 {
-            animator.step(true, 1.0);
+            animator.step(true);
         }
-        let walked = animator.step(true, 1.2);
-        let p_after = walked.submeshes[0].positions[2];
-        let moved = (p_after[0].powi(2)
-            + (p_after[1] - 3.0).powi(2)
-            + p_after[2].powi(2))
-        .sqrt();
-        assert!(
-            moved > 1e-3,
-            "anatomical walk layer must articulate L_Leg vertex v2, moved={moved}"
-        );
+        let stepped = animator.step(true);
+        assert!(stepped.submeshes[0].positions[2][0] > 0.25);
     }
 }
