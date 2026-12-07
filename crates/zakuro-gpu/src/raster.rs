@@ -3562,6 +3562,8 @@ fn project_and_draw_placed<M: GpuMemory>(
     tex: &crate::scene3d::Scene3DTexture,
     alpha_blend: bool,
     depth_write: bool,
+    wrap_s: u8,
+    wrap_t: u8,
 ) -> bool {
     if positions.is_empty() || indices.len() < 3 {
         return false;
@@ -3583,7 +3585,8 @@ fn project_and_draw_placed<M: GpuMemory>(
     regs[REG_DEPTH_COLOR_MASK] = mask_reg;
     regs[REG_ALPHA_TEST] = if alpha_blend { 0 } else { 1 | (7 << 4) | (24 << 8) };
     regs[REG_TEXTURE0_DIMENSIONS] = (tex.width << 16) | tex.height;
-    regs[REG_TEXTURE0_PARAMETERS] = (Wrap::Repeat as u32) << 8 | (Wrap::Repeat as u32) << 12 | 0x2;
+    regs[REG_TEXTURE0_PARAMETERS] =
+        ((wrap_t as u32 & 7) << 8) | ((wrap_s as u32 & 7) << 12) | 0x2;
 
     let (vx, vy, vw, vh) = t.viewport;
     let mut placed: Vec<Screen> = Vec::with_capacity(positions.len());
@@ -3681,8 +3684,8 @@ fn project_and_draw_placed<M: GpuMemory>(
         texels: tex.texels.clone(),
         drawn: None,
         linear: true,
-        wrap_s: Wrap::Repeat,
-        wrap_t: Wrap::Repeat,
+        wrap_s: Wrap::from_raw(wrap_s as u32),
+        wrap_t: Wrap::from_raw(wrap_t as u32),
         width: tex.width,
         height: tex.height,
         border: [0.0; 4],
@@ -3824,6 +3827,8 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                     &white_tex,
                     true,
                     false,
+                    2,
+                    2,
                 );
             }
 
@@ -3850,6 +3855,8 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                     tex,
                     sm.alpha_blend,
                     !sm.alpha_blend,
+                    sm.wrap_s,
+                    sm.wrap_t,
                 ) {
                     any_submesh = true;
                 }

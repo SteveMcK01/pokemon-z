@@ -441,6 +441,8 @@ impl PokemonModelLibrary {
                 indices: m.indices.clone(),
                 texture: tex,
                 alpha_blend,
+                wrap_s: m.wrap_s,
+                wrap_t: m.wrap_t,
             });
         }
 

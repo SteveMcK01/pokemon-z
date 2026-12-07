@@ -668,6 +668,11 @@ struct FieldPosTracker {
     locked_addr: Option<u32>,
     locked_is_camera: bool,
     locked_y_bias: f32,
+    locked_init_y: f32,
+    cam_probe_addr: Option<u32>,
+    cam_probe_init_y: f32,
+    cam_probe_y_bias: f32,
+    alt_grounded: Vec<PosCandidate>,
     candidates: Vec<PosCandidate>,
     prev_pos: Option<[f32; 3]>,
     last_rot: u16,
@@ -788,6 +793,11 @@ impl FieldPosTracker {
         self.locked_addr = None;
         self.locked_is_camera = false;
         self.locked_y_bias = 0.0;
+        self.locked_init_y = 0.0;
+        self.cam_probe_addr = None;
+        self.cam_probe_init_y = 0.0;
+        self.cam_probe_y_bias = 0.0;
+        self.alt_grounded.clear();
         self.candidates.clear();
         self.prev_pos = None;
         self.last_src = "Sit6";
@@ -1005,6 +1015,36 @@ impl FieldPosTracker {
         }
         if let Some(addr) = self.locked_addr {
             if let Some(mut p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
+                if !self.locked_is_camera {
+                    if let Some(cam_addr) = self.cam_probe_addr {
+                        if let Some(cam) = mem.read_vec3_checked(cam_addr).filter(|&v| is_valid_world_pos(v)) {
+                            let cam_dy = cam[1] - self.cam_probe_init_y;
+                            let field_dy = p[1] - self.locked_init_y;
+                            if cam_dy.abs() >= 2.5 && field_dy.abs() < 0.25 {
+                                let mut upgraded: Option<(u32, f32, f32, f32)> = None;
+                                for alt in &self.alt_grounded {
+                                    let Some(ap) = mem.read_vec3_checked(alt.addr).filter(|&v| is_valid_world_pos(v)) else {
+                                        continue;
+                                    };
+                                    let xz_match = ((ap[0] - p[0]).powi(2) + (ap[2] - p[2]).powi(2)).sqrt() <= 6.0;
+                                    let ady = ap[1] - alt.init[1];
+                                    if xz_match && ady.abs() >= 1.5 && ady * cam_dy > 0.0 {
+                                        upgraded = Some((alt.addr, alt.init[1], alt.y_bias, ap[1]));
+                                        break;
+                                    }
+                                }
+                                if let Some((new_addr, new_init_y, new_y_bias, new_y)) = upgraded {
+                                    self.locked_addr = Some(new_addr);
+                                    self.locked_init_y = new_init_y;
+                                    self.locked_y_bias = new_y_bias;
+                                    p[1] = new_y;
+                                } else {
+                                    p[1] = cam[1] - self.cam_probe_y_bias + self.locked_y_bias;
+                                }
+                            }
+                        }
+                    }
+                }
                 p[1] -= self.locked_y_bias;
                 let src = if self.locked_is_camera { "Cam" } else { "Field" };
                 let rot = self.update_rot(p, sit_pose.rot);
@@ -1025,25 +1065,45 @@ impl FieldPosTracker {
             );
         }
         let mut fallback_cam: Option<[f32; 3]> = None;
-        for cand in &self.candidates {
+        let mut locked_choice: Option<PosCandidate> = None;
+        let mut locked_cur: Option<[f32; 3]> = None;
+        for &cand in &self.candidates {
             let Some(mut cur) = mem.read_vec3_checked(cand.addr).filter(|&v| is_valid_world_pos(v)) else {
                 continue;
             };
             let moved = ((cur[0] - cand.init[0]).powi(2) + (cur[2] - cand.init[2]).powi(2)).sqrt();
             if (0.25..=120.0).contains(&moved) {
                 cur[1] -= cand.y_bias;
-                self.locked_addr = Some(cand.addr);
-                self.locked_is_camera = cand.is_camera;
-                self.locked_y_bias = cand.y_bias;
-                let src = if cand.is_camera { "Cam" } else { "Field" };
-                let rot = self.update_rot(cur, sit_pose.rot);
-                self.last_src = src;
-                return Some((cur, rot, src));
+                locked_choice = Some(cand);
+                locked_cur = Some(cur);
+                break;
             }
             if cand.is_camera && fallback_cam.is_none() {
                 cur[1] -= cand.y_bias;
                 fallback_cam = Some(cur);
             }
+        }
+        if let (Some(cand), Some(cur)) = (locked_choice, locked_cur) {
+            self.locked_addr = Some(cand.addr);
+            self.locked_is_camera = cand.is_camera;
+            self.locked_y_bias = cand.y_bias;
+            self.locked_init_y = cand.init[1];
+            if let Some(cam) = self.candidates.iter().find(|c| c.is_camera) {
+                self.cam_probe_addr = Some(cam.addr);
+                self.cam_probe_init_y = cam.init[1];
+                self.cam_probe_y_bias = cam.y_bias;
+            }
+            self.alt_grounded = self
+                .candidates
+                .iter()
+                .copied()
+                .filter(|c| !c.is_camera && c.addr != cand.addr && c.y_err <= 3.0)
+                .take(8)
+                .collect();
+            let src = if cand.is_camera { "Cam" } else { "Field" };
+            let rot = self.update_rot(cur, sit_pose.rot);
+            self.last_src = src;
+            return Some((cur, rot, src));
         }
         if let Some(cam) = fallback_cam {
             let rot = self.update_rot(cam, sit_pose.rot);
@@ -1791,5 +1851,60 @@ mod tests {
         ram2.write_vec3(0x0848_0040, [387.0, 29.5, 495.0]); // Stepped up +1.5 on a bridge
         let (p2, _, _) = tracker2.poll_live_pos(&mut ram2, 0, sit, 2, 1.17).expect("de-biased elevated");
         assert!((p2[1] - 11.5).abs() < 0.01, "expected de-biased y=11.5, got {}", p2[1]);
+    }
+
+    #[test]
+    fn field_pos_tracker_upgrades_flat_y_lock_when_camera_climbs_bridge() {
+        let mut cam_sys = vec![0u8; 0xC00];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        };
+        let dc = 0x800usize;
+        write_f(&mut cam_sys, dc, 369.0);
+        write_f(&mut cam_sys, dc + 4, 120.0);
+        write_f(&mut cam_sys, dc + 8, 615.0);
+        write_f(&mut cam_sys, dc + 0x0C, 369.0);
+        write_f(&mut cam_sys, dc + 0x10, 0.0);
+        write_f(&mut cam_sys, dc + 0x14, 495.0);
+        write_f(&mut cam_sys, dc + 0x30, 169.7);
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 1.17);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]), // Field root (flat XZ copy +0x20)
+            (0x0849_0000, vec![0u8; 0x300]), // FieldSys (true 3D actor feet +0x20)
+            (0x0850_0000, cam_sys),
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+        ram.write_vec3(0x0848_0020, [369.0, 0.0, 495.0]); // Flat Y=0 struct
+        ram.write_vec3(0x0849_0020, [369.0, 0.0, 495.0]); // True 3D feet struct
+
+        let sit = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 27.0,
+            world_x: 369.0,
+            world_y: 0.0,
+            world_z: 495.0,
+            rot: 0,
+        };
+        let mut tracker = FieldPosTracker::default();
+        assert_eq!(tracker.poll_live_pos(&mut ram, 0, sit, 1, 1.17).unwrap().2, "Cam");
+
+        // Flat walk first -> locks onto flat-Y struct (0x0848_0020)
+        ram.write_vec3(0x0848_0020, [387.0, 0.0, 495.0]);
+        ram.write_vec3(0x0849_0020, [387.0, 0.0, 495.0]);
+        ram.write_vec3(0x0850_080C, [387.0, 0.0, 495.0]);
+        assert_eq!(tracker.poll_live_pos(&mut ram, 0, sit, 2, 1.17).unwrap().2, "Field");
+
+        // Now climb a +12 bridge: flat struct stays at Y=0 while cam and true actor climb to Y=12
+        ram.write_vec3(0x0848_0020, [405.0, 0.0, 495.0]);
+        ram.write_vec3(0x0849_0020, [405.0, 12.0, 495.0]);
+        ram.write_vec3(0x0850_080C, [405.0, 12.0, 495.0]);
+        let (p_bridge, _, _) = tracker.poll_live_pos(&mut ram, 0, sit, 3, 1.17).expect("upgraded bridge Y");
+        assert!((p_bridge[1] - 12.0).abs() < 0.01, "expected upgraded y=12, got {}", p_bridge[1]);
     }
 }

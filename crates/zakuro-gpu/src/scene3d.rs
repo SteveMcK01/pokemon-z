@@ -22,6 +22,8 @@ pub struct Scene3DSubMesh {
     pub indices: Vec<u32>,
     pub texture: Option<Scene3DTexture>,
     pub alpha_blend: bool,
+    pub wrap_s: u8,
+    pub wrap_t: u8,
 }
 
 #[derive(Debug, Clone)]

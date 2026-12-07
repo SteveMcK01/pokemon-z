@@ -14,8 +14,8 @@ use zakuro_gpu::scene3d::{Scene3DCameraHint, Scene3DInstance, Scene3DModel};
 use zakuro_gpu::Gpu;
 
 const TRAIL_CAP: usize = 64;
-const FOLLOW_ARC_DIST: f32 = 22.0;
-const MIN_SEPARATION: f32 = 16.5;
+const FOLLOW_ARC_DIST: f32 = 24.0;
+const MIN_SEPARATION: f32 = 19.0;
 const BREADCRUMB_STEP: f32 = 2.0;
 
 static FOLLOWER_STATUS: RwLock<String> = RwLock::new(String::new());
@@ -287,7 +287,8 @@ impl FollowerController {
             };
             target[0] = p_pos[0] + ux * MIN_SEPARATION;
             target[2] = p_pos[2] + uz * MIN_SEPARATION;
-            target[1] = p_pos[1];
+            // Anchor Y from the trail elevation at (target_x, target_z), never dragging across bridges
+            target[1] = sample_trail_ground_y(&self.trail, target[0], target[2], self.current_pos[1]);
         }
 
         let dx = target[0] - self.current_pos[0];
@@ -310,8 +311,8 @@ impl FollowerController {
             self.walk_phase = (self.walk_phase + 0.28) % std::f32::consts::TAU;
             self.is_walking = true;
         } else {
-            // Settle Y firmly onto ground & turn gently toward the player
-            self.current_pos[1] += (p_pos[1] - self.current_pos[1]) * 0.35;
+            // Settle Y onto the follower's OWN trail elevation target[1], not player p_pos[1]
+            self.current_pos[1] += (target[1] - self.current_pos[1]) * 0.35;
             let to_px = p_pos[0] - self.current_pos[0];
             let to_pz = p_pos[2] - self.current_pos[2];
             if to_px * to_px + to_pz * to_pz > 1.0 {
@@ -324,7 +325,7 @@ impl FollowerController {
 
         // Hard minimum-separation floor so the follower never overlaps Calem's model
         let sep = dist_xz(self.current_pos, p_pos);
-        let min_floor = MIN_SEPARATION * 0.85;
+        let min_floor = MIN_SEPARATION * 0.92;
         if sep < min_floor {
             let (ux, uz) = if sep > 1e-3 {
                 (
@@ -359,6 +360,41 @@ fn lerp_angle(cur: f32, target: f32, t: f32) -> f32 {
         - std::f32::consts::PI;
     diff *= t;
     cur + diff
+}
+
+fn sample_trail_ground_y(trail: &VecDeque<[f32; 3]>, x: f32, z: f32, fallback_y: f32) -> f32 {
+    if trail.is_empty() {
+        return fallback_y;
+    }
+    let mut best_d2 = 36.0f32 * 36.0;
+    let mut best_y = fallback_y;
+    let mut prev: Option<[f32; 3]> = None;
+    for &cur in trail {
+        let dx = x - cur[0];
+        let dz = z - cur[2];
+        let d2 = dx * dx + dz * dz;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_y = cur[1];
+        }
+        if let Some(p) = prev {
+            let vx = cur[0] - p[0];
+            let vz = cur[2] - p[2];
+            let len2 = vx * vx + vz * vz;
+            if len2 > 1e-4 {
+                let t = (((x - p[0]) * vx + (z - p[2]) * vz) / len2).clamp(0.0, 1.0);
+                let px = p[0] + vx * t;
+                let pz = p[2] + vz * t;
+                let sd2 = (x - px) * (x - px) + (z - pz) * (z - pz);
+                if sd2 < best_d2 {
+                    best_d2 = sd2;
+                    best_y = p[1] + (cur[1] - p[1]) * t;
+                }
+            }
+        }
+        prev = Some(cur);
+    }
+    best_y
 }
 
 fn sample_trail_at_distance(trail: &VecDeque<[f32; 3]>, want: f32) -> Option<[f32; 3]> {
@@ -447,9 +483,44 @@ mod tests {
             fc.step_pose(&pose, false);
             let sep = dist_xz([pose.world_x, pose.world_y, pose.world_z], fc.current_pos);
             assert!(
-                sep >= MIN_SEPARATION * 0.84,
+                sep >= MIN_SEPARATION * 0.91,
                 "follower overlapped player at step {i}: sep={sep}"
             );
         }
+    }
+
+    #[test]
+    fn follower_preserves_own_ground_elevation_when_player_stops_on_bridge() {
+        let mut fc = FollowerController::new();
+        let mut pose = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 25.0,
+            world_x: 200.0,
+            world_y: 0.0,
+            world_z: 200.0,
+            rot: 0,
+        };
+        fc.step_pose(&pose, false);
+        // Walk flat along y = 0 for 40 units
+        for i in 1..=20 {
+            pose.world_z = 200.0 + (i as f32) * 2.0;
+            fc.step_pose(&pose, false);
+        }
+        // Climb onto a higher bridge (y rises from 0 to 14 over 20 units) and stop
+        for i in 1..=10 {
+            pose.world_z = 240.0 + (i as f32) * 2.0;
+            pose.world_y = (i as f32) * 1.4;
+            fc.step_pose(&pose, false);
+        }
+        // Settle in idle while player stands on bridge (y=14) and follower rests behind on lower ramp/ground
+        for _ in 0..10 {
+            fc.step_pose(&pose, false);
+        }
+        assert!(
+            fc.current_pos[1] < 8.0,
+            "follower on lower ground should not float up to bridge y=14, got {}",
+            fc.current_pos[1]
+        );
     }
 }
