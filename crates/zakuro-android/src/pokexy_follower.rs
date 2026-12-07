@@ -44,7 +44,7 @@ pub struct FollowerController {
     current_yaw: f32,
     walk_phase: f32,
     walk_bob_blend: f32,
-    last_move_speed: f32,
+    smooth_move_speed: f32,
     is_walking: bool,
     interact_hop: f32,
     prev_a_pressed: bool,
@@ -72,7 +72,7 @@ impl FollowerController {
             current_yaw: 0.0,
             walk_phase: 0.0,
             walk_bob_blend: 0.0,
-            last_move_speed: 0.0,
+            smooth_move_speed: 0.0,
             is_walking: false,
             interact_hop: 0.0,
             prev_a_pressed: false,
@@ -104,7 +104,7 @@ impl FollowerController {
         self.last_zone_id = -1;
         self.last_player_pos = None;
         self.walk_bob_blend = 0.0;
-        self.last_move_speed = 0.0;
+        self.smooth_move_speed = 0.0;
         self.interact_hop = 0.0;
         self.active_key = None;
         self.active_model = None;
@@ -214,17 +214,18 @@ impl FollowerController {
             }
         }
 
-        let (model, has_skeletal, has_sm_walk, has_cheer, clips) =
+        let (model, has_skeletal, has_sm_walk, sm_diag, has_cheer, clips) =
             if let Some(anim) = self.active_animator.as_mut() {
                 (
-                    anim.step(self.last_move_speed),
+                    anim.step(self.is_walking, self.smooth_move_speed),
                     anim.has_skeletal_clips(),
                     anim.has_sm_walk_clips(),
+                    anim.sm_diag_tag(),
                     anim.has_cheer_clip(),
                     anim.clip_count,
                 )
             } else {
-                (static_model, false, false, false, 0)
+                (static_model, false, false, None, false, 0)
             };
 
         if update_diag {
@@ -248,7 +249,9 @@ impl FollowerController {
                     st.draws_scanned, st.proj_seen, st.view_seen
                 )
             };
-            let anim_tag = if has_sm_walk {
+            let anim_tag = if let Some(d) = sm_diag {
+                format!("a{clips}+SM({d})")
+            } else if has_sm_walk {
                 format!("a{clips}+SM")
             } else {
                 format!("a{clips}")
@@ -324,7 +327,7 @@ impl FollowerController {
             self.current_pos = back;
             self.current_yaw = player_yaw;
             self.is_walking = false;
-            self.last_move_speed = 0.0;
+            self.smooth_move_speed = 0.0;
             self.walk_bob_blend = 0.0;
             self.last_zone_id = zone;
             self.last_player_pos = Some(p_pos);
@@ -426,11 +429,15 @@ impl FollowerController {
             // Hop cheerfully when player interacts nearby
             self.interact_hop = 1.0;
         }
-        self.last_move_speed = if self.is_walking {
+        let inst_speed = if self.is_walking {
             dist_xz(prev_follower_pos, self.current_pos)
         } else {
             0.0
         };
+        self.smooth_move_speed += (inst_speed - self.smooth_move_speed) * 0.35;
+        if !self.is_walking && self.smooth_move_speed < 0.02 {
+            self.smooth_move_speed = 0.0;
+        }
     }
 }
 

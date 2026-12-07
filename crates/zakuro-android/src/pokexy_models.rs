@@ -501,7 +501,7 @@ impl PokemonModelLibrary {
         let sm_clips = self
             .sm_walk
             .as_ref()
-            .and_then(|s| s.get_motions(species, form, xy_pm_tag));
+            .and_then(|s| s.get_motions_for_bones(species, form, xy_pm_tag, &skinned.bones));
         let anim = PokemonAnimator::build(
             &skinned,
             &mesh_textures,
@@ -889,9 +889,9 @@ mod tests {
 
         let f0 = anim.rest_snapshot();
         let p0 = f0.submeshes[0].positions[0];
-        let mut moved = anim.step(1.2);
+        let mut moved = anim.step(true, 1.2);
         for _ in 0..4 {
-            moved = anim.step(1.2);
+            moved = anim.step(true, 1.2);
         }
         assert_eq!(moved.submeshes.len(), f0.submeshes.len());
         let p1 = moved.submeshes[0].positions[0];

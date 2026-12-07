@@ -9,7 +9,7 @@ use crate::garc::GarcIndex;
 use crate::pokexy_anim::{self, Gfl2Motion, SmMotionSet};
 use crate::pokexy_bch;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use zakuro_fs::{RomImage, Title};
 
 const SMWK_MAGIC: &[u8; 4] = b"SMWK";
-const SMWK_VERSION: u32 = 1;
+const SMWK_VERSION: u32 = 2;
 const SMWK_HEADER_LEN: usize = 12;
 const SMWK_ROW_LEN: usize = 32;
 const GFL2_MODEL_MAGIC: u32 = 0x1512_2117;
@@ -92,15 +92,18 @@ fn extract_sm_overworld_motions(entry: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8
     let mut tmp = None;
     let data = decompress_if_lz11(entry, &mut tmp);
 
-    // Format A: GameFreak `PC` mini-container preserving empty slots (`0 = Idle, 1 = Walk, 2 = Run`)
+    // Format A: GameFreak `PC` mini-container preserving empty slots
+    // (`0 = Idle, 1 = Walk, 2 = Turn/Transition, 3 = Run`)
     if let Some(slots) = pokexy_bch::parse_gf_container_slots(data) {
         let get_slot = |idx: usize| -> Option<Vec<u8>> {
             let (s, e) = slots.get(idx).copied().flatten()?;
             extract_gfl2_motion_slice(&data[s..e])
         };
         let idle = get_slot(0);
-        let walk = get_slot(1);
-        let run = get_slot(2).or_else(|| walk.clone());
+        let walk = get_slot(1).or_else(|| get_slot(2));
+        let run = get_slot(3)
+            .or_else(|| get_slot(2))
+            .or_else(|| walk.clone());
         return (idle, walk, run);
     }
 
@@ -127,8 +130,10 @@ fn extract_sm_overworld_motions(entry: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8
                 extract_gfl2_motion_slice(&data[start..end])
             };
             let idle = get_pack_slot(0);
-            let walk = get_pack_slot(1);
-            let run = get_pack_slot(2).or_else(|| walk.clone());
+            let walk = get_pack_slot(1).or_else(|| get_pack_slot(2));
+            let run = get_pack_slot(3)
+                .or_else(|| get_pack_slot(2))
+                .or_else(|| walk.clone());
             if idle.is_some() || walk.is_some() || run.is_some() {
                 return (idle, walk, run);
             }
@@ -328,6 +333,7 @@ struct SmwkRow {
 
 pub struct SmWalkPackLibrary {
     image: RomImage,
+    version: u32,
     rows: Vec<SmwkRow>,
 }
 
@@ -342,7 +348,7 @@ impl SmWalkPackLibrary {
             return None;
         }
         let ver = read_u32_le(data, 4)?;
-        if ver != SMWK_VERSION {
+        if ver != 1 && ver != SMWK_VERSION {
             return None;
         }
         let count = read_u32_le(data, 8)? as usize;
@@ -363,7 +369,15 @@ impl SmWalkPackLibrary {
                 run: (read_u32_le(data, r + 20)?, read_u32_le(data, r + 24)?),
             });
         }
-        Some(Self { image, rows })
+        Some(Self {
+            image,
+            version: ver,
+            rows,
+        })
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     pub fn form_count(&self) -> usize {
@@ -386,33 +400,108 @@ impl SmWalkPackLibrary {
             .or_else(|| self.rows.iter().find(|r| r.pm_id == key_id && r.form == 0))
     }
 
-    /// Resolves `(Idle, Walk, Run)` `GFL2` animations using XY's internal `pmXXXX_YY` tag first
-    /// (e.g. `pm0720_00` for Fennekin `#653`) and National Dex `(species, form)` as fallback.
-    pub fn get_motions(
-        &self,
-        species: u16,
-        form: u8,
-        xy_pm_tag: Option<(u16, u8)>,
-    ) -> Option<SmMotionSet> {
-        let row = xy_pm_tag
-            .and_then(|(id, f)| self.find_row(id, f).or_else(|| self.find_row(id, form)))
-            .or_else(|| self.find_row(species, form))?;
+    fn decode_row(&self, row: &SmwkRow) -> Option<SmMotionSet> {
         let idle = self.decode_span(row.idle);
         let walk = self.decode_span(row.walk);
         let run = self.decode_span(row.run);
         if idle.is_none() && walk.is_none() && run.is_none() {
             return None;
         }
-        Some(SmMotionSet { idle, walk, run })
+        Some(SmMotionSet {
+            matched_pm_id: row.pm_id,
+            idle,
+            walk,
+            run,
+        })
+    }
+
+    /// Resolves `(Idle, Walk, Run)` `GFL2` animations with National Dex `(species, form)` first
+    /// (Sun/Moon `a/0/9/4` is indexed by National Dex ID) and `xy_pm_tag` as candidate fallback,
+    /// scoring multiple candidates by skeletal bone-name overlap against `bch_bones` when available.
+    pub fn get_motions_for_bones(
+        &self,
+        species: u16,
+        form: u8,
+        xy_pm_tag: Option<(u16, u8)>,
+        bch_bones: &[pokexy_bch::BchBone],
+    ) -> Option<SmMotionSet> {
+        let mut candidates: Vec<&SmwkRow> = Vec::with_capacity(2);
+
+        if let Some(row) = self.find_row(species, form) {
+            candidates.push(row);
+        }
+        if let Some((id, f)) = xy_pm_tag {
+            if let Some(row) = self.find_row(id, f).or_else(|| self.find_row(id, form)) {
+                if !candidates
+                    .iter()
+                    .any(|c| c.pm_id == row.pm_id && c.form == row.form)
+                {
+                    candidates.push(row);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        if bch_bones.is_empty() || candidates.len() == 1 {
+            return candidates.into_iter().find_map(|r| self.decode_row(r));
+        }
+
+        let bone_set: HashSet<String> = bch_bones
+            .iter()
+            .filter(|b| !b.name.is_empty())
+            .map(|b| b.name.to_ascii_lowercase())
+            .collect();
+
+        let mut best_set: Option<SmMotionSet> = None;
+        let mut best_score: Option<usize> = None;
+        for row in candidates {
+            let Some(set) = self.decode_row(row) else {
+                continue;
+            };
+            let sample = set
+                .walk
+                .as_ref()
+                .or(set.run.as_ref())
+                .or(set.idle.as_ref());
+            let score = sample.map_or(0, |mot| {
+                mot.bones
+                    .iter()
+                    .filter(|bt| bone_set.contains(&bt.name.to_ascii_lowercase()))
+                    .count()
+            });
+            if best_score.is_none_or(|b| score > b) {
+                best_score = Some(score);
+                best_set = Some(set);
+            }
+        }
+        best_set
+    }
+
+    pub fn get_motions(
+        &self,
+        species: u16,
+        form: u8,
+        xy_pm_tag: Option<(u16, u8)>,
+    ) -> Option<SmMotionSet> {
+        self.get_motions_for_bones(species, form, xy_pm_tag, &[])
     }
 }
 
 pub fn status_json(cache_path: &Path) -> String {
     if let Some(lib) = SmWalkPackLibrary::open(cache_path) {
+        let status = if lib.version() == 1 {
+            format!(
+                "Sun/Moon Walk/Run Active ({} forms, v1 — re-import for Run)",
+                lib.form_count()
+            )
+        } else {
+            format!("Sun/Moon Walk/Run Active ({} forms imported)", lib.form_count())
+        };
         serde_json::json!({
             "imported": true,
             "form_count": lib.form_count(),
-            "status": format!("Sun/Moon Walk/Run Active ({} forms imported)", lib.form_count()),
+            "status": status,
         })
         .to_string()
     } else {
@@ -449,28 +538,48 @@ mod tests {
 
     #[test]
     fn imports_synthetic_sm_a094_garc_into_smwk_cache_and_loads_walk_run() {
-        // Entry 0: GFModel PC with internal Gen 6 dev ID `pm0720_00` (Fennekin)
-        let mut gfmodel = Vec::new();
-        gfmodel.extend_from_slice(&GFL2_MODEL_MAGIC.to_le_bytes());
-        gfmodel.extend_from_slice(&1u32.to_le_bytes());
-        gfmodel.extend_from_slice(b"pm0720_00_Body1\0");
-        let entry0 = wrap_pc(&[&gfmodel]);
+        // Entry 0: GFModel PC with National Dex Fennekin `pm0653_00` (slot 3 = Run)
+        let make_gfmodel = |tag: &[u8]| {
+            let mut m = Vec::new();
+            m.extend_from_slice(&GFL2_MODEL_MAGIC.to_le_bytes());
+            m.extend_from_slice(&1u32.to_le_bytes());
+            m.extend_from_slice(tag);
+            wrap_pc(&[&m])
+        };
+        let e0_fennekin = make_gfmodel(b"pm0653_00_Body1\0");
+        let e0_hoopa = make_gfmodel(b"pm0720_00_Body1\0");
 
-        // Entry 6 (File 7): Overworld motions Idle (slot 0), Walk (slot 1), Run (slot 2)
-        let mot_idle = build_synthetic_gfl2_motion("Child", 0.5, 0.0, 1.0);
-        let mot_walk = build_synthetic_gfl2_motion("Child", 2.0, 0.2, 2.0);
-        let mot_run = build_synthetic_gfl2_motion("Child", 4.0, 0.5, 3.0);
-        let entry6 = wrap_pc(&[&mot_idle, &mot_walk, &mot_run]);
+        // Fennekin File 7: Idle (slot 0), Walk (slot 1), Turn (slot 2), Run (slot 3)
+        let mot_idle = build_synthetic_gfl2_motion("FeLeg", 0.5, 0.0, 1.0);
+        let mot_walk = build_synthetic_gfl2_motion("FeLeg", 2.0, 0.2, 2.0);
+        let mot_turn = build_synthetic_gfl2_motion("FeLeg", 1.0, 0.1, 1.5);
+        let mot_run = build_synthetic_gfl2_motion("FeLeg", 4.5, 0.5, 3.0);
+        let e6_fennekin = wrap_pc(&[&mot_idle, &mot_walk, &mot_turn, &mot_run]);
+
+        // Hoopa File 7: only 3 slots (fallback slot 2 -> run) with different bone names
+        let h_idle = build_synthetic_gfl2_motion("HoopaRing", 0.1, 0.0, 0.5);
+        let h_walk = build_synthetic_gfl2_motion("HoopaRing", 7.0, 0.0, 0.5);
+        let h_run = build_synthetic_gfl2_motion("HoopaRing", 9.0, 0.0, 0.5);
+        let e6_hoopa = wrap_pc(&[&h_idle, &h_walk, &h_run]);
 
         let empty = vec![0u8; 8];
         let garc = build_test_garc(&[
-            &entry0,
+            &e0_fennekin,
             &empty,
             &empty,
             &empty,
             &empty,
             &empty,
-            &entry6,
+            &e6_fennekin,
+            &empty,
+            &empty,
+            &e0_hoopa,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            &empty,
+            &e6_hoopa,
             &empty,
             &empty,
         ]);
@@ -482,19 +591,65 @@ mod tests {
         ));
         let summary = import_sm_walk_pack_from_bytes(&garc, &tmp).expect("import synthetic a/0/9/4");
         assert!(summary.ok);
-        assert_eq!(summary.species_count, 1);
-        assert_eq!(summary.form_count, 1);
+        assert_eq!(summary.species_count, 2);
+        assert_eq!(summary.form_count, 2);
 
         let lib = SmWalkPackLibrary::open(&tmp).expect("open cached SMWK");
-        let _ = fs::remove_file(&tmp);
+        assert_eq!(lib.version(), 2);
 
-        // Matched by XY dev ID tag pm0720_00 even though National Dex is #653!
-        let set = lib
+        // Slot 3 must be preferred over slot 2 for Run; falls back to slot 2 when slot 3 absent
+        let set_fen = lib
             .get_motions(653, 0, Some((720, 0)))
-            .expect("resolve Fennekin #653 via pm0720_00");
-        let walk = set.walk.expect("Walk motion present");
-        let run = set.run.expect("Run motion present");
+            .expect("resolve Fennekin #653");
+        assert_eq!(set_fen.matched_pm_id, 653);
+        let walk = set_fen.walk.expect("Walk motion present");
+        let run = set_fen.run.expect("Run motion present");
         assert!((walk.bones[0].channels[0].as_ref().unwrap().eval(10.0) - 2.0).abs() < 1e-4);
-        assert!((run.bones[0].channels[0].as_ref().unwrap().eval(10.0) - 4.0).abs() < 1e-4);
+        assert!((run.bones[0].channels[0].as_ref().unwrap().eval(10.0) - 4.5).abs() < 1e-4);
+
+        let set_hoopa_fallback = lib
+            .get_motions(720, 0, None)
+            .expect("resolve Hoopa with 3-slot Run fallback");
+        assert!(
+            (set_hoopa_fallback
+                .run
+                .expect("run fallback")
+                .bones[0]
+                .channels[0]
+                .as_ref()
+                .unwrap()
+                .eval(10.0)
+                - 9.0)
+                .abs()
+                < 1e-4
+        );
+
+        // Bone-overlap scoring: picks Fennekin (#653) when FeLeg matches, and Hoopa (#720) when HoopaRing matches
+        let make_bone = |n: &str| pokexy_bch::BchBone {
+            name: n.to_owned(),
+            flags: 0,
+            parent: -1,
+            scale: [1.0; 3],
+            rotation: [0.0; 3],
+            translation: [0.0; 3],
+            inv_bind: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        };
+        let fen_pick = lib
+            .get_motions_for_bones(653, 0, Some((720, 0)), &[make_bone("FeLeg")])
+            .expect("bone-scored Fennekin");
+        assert_eq!(fen_pick.matched_pm_id, 653);
+        let hoopa_pick = lib
+            .get_motions_for_bones(653, 0, Some((720, 0)), &[make_bone("HoopaRing")])
+            .expect("bone-scored Hoopa");
+        assert_eq!(hoopa_pick.matched_pm_id, 720);
+
+        // Backward compatibility: v1 SMWK cache header remains readable
+        let mut raw_v1 = fs::read(&tmp).expect("read cached bytes");
+        raw_v1[4..8].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&tmp, &raw_v1).expect("write v1 cache");
+        let lib_v1 = SmWalkPackLibrary::open(&tmp).expect("open v1 SMWK cache");
+        assert_eq!(lib_v1.version(), 1);
+        assert_eq!(lib_v1.form_count(), 2);
+        let _ = fs::remove_file(&tmp);
     }
 }

@@ -409,6 +409,7 @@ pub struct Gfl2Motion {
 
 #[derive(Debug, Clone, Default)]
 pub struct SmMotionSet {
+    pub matched_pm_id: u16,
     pub idle: Option<Gfl2Motion>,
     pub walk: Option<Gfl2Motion>,
     pub run: Option<Gfl2Motion>,
@@ -599,6 +600,10 @@ fn map_bone_name(
 }
 
 impl ResolvedMotion {
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
     pub fn from_gf1(motion: &Gf1Motion, bch_bones: &[BchBone]) -> Self {
         let (exact_map, lower_map) = build_bone_name_maps(bch_bones);
         let mut tracks = Vec::with_capacity(motion.bones.len());
@@ -739,6 +744,10 @@ pub struct PokemonAnimator {
     cheer_clip: Option<ResolvedMotion>,
     pub clip_count: usize,
     has_sm_walk: bool,
+    sm_pm_id: u16,
+    sm_walk_tracks: usize,
+    sm_walk_frames: u32,
+    sm_run_tracks: usize,
 
     idle_frame: f32,
     walk_frame: f32,
@@ -1014,17 +1023,31 @@ impl PokemonAnimator {
         let sm_walk_clip = sm_clips
             .and_then(|s| s.walk.as_ref())
             .filter(|_| has_bones)
-            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true));
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true))
+            .filter(|rm| rm.track_count() >= 2);
         let sm_run_clip = sm_clips
             .and_then(|s| s.run.as_ref())
             .filter(|_| has_bones)
-            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true));
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true))
+            .filter(|rm| rm.track_count() >= 2);
         let has_sm_walk = sm_walk_clip.is_some() || sm_run_clip.is_some();
 
         let sm_idle_clip = sm_clips
             .and_then(|s| s.idle.as_ref())
             .filter(|_| has_bones && has_sm_walk)
-            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, false));
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, false))
+            .filter(|rm| rm.track_count() >= 2);
+
+        let sm_pm_id = if has_sm_walk {
+            sm_clips.map_or(0, |s| s.matched_pm_id)
+        } else {
+            0
+        };
+        let sm_walk_tracks = sm_walk_clip.as_ref().map_or(0, ResolvedMotion::track_count);
+        let sm_walk_frames = sm_walk_clip
+            .as_ref()
+            .map_or(0, |c| c.frames_count.round() as u32);
+        let sm_run_tracks = sm_run_clip.as_ref().map_or(0, ResolvedMotion::track_count);
 
         let idle_clip = sm_idle_clip.or_else(|| {
             idle_raw
@@ -1065,6 +1088,10 @@ impl PokemonAnimator {
             cheer_clip,
             clip_count,
             has_sm_walk,
+            sm_pm_id,
+            sm_walk_tracks,
+            sm_walk_frames,
+            sm_run_tracks,
             idle_frame: 0.0,
             walk_frame: 0.0,
             run_frame: 0.0,
@@ -1103,6 +1130,17 @@ impl PokemonAnimator {
         self.has_sm_walk
     }
 
+    pub fn sm_diag_tag(&self) -> Option<String> {
+        if self.has_sm_walk {
+            Some(format!(
+                "pm{}:w{}b/{}f,r{}b",
+                self.sm_pm_id, self.sm_walk_tracks, self.sm_walk_frames, self.sm_run_tracks
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn has_cheer_clip(&self) -> bool {
         self.cheer_clip.is_some()
     }
@@ -1120,9 +1158,9 @@ impl PokemonAnimator {
     }
 
     /// Advances authentic Idle / Walk / Run / Cheer playback at 30 Hz from follower speed.
-    pub fn step(&mut self, move_speed: f32) -> Arc<Scene3DModel> {
-        let moving = move_speed > 0.25;
-        let running = move_speed >= 2.6 && self.sm_run_clip.is_some();
+    pub fn step(&mut self, is_walking: bool, move_speed: f32) -> Arc<Scene3DModel> {
+        let moving = is_walking || move_speed > 0.12;
+        let running = moving && move_speed >= 1.55 && self.sm_run_clip.is_some();
         let target_walk = if moving { 1.0 } else { 0.0 };
         let target_run = if running { 1.0 } else { 0.0 };
         self.walk_blend += (target_walk - self.walk_blend) * 0.22;
@@ -1149,11 +1187,11 @@ impl PokemonAnimator {
             self.idle_frame = (self.idle_frame + dt_frames * speed) % idle.frames_count;
         }
         if let Some(walk) = &self.sm_walk_clip {
-            let pace = (0.85 + move_speed * 0.35).clamp(0.85, 1.85);
+            let pace = (0.90 + move_speed * 0.45).clamp(0.90, 1.85);
             self.walk_frame = (self.walk_frame + dt_frames * pace) % walk.frames_count;
         }
         if let Some(run) = &self.sm_run_clip {
-            let pace = (0.90 + move_speed * 0.25).clamp(0.90, 1.95);
+            let pace = (0.95 + move_speed * 0.35).clamp(0.95, 1.95);
             self.run_frame = (self.run_frame + dt_frames * pace) % run.frames_count;
         }
 
@@ -1241,6 +1279,10 @@ impl PokemonAnimator {
         // 5. Forward kinematics + skinning matrices (exact 3DS IsSegmentScaleCompensate + IsWorldSpace)
         let active_motion = if self.cheer_blend > 0.5 {
             self.cheer_clip.as_ref()
+        } else if self.has_sm_walk && self.run_blend > 0.5 {
+            self.sm_run_clip.as_ref()
+        } else if self.has_sm_walk && self.walk_blend > 0.5 {
+            self.sm_walk_clip.as_ref()
         } else {
             self.idle_clip.as_ref()
         };
@@ -1687,10 +1729,140 @@ mod tests {
 
         // Advancing real GF1 clip moves smooth vertex 2 along Child's animated Linear Tx track
         for _ in 0..4 {
-            animator.step(1.2);
+            animator.step(true, 1.2);
         }
-        let stepped = animator.step(1.2);
+        let stepped = animator.step(true, 1.2);
         assert!(stepped.submeshes[0].positions[2][0] > 0.25);
+    }
+
+    #[test]
+    fn blends_sm_walk_and_run_clips_and_rejects_under_two_bone_tracks() {
+        let bones = vec![
+            BchBone {
+                name: "Origin".to_owned(),
+                flags: 0,
+                parent: -1,
+                scale: [1.0, 1.0, 1.0],
+                rotation: [0.0; 3],
+                translation: [0.0; 3],
+                inv_bind: identity_3x4(),
+            },
+            BchBone {
+                name: "Child".to_owned(),
+                flags: 0,
+                parent: 0,
+                scale: [1.0, 1.0, 1.0],
+                rotation: [0.0; 3],
+                translation: [0.0; 3],
+                inv_bind: identity_3x4(),
+            },
+        ];
+        let skinned = ExtractedBchSkinnedModel {
+            bones,
+            meshes: vec![ExtractedSkinnedMesh {
+                material_tex_name: String::new(),
+                bind_positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                bind_normals: vec![[0.0, 1.0, 0.0]; 3],
+                uvs: vec![[0.0, 0.0]; 3],
+                bone_indices: vec![[1, 0, 0, 0]; 3],
+                bone_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                weight_elements: 1,
+                submeshes: vec![ExtractedSkinnedSubMesh {
+                    skinning: 2,
+                    bone_palette: vec![0, 1],
+                    indices: vec![0, 1, 2],
+                }],
+                wrap_s: 2,
+                wrap_t: 2,
+            }],
+        };
+
+        // 1. Rejects SM set with < 2 matched bone tracks
+        let single_track = Gfl2Motion {
+            frames_count: 10,
+            bones: vec![Gfl2BoneTrack {
+                name: "Child".to_owned(),
+                is_axis_angle: true,
+                channels: [
+                    Some(MotCurve::Const(3.0)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            }],
+        };
+        let bad_sm = SmMotionSet {
+            matched_pm_id: 720,
+            idle: None,
+            walk: Some(single_track),
+            run: None,
+        };
+        let bad_anim = PokemonAnimator::build(&skinned, &[None], &[false], None, None, Some(&bad_sm))
+            .expect("animator");
+        assert!(!bad_anim.has_sm_walk_clips());
+        assert!(bad_anim.sm_diag_tag().is_none());
+
+        // 2. Accepts 2+ tracks and smoothly blends Idle -> Walk (0.55) -> Run (1.8)
+        let make_mot = |tx: f32| Gfl2Motion {
+            frames_count: 10,
+            bones: vec![
+                Gfl2BoneTrack {
+                    name: "Origin".to_owned(),
+                    is_axis_angle: true,
+                    channels: [None, None, None, None, None, None, None, None, None],
+                },
+                Gfl2BoneTrack {
+                    name: "Child".to_owned(),
+                    is_axis_angle: true,
+                    channels: [
+                        Some(MotCurve::Const(tx)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                },
+            ],
+        };
+        let good_sm = SmMotionSet {
+            matched_pm_id: 653,
+            idle: Some(make_mot(0.0)),
+            walk: Some(make_mot(2.0)),
+            run: Some(make_mot(6.0)),
+        };
+        let mut anim = PokemonAnimator::build(&skinned, &[None], &[false], None, None, Some(&good_sm))
+            .expect("animator");
+        assert!(anim.has_sm_walk_clips());
+        assert_eq!(anim.sm_diag_tag().as_deref(), Some("pm653:w2b/10f,r2b"));
+
+        let mut pos_walk = anim.rest_snapshot();
+        for _ in 0..16 {
+            pos_walk = anim.step(true, 0.55);
+        }
+        let walk_x = pos_walk.submeshes[0].positions[0][0];
+        assert!(
+            walk_x > 1.5 && walk_x < 2.5,
+            "walk speed 0.55 should blend toward Walk tx=2.0, got {walk_x}"
+        );
+
+        let mut pos_run = pos_walk;
+        for _ in 0..20 {
+            pos_run = anim.step(true, 1.8);
+        }
+        let run_x = pos_run.submeshes[0].positions[0][0];
+        assert!(
+            run_x > 4.8,
+            "run speed 1.8 should blend toward Run tx=6.0, got {run_x}"
+        );
     }
 
     #[test]
