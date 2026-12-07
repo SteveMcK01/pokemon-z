@@ -215,8 +215,7 @@ pub fn scan_dllfield_speed_hooks(base: u32, code: &[u8]) -> Option<(u32, u32)> {
     Some((addr_a, addr_b))
 }
 
-/// Scans loaded `DllField.cro` machine code for the verified encounter-rate gate `(patch, check + 8)`.
-pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
+fn scan_fixed_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
     let cro_end = cro_base.checked_add(cro_code.len() as u32)?;
     for (patch_addr, check_addr) in DLLFIELD_ENC_CANDIDATES {
         if patch_addr < cro_base || check_addr.checked_add(4)? > cro_end {
@@ -230,6 +229,42 @@ pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<Ho
         if orig != 0 && read_u32_le(cro_code, check_off) == Some(DLLFIELD_ENC_CHECK_WORD) {
             return Some(HookSite {
                 addr: patch_addr,
+                original: orig,
+            });
+        }
+    }
+    None
+}
+
+/// Scans loaded `DllField.cro` machine code for the verified encounter-rate gate `(patch, check + 8)`
+/// with a position-independent ARM32 pattern fallback when relocated.
+pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
+    if let Some(fixed) = scan_fixed_encounter_hook(cro_base, cro_code) {
+        return Some(fixed);
+    }
+    for off in (0..cro_code.len().saturating_sub(23)).step_by(4) {
+        if read_u32_le(cro_code, off + 8) != Some(DLLFIELD_ENC_CHECK_WORD) {
+            continue;
+        }
+        let Some(orig) = read_u32_le(cro_code, off) else {
+            continue;
+        };
+        if orig == 0 || (orig & 0x0000_F000) != 0x0000_B000 {
+            continue;
+        }
+        let Some(bl_word) = read_u32_le(cro_code, off + 12) else {
+            continue;
+        };
+        if (bl_word & 0xFF00_0000) != 0xEB00_0000 {
+            continue;
+        }
+        let cmp_ok = [off + 16, off + 20]
+            .into_iter()
+            .filter_map(|o| read_u32_le(cro_code, o))
+            .any(|w| w == 0xE150_000B || w == 0xE15B_0000);
+        if cmp_ok {
+            return Some(HookSite {
+                addr: cro_base.wrapping_add(off as u32),
                 original: orig,
             });
         }
@@ -312,6 +347,7 @@ pub struct PokeZPatcher {
     speed_applied: bool,
     dllfield_enc_site: Option<HookSite>,
     dllfield_enc_applied: Option<u32>,
+    dllfield_enc_cro: Option<(String, u32)>,
     text_enc_site: Option<HookSite>,
     text_enc_applied: Option<u32>,
     enc_table_backup: Option<(u32, Vec<u8>)>,
@@ -331,10 +367,12 @@ impl PokeZPatcher {
     }
 
     pub fn wild_hook_status(&self) -> &'static str {
-        if self.dllfield_enc_site.is_some() || self.text_enc_site.is_some() {
+        if self.dllfield_enc_site.is_some() {
             "CRO+RAM"
+        } else if self.text_enc_site.is_some() {
+            "TXT+RAM"
         } else if self.dllfield_base.is_some() {
-            "RAM"
+            "RAM-only"
         } else {
             "NoCRO"
         }
@@ -529,13 +567,14 @@ impl PokeZPatcher {
         let want_no_enc = cfg.no_random_encounters.then_some(ARM_BX_LR);
         let want_no_outlines = cfg.no_outlines.then_some(0u32);
 
-        let mut dirty = false;
-        dirty |= self.shiny_reroll.sync(&mut system.memory, want_reroll);
-        dirty |= self.always_shiny.sync(&mut system.memory, want_always);
-        dirty |= self.shiny_lock.sync(&mut system.memory, want_lock);
-        dirty |= self.no_encounters.sync(&mut system.memory, want_no_enc);
-        dirty |= self.no_outlines_0.sync(&mut system.memory, want_no_outlines);
-        dirty |= self.no_outlines_1.sync(&mut system.memory, want_no_outlines);
+        let mut text_dirty = false;
+        let mut cro_dirty: Vec<(String, u32)> = Vec::new();
+        text_dirty |= self.shiny_reroll.sync(&mut system.memory, want_reroll);
+        text_dirty |= self.always_shiny.sync(&mut system.memory, want_always);
+        text_dirty |= self.shiny_lock.sync(&mut system.memory, want_lock);
+        text_dirty |= self.no_encounters.sync(&mut system.memory, want_no_enc);
+        text_dirty |= self.no_outlines_0.sync(&mut system.memory, want_no_outlines);
+        text_dirty |= self.no_outlines_1.sync(&mut system.memory, want_no_outlines);
 
         if self.dllfield_enc_site.is_none() {
             if let Some(site) = self.text_enc_site {
@@ -549,13 +588,17 @@ impl PokeZPatcher {
                     }
                 };
                 let cur = self.text_enc_applied.unwrap_or(site.original);
+                let prev_was_orig = self.text_enc_applied.is_none();
+                let new_is_orig = desired == site.original;
                 if cur != desired && system.memory.write32_privileged(site.addr, desired) {
-                    self.text_enc_applied = if desired == site.original {
+                    self.text_enc_applied = if new_is_orig {
                         None
                     } else {
                         Some(desired)
                     };
-                    dirty = true;
+                    if prev_was_orig != new_is_orig {
+                        text_dirty = true;
+                    }
                 }
             }
         }
@@ -598,7 +641,7 @@ impl PokeZPatcher {
                 }
             }
         }
-        dirty |= self.exp_hook.sync(&mut system.memory, want_exp_zero);
+        text_dirty |= self.exp_hook.sync(&mut system.memory, want_exp_zero);
 
         // Verified FlyMapInSummary (CanUseFlyAnywhere) live RAM function-pointer patch.
         let fly_toggled = self.last_fly_anywhere != Some(cfg.fly_anywhere);
@@ -654,6 +697,7 @@ impl PokeZPatcher {
                 self.speed_applied = false;
                 self.dllfield_enc_site = None;
                 self.dllfield_enc_applied = None;
+                self.dllfield_enc_cro = None;
             }
             Some((cro_base, cro_size)) => {
                 if self.dllfield_base != Some(cro_base) {
@@ -662,20 +706,48 @@ impl PokeZPatcher {
                     self.speed_applied = false;
                     self.dllfield_enc_site = None;
                     self.dllfield_enc_applied = None;
+                    self.dllfield_enc_cro = None;
                     let scan_len = cro_size.min(0x40_0000);
                     if scan_len >= 0x1000 && system.memory.is_readable(cro_base, scan_len) {
                         let mut cro_buf = vec![0u8; scan_len as usize];
                         system.memory.read_bytes(cro_base, &mut cro_buf);
                         self.speed_sites = scan_dllfield_speed_hooks(cro_base, &cro_buf);
                         self.dllfield_enc_site = scan_dllfield_encounter_hook(cro_base, &cro_buf);
-                        log::info!(
-                            "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{scan_len:X}: speed_hooks={} wild_enc_hook={}",
-                            self.speed_sites.is_some(),
-                            self.dllfield_enc_site.is_some()
-                        );
+                        if self.dllfield_enc_site.is_some() {
+                            self.dllfield_enc_cro = Some(("DllField".to_owned(), cro_base));
+                        }
                     }
+                    if self.dllfield_enc_site.is_none() {
+                        let other_cros: Vec<(String, u32, u32)> = system
+                            .cro
+                            .modules
+                            .iter()
+                            .filter(|m| !m.name.eq_ignore_ascii_case("DllField"))
+                            .map(|m| (m.name.clone(), m.base, m.size))
+                            .collect();
+                        for (name, base, size) in other_cros {
+                            let len = size.min(0x40_0000);
+                            if len >= 0x1000 && system.memory.is_readable(base, len) {
+                                let mut buf = vec![0u8; len as usize];
+                                system.memory.read_bytes(base, &mut buf);
+                                if let Some(site) = scan_fixed_encounter_hook(base, &buf) {
+                                    self.dllfield_enc_site = Some(site);
+                                    self.dllfield_enc_cro = Some((name, base));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    log::info!(
+                        "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{cro_size:X}: speed_hooks={} wild_enc_hook={:?} @ {:?}",
+                        self.speed_sites.is_some(),
+                        self.dllfield_enc_site.map(|s| s.addr),
+                        self.dllfield_enc_cro.as_ref().map(|(n, _)| n.as_str()),
+                    );
                 }
-                if let Some(site) = self.dllfield_enc_site {
+                if let (Some(site), Some((enc_cro_name, enc_cro_base))) =
+                    (self.dllfield_enc_site, self.dllfield_enc_cro.clone())
+                {
                     let desired = if in_battle {
                         site.original
                     } else {
@@ -686,13 +758,21 @@ impl PokeZPatcher {
                         }
                     };
                     let cur = self.dllfield_enc_applied.unwrap_or(site.original);
+                    let prev_was_orig = self.dllfield_enc_applied.is_none();
+                    let new_is_orig = desired == site.original;
                     if cur != desired && system.memory.write32_privileged(site.addr, desired) {
-                        self.dllfield_enc_applied = if desired == site.original {
+                        self.dllfield_enc_applied = if new_is_orig {
                             None
                         } else {
                             Some(desired)
                         };
-                        dirty = true;
+                        if prev_was_orig != new_is_orig
+                            && !cro_dirty
+                                .iter()
+                                .any(|(n, b)| *b == enc_cro_base && *n == enc_cro_name)
+                        {
+                            cro_dirty.push((enc_cro_name, enc_cro_base));
+                        }
                     }
                 }
                 if let Some((addr_a, addr_b)) = self.speed_sites {
@@ -729,7 +809,13 @@ impl PokeZPatcher {
                                 wrote |= system.memory.write32_privileged(addr_b, want_b[0]);
                                 wrote |= system.memory.write32_privileged(addr_b + 4, want_b[1]);
                                 self.speed_applied = cfg.fast_movement;
-                                dirty |= wrote;
+                                if wrote
+                                    && !cro_dirty
+                                        .iter()
+                                        .any(|(n, b)| *b == cro_base && n == "DllField")
+                                {
+                                    cro_dirty.push(("DllField".to_owned(), cro_base));
+                                }
                             }
                         }
                     }
@@ -737,8 +823,8 @@ impl PokeZPatcher {
             }
         }
 
-        if dirty {
-            if let Some(lib) = system.recompiled.as_mut() {
+        if let Some(lib) = system.recompiled.as_mut() {
+            if text_dirty {
                 if lib.checks_itself() {
                     let stale = lib.check(&mut system.memory);
                     log::info!(
@@ -747,6 +833,12 @@ impl PokeZPatcher {
                 } else {
                     log::warn!("PokeZPatcher: AOT library lacks origin checks; rebuild title.so for patch verification");
                 }
+            }
+            for (cro_name, cro_base) in cro_dirty {
+                lib.place(&cro_name, cro_base, &mut system.memory);
+                log::info!(
+                    "PokeZPatcher refreshed AOT table for CRO {cro_name} at 0x{cro_base:08X}"
+                );
             }
         }
     }
@@ -969,6 +1061,30 @@ mod tests {
             Some(HookSite {
                 addr: TEXT_ENC_V10_ADDR,
                 original: 0xE3A0_B010,
+            })
+        );
+    }
+
+    #[test]
+    fn scans_relocated_dllfield_encounter_hook_by_pattern() {
+        let cro_base = 0x0820_0000u32;
+        let mut cro = vec![0u8; 0x1000];
+        // Decoy `mov r0, #100` without `bl` + `cmp r0, r11` must be skipped
+        cro[0x40..0x44].copy_from_slice(&0xE3A0_B010u32.to_le_bytes());
+        cro[0x48..0x4C].copy_from_slice(&DLLFIELD_ENC_CHECK_WORD.to_le_bytes());
+
+        // Real relocated pattern at 0x100
+        cro[0x100..0x104].copy_from_slice(&0xE1A0_B004u32.to_le_bytes());
+        cro[0x104..0x108].copy_from_slice(&0xE1A0_0000u32.to_le_bytes());
+        cro[0x108..0x10C].copy_from_slice(&DLLFIELD_ENC_CHECK_WORD.to_le_bytes());
+        cro[0x10C..0x110].copy_from_slice(&0xEB00_0010u32.to_le_bytes());
+        cro[0x110..0x114].copy_from_slice(&0xE150_000Bu32.to_le_bytes());
+
+        assert_eq!(
+            scan_dllfield_encounter_hook(cro_base, &cro),
+            Some(HookSite {
+                addr: cro_base + 0x100,
+                original: 0xE1A0_B004,
             })
         );
     }
