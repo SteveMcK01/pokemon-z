@@ -21,11 +21,13 @@ const TILE_HALF: f32 = 9.0;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
 const CONTACT_TRIGGER_DIST: f32 = 19.0;
-const APPROACH_PREARM_DIST: f32 = 28.0;
+const APPROACH_PREARM_DIST: f32 = 30.0;
 const APPROACH_MIN_SPEED: f32 = 0.35;
-const APPROACH_MIN_COS: f32 = 0.78;
-const APPROACH_MAX_PERP: f32 = 12.5;
-const ENGAGE_CANCEL_DIST: f32 = 40.0;
+const APPROACH_MIN_COS: f32 = 0.70;
+const APPROACH_MAX_PERP: f32 = 14.5;
+const ENGAGE_CANCEL_DIST: f32 = 26.0;
+const CONTACT_NUDGE_DELAY_FRAMES: u32 = 2;
+const CONTACT_NUDGE_MAX_FRAMES: u32 = 45;
 const MAX_PATCH_BFS_TILES: usize = 160;
 const OFFSCREEN_DESPAWN_DIST: f32 = 175.0; // ~9.7 tiles, outside Kalos camera viewport
 const OFFSCREEN_GRACE_FRAMES: u32 = 420; // ~7 seconds at 60 FPS
@@ -280,6 +282,7 @@ pub struct WildOverworldController {
     engaged_id: Option<u32>,
     pending_trigger: Option<(WildEncounterCommand, u32)>,
     trigger_is_prearm: bool,
+    contact_frames: u32,
     prev_player_pos: Option<[f32; 3]>,
     rng_state: u64,
     frame_tick: u32,
@@ -309,6 +312,7 @@ impl WildOverworldController {
             engaged_id: None,
             pending_trigger: None,
             trigger_is_prearm: false,
+            contact_frames: 0,
             prev_player_pos: None,
             rng_state: 0x5A17_C0DE_4C3D_1234,
             frame_tick: 0,
@@ -331,6 +335,7 @@ impl WildOverworldController {
         self.engaged_id = None;
         self.pending_trigger = None;
         self.trigger_is_prearm = false;
+        self.contact_frames = 0;
         self.prev_player_pos = None;
         self.frame_tick = 0;
         self.last_scan_tile = None;
@@ -345,10 +350,11 @@ impl WildOverworldController {
         pose: Option<SituationPose>,
         cfg: &PokeZConfig,
         in_battle: bool,
+        player_input_xz: Option<[f32; 2]>,
         hook_label: &'static str,
-    ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>) {
+    ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>, Option<[f32; 2]>) {
         let mut provider = LiveWildProvider { library };
-        self.step_with_provider(&mut provider, pose, cfg, in_battle, hook_label)
+        self.step_with_provider(&mut provider, pose, cfg, in_battle, player_input_xz, hook_label)
     }
 
     pub(crate) fn step_with_provider<P: WildDataProvider>(
@@ -357,8 +363,9 @@ impl WildOverworldController {
         pose: Option<SituationPose>,
         cfg: &PokeZConfig,
         in_battle: bool,
+        player_input_xz: Option<[f32; 2]>,
         hook_label: &'static str,
-    ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>) {
+    ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>, Option<[f32; 2]>) {
         self.frame_tick = self.frame_tick.wrapping_add(1);
         self.hook_label = hook_label;
         let update_diag = self.frame_tick.is_multiple_of(30);
@@ -368,11 +375,12 @@ impl WildOverworldController {
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
+            self.contact_frames = 0;
             self.prev_player_pos = None;
             if update_diag {
                 set_status("Disabled in Settings".to_owned());
             }
-            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+            return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         }
 
         if in_battle {
@@ -383,6 +391,7 @@ impl WildOverworldController {
                 }
                 self.pending_trigger = None;
                 self.trigger_is_prearm = false;
+                self.contact_frames = 0;
                 self.prev_player_pos = None;
                 self.was_in_battle = true;
             }
@@ -392,10 +401,11 @@ impl WildOverworldController {
                     self.wilds.len()
                 ));
             }
-            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+            return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         } else if self.was_in_battle {
             self.was_in_battle = false;
             self.engaged_id = None;
+            self.contact_frames = 0;
             self.post_battle_cooldown = POST_BATTLE_COOLDOWN_FRAMES;
         }
 
@@ -403,7 +413,7 @@ impl WildOverworldController {
             if update_diag {
                 set_status("Waiting for overworld".to_owned());
             }
-            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+            return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         };
 
         if pose.zone_id as i32 != self.active_zone {
@@ -411,6 +421,7 @@ impl WildOverworldController {
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
+            self.contact_frames = 0;
             self.prev_player_pos = None;
             self.has_ground_ref = false;
             self.last_scan_tile = None;
@@ -438,10 +449,12 @@ impl WildOverworldController {
         if slots.is_empty() {
             self.wilds.clear();
             self.pending_trigger = None;
+            self.trigger_is_prearm = false;
+            self.contact_frames = 0;
             if update_diag {
                 set_status(format!("No wild pool in zone {}", pose.zone_id));
             }
-            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+            return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         }
 
         self.spawn_cooldown = self.spawn_cooldown.saturating_sub(1);
@@ -647,13 +660,25 @@ impl WildOverworldController {
             }
             None => (0.0, 0.0, 0.0),
         };
+        let (dir_x, dir_z, has_dir) = if let Some([ix, iz]) = player_input_xz {
+            let ilen = (ix * ix + iz * iz).sqrt();
+            if ilen >= 0.25 {
+                (ix / ilen, iz / ilen, true)
+            } else if speed >= APPROACH_MIN_SPEED {
+                (vel_x / speed, vel_z / speed, true)
+            } else {
+                (0.0, 0.0, false)
+            }
+        } else if speed >= APPROACH_MIN_SPEED {
+            (vel_x / speed, vel_z / speed, true)
+        } else {
+            (0.0, 0.0, false)
+        };
         let approaching_wild = |w_pos: [f32; 3]| -> bool {
             let d = dist_xz(w_pos, p_pos);
-            if speed < APPROACH_MIN_SPEED || d <= 1e-3 || d > APPROACH_PREARM_DIST {
+            if !has_dir || d <= 1e-3 || d > APPROACH_PREARM_DIST {
                 return false;
             }
-            let dir_x = vel_x / speed;
-            let dir_z = vel_z / speed;
             let to_x = w_pos[0] - p_pos[0];
             let to_z = w_pos[2] - p_pos[2];
             let fwd = to_x * dir_x + to_z * dir_z;
@@ -753,6 +778,43 @@ impl WildOverworldController {
             self.engaged_id = None;
         }
 
+        if self.pending_trigger.is_some() && !self.trigger_is_prearm {
+            self.contact_frames = self.contact_frames.saturating_add(1);
+        } else {
+            self.contact_frames = 0;
+        }
+        let contact_nudge = if self.pending_trigger.is_some()
+            && !self.trigger_is_prearm
+            && player_input_xz.is_none()
+            && (CONTACT_NUDGE_DELAY_FRAMES..=CONTACT_NUDGE_MAX_FRAMES).contains(&self.contact_frames)
+        {
+            self.engaged_id
+                .and_then(|eid| self.wilds.iter().find(|w| w.id == eid))
+                .map(|w| {
+                    let dx = w.world_pos[0] - p_pos[0];
+                    let dz = w.world_pos[2] - p_pos[2];
+                    let d = (dx * dx + dz * dz).sqrt();
+                    if d > 3.5 {
+                        [(dx / d) * 0.85, (-dz / d) * 0.85]
+                    } else {
+                        let phase = ((self.contact_frames / 6) as usize) % 4;
+                        let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+                        let mut picked = None;
+                        for step in 0..4 {
+                            let (ox, oz) = dirs[(phase + step) % 4];
+                            if compatible_habitat(w.habitat_tile, provider.tile_at(ptx + ox, pty + oz)) {
+                                picked = Some((ox, oz));
+                                break;
+                            }
+                        }
+                        let (ox, oz) = picked.unwrap_or_else(|| dirs[phase % 2]);
+                        [ox as f32 * 0.85, -(oz as f32) * 0.85]
+                    }
+                })
+        } else {
+            None
+        };
+
         self.prev_player_pos = Some(p_pos);
 
         // 4. Emit Scene3DInstance descriptors
@@ -819,7 +881,7 @@ impl WildOverworldController {
             ));
         }
 
-        (instances, cmd, toast)
+        (instances, cmd, toast, contact_nudge)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1077,8 +1139,8 @@ mod tests {
         let mut seen_toast = false;
         let mut last_insts = Vec::new();
         for _ in 0..90 {
-            let (insts, cmd, toast) =
-                ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            let (insts, cmd, toast, _) =
+                ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
             assert_eq!(cmd, WildEncounterCommand::Suppress);
             if let Some(t) = toast {
                 assert!(t.contains("★ Shiny Species#653"));
@@ -1106,7 +1168,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
         for _ in 0..70 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 2);
 
@@ -1123,13 +1185,13 @@ mod tests {
             world_z: w0_pos[2],
             rot: 0,
         };
-        let (_insts, cmd, _) =
-            ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, false, "CRO+RAM");
+        let (_insts, cmd, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, false, None, "CRO+RAM");
         assert!(matches!(cmd, WildEncounterCommand::Trigger { species: 653, is_shiny: true, .. }));
         assert_eq!(ctrl.engaged_id, Some(w0_id));
 
         // Battle begins -> engaged wild despawns, second wild stays queued for return
-        ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, true, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, true, None, "CRO+RAM");
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].id, w1_id);
 
@@ -1144,8 +1206,8 @@ mod tests {
             world_z: w1_pos[2],
             rot: 0,
         };
-        let (insts_after, cmd_after, _) =
-            ctrl.step_with_provider(&mut prov, Some(overlap_w1), &cfg, false, "CRO+RAM");
+        let (insts_after, cmd_after, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(overlap_w1), &cfg, false, None, "CRO+RAM");
         assert!(!insts_after.is_empty());
         assert_eq!(cmd_after, WildEncounterCommand::Suppress);
     }
@@ -1172,7 +1234,7 @@ mod tests {
         cfg.overworld_wild_density = 1;
         let pose = pose_at_tile(300, 18.0, 18.0, 10.0);
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert!(ctrl.wilds[0].is_water && ctrl.wilds[0].is_flying);
@@ -1191,7 +1253,7 @@ mod tests {
             }],
         )];
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose_new_zone), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose_new_zone), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].species, 129);
@@ -1211,7 +1273,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 10.0, 10.0, 0.0);
         for _ in 0..250 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
     }
@@ -1229,7 +1291,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 15.0, 15.0, 0.0);
         for _ in 0..500 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         let in_small = ctrl
             .wilds
@@ -1261,7 +1323,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
         for _ in 0..40 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         let w_pos = ctrl.wilds[0].world_pos;
@@ -1278,8 +1340,8 @@ mod tests {
             rot: 0,
         };
         ctrl.prev_player_pos = None;
-        let (_insts, cmd_mid, _) =
-            ctrl.step_with_provider(&mut prov, Some(mid_pose), &cfg, false, "CRO+RAM");
+        let (_insts, cmd_mid, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(mid_pose), &cfg, false, None, "CRO+RAM");
         assert_eq!(cmd_mid, WildEncounterCommand::Suppress);
         assert!(ctrl.pending_trigger.is_none());
 
@@ -1288,19 +1350,19 @@ mod tests {
             world_x: w_pos[0] + 16.0,
             ..mid_pose
         };
-        let (_insts, cmd_near, _) =
-            ctrl.step_with_provider(&mut prov, Some(near_pose), &cfg, false, "CRO+RAM");
+        let (_insts, cmd_near, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(near_pose), &cfg, false, None, "CRO+RAM");
         assert!(matches!(cmd_near, WildEncounterCommand::Trigger { .. }));
         assert!(ctrl.pending_trigger.is_some());
         assert!(!ctrl.trigger_is_prearm);
 
-        // Walking past ENGAGE_CANCEL_DIST (40.0u) cancels the armed trigger
+        // Walking past ENGAGE_CANCEL_DIST (26.0u) cancels the armed trigger instead of firing late
         let far_pose = SituationPose {
-            world_x: w_pos[0] + 45.0,
+            world_x: w_pos[0] + 30.0,
             ..mid_pose
         };
-        let (_insts, cmd_far, _) =
-            ctrl.step_with_provider(&mut prov, Some(far_pose), &cfg, false, "CRO+RAM");
+        let (_insts, cmd_far, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(far_pose), &cfg, false, None, "CRO+RAM");
         assert_eq!(cmd_far, WildEncounterCommand::Suppress);
         assert!(ctrl.pending_trigger.is_none());
         assert!(ctrl.engaged_id.is_none());
@@ -1315,7 +1377,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
         for _ in 0..40 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         let w_pos = ctrl.wilds[0].world_pos;
@@ -1328,14 +1390,14 @@ mod tests {
             world_z: w_pos[2] - 2.0,
             ..pose
         };
-        ctrl.step_with_provider(&mut prov, Some(tan_start), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(tan_start), &cfg, false, None, "CRO+RAM");
         let tan_next = SituationPose {
             world_x: w_pos[0] + 24.0,
             world_z: w_pos[2],
             ..pose
         };
-        let (_insts, cmd_tan, _) =
-            ctrl.step_with_provider(&mut prov, Some(tan_next), &cfg, false, "CRO+RAM");
+        let (_insts, cmd_tan, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(tan_next), &cfg, false, None, "CRO+RAM");
         assert_eq!(cmd_tan, WildEncounterCommand::Suppress);
         assert!(!ctrl.trigger_is_prearm);
 
@@ -1346,14 +1408,14 @@ mod tests {
             world_z: w_pos[2],
             ..pose
         };
-        ctrl.step_with_provider(&mut prov, Some(app_start), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(app_start), &cfg, false, None, "CRO+RAM");
         let app_step = SituationPose {
             world_x: w_pos[0] + 24.0,
             world_z: w_pos[2],
             ..pose
         };
-        let (_insts, cmd_app, _) =
-            ctrl.step_with_provider(&mut prov, Some(app_step), &cfg, false, "CRO+RAM");
+        let (_insts, cmd_app, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(app_step), &cfg, false, None, "CRO+RAM");
         assert!(matches!(cmd_app, WildEncounterCommand::Trigger { .. }));
         assert!(ctrl.trigger_is_prearm);
         assert_eq!(ctrl.engaged_id, Some(wid));
@@ -1364,12 +1426,111 @@ mod tests {
             world_z: w_pos[2],
             ..pose
         };
-        let (_insts, cmd_back, _) =
-            ctrl.step_with_provider(&mut prov, Some(back_step), &cfg, false, "CRO+RAM");
+        let (_insts, cmd_back, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(back_step), &cfg, false, None, "CRO+RAM");
         assert_eq!(cmd_back, WildEncounterCommand::Suppress);
         assert!(ctrl.pending_trigger.is_none());
         assert!(!ctrl.trigger_is_prearm);
         assert!(ctrl.engaged_id.is_none());
+    }
+
+    #[test]
+    fn frame0_input_direction_prearms_before_player_moves() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        let w_pos = ctrl.wilds[0].world_pos;
+
+        // Player stationary at +25.0u on X axis: pressing perpendicular (+Z) stays Suppress,
+        // while pressing straight toward the wild (-X) immediately pre-arms on Frame 0!
+        ctrl.prev_player_pos = None;
+        let wait_pose = SituationPose {
+            world_x: w_pos[0] + 25.0,
+            world_z: w_pos[2],
+            ..pose
+        };
+        let (_insts, cmd_perp, _, _) = ctrl.step_with_provider(
+            &mut prov,
+            Some(wait_pose),
+            &cfg,
+            false,
+            Some([0.0, 1.0]),
+            "CRO+RAM",
+        );
+        assert_eq!(cmd_perp, WildEncounterCommand::Suppress);
+        assert!(!ctrl.trigger_is_prearm);
+
+        let (_insts, cmd_dir, _, nudge) = ctrl.step_with_provider(
+            &mut prov,
+            Some(wait_pose),
+            &cfg,
+            false,
+            Some([-1.0, 0.0]),
+            "CRO+RAM",
+        );
+        assert!(matches!(cmd_dir, WildEncounterCommand::Trigger { .. }));
+        assert!(ctrl.trigger_is_prearm);
+        assert!(nudge.is_none());
+    }
+
+    #[test]
+    fn contact_auto_nudge_fires_when_stationary_on_wild_and_respects_user_input() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        let w_pos = ctrl.wilds[0].world_pos;
+        ctrl.wilds[0].is_walking = false;
+        ctrl.wilds[0].state_timer = 999;
+
+        // Overlap at +10.0u on X axis (direction toward wild = -X => negative circle_x)
+        let overlap_pose = SituationPose {
+            world_x: w_pos[0] + 10.0,
+            world_z: w_pos[2],
+            ..pose
+        };
+        // Frame 1 of contact: no nudge yet while still within CONTACT_NUDGE_DELAY_FRAMES (2)
+        let (_i1, cmd1, _, n1) =
+            ctrl.step_with_provider(&mut prov, Some(overlap_pose), &cfg, false, None, "CRO+RAM");
+        assert!(matches!(cmd1, WildEncounterCommand::Trigger { .. }));
+        assert!(n1.is_none());
+
+        // User holding input suppresses auto-nudge
+        let (_i_in, _cmd_in, _, n_in) = ctrl.step_with_provider(
+            &mut prov,
+            Some(overlap_pose),
+            &cfg,
+            false,
+            Some([1.0, 0.0]),
+            "CRO+RAM",
+        );
+        assert!(n_in.is_none());
+
+        // Frame 3 with no user input emits synthetic nudge pointing toward the wild (-X)
+        let (_i3, cmd3, _, n3) =
+            ctrl.step_with_provider(&mut prov, Some(overlap_pose), &cfg, false, None, "CRO+RAM");
+        assert!(matches!(cmd3, WildEncounterCommand::Trigger { .. }));
+        let n3 = n3.expect("stationary overlap must emit micro-step nudge");
+        assert!(n3[0] < -0.7 && n3[1].abs() < 0.05);
+
+        // Entering battle clears contact_frames and emits no nudge
+        let (_ib, _cmdb, _, nb) =
+            ctrl.step_with_provider(&mut prov, Some(overlap_pose), &cfg, true, None, "CRO+RAM");
+        assert!(nb.is_none());
+        assert_eq!(ctrl.contact_frames, 0);
     }
 
     #[test]
@@ -1381,7 +1542,7 @@ mod tests {
 
         let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
         for _ in 0..40 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
 
@@ -1395,22 +1556,22 @@ mod tests {
 
         // While in battle, TTL is paused completely
         for _ in 0..10 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, true, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, true, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].lifetime_frames, 2);
 
         // Two overworld frames deplete TTL and despawn the normal wild
         ctrl.spawn_cooldown = 999;
-        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert_eq!(ctrl.wilds.len(), 1);
-        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert!(ctrl.wilds.is_empty());
 
         // Spawn again and test Shiny protection at TTL = 0 while on-screen (< 175.0u)
         ctrl.spawn_cooldown = 0;
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         ctrl.wilds[0].world_pos = [pose.world_x + 100.0, 0.0, pose.world_z];
@@ -1421,19 +1582,19 @@ mod tests {
         ctrl.spawn_cooldown = 999;
 
         for _ in 0..5 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1, "shiny must not despawn while visible on screen");
 
         // Moving shiny past OFFSCREEN_DESPAWN_DIST (200.0u > 175.0u) with TTL = 0 despawns it
         ctrl.wilds[0].world_pos = [pose.world_x + 200.0, 0.0, pose.world_z];
-        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert!(ctrl.wilds.is_empty());
 
         // Test 7-second offscreen grace + reset when back in range + hard distance cutoff (> 340u)
         ctrl.spawn_cooldown = 0;
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         ctrl.wilds[0].world_pos = [pose.world_x + 200.0, 0.0, pose.world_z];
@@ -1443,34 +1604,34 @@ mod tests {
         ctrl.spawn_cooldown = 999;
 
         for _ in 0..400 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].offscreen_frames, 400);
 
         // Bringing wild back inside 175.0u resets offscreen_frames to 0
         ctrl.wilds[0].world_pos = [pose.world_x + 100.0, 0.0, pose.world_z];
-        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].offscreen_frames, 0);
 
         // Moving to 200.0u for 421 frames triggers the 7s offscreen despawn
         ctrl.wilds[0].world_pos = [pose.world_x + 200.0, 0.0, pose.world_z];
         for _ in 0..=OFFSCREEN_GRACE_FRAMES {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert!(ctrl.wilds.is_empty());
 
         // Hard far-distance cutoff (> 340.0u) despawns in a single frame
         ctrl.spawn_cooldown = 0;
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
         ctrl.wilds[0].world_pos = [pose.world_x + 350.0, 0.0, pose.world_z];
         ctrl.wilds[0].lifetime_frames = 5000;
         ctrl.spawn_cooldown = 999;
-        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert!(ctrl.wilds.is_empty());
     }
 }

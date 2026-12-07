@@ -31,7 +31,7 @@ use raw_window_handle::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zakuro_common::Screen;
-use zakuro_core::{Config, FrameOutcome, System};
+use zakuro_core::{services::hid::PadState, Config, FrameOutcome, System};
 use zakuro_gpu::{
     backend::{framegen, vulkan::VulkanPresenter}, GpuScreen, Overlay, OverlayMesh, OverlayTexture,
     OverlayVertex, PresentError, Presenter, ScreenImage,
@@ -1428,7 +1428,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         field_ctrl.apply_macro_input(&mut configured, user_active);
-        system.set_input(configured);
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
@@ -1453,13 +1452,44 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         {
             instances.push(f_inst);
         }
-        let (w_insts, wild_cmd, wild_toast) = wild_ctrl.step_frame(
+        let mut move_x = configured.circle_x;
+        let mut move_z = -configured.circle_y;
+        if configured.buttons.contains(PadState::RIGHT) {
+            move_x += 1.0;
+        }
+        if configured.buttons.contains(PadState::LEFT) {
+            move_x -= 1.0;
+        }
+        if configured.buttons.contains(PadState::UP) {
+            move_z -= 1.0;
+        }
+        if configured.buttons.contains(PadState::DOWN) {
+            move_z += 1.0;
+        }
+        let move_len = (move_x * move_x + move_z * move_z).sqrt();
+        let player_input_xz = if move_len >= 0.25 {
+            Some([move_x / move_len, move_z / move_len])
+        } else {
+            None
+        };
+        let (w_insts, wild_cmd, wild_toast, wild_nudge) = wild_ctrl.step_frame(
             follower.library_mut(),
             pose,
             &pz_cfg,
             in_battle,
+            player_input_xz,
             patcher.wild_hook_status(),
         );
+        if let Some([nx, ny]) = wild_nudge {
+            if configured.buttons.is_empty()
+                && configured.touch.is_none()
+                && player_input_xz.is_none()
+            {
+                configured.circle_x = nx;
+                configured.circle_y = ny;
+            }
+        }
+        system.set_input(configured);
         instances.extend(w_insts);
         if let Some(msg) = wild_toast {
             platform::message(app, &msg);
