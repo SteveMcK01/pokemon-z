@@ -53,6 +53,7 @@ final class PokeZMapView extends View {
     private float playerX, playerY;
     private boolean hasPlayer;
     private int playerRot;
+    private String posSrc = "";
 
     private boolean miniMode = false;
     private boolean showExits = true, showTrainers = true, showItems = true, showNpcs = true;
@@ -167,7 +168,12 @@ final class PokeZMapView extends View {
     }
 
     void updatePlayer(float tx, float ty, int rot, boolean valid) {
-        if (valid == hasPlayer && rot == playerRot
+        updatePlayer(tx, ty, rot, valid, posSrc);
+    }
+
+    void updatePlayer(float tx, float ty, int rot, boolean valid, String src) {
+        String cleanSrc = src == null ? "" : src;
+        if (valid == hasPlayer && rot == playerRot && cleanSrc.equals(posSrc)
                 && Math.abs(tx - playerX) < 0.02f && Math.abs(ty - playerY) < 0.02f) {
             return;
         }
@@ -175,6 +181,7 @@ final class PokeZMapView extends View {
         this.playerY = ty;
         this.playerRot = rot;
         this.hasPlayer = valid;
+        this.posSrc = cleanSrc;
         invalidate();
     }
 
@@ -395,8 +402,10 @@ final class PokeZMapView extends View {
                 canvas.drawRect(0, 0, getWidth(), dp(15), fillPaint);
                 textPaint.setColor(0xffcbd5e1);
                 textPaint.setTextSize(dp(8.5f));
-                canvas.drawText(String.format(java.util.Locale.ROOT, "(%.0f, %.0f)", playerX, playerY),
-                        dp(6), dp(11), textPaint);
+                String label = posSrc.isEmpty()
+                        ? String.format(java.util.Locale.ROOT, "(%.0f, %.0f)", playerX, playerY)
+                        : String.format(java.util.Locale.ROOT, "(%.0f, %.0f) · %s", playerX, playerY, posSrc);
+                canvas.drawText(label, dp(6), dp(11), textPaint);
             }
             return;
         }

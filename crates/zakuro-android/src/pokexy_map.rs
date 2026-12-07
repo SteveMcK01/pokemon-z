@@ -372,8 +372,19 @@ pub fn extract_zone_map_from_garcs_centered(
     player_tile: Option<(f32, f32)>,
 ) -> Option<ZoneMapSnapshot> {
     let enc_idx = GarcIndex::parse(encdata).ok()?;
-    let zonedata = entry_decoded(encdata, &enc_idx, 0);
-    let zo_raw = entry_decoded(encdata, &enc_idx, zone_id as usize + 1)?;
+    let n_entries = enc_idx.entries().len();
+    let is_master_zd = |b: &[u8]| !b.starts_with(b"ZO") && b.len() >= 56 && b.len() % 56 == 0;
+    let zd_at_0 = entry_decoded(encdata, &enc_idx, 0).filter(|b| is_master_zd(b));
+    let (zonedata, zo_offset) = if zd_at_0.is_some() {
+        (zd_at_0, 1usize)
+    } else {
+        let last = n_entries
+            .checked_sub(1)
+            .and_then(|i| entry_decoded(encdata, &enc_idx, i))
+            .filter(|b| is_master_zd(b));
+        (last, 0usize)
+    };
+    let zo_raw = entry_decoded(encdata, &enc_idx, zone_id as usize + zo_offset)?;
     let zo = unpack_mini(&zo_raw, *b"ZO")?;
     let zd_entry = zo.first()?;
     if zd_entry.len() < 0x38 {
@@ -853,5 +864,42 @@ mod tests {
         let idx = (ly * snap.width as usize + lx) * 2;
         let tile = u8::from_str_radix(&snap.tiles_hex[idx..idx + 2], 16).unwrap();
         assert_eq!(tile, 1);
+    }
+
+    #[test]
+    fn indexes_real_xy_encdata_zo_at_zone_id_and_zonedata_at_last_entry() {
+        let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        for y in 0..40usize {
+            for x in 0..40usize {
+                if (10..=12).contains(&x) && (10..=12).contains(&y) {
+                    gr0.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]); // Ground
+                } else {
+                    gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0x01]);
+                }
+            }
+        }
+        let gr_mini = pack_mini(*b"GR", &[&gr0]);
+        let map_gr = build_test_garc(&[&gr_mini]);
+
+        let mut mm0 = vec![0u8; 10];
+        mm0[4..6].copy_from_slice(&1u16.to_le_bytes());
+        mm0[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let map_matrix = build_test_garc(&[&pack_mini(*b"MM", &[&mm0])]);
+
+        // Real XY layout: ZO[0] (zone 0) -> entry 0, ZO[1] (zone 1) -> entry 1, master ZoneData -> LAST entry (2)
+        let mut zd0 = [0u8; 0x38];
+        zd0[0x1C] = 1; // metlist[1] = "Aquacorde Town"
+        let zo0 = pack_mini(*b"ZO", &[&zd0, &vec![0u8; 12]]);
+        let zo1 = pack_mini(*b"ZO", &[&[0u8; 0x38], &vec![0u8; 12]]);
+        let master_zd = vec![0u8; 0x38 * 2];
+        let encdata = build_test_garc(&[&zo0, &zo1, &master_zd]);
+
+        let names = vec!["Aquacorde Town".to_owned(), "Route 2".to_owned()];
+        let snap = extract_zone_map_from_garcs_centered(0, &encdata, &map_matrix, &map_gr, &names, None)
+            .expect("extract zone 0 in real XY encdata order");
+        assert_eq!(snap.zone_id, 0);
+        assert_eq!(snap.name, "Aquacorde Town");
     }
 }

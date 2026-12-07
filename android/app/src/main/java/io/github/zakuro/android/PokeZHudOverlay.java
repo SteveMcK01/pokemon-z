@@ -156,7 +156,8 @@ final class PokeZHudOverlay {
                     (float) lastLiveObj.optDouble("player_tx"),
                     (float) lastLiveObj.optDouble("player_ty"),
                     lastLiveObj.optInt("player_rot"),
-                    zoneId >= 0);
+                    zoneId >= 0,
+                    lastLiveObj.optString("pos_src", ""));
         }
         if (liveChanged || mapChanged) {
             updatePipMapHeader();
@@ -198,7 +199,8 @@ final class PokeZHudOverlay {
                         (float) lastLiveObj.optDouble("player_tx"),
                         (float) lastLiveObj.optDouble("player_ty"),
                         lastLiveObj.optInt("player_rot"),
-                        zoneId >= 0);
+                        zoneId >= 0,
+                        lastLiveObj.optString("pos_src", ""));
             }
         }
 
@@ -489,7 +491,8 @@ final class PokeZHudOverlay {
                     (float) lastLiveObj.optDouble("player_tx"),
                     (float) lastLiveObj.optDouble("player_ty"),
                     lastLiveObj.optInt("player_rot"),
-                    zoneId >= 0);
+                    zoneId >= 0,
+                    lastLiveObj.optString("pos_src", ""));
         }
 
         LinearLayout hdr = new LinearLayout(activity);

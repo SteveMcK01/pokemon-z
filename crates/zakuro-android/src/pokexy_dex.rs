@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 6;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 7;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -561,10 +561,21 @@ pub fn extract_dex_cache_from_buffers(
             let is_master_zonedata = |b: &[u8]| {
                 !b.starts_with(b"ZO") && b.len() >= 56 && b.len() % 56 == 0
             };
-            let zonedata = [0usize, n_entries.saturating_sub(1)]
-                .into_iter()
-                .filter_map(|idx| entry_decoded(enc_garc, &enc_idx, idx))
-                .find(|b| is_master_zonedata(b));
+            let zd_at_0 = entry_decoded(enc_garc, &enc_idx, 0).filter(|b| is_master_zonedata(b));
+            let (zonedata, zo_start, zo_end) = if zd_at_0.is_some() {
+                (zd_at_0, 1usize, n_entries)
+            } else {
+                let last = n_entries
+                    .checked_sub(1)
+                    .and_then(|i| entry_decoded(enc_garc, &enc_idx, i))
+                    .filter(|b| is_master_zonedata(b));
+                let end = if last.is_some() {
+                    n_entries.saturating_sub(1)
+                } else {
+                    n_entries
+                };
+                (last, 0usize, end)
+            };
             if let Some(zd) = zonedata.as_ref() {
                 let zcount = zd.len() / 56;
                 zone_names.reserve(zcount);
@@ -573,7 +584,7 @@ pub fn extract_dex_cache_from_buffers(
                     zone_names.push(resolve_parent_loc_name(zd, ind, &loc_names, z));
                 }
             }
-            for e in 1..n_entries {
+            for e in zo_start..zo_end {
                 let Some(ed_raw) = entry_decoded(enc_garc, &enc_idx, e) else {
                     continue;
                 };
@@ -587,7 +598,7 @@ pub fn extract_dex_cache_from_buffers(
                     continue;
                 };
 
-                let zone_id = (e - 1) as u16;
+                let zone_id = (e - zo_start) as u16;
                 let loc_name = zonedata
                     .as_ref()
                     .map(|zd| resolve_parent_loc_name(zd, (zone_id as usize) * 56 + 0x1C, &loc_names, zone_id as usize))

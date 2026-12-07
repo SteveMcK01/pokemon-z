@@ -178,8 +178,62 @@ impl PokemonModelLibrary {
         None
     }
 
+    /// Reads Pokémon X/Y's `a/0/0/7` entry `0` species index table (`4B` per species `1..=722`:
+    /// `(first_model: u16, model_count: u8, flags: u8)`), returning `(model_entry, norm_tex_entry, shiny_tex_entry)`
+    /// via `4 + 8 * m`, `6 + 8 * m`, and `7 + 8 * m`.
+    fn lookup_entry0_model_slot(&self, species: u16, form: u8) -> Option<(usize, usize, usize)> {
+        let count = self.index.entries().len();
+        if count < 4 + 8 * 722 || !(1..=721).contains(&species) {
+            return None;
+        }
+        let raw0 = self.entry_bytes(0)?;
+        let dec0;
+        let e0 = if raw0.first() == Some(&0x11) {
+            dec0 = pokexy_bch::decompress_lz11(raw0, 512 * 1024)?;
+            dec0.as_slice()
+        } else {
+            raw0
+        };
+        if e0.len() < 722 * 4 {
+            return None;
+        }
+        let off = (species as usize - 1) * 4;
+        let first_model = u16::from_le_bytes([e0[off], e0[off + 1]]) as usize;
+        let model_count = e0[off + 2] as usize;
+        if model_count == 0 {
+            return None;
+        }
+        let m = first_model + (form as usize).min(model_count - 1);
+        let model_entry = 4 + 8 * m;
+        let norm_tex_entry = model_entry + 2;
+        let shiny_tex_entry = model_entry + 3;
+        if shiny_tex_entry >= count {
+            return None;
+        }
+        Some((model_entry, norm_tex_entry, shiny_tex_entry))
+    }
+
     /// One-shot diagnostic string explaining why a species failed to load (called only when `active_key` changes).
     pub fn diagnose_species(&mut self, species: u16, form: u8) -> String {
+        if let Some((m_ent, _, _)) = self.lookup_entry0_model_slot(species, form) {
+            let mut diag = String::new();
+            let hdr4 = match self.entry_bytes(m_ent) {
+                Some(b) if b.len() >= 4 => format!("{:02X}{:02X}{:02X}{:02X}", b[0], b[1], b[2], b[3]),
+                Some(b) => format!("len{}", b.len()),
+                None => "none".to_owned(),
+            };
+            if let Some(bytes) = self.entry_bytes(m_ent) {
+                pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                    if diag.is_empty() {
+                        diag = pokexy_bch::diagnose_bch_meshes(bch);
+                    }
+                });
+            }
+            if diag.is_empty() {
+                diag = "noBch".to_owned();
+            }
+            return format!("e{m_ent}({hdr4} {diag}) f={form}");
+        }
         let hit = self.binary_search_species_hit(species);
         let Some(h) = hit else {
             return format!("miss(lib={})", self.index.entries().len());
@@ -259,19 +313,24 @@ impl PokemonModelLibrary {
     }
 
     fn load_uncached(&mut self, species: u16, form: u8, shiny: bool) -> Option<Scene3DModel> {
-        let Some(model_entry) = self.find_model_entry(species, form) else {
-            log::warn!(
-                "3D Follower: no model entry matched species=#{species:03} form={form} in {} entries",
-                self.index.entries().len()
-            );
-            return None;
-        };
+        let (model_entry, norm_tex_entry, shiny_tex_entry, used_entry0_table) =
+            if let Some((m_ent, n_ent, s_ent)) = self.lookup_entry0_model_slot(species, form) {
+                (m_ent, n_ent, s_ent, true)
+            } else if let Some(m_ent) = self.find_model_entry(species, form) {
+                (m_ent, m_ent + 1, m_ent + 2, false)
+            } else {
+                log::warn!(
+                    "3D Follower: no model entry matched species=#{species:03} form={form} in {} entries",
+                    self.index.entries().len()
+                );
+                return None;
+            };
         let count = self.index.entries().len();
 
         let mut extracted_meshes = Vec::new();
         let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
 
-        // Entry `k`: geometry BCH (first BCH with meshes = High-Poly) + embedded textures if any
+        // Geometry BCH (first BCH with meshes = High-Poly) + embedded textures if any
         if let Some(bytes) = self.entry_bytes(model_entry) {
             pokexy_bch::visit_entry_bchs(bytes, |bch| {
                 if extracted_meshes.is_empty() {
@@ -290,7 +349,7 @@ impl PokemonModelLibrary {
             return None;
         }
 
-        // Entry `k + 1`: normal textures BCH (must belong to same species block!)
+        // Normal textures (`6 + 8*m` in XY, `k + 1` in compact test GARC) + Shiny textures (`7 + 8*m` / `k + 2`)
         let mut absorb_tex_entry = |entry_idx: usize| {
             if entry_idx >= count {
                 return;
@@ -309,10 +368,12 @@ impl PokemonModelLibrary {
             }
         };
 
-        absorb_tex_entry(model_entry + 1);
+        absorb_tex_entry(norm_tex_entry);
+        if used_entry0_table && tex_map.is_empty() {
+            absorb_tex_entry(model_entry + 1);
+        }
         if shiny {
-            // Entry `k + 2`: shiny textures BCH (overrides normal textures when matched)
-            absorb_tex_entry(model_entry + 2);
+            absorb_tex_entry(shiny_tex_entry);
         }
 
         // Measure overall rest-pose bounding box & drop shadow/outline helper geometry
@@ -462,5 +523,39 @@ mod tests {
         let bulba = lib.load(1, 0, false).expect("load bulbasaur");
         assert_eq!(bulba.submeshes.len(), 1);
         assert!(lib.load(999, 0, false).is_none());
+    }
+
+    #[test]
+    fn resolves_species_via_xy_entry0_index_table() {
+        let mut e0 = vec![0u8; 722 * 4];
+        // Model 0 -> Bulbasaur (#001), Model 1 -> Fennekin (#653) at entries 4 + 8*1 = 12 (geom), 14 (norm), 15 (shiny)
+        e0[0..2].copy_from_slice(&0u16.to_le_bytes());
+        e0[2] = 1;
+        let f_off = (653 - 1) * 4;
+        e0[f_off..f_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        e0[f_off + 2] = 1;
+
+        let fen_mesh = build_synthetic_bch("pm0653_00_BodyA1", 0, true);
+        let fen_norm = build_synthetic_bch("pm0653_00_BodyA1", 0, false);
+        let mut fen_shiny = build_synthetic_bch("pm0653_00_BodyA1", 0, false);
+        let f_last = fen_shiny.len() - 4;
+        fen_shiny[f_last..f_last + 4].copy_from_slice(&[0xFF, 0x22, 0x44, 0xEE]);
+
+        let empty = vec![0u8; 8];
+        let total_entries = 4 + 8 * 722;
+        let mut slices: Vec<&[u8]> = vec![empty.as_slice(); total_entries];
+        slices[0] = e0.as_slice();
+        slices[12] = fen_mesh.as_slice();
+        slices[14] = fen_norm.as_slice();
+        slices[15] = fen_shiny.as_slice();
+
+        let garc = build_test_garc(&slices);
+        let mut lib = PokemonModelLibrary::from_test_bytes(garc).expect("open xy a/0/0/7 layout");
+        let fen_n = lib.load(653, 0, false).expect("load fennekin via entry0 table");
+        let fen_s = lib.load(653, 0, true).expect("load shiny fennekin via +3 slot");
+        assert_ne!(
+            fen_n.submeshes[0].texture.as_ref().unwrap().texels.last(),
+            fen_s.submeshes[0].texture.as_ref().unwrap().texels.last()
+        );
     }
 }

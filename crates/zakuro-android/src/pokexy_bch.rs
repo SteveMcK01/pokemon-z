@@ -1283,15 +1283,21 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                     continue; // Fixed attribute
                 }
                 let perm_idx = ((buf_attrs >> (i * 4)) & 0xF) as usize;
-                if perm_idx >= 12 {
-                    // PICA200 explicit buffer alignment padding nibble (0xC..=0xF = 4..=16 bytes)
-                    cur_off += (perm_idx - 11) * 4;
-                    continue;
-                }
                 let name = ((buf_perm >> (perm_idx * 4)) & 0xF) as u8;
                 let fmt = ((buf_formats >> (perm_idx * 4)) & 0xF) as u8;
                 let format = fmt & 3;
                 let elements = (fmt >> 2) + 1;
+                if perm_idx >= 12 {
+                    // PICA200 explicit buffer alignment padding nibble (0xC..=0xF = 4..=16 bytes)
+                    cur_off = cur_off.next_multiple_of(4) + (perm_idx - 11) * 4;
+                    continue;
+                }
+                let elem_align = match format {
+                    2 => 2,
+                    3 => 4,
+                    _ => 1,
+                };
+                cur_off = cur_off.next_multiple_of(elem_align);
                 let scale = match name {
                     0 => uniforms[7][0],
                     1 => uniforms[7][1],
@@ -2128,8 +2134,10 @@ fn visit_bch_recursive<F: FnMut(&[u8]) -> bool>(slice: &[u8], depth: usize, f: &
         }
         return false;
     }
-    if slice.len() > 0x80 && slice[0x80..].starts_with(MAGIC_BCH) {
-        return f(&slice[0x80..]);
+    for off in (4..slice.len().min(0x104)).step_by(4) {
+        if slice[off..].starts_with(MAGIC_BCH) {
+            return f(&slice[off..]);
+        }
     }
     false
 }

@@ -1427,7 +1427,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         field_ctrl.apply_macro_input(&mut configured, user_active);
         system.set_input(configured);
         patcher.sync_before_frame(system, &pz_cfg, in_battle);
-        if let Some(msg) = zone_tracker.sync(&mut system.memory, in_battle_scene, &pz_cfg) {
+        if let Some(msg) = zone_tracker.sync(
+            &mut system.memory,
+            in_battle_scene,
+            &pz_cfg,
+            active_aspect.unwrap_or(5.0 / 3.0),
+        ) {
             platform::message(app, &msg);
         }
         if let Some(msg) = pokexy_fashion::maybe_auto_equip_grayscale_boy(
