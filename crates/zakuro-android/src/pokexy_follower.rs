@@ -175,6 +175,10 @@ impl FollowerController {
             let sm = model.submeshes.len();
             let vc: usize = model.submeshes.iter().map(|s| s.positions.len()).sum();
             let tc = model.submeshes.iter().filter(|s| s.texture.is_some()).count();
+            let (ws, wt) = model
+                .submeshes
+                .first()
+                .map_or((0, 0), |s| (s.wrap_s, s.wrap_t));
             let cam = if st.locked {
                 format!(
                     "Cam LOCK m{} P:c{} V:c{} drew {}",
@@ -187,7 +191,7 @@ impl FollowerController {
                 )
             };
             set_status(format!(
-                "#{species:03}{} ({sm}m/{vc}v/{tc}t) · {cam}",
+                "#{species:03}{} ({sm}m/{vc}v/{tc}t w{ws},{wt}) · {cam}",
                 if is_shiny { "★" } else { "" }
             ));
         }
@@ -240,7 +244,7 @@ impl FollowerController {
             .last_player_pos
             .map(|prev| dist_xz(prev, p_pos))
             .unwrap_or(999.0);
-        if zone != self.last_zone_id || jump_dist > 90.0 {
+        if self.last_player_pos.is_none() || jump_dist > 90.0 {
             self.trail.clear();
             let back = [
                 p_pos[0] - player_yaw.sin() * FOLLOW_ARC_DIST,
@@ -256,6 +260,7 @@ impl FollowerController {
             self.last_player_pos = Some(p_pos);
             return;
         }
+        self.last_zone_id = zone;
 
         let moved = self
             .last_player_pos
@@ -337,6 +342,12 @@ impl FollowerController {
             };
             self.current_pos[0] = p_pos[0] + ux * min_floor;
             self.current_pos[2] = p_pos[2] + uz * min_floor;
+            self.current_pos[1] = sample_trail_ground_y(
+                &self.trail,
+                self.current_pos[0],
+                self.current_pos[2],
+                self.current_pos[1],
+            );
         }
 
         if self.interact_hop > 0.0 {
@@ -521,6 +532,43 @@ mod tests {
             fc.current_pos[1] < 8.0,
             "follower on lower ground should not float up to bridge y=14, got {}",
             fc.current_pos[1]
+        );
+    }
+
+    #[test]
+    fn follower_does_not_jump_in_front_across_seamless_zone_border() {
+        let mut fc = FollowerController::new();
+        let mut pose = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 25.0,
+            world_x: 200.0,
+            world_y: 0.0,
+            world_z: 200.0,
+            rot: 32768, // Facing North (-Z)
+        };
+        fc.step_pose(&pose, false);
+        // Walk steadily North (-Z) toward seamless Aquacorde -> Route 2 bridge exit
+        for i in 1..=25 {
+            pose.world_z = 200.0 - (i as f32) * 2.0; // reaches z = 150
+            fc.step_pose(&pose, false);
+        }
+        assert!(
+            fc.current_pos[2] > pose.world_z + 10.0,
+            "follower should be behind player (+Z), got {}",
+            fc.current_pos[2]
+        );
+
+        // Seamless zone border transition (zone 259 -> zone 260) with normal 2-unit step and stale rot = 0
+        pose.zone_id = 260;
+        pose.world_z = 148.0;
+        pose.rot = 0;
+        fc.step_pose(&pose, false);
+        assert_eq!(fc.last_zone_id, 260);
+        assert!(
+            fc.current_pos[2] > pose.world_z + 10.0,
+            "follower must stay behind player across seamless zone border, not jump in front ({})",
+            fc.current_pos[2]
         );
     }
 }

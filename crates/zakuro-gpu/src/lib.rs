@@ -384,6 +384,7 @@ impl Gpu {
         }
         let length = (end - start) as usize;
         let address = memory.translate(start);
+        self.scene3d.on_buffer_cleared(address, length as u32);
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
             if let Err(error) = hardware.before_fill(memory, address, length as u32, if matches!(width, 2 | 3) { width } else { 4 }) {
@@ -478,6 +479,7 @@ impl Gpu {
         };
         let output_paddr = output_paddr.wrapping_add(skew);
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
+        self.scene3d.on_buffer_presented(input_base);
 
         log::debug!(
             "display transfer: 0x{input_paddr:08X} {input_width}x{input_height} \
@@ -621,6 +623,7 @@ impl Gpu {
         // every line and the gaps between them
         let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
+        self.scene3d.on_buffer_presented(input);
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
 

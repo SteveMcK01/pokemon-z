@@ -3745,7 +3745,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
         let Some(cap) = scene.captured else {
             return 0;
         };
-        if scene.instances.is_empty() {
+        if scene.instances.is_empty() || scene.was_target_injected(cap.target.registers_target_addr) {
             return 0;
         }
         let t = cap.target;
@@ -3864,6 +3864,9 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
             if any_submesh {
                 drawn_instances += 1;
             }
+        }
+        if drawn_instances > 0 {
+            scene.mark_target_injected(cap.target.registers_target_addr);
         }
         drawn_instances
     }

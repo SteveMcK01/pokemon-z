@@ -471,6 +471,18 @@ struct PicaCmd {
     reg: u16,
     slot_byte_offset: usize,
     param: u32,
+    mask: u32,
+}
+
+fn pica_write_mask(command: u32) -> u32 {
+    let bits = (command >> 16) & 0xF;
+    let mut mask = 0u32;
+    for byte in 0..4 {
+        if ((bits >> byte) & 1) != 0 {
+            mask |= 0xFFu32 << (byte * 8);
+        }
+    }
+    mask
 }
 
 fn parse_pica_commands(bch: &[u8], addr: usize, words_len: usize) -> Vec<PicaCmd> {
@@ -492,6 +504,7 @@ fn parse_pica_commands(bch: &[u8], addr: usize, words_len: usize) -> Vec<PicaCmd
         let mut id = (command & 0xFFFF) as u16;
         let extra = ((command >> 20) & 0x7FF) as usize;
         let consecutive = (command >> 31) != 0;
+        let mask = pica_write_mask(command);
 
         if id == 0x023D {
             // GPUREG_CMDBUF_JUMP1 / PICACommand.blockEnd (Ohana3DS PICACommandReader.cs)
@@ -501,11 +514,14 @@ fn parse_pica_commands(bch: &[u8], addr: usize, words_len: usize) -> Vec<PicaCmd
         if consecutive {
             let mut slot = param_slot;
             for step in 0..=extra {
-                out.push(PicaCmd {
-                    reg: id,
-                    slot_byte_offset: slot,
-                    param: parameter,
-                });
+                if mask != 0 {
+                    out.push(PicaCmd {
+                        reg: id,
+                        slot_byte_offset: slot,
+                        param: parameter,
+                        mask,
+                    });
+                }
                 id = id.wrapping_add(1);
                 if step < extra {
                     if i >= words_len {
@@ -517,22 +533,28 @@ fn parse_pica_commands(bch: &[u8], addr: usize, words_len: usize) -> Vec<PicaCmd
                 }
             }
         } else {
-            out.push(PicaCmd {
-                reg: id,
-                slot_byte_offset: param_slot,
-                param: parameter,
-            });
+            if mask != 0 {
+                out.push(PicaCmd {
+                    reg: id,
+                    slot_byte_offset: param_slot,
+                    param: parameter,
+                    mask,
+                });
+            }
             for _ in 0..extra {
                 if i >= words_len {
                     break;
                 }
                 let slot = addr + i * 4;
                 let p = u32::from_le_bytes(bch[slot..slot + 4].try_into().unwrap());
-                out.push(PicaCmd {
-                    reg: id,
-                    slot_byte_offset: slot,
-                    param: p,
-                });
+                if mask != 0 {
+                    out.push(PicaCmd {
+                        reg: id,
+                        slot_byte_offset: slot,
+                        param: p,
+                        mask,
+                    });
+                }
                 i += 1;
             }
         }
@@ -647,16 +669,32 @@ pub enum PaletteKind {
     Hoodie,
 }
 
-fn is_mask_or_helper_texture(name: &str) -> bool {
+pub(crate) fn is_mask_or_helper_texture(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
+    let stem = l.trim_end_matches(|c: char| c.is_ascii_digit());
     l.ends_with("_m")
         || l.ends_with("_h")
         || l.ends_with("_n")
         || l.ends_with("_s")
-        || l.ends_with("nor")
-        || l.ends_with("inc")
-        || l.ends_with("occ")
-        || l.ends_with("amb")
+        || stem.ends_with("nor")
+        || stem.ends_with("nrm")
+        || stem.ends_with("inc")
+        || stem.ends_with("occ")
+        || stem.ends_with("amb")
+        || stem.ends_with("msk")
+        || stem.ends_with("spc")
+        || stem.ends_with("lut")
+        || stem.ends_with("rim")
+        || stem.ends_with("env")
+        || l.contains("bodynor")
+        || l.contains("eyenor")
+        || l.contains("mouthnor")
+        || l.contains("bodyinc")
+        || l.contains("eyeinc")
+        || l.contains("mouthinc")
+        || l.contains("_nor")
+        || l.contains("_inc")
+        || l.contains("_occ")
         || l.contains("_mask")
         || l.contains("hlight")
         || l.contains("hight")
@@ -2080,6 +2118,8 @@ fn parse_model_materials(
                 hdr.ptr(bch, reloc, entry + 0x10),
                 read_u32_le(bch, entry + 0x14),
             ) {
+                let mut reg_vals = [0u32; 3];
+                let mut reg_masks = [0u32; 3];
                 for cmd in parse_pica_commands(bch, tc_ptr as usize, tc_len as usize) {
                     let unit = match cmd.reg {
                         0x0083 => Some(0usize),
@@ -2088,8 +2128,14 @@ fn parse_model_materials(
                         _ => None,
                     };
                     if let Some(u) = unit {
-                        let wt = sanitize_wrap(((cmd.param >> 8) & 7) as u8);
-                        let ws = sanitize_wrap(((cmd.param >> 12) & 7) as u8);
+                        reg_vals[u] = (reg_vals[u] & !cmd.mask) | (cmd.param & cmd.mask);
+                        reg_masks[u] |= cmd.mask;
+                    }
+                }
+                for u in 0..3 {
+                    if (reg_masks[u] & 0x0000_FF00) != 0 {
+                        let wt = sanitize_wrap(((reg_vals[u] >> 8) & 7) as u8);
+                        let ws = sanitize_wrap(((reg_vals[u] >> 12) & 7) as u8);
                         unit_wraps[u] = (ws, wt);
                     }
                 }
@@ -2136,9 +2182,9 @@ fn parse_model_materials(
         let is_good_unit = |u: usize| {
             mappings[u] == 0 && !tex_names[u].is_empty() && !is_mask_or_helper_texture(&tex_names[u])
         };
-        let picked_unit = tev0_unit
-            .filter(|&u| u < 3 && is_good_unit(u))
-            .or_else(|| (0..3).find(|&u| is_good_unit(u)))
+        let picked_unit = (0..3)
+            .find(|&u| is_good_unit(u))
+            .or_else(|| tev0_unit.filter(|&u| u < 3 && is_good_unit(u)))
             .or_else(|| (0..3).find(|&u| !tex_names[u].is_empty() && !is_mask_or_helper_texture(&tex_names[u])))
             .unwrap_or(0);
 
@@ -2151,9 +2197,10 @@ fn parse_model_materials(
             coords[picked_unit][4],
         );
         let (wrap_s, wrap_t) = unit_wraps[picked_unit];
+        let src_coord = (coord_packed[picked_unit] & 0xFF).min(2) as u8;
         mats.push(ExtractedMaterialInfo {
             tex_name: tex_names[picked_unit].clone(),
-            src_coord: picked_unit as u8,
+            src_coord,
             uv_mat,
             wrap_s,
             wrap_t,
@@ -2274,7 +2321,7 @@ pub fn extract_bch_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
         return map;
     };
     for tex in parse_textures(bch, &hdr, &reloc) {
-        if is_mask_or_helper_texture(&tex.name) {
+        if is_mask_or_helper_texture(&tex.name) || matches!(tex.format, 6 | 8 | 11) {
             continue;
         }
         if let Some(decoded) = decode_bch_texture_rgba(bch, &tex) {
@@ -3245,5 +3292,171 @@ pub(crate) mod tests {
         assert_eq!(meshes[0].wrap_t, 0); // ClampToEdge
         assert!((meshes[0].uvs[0][0] - 1.5).abs() < 1e-4); // transformed UV
         assert_eq!(meshes[0].positions[0], [5.0, 11.0, 0.0]); // Rigid bone translated!
+    }
+
+    #[test]
+    fn skips_numbered_normal_inc_occ_helper_maps_and_hilo8_textures() {
+        for helper in [
+            "pm0720_00_BodyNor1",
+            "pm0720_00_BodyInc1",
+            "pm0720_00_EyeNor1",
+            "pm0720_00_BodyOcc1",
+            "pm0720_00_MouthNor2",
+        ] {
+            assert!(is_mask_or_helper_texture(helper), "expected {helper} rejected");
+        }
+        for diffuse in ["pm0720_00_Body1", "pm0720_00_Eye1", "pm0720_00_Mouth1"] {
+            assert!(!is_mask_or_helper_texture(diffuse), "expected {diffuse} accepted");
+        }
+
+        // Verify Hilo8 (format == 6) is skipped even if its name looks generic, and unit 0 diffuse beats tev0 unit 1 helper
+        let contents_addr = 0x80usize;
+        let contents_len = 0x360usize;
+        let strings_addr = contents_addr + contents_len;
+        // "pm0720_00_Body1\0" (0) + "pm0720_00_BodyNor1\0" (16)
+        let strings = b"pm0720_00_Body1\0pm0720_00_BodyNor1\0\0\0\0\0\0\0\0\0\0\0\0\0"; // 48 B
+        let pad_str = strings.len();
+        let commands_addr = strings_addr + pad_str;
+        let commands_len = 128usize;
+        let raw_addr = commands_addr + commands_len;
+
+        let vert_count = 3usize;
+        let vert_stride = 20usize;
+        let idx_count = 3usize;
+        let idxs_rel = (vert_count * vert_stride) as u32;
+        let tex_rel = idxs_rel + 16;
+        let tex_bytes = 8 * 8 * 4;
+        let reloc_addr = raw_addr + tex_rel as usize + tex_bytes;
+
+        let mut relocs: Vec<u32> = Vec::new();
+        let add_reloc = |r: &mut Vec<u32>, src: u32, tgt: u32, byte_off: u32| {
+            let addr = if tgt == 1 { byte_off } else { byte_off >> 2 };
+            r.push((src << 29) | (tgt << 25) | (addr & 0x01FF_FFFF));
+        };
+        let put32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_cmd = |b: &mut [u8], slot: usize, reg: u16, mask: u32, param: u32| {
+            b[slot..slot + 4].copy_from_slice(&param.to_le_bytes());
+            b[slot + 4..slot + 8].copy_from_slice(&(((mask & 0xF) << 16) | reg as u32).to_le_bytes());
+        };
+
+        let mut buf = vec![0u8; reloc_addr];
+        buf[0..4].copy_from_slice(MAGIC_BCH);
+        buf[0x04] = 0x07;
+        buf[0x05] = 0x07;
+        put32(&mut buf, 0x08, contents_addr as u32);
+        put32(&mut buf, 0x0C, strings_addr as u32);
+        put32(&mut buf, 0x10, commands_addr as u32);
+        put32(&mut buf, 0x14, raw_addr as u32);
+        put32(&mut buf, 0x18, reloc_addr as u32);
+        put32(&mut buf, 0x1C, contents_len as u32);
+        put32(&mut buf, 0x20, pad_str as u32);
+        put32(&mut buf, 0x24, commands_len as u32);
+        put32(&mut buf, 0x28, (tex_rel as usize + tex_bytes) as u32);
+        buf[strings_addr..strings_addr + strings.len()].copy_from_slice(strings);
+
+        let model_rel = 0x50u32;
+        let mat_rel = 0xF0u32;
+        let params_rel = 0x150u32;
+        let mesh_rel = 0x240u32;
+        let sub_rel = 0x280u32;
+        let tex_dict_rel = 0x2C0u32;
+        let t0_rel = 0x2D0u32;
+
+        put32(&mut buf, contents_addr, 0x40);
+        add_reloc(&mut relocs, 0, 0, 0);
+        put32(&mut buf, contents_addr + 4, 1);
+        put32(&mut buf, contents_addr + 0x40, model_rel);
+        add_reloc(&mut relocs, 0, 0, 0x40);
+
+        // Texture dict with a Hilo8 texture named Body1 (format=6 -> must still be skipped by format guard)
+        put32(&mut buf, contents_addr + 0x24, tex_dict_rel);
+        add_reloc(&mut relocs, 0, 0, 0x24);
+        put32(&mut buf, contents_addr + 0x28, 1);
+        put32(&mut buf, contents_addr + tex_dict_rel as usize, t0_rel);
+        add_reloc(&mut relocs, 0, 0, tex_dict_rel);
+        let t0 = contents_addr + t0_rel as usize;
+        put32(&mut buf, t0, 96);
+        add_reloc(&mut relocs, 0, 2, t0_rel);
+        put32(&mut buf, t0 + 4, 8);
+        buf[t0 + 0x18] = 6; // Hilo8
+        put32(&mut buf, t0 + 0x1C, 0);
+        add_reloc(&mut relocs, 0, 1, t0_rel + 0x1C);
+        write_cmd(&mut buf, commands_addr + 96, 0x0082, 0xF, (8 << 16) | 8);
+        write_cmd(&mut buf, commands_addr + 104, 0x0085, 0xF, tex_rel);
+        add_reloc(&mut relocs, 2, 4, 104);
+        write_cmd(&mut buf, commands_addr + 112, 0x008E, 0xF, 6);
+        write_cmd(&mut buf, commands_addr + 120, 0x023D, 0xF, 1);
+
+        let m_abs = contents_addr + model_rel as usize;
+        put32(&mut buf, m_abs + 0x34, mat_rel);
+        add_reloc(&mut relocs, 0, 0, model_rel + 0x34);
+        put32(&mut buf, m_abs + 0x38, 1);
+        put32(&mut buf, m_abs + 0x40, mesh_rel);
+        add_reloc(&mut relocs, 0, 0, model_rel + 0x40);
+        put32(&mut buf, m_abs + 0x44, 1);
+
+        // Material: tex0 = Body1 (at str 0), tex1 = BodyNor1 (at str 16), Fragment TEV0 references tex1 (unit 1)!
+        let mt = contents_addr + mat_rel as usize;
+        put32(&mut buf, mt, params_rel);
+        add_reloc(&mut relocs, 0, 0, mat_rel);
+        put32(&mut buf, mt + 0x10, 64);
+        add_reloc(&mut relocs, 0, 2, mat_rel + 0x10);
+        put32(&mut buf, mt + 0x14, 4);
+        put32(&mut buf, mt + 0x48, 0);
+        add_reloc(&mut relocs, 0, 1, mat_rel + 0x48);
+        put32(&mut buf, mt + 0x4C, 16);
+        add_reloc(&mut relocs, 0, 1, mat_rel + 0x4C);
+        // Byte-masked writes to 0x0083: first set full word wrap_s=3, wrap_t=2; second byte0-only write must NOT wipe byte1 wraps
+        write_cmd(&mut buf, commands_addr + 64, 0x0083, 0xF, (3u32 << 12) | (2u32 << 8));
+        write_cmd(&mut buf, commands_addr + 72, 0x0083, 0x1, 0x02);
+
+        let pr = contents_addr + params_rel as usize;
+        put32(&mut buf, pr + 12, 0); // coord0 packed = 0
+        put32(&mut buf, pr + 0xC8, 80);
+        add_reloc(&mut relocs, 0, 2, params_rel + 0xC8);
+        put32(&mut buf, pr + 0xCC, 2);
+        // TEV0 0x00C0 references Texture1 (3+1 = 4) -> must NOT override unit 0 Body1!
+        write_cmd(&mut buf, commands_addr + 80, 0x00C0, 0xF, 4);
+
+        let ms = contents_addr + mesh_rel as usize;
+        put32(&mut buf, ms + 0x08, 0);
+        add_reloc(&mut relocs, 0, 2, mesh_rel + 0x08);
+        put32(&mut buf, ms + 0x0C, 12);
+        put32(&mut buf, ms + 0x10, sub_rel);
+        add_reloc(&mut relocs, 0, 0, mesh_rel + 0x10);
+        put32(&mut buf, ms + 0x14, 1);
+
+        let sb = contents_addr + sub_rel as usize;
+        put32(&mut buf, sb + 0x2C, 48);
+        add_reloc(&mut relocs, 0, 2, sub_rel + 0x2C);
+        put32(&mut buf, sb + 0x30, 4);
+
+        write_cmd(&mut buf, commands_addr, 0x0242, 0xF, 1);
+        write_cmd(&mut buf, commands_addr + 8, 0x0201, 0xF, 0x0B | (0x07 << 4));
+        write_cmd(&mut buf, commands_addr + 16, 0x02BB, 0xF, 0x00 | (0x04 << 4));
+        write_cmd(&mut buf, commands_addr + 24, 0x0203, 0xF, 0);
+        add_reloc(&mut relocs, 2, 6, 24);
+        write_cmd(&mut buf, commands_addr + 32, 0x0204, 0xF, 0x10);
+        write_cmd(&mut buf, commands_addr + 40, 0x0205, 0xF, ((vert_stride as u32) << 16) | (2 << 28));
+        write_cmd(&mut buf, commands_addr + 48, 0x0227, 0xF, idxs_rel | 0x8000_0000);
+        add_reloc(&mut relocs, 2, 7, 48);
+        write_cmd(&mut buf, commands_addr + 56, 0x0228, 0xF, idx_count as u32);
+        for ki in 0..idx_count {
+            let p = raw_addr + idxs_rel as usize + ki * 2;
+            buf[p..p + 2].copy_from_slice(&(ki as u16).to_le_bytes());
+        }
+        put32(&mut buf, 0x2C, (relocs.len() * 4) as u32);
+        for r in relocs {
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+
+        assert!(extract_bch_textures(&buf).is_empty(), "Hilo8 texture must be skipped");
+        let meshes = extract_bch_meshes(&buf);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].material_tex_name, "pm0720_00_Body1");
+        assert_eq!(meshes[0].wrap_s, 3);
+        assert_eq!(meshes[0].wrap_t, 2);
     }
 }

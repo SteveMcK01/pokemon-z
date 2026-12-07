@@ -103,6 +103,7 @@ pub(crate) struct Scene3DState {
     pub(crate) last_slots: Option<(usize, usize, u8)>,
     pub(crate) clusters: Vec<CapturedCamera>,
     pub(crate) captured: Option<CapturedCamera>,
+    pub(crate) injected_targets: Vec<u32>,
     pub(crate) draws_scanned: u32,
     pub(crate) proj_seen: u32,
     pub(crate) view_seen: u32,
@@ -119,6 +120,7 @@ impl Default for Scene3DState {
             last_slots: None,
             clusters: Vec::with_capacity(8),
             captured: None,
+            injected_targets: Vec::with_capacity(4),
             draws_scanned: 0,
             proj_seen: 0,
             view_seen: 0,
@@ -133,6 +135,29 @@ impl Default for Scene3DState {
 }
 
 impl Scene3DState {
+    pub(crate) fn was_target_injected(&self, target_addr: u32) -> bool {
+        self.injected_targets.contains(&target_addr)
+    }
+
+    pub(crate) fn mark_target_injected(&mut self, target_addr: u32) {
+        if !self.injected_targets.contains(&target_addr) {
+            if self.injected_targets.len() >= 8 {
+                self.injected_targets.remove(0);
+            }
+            self.injected_targets.push(target_addr);
+        }
+    }
+
+    pub(crate) fn on_buffer_cleared(&mut self, addr: u32, len: u32) {
+        let end = addr.saturating_add(len);
+        self.injected_targets.retain(|&t| t < addr || t >= end);
+    }
+
+    pub(crate) fn on_buffer_presented(&mut self, input_addr: u32) {
+        self.injected_targets
+            .retain(|&t| t.abs_diff(input_addr) > 0x1000);
+    }
+
     pub(crate) fn begin_list(&mut self) {
         self.clusters.clear();
         self.captured = None;
@@ -184,6 +209,11 @@ impl Scene3DState {
             return;
         }
         if let Some(cap) = &self.captured {
+            let instances_drawn = if drawn == 0 && self.was_target_injected(cap.target.registers_target_addr) {
+                self.stats.instances_drawn.max(1)
+            } else {
+                drawn
+            };
             self.last_slots = Some((cap.proj_slot, cap.view_slot, cap.mode));
             self.stats = Scene3DCameraStats {
                 locked: true,
@@ -193,7 +223,7 @@ impl Scene3DState {
                 mode: cap.mode,
                 last_proj_slot: cap.proj_slot as u8,
                 last_view_slot: cap.view_slot as u8,
-                instances_drawn: drawn,
+                instances_drawn,
             };
         } else {
             self.stats = Scene3DCameraStats {
@@ -673,5 +703,28 @@ mod tests {
         let cap = st.captured.expect("majority world View wins");
         assert_eq!(cap.hits, 5);
         assert!((cap.view[1][3] - (-158.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn prevents_duplicate_injection_per_target_until_clear_or_present() {
+        let mut st = Scene3DState::default();
+        let addr = 0x1800_0000u32;
+        assert!(!st.was_target_injected(addr));
+        st.mark_target_injected(addr);
+        assert!(st.was_target_injected(addr));
+        assert!(!st.was_target_injected(0x1810_0000));
+
+        // Clearing an unrelated range leaves the guard intact
+        st.on_buffer_cleared(0x1820_0000, 0x1000);
+        assert!(st.was_target_injected(addr));
+
+        // Display transfer / copy resets the presented target for the next frame
+        st.on_buffer_presented(addr);
+        assert!(!st.was_target_injected(addr));
+
+        // Memory fill clear over the target also resets the guard
+        st.mark_target_injected(addr);
+        st.on_buffer_cleared(addr, 0x10000);
+        assert!(!st.was_target_injected(addr));
     }
 }

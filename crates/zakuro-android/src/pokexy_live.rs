@@ -1011,7 +1011,20 @@ impl FieldPosTracker {
         expected_aspect: f32,
     ) -> Option<([f32; 3], u16, &'static str)> {
         if self.last_zone_id != sit_pose.zone_id as i32 {
-            self.reset_zone(sit_pose.zone_id as i32);
+            let seamless = self
+                .locked_addr
+                .and_then(|addr| mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)))
+                .zip(self.prev_pos)
+                .is_some_and(|(cur, prev)| {
+                    let dx = cur[0] - prev[0];
+                    let dz = cur[2] - prev[2];
+                    (dx * dx + dz * dz).sqrt() <= 60.0
+                });
+            if seamless {
+                self.last_zone_id = sit_pose.zone_id as i32;
+            } else {
+                self.reset_zone(sit_pose.zone_id as i32);
+            }
         }
         if let Some(addr) = self.locked_addr {
             if let Some(mut p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
@@ -1020,7 +1033,7 @@ impl FieldPosTracker {
                         if let Some(cam) = mem.read_vec3_checked(cam_addr).filter(|&v| is_valid_world_pos(v)) {
                             let cam_dy = cam[1] - self.cam_probe_init_y;
                             let field_dy = p[1] - self.locked_init_y;
-                            if cam_dy.abs() >= 2.5 && field_dy.abs() < 0.25 {
+                            if cam_dy.abs() >= 0.75 && field_dy.abs() < 0.25 {
                                 let mut upgraded: Option<(u32, f32, f32, f32)> = None;
                                 for alt in &self.alt_grounded {
                                     let Some(ap) = mem.read_vec3_checked(alt.addr).filter(|&v| is_valid_world_pos(v)) else {
@@ -1039,7 +1052,7 @@ impl FieldPosTracker {
                                     self.locked_y_bias = new_y_bias;
                                     p[1] = new_y;
                                 } else {
-                                    p[1] = cam[1] - self.cam_probe_y_bias + self.locked_y_bias;
+                                    p[1] = self.locked_init_y + cam_dy;
                                 }
                             }
                         }
@@ -1906,5 +1919,65 @@ mod tests {
         ram.write_vec3(0x0850_080C, [405.0, 12.0, 495.0]);
         let (p_bridge, _, _) = tracker.poll_live_pos(&mut ram, 0, sit, 3, 1.17).expect("upgraded bridge Y");
         assert!((p_bridge[1] - 12.0).abs() < 0.01, "expected upgraded y=12, got {}", p_bridge[1]);
+    }
+
+    #[test]
+    fn field_pos_tracker_preserves_lock_on_seamless_zone_change_and_uses_relative_cam_dy() {
+        let mut cam_sys = vec![0u8; 0xC00];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        };
+        let dc = 0x800usize;
+        write_f(&mut cam_sys, dc, 500.0);
+        write_f(&mut cam_sys, dc + 4, 138.0);
+        write_f(&mut cam_sys, dc + 8, 615.0);
+        write_f(&mut cam_sys, dc + 0x0C, 500.0);
+        write_f(&mut cam_sys, dc + 0x10, 18.0); // cam head height +18 while discover far from Situation6 (cam_probe_y_bias == 0)
+        write_f(&mut cam_sys, dc + 0x14, 495.0);
+        write_f(&mut cam_sys, dc + 0x30, 169.7);
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 1.17);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]), // Flat actor copy at +0x20
+            (0x0849_0000, vec![0u8; 0x300]),
+            (0x0850_0000, cam_sys),
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+        ram.write_vec3(0x0848_0020, [369.0, 0.0, 495.0]);
+
+        let mut sit = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 27.0,
+            world_x: 369.0,
+            world_y: 0.0,
+            world_z: 495.0,
+            rot: 0,
+        };
+        let mut tracker = FieldPosTracker::default();
+        assert!(tracker.poll_live_pos(&mut ram, 0, sit, 1, 1.17).is_some());
+
+        // Lock onto flat Field actor while cam_probe was discovered >40u away (cam_probe_y_bias == 0)
+        ram.write_vec3(0x0848_0020, [369.0, 0.0, 477.0]);
+        let (_, rot_north, src) = tracker.poll_live_pos(&mut ram, 0, sit, 2, 1.17).unwrap();
+        assert_eq!(src, "Field");
+
+        // Climb +6.0 onto bridge with NO alt_grounded actor: must add relative cam_dy (+6.0) to locked_init_y (0), NOT jump to cam[1] (24.0)!
+        ram.write_vec3(0x0848_0020, [369.0, 0.0, 459.0]);
+        ram.write_vec3(0x0850_080C, [500.0, 24.0, 459.0]);
+        let (p_bridge, _, _) = tracker.poll_live_pos(&mut ram, 0, sit, 3, 1.17).unwrap();
+        assert!((p_bridge[1] - 6.0).abs() < 0.01, "expected bridge y=6, got {}", p_bridge[1]);
+
+        // Seamless zone border transition (zone 259 -> 260) within 60u: keep locked_addr & last_rot intact even if sit.rot is stale 0!
+        sit.zone_id = 260;
+        sit.rot = 0;
+        let (p_zone2, rot_zone2, src2) = tracker.poll_live_pos(&mut ram, 0, sit, 4, 1.17).unwrap();
+        assert_eq!(src2, "Field");
+        assert!((p_zone2[2] - 459.0).abs() < 0.01);
+        assert_eq!(rot_zone2, rot_north);
     }
 }

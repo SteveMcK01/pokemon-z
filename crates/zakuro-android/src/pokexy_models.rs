@@ -424,8 +424,19 @@ impl PokemonModelLibrary {
 
         let fallback_tex = tex_map
             .iter()
-            .find(|(k, _)| k.contains("body"))
-            .or_else(|| tex_map.iter().next())
+            .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k) && k.contains("body"))
+            .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            .or_else(|| {
+                tex_map
+                    .iter()
+                    .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k))
+                    .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            })
+            .or_else(|| {
+                tex_map
+                    .iter()
+                    .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            })
             .map(|(_, v)| v.clone());
 
         let mut submeshes = Vec::with_capacity(valid_indices.len());
@@ -477,7 +488,11 @@ fn resolve_texture(
     // Strip common `1` / `_col` / prefix differences between model & shiny texture packs
     let stripped = key.trim_end_matches(|c: char| c.is_ascii_digit());
     if !stripped.is_empty() {
-        if let Some((_, v)) = tex_map.iter().find(|(k, _)| k.starts_with(stripped)) {
+        if let Some((_, v)) = tex_map
+            .iter()
+            .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k) && k.starts_with(stripped))
+            .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        {
             return Some(v.clone());
         }
     }
@@ -486,7 +501,8 @@ fn resolve_texture(
         if key.contains(kw) {
             if let Some((_, v)) = tex_map
                 .iter()
-                .find(|(k, _)| k.contains(kw) && !k.ends_with("nor") && !k.ends_with("inc") && !k.ends_with("occ"))
+                .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k) && k.contains(kw))
+                .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
             {
                 return Some(v.clone());
             }
@@ -495,7 +511,11 @@ fn resolve_texture(
     // Match suffix token (`body1`, `eye1`, etc.)
     if let Some(suffix) = key.split('_').last() {
         if suffix.len() >= 3 {
-            if let Some((_, v)) = tex_map.iter().find(|(k, _)| k.contains(suffix)) {
+            if let Some((_, v)) = tex_map
+                .iter()
+                .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k) && k.contains(suffix))
+                .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+            {
                 return Some(v.clone());
             }
         }
@@ -622,5 +642,29 @@ mod tests {
             .as_ref()
             .expect("entry0 texture with pm0720 != 653 must NOT be dropped");
         assert_eq!(*tex.texels.last().unwrap(), [0x11, 0x55, 0xAA, 0xFF]);
+    }
+
+    #[test]
+    fn resolve_texture_deterministically_prefers_albedo_over_helpers() {
+        let albedo = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![[0xAA, 0x55, 0x11, 0xFF]; 4]),
+        };
+        let helper = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![[0x7F, 0x7F, 0xFF, 0xFF]; 4]),
+        };
+        let mut map = HashMap::new();
+        map.insert("pm0720_00_bodynor1".to_owned(), helper);
+        map.insert("pm0720_00_body1".to_owned(), albedo);
+        map.insert("pm0720_00_body_col1".to_owned(), Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![[0x01, 0x02, 0x03, 0xFF]; 4]),
+        });
+        let picked = resolve_texture(&map, "pm0720_00_Body2").expect("deterministic albedo match");
+        assert_eq!(picked.texels[0], [0xAA, 0x55, 0x11, 0xFF]);
     }
 }
