@@ -2395,10 +2395,7 @@ fn parse_model_bones(
         for (j, slot) in inv_bind.iter_mut().enumerate() {
             *slot = read_f32_le(bch, off + 0x2C + j * 4).unwrap_or(*slot);
         }
-        let name = hdr
-            .ptr(bch, reloc, off + 0x5C)
-            .and_then(|p| read_cstr_lossy(bch, p as usize))
-            .unwrap_or_default();
+        let name = hdr.read_cstr(bch, reloc, off + 0x5C);
         bones.push(BchBone {
             name,
             flags,
@@ -2485,6 +2482,45 @@ pub fn extract_bch_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
     map
 }
 
+fn decode_submesh_triangles(bch: &[u8], sm: &SubMeshRef) -> Vec<u32> {
+    let read_idx = |k: usize| -> u32 {
+        if sm.is_16bit {
+            u16::from_le_bytes([
+                bch[sm.index_offset + k * 2],
+                bch[sm.index_offset + k * 2 + 1],
+            ]) as u32
+        } else {
+            bch[sm.index_offset + k] as u32
+        }
+    };
+    let mut sm_tris = Vec::with_capacity(sm.index_count);
+    match sm.primitive_mode {
+        1 => {
+            for k in 2..sm.index_count {
+                let (a, b, c) = if k % 2 == 0 {
+                    (read_idx(k - 2), read_idx(k - 1), read_idx(k))
+                } else {
+                    (read_idx(k - 1), read_idx(k - 2), read_idx(k))
+                };
+                if a != b && b != c && a != c {
+                    sm_tris.extend_from_slice(&[a, b, c]);
+                }
+            }
+        }
+        2 => {
+            for k in 2..sm.index_count {
+                sm_tris.extend_from_slice(&[read_idx(0), read_idx(k - 1), read_idx(k)]);
+            }
+        }
+        _ => {
+            for k in (0..sm.index_count.saturating_sub(2)).step_by(3) {
+                sm_tris.extend_from_slice(&[read_idx(k), read_idx(k + 1), read_idx(k + 2)]);
+            }
+        }
+    }
+    sm_tris
+}
+
 /// Extracts all meshes + material diffuse texture names from a `BCH\0` in rest pose.
 pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
     let Some(hdr) = BchHeader::parse(bch) else {
@@ -2567,45 +2603,6 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
                 .iter()
                 .any(|sm| sm.skinning == 2 && !sm.bone_palette.is_empty());
 
-fn decode_submesh_triangles(bch: &[u8], sm: &SubMeshRef) -> Vec<u32> {
-    let read_idx = |k: usize| -> u32 {
-        if sm.is_16bit {
-            u16::from_le_bytes([
-                bch[sm.index_offset + k * 2],
-                bch[sm.index_offset + k * 2 + 1],
-            ]) as u32
-        } else {
-            bch[sm.index_offset + k] as u32
-        }
-    };
-    let mut sm_tris = Vec::with_capacity(sm.index_count);
-    match sm.primitive_mode {
-        1 => {
-            for k in 2..sm.index_count {
-                let (a, b, c) = if k % 2 == 0 {
-                    (read_idx(k - 2), read_idx(k - 1), read_idx(k))
-                } else {
-                    (read_idx(k - 1), read_idx(k - 2), read_idx(k))
-                };
-                if a != b && b != c && a != c {
-                    sm_tris.extend_from_slice(&[a, b, c]);
-                }
-            }
-        }
-        2 => {
-            for k in 2..sm.index_count {
-                sm_tris.extend_from_slice(&[read_idx(0), read_idx(k - 1), read_idx(k)]);
-            }
-        }
-        _ => {
-            for k in (0..sm.index_count.saturating_sub(2)).step_by(3) {
-                sm_tris.extend_from_slice(&[read_idx(k), read_idx(k + 1), read_idx(k + 2)]);
-            }
-        }
-    }
-    sm_tris
-}
-
         let (positions, normals, uvs, indices) = if needs_rigid {
             let mut pos = Vec::new();
             let mut nrm = Vec::new();
@@ -2678,7 +2675,7 @@ fn decode_submesh_triangles(bch: &[u8], sm: &SubMeshRef) -> Vec<u32> {
 /// `inv_bind` matrices, per-vertex bone indices/weights, and submesh bone palettes.
 pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel> {
     let hdr = BchHeader::parse(bch)?;
-    let reloc = hdr.reloc_map(bch);
+    let reloc = hdr.build_reloc_map(bch)?;
     let model0_ptr = {
         let dict_base = hdr.contents_addr as usize;
         hdr.ptr(bch, &reloc, dict_base)

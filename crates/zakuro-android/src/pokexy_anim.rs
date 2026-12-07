@@ -647,6 +647,22 @@ fn identity_3x4() -> [f32; 12] {
     ]
 }
 
+fn pick_cheer_clip<'a>(pack: &'a Gf1MotionPack, exclude_slot: Option<u16>) -> Option<&'a Gf1Motion> {
+    for &cand in &[4u16, 5, 6, 2, 3, 7] {
+        if exclude_slot == Some(cand) {
+            continue;
+        }
+        if let Some(m) = pack.find_slot(cand) {
+            if m.frames_count >= 4 {
+                return Some(m);
+            }
+        }
+    }
+    pack.motions
+        .iter()
+        .find(|m| Some(m.slot) != exclude_slot && m.frames_count >= 4)
+}
+
 impl PokemonAnimator {
     /// Builds a ready-to-step skeletal animator from a skinned BCH model, resolved textures,
     /// and optional battle (`PB`) / overworld (`PK`) `GF1MotionPack` data.
@@ -776,24 +792,9 @@ impl PokemonAnimator {
             })
             .or_else(|| pk_pack.and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty())));
 
-        let pick_cheer = |pack: &Gf1MotionPack, exclude_slot: Option<u16>| -> Option<&Gf1Motion> {
-            for &cand in &[4u16, 5, 6, 2, 3, 7] {
-                if exclude_slot == Some(cand) {
-                    continue;
-                }
-                if let Some(m) = pack.find_slot(cand) {
-                    if m.frames_count >= 4 {
-                        return Some(m);
-                    }
-                }
-            }
-            pack.motions
-                .iter()
-                .find(|m| Some(m.slot) != exclude_slot && m.frames_count >= 4)
-        };
         let cheer_raw = pb_pack
-            .and_then(|p| pick_cheer(p, idle_slot_picked))
-            .or_else(|| pk_pack.and_then(|p| pick_cheer(p, None)));
+            .and_then(|p| pick_cheer_clip(p, idle_slot_picked))
+            .or_else(|| pk_pack.and_then(|p| pick_cheer_clip(p, None)));
 
         let idle_clip = idle_raw
             .filter(|_| !skinned.bones.is_empty())
