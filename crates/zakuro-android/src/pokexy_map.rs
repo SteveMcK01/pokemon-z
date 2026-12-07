@@ -59,6 +59,38 @@ pub struct ZoneMapSnapshot {
     pub npcs: Vec<MapPoint>,
 }
 
+impl ZoneMapSnapshot {
+    /// Decodes the compact terrain class ID (`0..=18`) at tile `(tx, ty)`, or `0` if out of bounds.
+    pub fn tile_at(&self, tx: i32, ty: i32) -> u8 {
+        let rx = tx - self.origin_x as i32;
+        let ry = ty - self.origin_y as i32;
+        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height as i32 {
+            return 0;
+        }
+        let idx = (ry as usize) * (self.width as usize) + (rx as usize);
+        let bytes = self.tiles_hex.as_bytes();
+        let off = idx * 2;
+        let (Some(&hi), Some(&lo)) = (bytes.get(off), bytes.get(off + 1)) else {
+            return 0;
+        };
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        match (nibble(hi), nibble(lo)) {
+            (Some(h), Some(l)) => (h << 4) | l,
+            _ => 0,
+        }
+    }
+}
+
+pub fn with_live_zone_map<R>(f: impl FnOnce(&ZoneMapSnapshot) -> R) -> Option<R> {
+    let guard = LIVE_ZONE_MAP.read().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(f)
+}
+
 pub fn zone_map_json() -> String {
     let cached = LIVE_ZONE_MAP_JSON.read().unwrap_or_else(|e| e.into_inner());
     if !cached.is_empty() {

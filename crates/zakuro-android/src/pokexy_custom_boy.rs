@@ -44,6 +44,7 @@ pub struct CustomAssetsStatus {
     pub skateboard_models_patched: usize,
     pub skateboard_texts_patched: usize,
     pub follower_status: String,
+    pub wild_status: String,
 }
 
 static STATUS: RwLock<Option<CustomAssetsStatus>> = RwLock::new(None);
@@ -52,6 +53,7 @@ pub fn status_json() -> String {
     let guard = STATUS.read().unwrap_or_else(|e| e.into_inner());
     let mut st = guard.clone().unwrap_or_default();
     st.follower_status = crate::pokexy_follower::status_summary();
+    st.wild_status = crate::pokexy_wild::status_summary();
     serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_owned())
 }
 

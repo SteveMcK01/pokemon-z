@@ -41,6 +41,9 @@ final class PokeZConfig {
     static final String[] REPEL_MODE_NAMES = {
         "Off (Vanilla)", "Quick Prompt (≤5 steps)", "Auto-Renew (Seamless)"
     };
+    private static final String[] WILD_DENSITY_NAMES = {
+        "1 (Sparse)", "2 (Light)", "3 (Balanced)", "4 (Standard)", "5 (Lively)", "6 (Dense)"
+    };
 
     int uiTheme = 0; // 0 = Gen 1 Kanto Pokedex (default), 1 = Classic Slate
     boolean touchVisible = true;
@@ -66,6 +69,8 @@ final class PokeZConfig {
     boolean grayscaleCustomBoy = true;
     boolean skateboardMode = true;
     boolean followingPokemon = true;
+    boolean overworldWilds = true;
+    int overworldWildDensity = 4;
     int lastPokeballId = 4;
     boolean pipEnabled = true;
     boolean pipCollapsed = true;
@@ -81,6 +86,7 @@ final class PokeZConfig {
         clockOverride = Math.max(0, Math.min(5, clockOverride));
         shinyOddsMode = Math.max(0, Math.min(6, shinyOddsMode));
         repelMode = Math.max(0, Math.min(2, repelMode));
+        overworldWildDensity = Math.max(1, Math.min(6, overworldWildDensity));
         if (lastPokeballId <= 0 || lastPokeballId > 750) lastPokeballId = 4;
         if (externalSaveUri == null) externalSaveUri = "";
         if (externalSaveLabel == null) externalSaveLabel = "";
@@ -125,6 +131,8 @@ final class PokeZConfig {
             cfg.grayscaleCustomBoy = obj.optBoolean("grayscale_custom_boy", cfg.grayscaleCustomBoy);
             cfg.skateboardMode = obj.optBoolean("skateboard_mode", cfg.skateboardMode);
             cfg.followingPokemon = obj.optBoolean("following_pokemon", cfg.followingPokemon);
+            cfg.overworldWilds = obj.optBoolean("overworld_wilds", cfg.overworldWilds);
+            cfg.overworldWildDensity = obj.optInt("overworld_wild_density", cfg.overworldWildDensity);
             cfg.lastPokeballId = obj.optInt("last_pokeball_id", cfg.lastPokeballId);
             cfg.pipEnabled = obj.optBoolean("pip_enabled", cfg.pipEnabled);
             cfg.pipCollapsed = obj.optBoolean("pip_collapsed", cfg.pipCollapsed);
@@ -165,6 +173,8 @@ final class PokeZConfig {
             obj.put("grayscale_custom_boy", grayscaleCustomBoy);
             obj.put("skateboard_mode", skateboardMode);
             obj.put("following_pokemon", followingPokemon);
+            obj.put("overworld_wilds", overworldWilds);
+            obj.put("overworld_wild_density", overworldWildDensity);
             obj.put("last_pokeball_id", lastPokeballId);
             obj.put("pip_enabled", pipEnabled);
             obj.put("pip_collapsed", pipCollapsed);
@@ -398,6 +408,35 @@ final class PokeZConfig {
         followerCheck.setMinHeight(p.dp(46));
         content.addView(followerCheck);
 
+        CheckBox wildsCheck = new CheckBox(activity);
+        wildsCheck.setText("3D Overworld Wild Pokémon (roaming route spawns, live)");
+        wildsCheck.setTextColor(p.ink);
+        wildsCheck.setChecked(cfg.overworldWilds);
+        wildsCheck.setMinHeight(p.dp(46));
+        content.addView(wildsCheck);
+
+        TextView wildDensityLabel = new TextView(activity);
+        wildDensityLabel.setText("Overworld Wild Spawn Density (1–6)");
+        wildDensityLabel.setTextSize(14);
+        wildDensityLabel.setTextColor(p.ink);
+        wildDensityLabel.setPadding(0, p.dp(4), 0, p.dp(2));
+        content.addView(wildDensityLabel);
+
+        Spinner wildDensitySpinner = new Spinner(activity);
+        ArrayAdapter<String> wildDensityAdapter = new ArrayAdapter<String>(
+                activity, android.R.layout.simple_spinner_dropdown_item, WILD_DENSITY_NAMES) {
+            @Override
+            public View getView(int pos, View conv, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(pos, conv, parent);
+                tv.setTextColor(p.ink);
+                return tv;
+            }
+        };
+        wildDensitySpinner.setAdapter(wildDensityAdapter);
+        wildDensitySpinner.setSelection(Math.max(0, Math.min(5, cfg.overworldWildDensity - 1)));
+        wildDensitySpinner.setMinimumHeight(p.dp(44));
+        content.addView(wildDensitySpinner);
+
         CheckBox levelCapCheck = new CheckBox(activity);
         levelCapCheck.setText("Hard Badge Level Caps (Kalos Gym Ace caps, live)");
         levelCapCheck.setTextColor(p.ink);
@@ -567,6 +606,8 @@ final class PokeZConfig {
                     cfg.grayscaleCustomBoy = grayscaleBoyCheck.isChecked();
                     cfg.skateboardMode = skateboardCheck.isChecked();
                     cfg.followingPokemon = followerCheck.isChecked();
+                    cfg.overworldWilds = wildsCheck.isChecked();
+                    cfg.overworldWildDensity = Math.max(1, Math.min(6, wildDensitySpinner.getSelectedItemPosition() + 1));
                     cfg.hardLevelCap = levelCapCheck.isChecked();
                     cfg.noRandomEncounters = noEncCheck.isChecked();
                     cfg.disableShinyLock = shinyLockCheck.isChecked();

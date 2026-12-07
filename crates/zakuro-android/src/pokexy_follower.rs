@@ -12,8 +12,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use zakuro_fs::Title;
-use zakuro_gpu::scene3d::{Scene3DCameraHint, Scene3DInstance, Scene3DModel};
-use zakuro_gpu::Gpu;
+use zakuro_gpu::scene3d::{Scene3DCameraStats, Scene3DInstance, Scene3DModel};
 
 const TRAIL_CAP: usize = 64;
 const FOLLOW_ARC_DIST: f32 = 24.0;
@@ -99,6 +98,10 @@ impl FollowerController {
         });
     }
 
+    pub fn library_mut(&mut self) -> Option<&mut PokemonModelLibrary> {
+        self.library.as_mut()
+    }
+
     pub fn clear(&mut self) {
         self.trail.clear();
         self.last_zone_id = -1;
@@ -114,59 +117,55 @@ impl FollowerController {
         set_status("Waiting for overworld".to_owned());
     }
 
-    pub fn sync_before_frame(
+    pub fn step_frame(
         &mut self,
-        gpu: &mut Gpu,
+        gpu_stats: Scene3DCameraStats,
         cfg: &PokeZConfig,
         in_battle: bool,
         a_pressed: bool,
-    ) {
+    ) -> Option<Scene3DInstance> {
         self.status_tick = self.status_tick.wrapping_add(1);
         let update_diag = self.status_tick.is_multiple_of(30);
 
+        // Hot-reload newly imported BYOD Sun/Moon Walk/Run pack without rebooting the ROM
+        // (runs even if follower itself is disabled so 3D Wilds still get newly imported packs)
+        if update_diag
+            && self
+                .library
+                .as_mut()
+                .is_some_and(PokemonModelLibrary::check_sm_walk_pack_reload)
+        {
+            self.active_key = None;
+        }
+
         if !cfg.following_pokemon {
-            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
             if update_diag {
                 set_status("Disabled in Settings".to_owned());
             }
-            return;
+            return None;
         }
         if in_battle {
-            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
             if update_diag {
                 set_status("Hidden in battle".to_owned());
             }
-            return;
+            return None;
         }
         let Some(pose) = pokexy_live::live_player_pose() else {
-            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
             if update_diag {
                 set_status("No Situation6 pose yet".to_owned());
             }
-            return;
+            return None;
         };
         let Some((species, form, is_shiny)) = pokexy_live::live_lead_follower_mon() else {
-            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
             if update_diag {
                 set_status("No conscious Party mon yet".to_owned());
             }
-            return;
+            return None;
         };
-
-        // Hot-reload newly imported BYOD Sun/Moon Walk/Run pack without rebooting the ROM
-        if update_diag {
-            if self
-                .library
-                .as_mut()
-                .is_some_and(PokemonModelLibrary::check_sm_walk_pack_reload)
-            {
-                self.active_key = None;
-            }
-        }
 
         // Load/cache the real 3D model + skeletal animator when party lead changes (NEVER per-frame!)
         let key = (species, form, is_shiny);
@@ -198,9 +197,8 @@ impl FollowerController {
             }
         }
         let Some(static_model) = self.active_model.as_ref().cloned() else {
-            gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
-            return;
+            return None;
         };
 
         let p_pos = [pose.world_x, pose.world_y, pose.world_z];
@@ -229,7 +227,7 @@ impl FollowerController {
             };
 
         if update_diag {
-            let st = gpu.scene3d_stats();
+            let st = gpu_stats;
             let sm = model.submeshes.len();
             let vc: usize = model.submeshes.iter().map(|s| s.positions.len()).sum();
             let tc = model.submeshes.iter().filter(|s| s.texture.is_some()).count();
@@ -288,11 +286,7 @@ impl FollowerController {
             self.walk_phase.sin() * 0.03 * self.walk_bob_blend
         };
 
-        let hint = Scene3DCameraHint {
-            player_world_pos: p_pos,
-            enabled: true,
-        };
-        let inst = Scene3DInstance {
+        Some(Scene3DInstance {
             model,
             world_pos: self.current_pos,
             yaw_rad: self.current_yaw,
@@ -300,8 +294,7 @@ impl FollowerController {
             bob_y: walk_bob,
             tilt_rad,
             shadow_radius,
-        };
-        gpu.set_scene3d(hint, vec![inst]);
+        })
     }
 
     /// Pure kinematics step for player trail tracking, warp reset, smooth yaw, and hop trigger.

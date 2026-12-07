@@ -63,6 +63,8 @@ mod pokexy_text;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_types;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_wild;
+#[cfg(any(target_os = "android", test))]
 mod pacing;
 #[cfg(any(target_os = "android", test))]
 mod presentation;

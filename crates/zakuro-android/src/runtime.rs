@@ -615,6 +615,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut patcher = PokeZPatcher::default();
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
     let mut follower = pokexy_follower::FollowerController::new();
+    let mut wild_ctrl = pokexy_wild::WildOverworldController::new();
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
@@ -1000,6 +1001,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     patcher.reset();
                     field_ctrl.reset();
                     follower.clear();
+                    wild_ctrl.clear();
                     pokexy_map::clear();
                     pokexy_pc::clear();
                     pokexy_fashion::clear();
@@ -1426,7 +1428,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         field_ctrl.apply_macro_input(&mut configured, user_active);
         system.set_input(configured);
-        patcher.sync_before_frame(system, &pz_cfg, in_battle);
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
@@ -1443,8 +1444,35 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         ) {
             platform::message(app, &msg);
         }
+        let pose = pokexy_live::live_player_pose();
         let a_pressed = (configured.buttons.bits() & 1) != 0;
-        follower.sync_before_frame(&mut system.gpu, &pz_cfg, in_battle, a_pressed);
+        let mut instances = Vec::with_capacity(7);
+        if let Some(f_inst) =
+            follower.step_frame(system.gpu.scene3d_stats(), &pz_cfg, in_battle, a_pressed)
+        {
+            instances.push(f_inst);
+        }
+        let (w_insts, wild_cmd, wild_toast) = wild_ctrl.step_frame(
+            follower.library_mut(),
+            pose,
+            &pz_cfg,
+            in_battle,
+            a_pressed,
+            patcher.wild_hook_status(),
+        );
+        instances.extend(w_insts);
+        if let Some(msg) = wild_toast {
+            platform::message(app, &msg);
+        }
+        let hint = match pose {
+            Some(p) if !instances.is_empty() && !in_battle => zakuro_gpu::scene3d::Scene3DCameraHint {
+                player_world_pos: [p.world_x, p.world_y, p.world_z],
+                enabled: true,
+            },
+            _ => zakuro_gpu::scene3d::Scene3DCameraHint::default(),
+        };
+        system.gpu.set_scene3d(hint, instances);
+        patcher.sync_before_frame(system, &pz_cfg, in_battle, wild_cmd);
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }

@@ -9,6 +9,7 @@ use crate::pokexy_live::{addr_with_delta, live_ram_delta};
 use crate::pokexy_save::{
     self, clamp_live_ram_party_slot_exp, LIVE_PARTY_SLOT_LEN,
 };
+use crate::pokexy_wild::WildEncounterCommand;
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
@@ -60,6 +61,21 @@ const SPEED_PATCH_B: [u32; 2] = [0x13A0_5005, 0x03A0_5003];
 const FLY_SUMMARY_ADDR: u32 = 0x08C6_1CF0;
 const FLY_SUMMARY_ORIG: u32 = 0x006B_65C4;
 const FLY_SUMMARY_PATCH: u32 = 0x006B_6A30;
+
+// Verified DllField.cro random-encounter rate hook (X v1.5, Y v1.5, XY v1.0):
+// Check word at `patch_addr + 8` is `mov r0, #100` (0xE3A00064); `patch_addr` writes `mov r11, #0/#100`.
+const DLLFIELD_ENC_CHECK_WORD: u32 = 0xE3A0_0064;
+const DLLFIELD_ENC_SUPPRESS: u32 = 0xE3A0_B000;
+const DLLFIELD_ENC_INSTANT: u32 = 0xE3A0_B064;
+const DLLFIELD_ENC_CANDIDATES: [(u32, u32); 3] = [
+    (0x080C_79A8, 0x080C_79B0), // Pokémon X v1.5
+    (0x080C_79B0, 0x080C_79B8), // Pokémon Y v1.5
+    (0x0072_C9B0, 0x0072_C9B8), // Pokémon X/Y v1.0
+];
+
+// Active zone ZO encounter table pointer in RAM (`Battle.cpp` InitPokemon):
+const LIVE_ZO_ENC_PTR_ADDR: u32 = 0x08CE_C564;
+const LIVE_ZO_ENC_TABLE_LEN: usize = 0x178;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookSite {
@@ -186,6 +202,47 @@ pub fn scan_dllfield_speed_hooks(base: u32, code: &[u8]) -> Option<(u32, u32)> {
     Some((addr_a, addr_b))
 }
 
+/// Scans loaded `DllField.cro` machine code for the verified encounter-rate gate `(patch, check + 8)`.
+pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
+    let cro_end = cro_base.checked_add(cro_code.len() as u32)?;
+    for (patch_addr, check_addr) in DLLFIELD_ENC_CANDIDATES {
+        if patch_addr < cro_base || check_addr.checked_add(4)? > cro_end {
+            continue;
+        }
+        let patch_off = (patch_addr - cro_base) as usize;
+        let check_off = (check_addr - cro_base) as usize;
+        let Some(orig) = read_u32_le(cro_code, patch_off) else {
+            continue;
+        };
+        if orig != 0 && read_u32_le(cro_code, check_off) == Some(DLLFIELD_ENC_CHECK_WORD) {
+            return Some(HookSite {
+                addr: patch_addr,
+                original: orig,
+            });
+        }
+    }
+    None
+}
+
+/// Overwrites every non-zero 4-byte `ZO` encounter slot in `table` with `(species, form, level)`.
+pub fn overwrite_enc_table_bytes(table: &mut [u8], species: u16, form: u8, level: u8) -> usize {
+    let word = (species & 0x7FF) | (((form as u16) & 0x1F) << 11);
+    let word_bytes = word.to_le_bytes();
+    let lv = level.clamp(1, 100);
+    let mut patched = 0usize;
+    for chunk in table.chunks_exact_mut(4) {
+        let cur_sp = u16::from_le_bytes([chunk[0], chunk[1]]) & 0x7FF;
+        if cur_sp != 0 {
+            chunk[0] = word_bytes[0];
+            chunk[1] = word_bytes[1];
+            chunk[2] = lv;
+            chunk[3] = lv;
+            patched += 1;
+        }
+    }
+    patched
+}
+
 /// Maps `PokeZConfig::shiny_odds_mode` (`1..=5`) into an ARM32 `mov r0, #rerolls` word.
 pub fn shiny_reroll_word(mode: u8) -> Option<u32> {
     let rerolls: u32 = match mode {
@@ -240,6 +297,11 @@ pub struct PokeZPatcher {
     dllfield_base: Option<u32>,
     speed_sites: Option<(u32, u32)>,
     speed_applied: bool,
+    dllfield_enc_site: Option<HookSite>,
+    dllfield_enc_applied: Option<u32>,
+    enc_table_backup: Option<(u32, Vec<u8>)>,
+    enc_table_target: Option<(u16, u8, u8)>,
+    wild_force_shiny_frames: u8,
     fly_summary_addr: Option<u32>,
     last_fly_anywhere: Option<bool>,
     repel_fallback_active: bool,
@@ -251,6 +313,90 @@ pub struct PokeZPatcher {
 impl PokeZPatcher {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn wild_hook_status(&self) -> &'static str {
+        if self.dllfield_enc_site.is_some() {
+            "CRO+RAM"
+        } else if self.dllfield_base.is_some() {
+            "RAM"
+        } else {
+            "NoCRO"
+        }
+    }
+
+    fn read_u32_mem(mem: &mut Memory, addr: u32) -> Option<u32> {
+        if !mem.is_readable(addr, 4) {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        mem.read_bytes(addr, &mut b);
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn restore_enc_table(&mut self, mem: &mut Memory) {
+        if let Some((addr, orig)) = self.enc_table_backup.take() {
+            if mem.is_writable(addr, orig.len() as u32) {
+                mem.write_bytes(addr, &orig);
+            }
+        }
+        self.enc_table_target = None;
+    }
+
+    fn apply_enc_table_override(&mut self, mem: &mut Memory, species: u16, form: u8, level: u8) {
+        if self.enc_table_target == Some((species, form, level)) && self.enc_table_backup.is_some()
+        {
+            return;
+        }
+        let delta = live_ram_delta();
+        let mut resolved_enc: Option<u32> = None;
+        for ptr_addr in [
+            LIVE_ZO_ENC_PTR_ADDR,
+            addr_with_delta(LIVE_ZO_ENC_PTR_ADDR, delta),
+        ] {
+            let Some(zo_ptr) = Self::read_u32_mem(mem, ptr_addr) else {
+                continue;
+            };
+            if !(0x0800_0000..0x1000_0000).contains(&zo_ptr) {
+                continue;
+            }
+            let (Some(h10), Some(h14)) = (
+                Self::read_u32_mem(mem, zo_ptr.wrapping_add(0x10)),
+                Self::read_u32_mem(mem, zo_ptr.wrapping_add(0x14)),
+            ) else {
+                continue;
+            };
+            if h10 != h14 && h10 < 0x10_0000 {
+                let cand = zo_ptr.wrapping_add(h10).wrapping_add(0x10);
+                if mem.is_readable(cand, LIVE_ZO_ENC_TABLE_LEN as u32)
+                    && mem.is_writable(cand, LIVE_ZO_ENC_TABLE_LEN as u32)
+                {
+                    resolved_enc = Some(cand);
+                    break;
+                }
+            }
+        }
+        let Some(enc_addr) = resolved_enc else {
+            return;
+        };
+        if let Some((prev_addr, _)) = &self.enc_table_backup {
+            if *prev_addr != enc_addr {
+                self.restore_enc_table(mem);
+            }
+        }
+        if self.enc_table_backup.is_none() {
+            let mut orig = vec![0u8; LIVE_ZO_ENC_TABLE_LEN];
+            mem.read_bytes(enc_addr, &mut orig);
+            self.enc_table_backup = Some((enc_addr, orig));
+        }
+        if let Some((addr, orig)) = &self.enc_table_backup {
+            let mut patched = orig.clone();
+            let count = overwrite_enc_table_bytes(&mut patched, species, form, level);
+            if count > 0 {
+                mem.write_bytes(*addr, &patched);
+                self.enc_table_target = Some((species, form, level));
+            }
+        }
     }
 
     fn ensure_scanned(&mut self, system: &mut System) {
@@ -319,15 +465,49 @@ impl PokeZPatcher {
         (levels, badge_cap, any_non_egg)
     }
 
-    pub fn sync_before_frame(&mut self, system: &mut System, cfg: &PokeZConfig, in_battle: bool) {
+    pub fn sync_before_frame(
+        &mut self,
+        system: &mut System,
+        cfg: &PokeZConfig,
+        in_battle: bool,
+        wild_cmd: WildEncounterCommand,
+    ) {
         self.ensure_scanned(system);
         if !self.scanned {
             return;
         }
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
+        if in_battle {
+            self.restore_enc_table(&mut system.memory);
+            if self.wild_force_shiny_frames > 0 {
+                self.wild_force_shiny_frames -= 1;
+            }
+        } else {
+            match wild_cmd {
+                WildEncounterCommand::Trigger {
+                    species,
+                    form,
+                    level,
+                    is_shiny,
+                } => {
+                    self.apply_enc_table_override(&mut system.memory, species, form, level);
+                    if is_shiny {
+                        self.wild_force_shiny_frames = 4;
+                    } else {
+                        self.wild_force_shiny_frames = 0;
+                    }
+                }
+                WildEncounterCommand::Vanilla | WildEncounterCommand::Suppress => {
+                    self.restore_enc_table(&mut system.memory);
+                    self.wild_force_shiny_frames = 0;
+                }
+            }
+        }
+
         let want_reroll = shiny_reroll_word(cfg.shiny_odds_mode);
-        let want_always = (cfg.shiny_odds_mode == 6).then_some(ALWAYS_SHINY_PATCH);
+        let want_always = (cfg.shiny_odds_mode == 6 || self.wild_force_shiny_frames > 0)
+            .then_some(ALWAYS_SHINY_PATCH);
         let want_lock = cfg.disable_shiny_lock.then_some(ARM_NOP);
         let want_no_enc = cfg.no_random_encounters.then_some(ARM_BX_LR);
         let want_no_outlines = cfg.no_outlines.then_some(0u32);
@@ -432,21 +612,47 @@ impl PokeZPatcher {
                 self.dllfield_base = None;
                 self.speed_sites = None;
                 self.speed_applied = false;
+                self.dllfield_enc_site = None;
+                self.dllfield_enc_applied = None;
             }
             Some((cro_base, cro_size)) => {
                 if self.dllfield_base != Some(cro_base) {
                     self.dllfield_base = Some(cro_base);
                     self.speed_sites = None;
                     self.speed_applied = false;
+                    self.dllfield_enc_site = None;
+                    self.dllfield_enc_applied = None;
                     let scan_len = cro_size.min(0x40_0000);
                     if scan_len >= 0x1000 && system.memory.is_readable(cro_base, scan_len) {
                         let mut cro_buf = vec![0u8; scan_len as usize];
                         system.memory.read_bytes(cro_base, &mut cro_buf);
                         self.speed_sites = scan_dllfield_speed_hooks(cro_base, &cro_buf);
+                        self.dllfield_enc_site = scan_dllfield_encounter_hook(cro_base, &cro_buf);
                         log::info!(
-                            "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{scan_len:X}: speed_hooks={}",
-                            self.speed_sites.is_some()
+                            "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{scan_len:X}: speed_hooks={} wild_enc_hook={}",
+                            self.speed_sites.is_some(),
+                            self.dllfield_enc_site.is_some()
                         );
+                    }
+                }
+                if let Some(site) = self.dllfield_enc_site {
+                    let desired = if in_battle {
+                        site.original
+                    } else {
+                        match wild_cmd {
+                            WildEncounterCommand::Vanilla => site.original,
+                            WildEncounterCommand::Suppress => DLLFIELD_ENC_SUPPRESS,
+                            WildEncounterCommand::Trigger { .. } => DLLFIELD_ENC_INSTANT,
+                        }
+                    };
+                    let cur = self.dllfield_enc_applied.unwrap_or(site.original);
+                    if cur != desired && system.memory.write32_privileged(site.addr, desired) {
+                        self.dllfield_enc_applied = if desired == site.original {
+                            None
+                        } else {
+                            Some(desired)
+                        };
+                        dirty = true;
                     }
                 }
                 if let Some((addr_a, addr_b)) = self.speed_sites {
@@ -675,5 +881,36 @@ mod tests {
         );
 
         assert_eq!(scan_dllfield_speed_hooks(cro_base, &vec![0u8; 0x200]), None);
+    }
+
+    #[test]
+    fn scans_dllfield_encounter_hook_and_overwrites_zo_table() {
+        let cro_base = 0x0807_0000u32;
+        let mut cro = vec![0u8; 0x6_0000];
+        let patch_off = (0x080C_79A8 - cro_base) as usize;
+        let check_off = (0x080C_79B0 - cro_base) as usize;
+        cro[patch_off..patch_off + 4].copy_from_slice(&0xE3A0_B010u32.to_le_bytes());
+        cro[check_off..check_off + 4].copy_from_slice(&DLLFIELD_ENC_CHECK_WORD.to_le_bytes());
+
+        assert_eq!(
+            scan_dllfield_encounter_hook(cro_base, &cro),
+            Some(HookSite {
+                addr: 0x080C_79A8,
+                original: 0xE3A0_B010,
+            })
+        );
+
+        let mut table = vec![0u8; 16];
+        // Slot 0: Pidgey #016 Lv 3-4
+        table[0..4].copy_from_slice(&[16, 0, 3, 4]);
+        // Slot 1: empty (zeros)
+        // Slot 2: Fletchling #661 Lv 2-4
+        table[8..12].copy_from_slice(&[0x95, 0x02, 2, 4]);
+        let n = overwrite_enc_table_bytes(&mut table, 653, 2, 18);
+        assert_eq!(n, 2);
+        let expected_word = (653u16 | (2u16 << 11)).to_le_bytes();
+        assert_eq!(&table[0..4], &[expected_word[0], expected_word[1], 18, 18]);
+        assert_eq!(&table[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&table[8..12], &[expected_word[0], expected_word[1], 18, 18]);
     }
 }

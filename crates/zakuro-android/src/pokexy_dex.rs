@@ -74,11 +74,44 @@ static SPECIES_GROWTH: RwLock<[u8; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY
 static SPECIES_BASE_STATS: RwLock<[[u8; 6]; MAX_XY_SPECIES + 1]> =
     RwLock::new([[50; 6]; MAX_XY_SPECIES + 1]);
 static SPECIES_FIELD_MASK: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
+static SPECIES_TYPES: RwLock<[[u8; 2]; MAX_XY_SPECIES + 1]> = RwLock::new([[0; 2]; MAX_XY_SPECIES + 1]);
+static SPECIES_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static ZONE_ENCOUNTERS: RwLock<BTreeMap<u16, Vec<DexZoneSlot>>> = RwLock::new(BTreeMap::new());
 static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static LOC_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 pub fn cached_loc_names() -> Vec<String> {
     LOC_NAMES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn species_is_flying(species: u16) -> bool {
+    let idx = species as usize;
+    if !(1..=MAX_XY_SPECIES).contains(&idx) {
+        return false;
+    }
+    let guard = SPECIES_TYPES.read().unwrap_or_else(|e| e.into_inner());
+    let [t1, t2] = guard[idx];
+    t1 == 2 || t2 == 2
+}
+
+pub fn species_name(species: u16) -> String {
+    let idx = species as usize;
+    if (1..=MAX_XY_SPECIES).contains(&idx) {
+        let guard = SPECIES_NAMES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = guard.get(idx).filter(|s| !s.is_empty()) {
+            return n.clone();
+        }
+    }
+    format!("#{species:03}")
+}
+
+pub fn cached_zone_encounters(zone_id: u16) -> Vec<DexZoneSlot> {
+    ZONE_ENCOUNTERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&zone_id)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Extracts the 9-bit Kalos field-move compatibility bitmask from `PersonalInfoXY` (`0x28..0x38`) and level-up moves.
@@ -221,7 +254,12 @@ pub fn min_exp_for_level(growth: u8, level: u8) -> u32 {
     exp.max(0) as u32
 }
 
-fn populate_species_cache(species: &[DexSpecies], zone_names: &[String], loc_names: &[String]) {
+fn populate_species_cache(
+    species: &[DexSpecies],
+    zone_names: &[String],
+    loc_names: &[String],
+    zones: &[DexZone],
+) {
     if let Ok(mut guard) = SPECIES_GROWTH.write() {
         for s in species {
             let idx = s.id as usize;
@@ -244,6 +282,31 @@ fn populate_species_cache(species: &[DexSpecies], zone_names: &[String], loc_nam
             if (1..=MAX_XY_SPECIES).contains(&idx) {
                 guard[idx] = s.field_hm_mask;
             }
+        }
+    }
+    if let Ok(mut guard) = SPECIES_TYPES.write() {
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) {
+                guard[idx] = [s.t1, s.t2];
+            }
+        }
+    }
+    if let Ok(mut guard) = SPECIES_NAMES.write() {
+        if guard.len() <= MAX_XY_SPECIES {
+            guard.resize(MAX_XY_SPECIES + 1, String::new());
+        }
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) && !s.name.is_empty() {
+                guard[idx] = s.name.clone();
+            }
+        }
+    }
+    if let Ok(mut guard) = ZONE_ENCOUNTERS.write() {
+        guard.clear();
+        for z in zones {
+            guard.insert(z.id, z.slots.clone());
         }
     }
     if let Ok(mut guard) = ZONE_NAMES.write() {
@@ -434,6 +497,12 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
     struct GrowthEntry {
         id: u16,
         #[serde(default)]
+        name: String,
+        #[serde(default)]
+        t1: u8,
+        #[serde(default)]
+        t2: u8,
+        #[serde(default)]
         exp_growth: u8,
         #[serde(default)]
         field_hm_mask: u16,
@@ -452,6 +521,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         loc_names: Vec<String>,
         #[serde(default)]
         species: Vec<GrowthEntry>,
+        #[serde(default)]
+        zones: Vec<DexZone>,
     }
     let Ok(c) = serde_json::from_str::<PartialCache>(&text) else {
         return false;
@@ -483,6 +554,31 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
                 if (1..=MAX_XY_SPECIES).contains(&idx) {
                     guard[idx] = s.field_hm_mask;
                 }
+            }
+        }
+        if let Ok(mut guard) = SPECIES_TYPES.write() {
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) {
+                    guard[idx] = [s.t1, s.t2];
+                }
+            }
+        }
+        if let Ok(mut guard) = SPECIES_NAMES.write() {
+            if guard.len() <= MAX_XY_SPECIES {
+                guard.resize(MAX_XY_SPECIES + 1, String::new());
+            }
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) && !s.name.is_empty() {
+                    guard[idx] = s.name.clone();
+                }
+            }
+        }
+        if let Ok(mut guard) = ZONE_ENCOUNTERS.write() {
+            guard.clear();
+            for z in c.zones {
+                guard.insert(z.id, z.slots);
             }
         }
         if let Ok(mut guard) = ZONE_NAMES.write() {
@@ -751,7 +847,7 @@ pub fn extract_dex_cache_from_buffers(
         });
     }
 
-    populate_species_cache(&species_out, &zone_names, &loc_names);
+    populate_species_cache(&species_out, &zone_names, &loc_names, &zones);
 
     let _meta = MetaFlags {
         schema_version: DEX_CACHE_SCHEMA_VERSION,

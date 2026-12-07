@@ -1,0 +1,984 @@
+//! Roaming 3D Overworld Wild Pokémon controller (`Phase 4C`) — all 721 Gen 1–6 Pokémon.
+//!
+//! Spawns animated wild Pokémon on matching live Kalos Cartography habitat tiles (tall grass,
+//! yellow/purple/red flowers, rough cave/sand terrain, and Surf water with Flying-type hover vs
+//! partial submersion), syncs live Shiny Odds Multiplier, triggers battles on contact or `A`,
+//! and emits `WildEncounterCommand` to `PokeZPatcher` (`DllField.cro` + live `ZO` table sync).
+
+use crate::pokexy_anim::PokemonAnimator;
+use crate::pokexy_config::PokeZConfig;
+use crate::pokexy_dex::{self, DexZoneSlot};
+use crate::pokexy_live::SituationPose;
+use crate::pokexy_map;
+use crate::pokexy_models::PokemonModelLibrary;
+use std::sync::{Arc, RwLock};
+use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel};
+
+const TILE_SIZE: f32 = 18.0;
+const TILE_HALF: f32 = 9.0;
+const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
+const MIN_WILD_SEPARATION: f32 = 42.0;
+const CONTACT_TRIGGER_DIST: f32 = 15.0;
+const INTERACT_TRIGGER_DIST: f32 = 26.0;
+const OFFSCREEN_DESPAWN_DIST: f32 = 260.0;
+const OFFSCREEN_GRACE_FRAMES: u32 = 420; // ~7 seconds at 60 FPS
+const SPAWN_COOLDOWN_FRAMES: u32 = 25;
+const POST_BATTLE_COOLDOWN_FRAMES: u32 = 150;
+const TRIGGER_TTL_FRAMES: u32 = 120;
+const WANDER_SPEED: f32 = 0.42;
+
+static WILD_STATUS: RwLock<String> = RwLock::new(String::new());
+
+pub fn status_summary() -> String {
+    let s = WILD_STATUS.read().unwrap_or_else(|e| e.into_inner());
+    if s.is_empty() {
+        "Waiting for overworld".to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+fn set_status(msg: String) {
+    *WILD_STATUS.write().unwrap_or_else(|e| e.into_inner()) = msg;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WildEncounterCommand {
+    Vanilla,
+    Suppress,
+    Trigger {
+        species: u16,
+        form: u8,
+        level: u8,
+        is_shiny: bool,
+    },
+}
+
+/// Maps compact Kalos Cartography tile class (`0..=18`) to matching `encdata` method names.
+pub fn tile_to_methods(tile: u8) -> &'static [&'static str] {
+    match tile {
+        3 | 4 => &["Grass"],
+        5 => &["Yellow Flowers", "Grass"],
+        6 => &["Purple Flowers", "Grass"],
+        7 => &["Red Flowers", "Grass"],
+        14 | 15 => &["Rough Terrain", "Grass"],
+        8 => &["Surf"],
+        _ => &[],
+    }
+}
+
+/// Returns `true` when two terrain tiles belong to the same continuous wild habitat patch.
+pub fn compatible_habitat(a: u8, b: u8) -> bool {
+    a == b
+        || (matches!(a, 3 | 4) && matches!(b, 3 | 4))
+        || (matches!(a, 14 | 15) && matches!(b, 14 | 15))
+}
+
+#[inline]
+fn next_u32(state: &mut u64) -> u32 {
+    // SplitMix-style xorshift64*
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
+}
+
+/// Rolls shiny status matching `PokeZConfig::shiny_odds_mode` (`0..=6`).
+pub fn roll_shiny(rng: &mut u64, shiny_odds_mode: u8) -> bool {
+    let denom = match shiny_odds_mode {
+        0 => 4096,
+        1 => 2048,
+        2 => 1024,
+        3 => 512,
+        4 => 256,
+        5 => 64,
+        _ => return true,
+    };
+    next_u32(rng) % denom == 0
+}
+
+#[inline]
+fn dist_xz(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dz = a[2] - b[2];
+    (dx * dx + dz * dz).sqrt()
+}
+
+#[inline]
+fn world_to_tile(wx: f32, wz: f32) -> (i32, i32) {
+    (
+        ((wx - TILE_HALF) / TILE_SIZE).round() as i32,
+        ((wz - TILE_HALF) / TILE_SIZE).round() as i32,
+    )
+}
+
+#[inline]
+fn tile_to_world_xz(tx: i32, ty: i32) -> (f32, f32) {
+    (
+        (tx as f32) * TILE_SIZE + TILE_HALF,
+        (ty as f32) * TILE_SIZE + TILE_HALF,
+    )
+}
+
+fn lerp_angle(cur: f32, target: f32, t: f32) -> f32 {
+    let diff = (target - cur + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI;
+    cur + diff * t
+}
+
+struct ActiveWild {
+    id: u32,
+    species: u16,
+    form: u8,
+    level: u8,
+    is_shiny: bool,
+    habitat_tile: u8,
+    is_water: bool,
+    is_flying: bool,
+    world_pos: [f32; 3],
+    base_y: f32,
+    yaw_rad: f32,
+    target_pos: [f32; 3],
+    state_timer: u32,
+    is_walking: bool,
+    offscreen_frames: u32,
+    hop_phase: f32,
+    model: Arc<Scene3DModel>,
+    animator: Option<PokemonAnimator>,
+}
+
+pub(crate) enum LoadedWildVisual {
+    Animated(PokemonAnimator),
+    Static(Arc<Scene3DModel>),
+}
+
+pub(crate) trait WildDataProvider {
+    fn zone_encounters(&mut self, zone_id: u16) -> Vec<DexZoneSlot>;
+    fn tile_at(&mut self, tx: i32, ty: i32) -> u8;
+    fn has_map_data(&self) -> bool;
+    fn species_is_flying(&self, species: u16) -> bool;
+    fn species_name(&self, species: u16) -> String;
+    fn load_visual(&mut self, species: u16, form: u8, shiny: bool) -> Option<LoadedWildVisual>;
+}
+
+struct LiveWildProvider<'a> {
+    library: &'a mut Option<PokemonModelLibrary>,
+}
+
+impl WildDataProvider for LiveWildProvider<'_> {
+    fn zone_encounters(&mut self, zone_id: u16) -> Vec<DexZoneSlot> {
+        pokexy_dex::cached_zone_encounters(zone_id)
+    }
+
+    fn tile_at(&mut self, tx: i32, ty: i32) -> u8 {
+        pokexy_map::with_live_zone_map(|m| m.tile_at(tx, ty)).unwrap_or(0)
+    }
+
+    fn has_map_data(&self) -> bool {
+        pokexy_map::with_live_zone_map(|_| ()).is_some()
+    }
+
+    fn species_is_flying(&self, species: u16) -> bool {
+        pokexy_dex::species_is_flying(species)
+    }
+
+    fn species_name(&self, species: u16) -> String {
+        pokexy_dex::species_name(species)
+    }
+
+    fn load_visual(&mut self, species: u16, form: u8, shiny: bool) -> Option<LoadedWildVisual> {
+        let lib = self.library.as_mut()?;
+        if let Some(anim) = lib.load_animated(species, form, shiny) {
+            Some(LoadedWildVisual::Animated(anim))
+        } else {
+            lib.load(species, form, shiny).map(LoadedWildVisual::Static)
+        }
+    }
+}
+
+pub struct WildOverworldController {
+    wilds: Vec<ActiveWild>,
+    active_zone: i32,
+    ground_ref_y: f32,
+    has_ground_ref: bool,
+    spawn_cooldown: u32,
+    post_battle_cooldown: u32,
+    was_in_battle: bool,
+    engaged_id: Option<u32>,
+    pending_trigger: Option<(WildEncounterCommand, u32)>,
+    rng_state: u64,
+    frame_tick: u32,
+    next_id: u32,
+    prev_a_pressed: bool,
+    hook_label: &'static str,
+}
+
+impl Default for WildOverworldController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WildOverworldController {
+    pub fn new() -> Self {
+        Self {
+            wilds: Vec::with_capacity(6),
+            active_zone: -1,
+            ground_ref_y: 0.0,
+            has_ground_ref: false,
+            spawn_cooldown: 0,
+            post_battle_cooldown: 0,
+            was_in_battle: false,
+            engaged_id: None,
+            pending_trigger: None,
+            rng_state: 0x5A17_C0DE_4C3D_1234,
+            frame_tick: 0,
+            next_id: 1,
+            prev_a_pressed: false,
+            hook_label: "Init",
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.wilds.clear();
+        self.active_zone = -1;
+        self.ground_ref_y = 0.0;
+        self.has_ground_ref = false;
+        self.spawn_cooldown = 0;
+        self.post_battle_cooldown = 0;
+        self.was_in_battle = false;
+        self.engaged_id = None;
+        self.pending_trigger = None;
+        self.frame_tick = 0;
+        self.prev_a_pressed = false;
+        set_status("Waiting for overworld".to_owned());
+    }
+
+    pub fn step_frame(
+        &mut self,
+        library: &mut Option<PokemonModelLibrary>,
+        pose: Option<SituationPose>,
+        cfg: &PokeZConfig,
+        in_battle: bool,
+        a_pressed: bool,
+        hook_label: &'static str,
+    ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>) {
+        let a_just_pressed = a_pressed && !self.prev_a_pressed;
+        self.prev_a_pressed = a_pressed;
+        let mut provider = LiveWildProvider { library };
+        self.step_with_provider(&mut provider, pose, cfg, in_battle, a_just_pressed, hook_label)
+    }
+
+    pub(crate) fn step_with_provider<P: WildDataProvider>(
+        &mut self,
+        provider: &mut P,
+        pose: Option<SituationPose>,
+        cfg: &PokeZConfig,
+        in_battle: bool,
+        a_just_pressed: bool,
+        hook_label: &'static str,
+    ) -> (Vec<Scene3DInstance>, WildEncounterCommand, Option<String>) {
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+        self.hook_label = hook_label;
+        let update_diag = self.frame_tick.is_multiple_of(30);
+
+        if !cfg.overworld_wilds {
+            self.wilds.clear();
+            self.pending_trigger = None;
+            self.engaged_id = None;
+            if update_diag {
+                set_status("Disabled in Settings".to_owned());
+            }
+            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+        }
+
+        if in_battle {
+            if !self.was_in_battle {
+                if let Some(id) = self.engaged_id.take() {
+                    // Remove only the engaged wild so all other roaming wilds survive battle
+                    self.wilds.retain(|w| w.id != id);
+                }
+                self.pending_trigger = None;
+                self.was_in_battle = true;
+            }
+            if update_diag {
+                set_status(format!(
+                    "Paused in battle ({} roaming kept)",
+                    self.wilds.len()
+                ));
+            }
+            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+        } else if self.was_in_battle {
+            self.was_in_battle = false;
+            self.engaged_id = None;
+            self.post_battle_cooldown = POST_BATTLE_COOLDOWN_FRAMES;
+        }
+
+        let Some(pose) = pose else {
+            if update_diag {
+                set_status("Waiting for overworld".to_owned());
+            }
+            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+        };
+
+        if pose.zone_id as i32 != self.active_zone {
+            self.wilds.clear();
+            self.pending_trigger = None;
+            self.engaged_id = None;
+            self.has_ground_ref = false;
+            self.active_zone = pose.zone_id as i32;
+            self.spawn_cooldown = 15;
+        }
+
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        let (ptx, pty) = world_to_tile(pose.world_x, pose.world_z);
+        let has_map = provider.has_map_data();
+        let ptile = if has_map { provider.tile_at(ptx, pty) } else { 1 };
+        if !self.has_ground_ref {
+            self.ground_ref_y = pose.world_y;
+            self.has_ground_ref = true;
+        } else if matches!(ptile, 1 | 3..=8 | 14 | 15)
+            && (pose.world_y - self.ground_ref_y).abs() < 14.0
+        {
+            self.ground_ref_y += (pose.world_y - self.ground_ref_y) * 0.25;
+        }
+
+        let slots = provider.zone_encounters(pose.zone_id);
+        let density = cfg.overworld_wild_density.clamp(1, 6) as usize;
+        if slots.is_empty() {
+            self.wilds.clear();
+            self.pending_trigger = None;
+            if update_diag {
+                set_status(format!("No wild pool in zone {}", pose.zone_id));
+            }
+            return (Vec::new(), WildEncounterCommand::Vanilla, None);
+        }
+
+        self.spawn_cooldown = self.spawn_cooldown.saturating_sub(1);
+        self.post_battle_cooldown = self.post_battle_cooldown.saturating_sub(1);
+
+        let mut toast: Option<String> = None;
+
+        // Detect whether this zone's nearby neighborhood has dedicated encounter tiles (`3..=8 | 14 | 15`).
+        // If not (e.g., an interior cave whose GR floor classifies as `1`), allow spawning on tile `1`.
+        let mut has_explicit_habitat_nearby = false;
+        if has_map && self.wilds.len() < density && self.spawn_cooldown == 0 {
+            'scan: for dy in -12..=12 {
+                for dx in -12..=12 {
+                    let t = provider.tile_at(ptx + dx, pty + dy);
+                    if matches!(t, 3..=8 | 14 | 15) {
+                        has_explicit_habitat_nearby = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+
+        // 1. Spawn up to `density` wilds (max 1 model load per SPAWN_COOLDOWN_FRAMES)
+        if has_map && self.wilds.len() < density && self.spawn_cooldown == 0 {
+            self.spawn_cooldown = SPAWN_COOLDOWN_FRAMES;
+            if let Some((w, spawn_toast)) = self.try_spawn_wild(
+                provider,
+                p_pos,
+                ptx,
+                pty,
+                &slots,
+                cfg.shiny_odds_mode,
+                has_explicit_habitat_nearby,
+            ) {
+                self.wilds.push(w);
+                if spawn_toast.is_some() {
+                    toast = spawn_toast;
+                }
+            }
+        }
+
+        // 2. Update roaming kinematics, offscreen grace despawn, and staggered 20 Hz skinning
+        let tick = self.frame_tick;
+        let mut i = 0usize;
+        while i < self.wilds.len() {
+            let d_player = dist_xz(self.wilds[i].world_pos, p_pos);
+            if d_player > OFFSCREEN_DESPAWN_DIST {
+                self.wilds[i].offscreen_frames += 1;
+                if self.wilds[i].offscreen_frames > OFFSCREEN_GRACE_FRAMES {
+                    if self.engaged_id == Some(self.wilds[i].id) {
+                        self.engaged_id = None;
+                        self.pending_trigger = None;
+                    }
+                    self.wilds.swap_remove(i);
+                    continue;
+                }
+            } else {
+                self.wilds[i].offscreen_frames = 0;
+            }
+
+            let is_engaged = self.engaged_id == Some(self.wilds[i].id) && self.pending_trigger.is_some();
+            if is_engaged {
+                let to_px = p_pos[0] - self.wilds[i].world_pos[0];
+                let to_pz = p_pos[2] - self.wilds[i].world_pos[2];
+                if to_px * to_px + to_pz * to_pz > 0.25 {
+                    self.wilds[i].yaw_rad = lerp_angle(self.wilds[i].yaw_rad, to_px.atan2(to_pz), 0.35);
+                }
+                self.wilds[i].is_walking = false;
+            } else {
+                let w = &mut self.wilds[i];
+                if w.state_timer == 0 {
+                    w.is_walking = !w.is_walking;
+                    if w.is_walking {
+                        w.state_timer = 35 + (next_u32(&mut self.rng_state) % 56);
+                        let (cur_tx, cur_ty) = world_to_tile(w.world_pos[0], w.world_pos[2]);
+                        let mut picked = w.world_pos;
+                        for _ in 0..8 {
+                            let ox = (next_u32(&mut self.rng_state) % 5) as i32 - 2;
+                            let oz = (next_u32(&mut self.rng_state) % 5) as i32 - 2;
+                            if ox == 0 && oz == 0 {
+                                continue;
+                            }
+                            let ntx = cur_tx + ox;
+                            let nty = cur_ty + oz;
+                            let cand_tile = provider.tile_at(ntx, nty);
+                            if compatible_habitat(w.habitat_tile, cand_tile) {
+                                let (wx, wz) = tile_to_world_xz(ntx, nty);
+                                if dist_xz([wx, 0.0, wz], p_pos) >= 24.0 {
+                                    picked = [wx, w.base_y, wz];
+                                    break;
+                                }
+                            }
+                        }
+                        w.target_pos = picked;
+                    } else {
+                        w.state_timer = 60 + (next_u32(&mut self.rng_state) % 91);
+                    }
+                } else {
+                    w.state_timer -= 1;
+                }
+
+                if w.is_walking {
+                    let dx = w.target_pos[0] - w.world_pos[0];
+                    let dz = w.target_pos[2] - w.world_pos[2];
+                    let rem = (dx * dx + dz * dz).sqrt();
+                    if rem > 1.0 {
+                        let step = WANDER_SPEED.min(rem);
+                        let nx = w.world_pos[0] + (dx / rem) * step;
+                        let nz = w.world_pos[2] + (dz / rem) * step;
+                        let (ntx, nty) = world_to_tile(nx, nz);
+                        if compatible_habitat(w.habitat_tile, provider.tile_at(ntx, nty)) {
+                            w.world_pos[0] = nx;
+                            w.world_pos[2] = nz;
+                            w.yaw_rad = lerp_angle(w.yaw_rad, dx.atan2(dz), 0.18);
+                        } else {
+                            w.is_walking = false;
+                            w.state_timer = 45;
+                        }
+                    } else {
+                        w.is_walking = false;
+                        w.state_timer = 45 + (next_u32(&mut self.rng_state) % 60);
+                    }
+                }
+            }
+
+            if self.wilds[i].is_shiny {
+                self.wilds[i].hop_phase = (self.wilds[i].hop_phase + 0.11) % std::f32::consts::TAU;
+            } else {
+                self.wilds[i].hop_phase = (self.wilds[i].hop_phase + 0.08) % std::f32::consts::TAU;
+            }
+
+            // Staggered CPU skinning at ~20 Hz across active wilds
+            if (tick + self.wilds[i].id).is_multiple_of(3) {
+                let is_walk = self.wilds[i].is_walking;
+                if let Some(anim) = self.wilds[i].animator.as_mut() {
+                    let speed = if is_walk { 0.45 } else { 0.0 };
+                    self.wilds[i].model = anim.step(is_walk, speed);
+                }
+            }
+
+            i += 1;
+        }
+
+        // 3. Evaluate contact / A-button wild battle initiation & active trigger command
+        let default_cmd = if cfg.no_random_encounters {
+            WildEncounterCommand::Vanilla
+        } else {
+            WildEncounterCommand::Suppress
+        };
+
+        let mut cmd = default_cmd;
+        if !cfg.no_random_encounters && self.post_battle_cooldown == 0 {
+            if let Some((trig, ttl)) = self.pending_trigger.as_mut() {
+                if *ttl > 0 {
+                    *ttl -= 1;
+                    cmd = *trig;
+                } else {
+                    self.pending_trigger = None;
+                    self.engaged_id = None;
+                }
+            } else {
+                let mut best_idx: Option<usize> = None;
+                let mut best_dist = f32::INFINITY;
+                for (idx, w) in self.wilds.iter().enumerate() {
+                    let d = dist_xz(w.world_pos, p_pos);
+                    let max_d = if a_just_pressed {
+                        INTERACT_TRIGGER_DIST
+                    } else {
+                        CONTACT_TRIGGER_DIST
+                    };
+                    if d <= max_d && d < best_dist {
+                        best_dist = d;
+                        best_idx = Some(idx);
+                    }
+                }
+                if let Some(idx) = best_idx {
+                    let w = &mut self.wilds[idx];
+                    if let Some(anim) = w.animator.as_mut() {
+                        anim.trigger_cheer();
+                    }
+                    let trig = WildEncounterCommand::Trigger {
+                        species: w.species,
+                        form: w.form,
+                        level: w.level,
+                        is_shiny: w.is_shiny,
+                    };
+                    self.engaged_id = Some(w.id);
+                    self.pending_trigger = Some((trig, TRIGGER_TTL_FRAMES));
+                    cmd = trig;
+                }
+            }
+        } else {
+            self.pending_trigger = None;
+            self.engaged_id = None;
+        }
+
+        // 4. Emit Scene3DInstance descriptors
+        let mut instances = Vec::with_capacity(self.wilds.len());
+        for w in &self.wilds {
+            let model = Arc::clone(&w.model);
+            let target_height =
+                (13.0 + (model.height / 95.0).clamp(0.0, 1.0) * 11.0).clamp(13.0, 24.0);
+            let scale = target_height / model.height.max(1.0);
+            let base_shadow = (model.max_radius * scale * 0.65).clamp(4.5, 11.5);
+            let shadow_radius = if w.is_water {
+                if w.is_flying {
+                    base_shadow * 0.55
+                } else {
+                    0.0
+                }
+            } else {
+                base_shadow
+            };
+
+            let mut bob_y = 0.0f32;
+            if w.is_water && w.is_flying {
+                bob_y += w.hop_phase.sin() * 0.9;
+            }
+            if w.is_shiny {
+                bob_y += (w.hop_phase * 1.3).sin().abs() * 0.65;
+            }
+            if self.engaged_id == Some(w.id) && self.pending_trigger.is_some() {
+                bob_y += (self.frame_tick as f32 * 0.35).sin().abs() * 3.5;
+            }
+
+            let mut pos = w.world_pos;
+            pos[1] = w.base_y;
+
+            instances.push(Scene3DInstance {
+                model,
+                world_pos: pos,
+                yaw_rad: w.yaw_rad,
+                scale,
+                bob_y,
+                tilt_rad: 0.0,
+                shadow_radius,
+            });
+        }
+
+        if update_diag {
+            let shiny_cnt = self.wilds.iter().filter(|w| w.is_shiny).count();
+            let trig_tag = match cmd {
+                WildEncounterCommand::Trigger { species, level, .. } => {
+                    format!(" · ENGAGE #{species:03} Lv.{level}")
+                }
+                _ => String::new(),
+            };
+            let sh_tag = if shiny_cnt > 0 {
+                format!(" ★{shiny_cnt}")
+            } else {
+                String::new()
+            };
+            set_status(format!(
+                "{}/{density} active{sh_tag} · {} pool · {}{trig_tag}",
+                self.wilds.len(),
+                slots.len(),
+                self.hook_label,
+            ));
+        }
+
+        (instances, cmd, toast)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_spawn_wild<P: WildDataProvider>(
+        &mut self,
+        provider: &mut P,
+        p_pos: [f32; 3],
+        ptx: i32,
+        pty: i32,
+        slots: &[DexZoneSlot],
+        shiny_odds_mode: u8,
+        has_explicit_habitat_nearby: bool,
+    ) -> Option<(ActiveWild, Option<String>)> {
+        let mut chosen: Option<(i32, i32, u8, Vec<&DexZoneSlot>)> = None;
+
+        for _ in 0..36 {
+            let dx = (next_u32(&mut self.rng_state) % 23) as i32 - 11;
+            let dz = (next_u32(&mut self.rng_state) % 23) as i32 - 11;
+            let dist_sq_tiles = dx * dx + dz * dz;
+            if !(12..=132).contains(&dist_sq_tiles) {
+                continue;
+            }
+            let tx = ptx + dx;
+            let ty = pty + dz;
+            let tile = provider.tile_at(tx, ty);
+            let methods: &[&str] = if !tile_to_methods(tile).is_empty() {
+                tile_to_methods(tile)
+            } else if !has_explicit_habitat_nearby && tile == 1 {
+                &["Rough Terrain", "Grass"]
+            } else {
+                continue;
+            };
+
+            let matching: Vec<&DexZoneSlot> = slots
+                .iter()
+                .filter(|s| methods.contains(&s.method.as_str()))
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+
+            let (wx, wz) = tile_to_world_xz(tx, ty);
+            let cand_pos = [wx, self.ground_ref_y, wz];
+            if dist_xz(cand_pos, p_pos) < MIN_PLAYER_SPAWN_DIST {
+                continue;
+            }
+            if self
+                .wilds
+                .iter()
+                .any(|other| dist_xz(other.world_pos, cand_pos) < MIN_WILD_SEPARATION)
+            {
+                continue;
+            }
+            chosen = Some((tx, ty, tile, matching));
+            break;
+        }
+
+        let (tx, ty, tile, matching) = chosen?;
+        let slot = matching[(next_u32(&mut self.rng_state) as usize) % matching.len()];
+        let min_lv = slot.min.max(1);
+        let max_lv = slot.max.max(min_lv);
+        let level = min_lv + (next_u32(&mut self.rng_state) % ((max_lv - min_lv) as u32 + 1)) as u8;
+        let is_shiny = roll_shiny(&mut self.rng_state, shiny_odds_mode);
+
+        let visual = provider.load_visual(slot.sp, 0, is_shiny)?;
+        let (model, animator) = match visual {
+            LoadedWildVisual::Animated(anim) => {
+                let m = anim.rest_snapshot();
+                (m, Some(anim))
+            }
+            LoadedWildVisual::Static(m) => (m, None),
+        };
+
+        let is_water = tile == 8;
+        let is_flying = provider.species_is_flying(slot.sp);
+        let base_y = if is_water {
+            if is_flying {
+                self.ground_ref_y + 2.5
+            } else {
+                self.ground_ref_y - 2.5
+            }
+        } else {
+            self.ground_ref_y
+        };
+        let (wx, wz) = tile_to_world_xz(tx, ty);
+        let yaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+
+        let toast = if is_shiny {
+            Some(format!(
+                "★ Shiny {} (Lv.{}) appeared!",
+                provider.species_name(slot.sp),
+                level
+            ))
+        } else {
+            None
+        };
+
+        Some((
+            ActiveWild {
+                id,
+                species: slot.sp,
+                form: 0,
+                level,
+                is_shiny,
+                habitat_tile: tile,
+                is_water,
+                is_flying,
+                world_pos: [wx, base_y, wz],
+                base_y,
+                yaw_rad: yaw,
+                target_pos: [wx, base_y, wz],
+                state_timer: 30 + (next_u32(&mut self.rng_state) % 60),
+                is_walking: false,
+                offscreen_frames: 0,
+                hop_phase: (id as f32) * 0.9,
+                model,
+                animator,
+            },
+            toast,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zakuro_gpu::scene3d::Scene3DSubMesh;
+
+    struct FakeWildProvider {
+        encounters: Vec<(u16, Vec<DexZoneSlot>)>,
+        grass_rect: (i32, i32, i32, i32),
+        water_rect: Option<(i32, i32, i32, i32)>,
+        flying_species: Vec<u16>,
+        has_map: bool,
+    }
+
+    impl Default for FakeWildProvider {
+        fn default() -> Self {
+            Self {
+                encounters: vec![(
+                    260,
+                    vec![
+                        DexZoneSlot {
+                            method: "Grass".to_owned(),
+                            sp: 653,
+                            min: 4,
+                            max: 6,
+                        },
+                        DexZoneSlot {
+                            method: "Surf".to_owned(),
+                            sp: 16,
+                            min: 10,
+                            max: 12,
+                        },
+                    ],
+                )],
+                grass_rect: (0, 0, 35, 35),
+                water_rect: None,
+                flying_species: vec![16],
+                has_map: true,
+            }
+        }
+    }
+
+    impl WildDataProvider for FakeWildProvider {
+        fn zone_encounters(&mut self, zone_id: u16) -> Vec<DexZoneSlot> {
+            self.encounters
+                .iter()
+                .find(|(z, _)| *z == zone_id)
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default()
+        }
+
+        fn tile_at(&mut self, tx: i32, ty: i32) -> u8 {
+            if let Some((x0, y0, x1, y1)) = self.water_rect {
+                if (x0..=x1).contains(&tx) && (y0..=y1).contains(&ty) {
+                    return 8;
+                }
+            }
+            let (gx0, gy0, gx1, gy1) = self.grass_rect;
+            if (gx0..=gx1).contains(&tx) && (gy0..=gy1).contains(&ty) {
+                return 3;
+            }
+            1
+        }
+
+        fn has_map_data(&self) -> bool {
+            self.has_map
+        }
+
+        fn species_is_flying(&self, species: u16) -> bool {
+            self.flying_species.contains(&species)
+        }
+
+        fn species_name(&self, species: u16) -> String {
+            format!("Species#{species}")
+        }
+
+        fn load_visual(&mut self, _species: u16, _form: u8, _shiny: bool) -> Option<LoadedWildVisual> {
+            Some(LoadedWildVisual::Static(Arc::new(Scene3DModel {
+                submeshes: vec![Scene3DSubMesh {
+                    positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    normals: vec![[0.0, 1.0, 0.0]; 3],
+                    uvs: vec![[0.0, 0.0]; 3],
+                    indices: vec![0, 1, 2],
+                    texture: None,
+                    alpha_blend: false,
+                    wrap_s: 2,
+                    wrap_t: 2,
+                }],
+                min_y: 0.0,
+                height: 16.0,
+                max_radius: 8.0,
+            })))
+        }
+    }
+
+    fn pose_at_tile(zone_id: u16, tx: f32, ty: f32, y: f32) -> SituationPose {
+        SituationPose {
+            zone_id,
+            tile_x: tx,
+            tile_y: ty,
+            world_x: tx * TILE_SIZE + TILE_HALF,
+            world_y: y,
+            world_z: ty * TILE_SIZE + TILE_HALF,
+            rot: 0,
+        }
+    }
+
+    #[test]
+    fn spawns_bounded_by_density_habitat_and_shiny_toast() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 3;
+        cfg.shiny_odds_mode = 6; // Always Shiny
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        let mut seen_toast = false;
+        let mut last_insts = Vec::new();
+        for _ in 0..90 {
+            let (insts, cmd, toast) =
+                ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, false, "CRO+RAM");
+            assert_eq!(cmd, WildEncounterCommand::Suppress);
+            if let Some(t) = toast {
+                assert!(t.contains("★ Shiny Species#653"));
+                seen_toast = true;
+            }
+            last_insts = insts;
+        }
+        assert!(seen_toast);
+        assert_eq!(last_insts.len(), 3);
+        for w in &ctrl.wilds {
+            assert_eq!(w.species, 653);
+            assert!(w.is_shiny);
+            assert!((4..=6).contains(&w.level));
+            assert_eq!(w.habitat_tile, 3);
+        }
+    }
+
+    #[test]
+    fn contact_and_post_battle_remove_only_engaged_wild_with_cooldown() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 2;
+        cfg.shiny_odds_mode = 6;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..70 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 2);
+
+        // Teleport player right onto wild[0] to trigger contact battle
+        let w0_pos = ctrl.wilds[0].world_pos;
+        let w0_id = ctrl.wilds[0].id;
+        let w1_id = ctrl.wilds[1].id;
+        let contact_pose = SituationPose {
+            zone_id: 260,
+            tile_x: (w0_pos[0] - TILE_HALF) / TILE_SIZE,
+            tile_y: (w0_pos[2] - TILE_HALF) / TILE_SIZE,
+            world_x: w0_pos[0] + 4.0,
+            world_y: 0.0,
+            world_z: w0_pos[2],
+            rot: 0,
+        };
+        let (_insts, cmd, _) =
+            ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, false, false, "CRO+RAM");
+        assert!(matches!(cmd, WildEncounterCommand::Trigger { species: 653, is_shiny: true, .. }));
+        assert_eq!(ctrl.engaged_id, Some(w0_id));
+
+        // Battle begins -> engaged wild despawns, second wild stays queued for return
+        ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, true, false, "CRO+RAM");
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert_eq!(ctrl.wilds[0].id, w1_id);
+
+        // Exit battle onto wild[1]: post_battle_cooldown blocks immediate re-trigger!
+        let w1_pos = ctrl.wilds[0].world_pos;
+        let overlap_w1 = SituationPose {
+            zone_id: 260,
+            tile_x: (w1_pos[0] - TILE_HALF) / TILE_SIZE,
+            tile_y: (w1_pos[2] - TILE_HALF) / TILE_SIZE,
+            world_x: w1_pos[0],
+            world_y: 0.0,
+            world_z: w1_pos[2],
+            rot: 0,
+        };
+        let (insts_after, cmd_after, _) =
+            ctrl.step_with_provider(&mut prov, Some(overlap_w1), &cfg, false, true, "CRO+RAM");
+        assert!(!insts_after.is_empty());
+        assert_eq!(cmd_after, WildEncounterCommand::Suppress);
+    }
+
+    #[test]
+    fn water_flying_hovers_while_swimmer_submerges_and_zone_change_clears() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            encounters: vec![(
+                300,
+                vec![DexZoneSlot {
+                    method: "Surf".to_owned(),
+                    sp: 16,
+                    min: 5,
+                    max: 5,
+                }],
+            )],
+            grass_rect: (0, 0, 1, 1),
+            water_rect: Some((0, 0, 35, 35)),
+            flying_species: vec![16],
+            has_map: true,
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+        let pose = pose_at_tile(300, 18.0, 18.0, 10.0);
+        for _ in 0..35 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert!(ctrl.wilds[0].is_water && ctrl.wilds[0].is_flying);
+        assert!((ctrl.wilds[0].base_y - 12.5).abs() < 1e-4);
+
+        // Non-flying swimmer spawns partially submerged at base_y = ground_ref_y - 2.5
+        prov.flying_species.clear();
+        let pose_new_zone = pose_at_tile(301, 18.0, 18.0, 10.0);
+        prov.encounters = vec![(
+            301,
+            vec![DexZoneSlot {
+                method: "Surf".to_owned(),
+                sp: 129,
+                min: 5,
+                max: 5,
+            }],
+        )];
+        for _ in 0..35 {
+            ctrl.step_with_provider(&mut prov, Some(pose_new_zone), &cfg, false, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert_eq!(ctrl.wilds[0].species, 129);
+        assert!((ctrl.wilds[0].base_y - 7.5).abs() < 1e-4);
+    }
+}

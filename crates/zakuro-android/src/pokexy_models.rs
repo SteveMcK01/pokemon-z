@@ -14,7 +14,7 @@ use std::sync::Arc;
 use zakuro_fs::{RomImage, Title};
 use zakuro_gpu::scene3d::{Scene3DModel, Scene3DSubMesh, Scene3DTexture};
 
-const MAX_CACHED_MODELS: usize = 8;
+const MAX_CACHED_MODELS: usize = 24;
 
 enum GarcBacking {
     Image(Arc<RomImage>, usize, usize),

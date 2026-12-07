@@ -40,6 +40,8 @@ pub struct PokeZConfig {
     pub grayscale_custom_boy: bool,
     pub skateboard_mode: bool,
     pub following_pokemon: bool,
+    pub overworld_wilds: bool,
+    pub overworld_wild_density: u8,
     pub last_pokeball_id: u16,
     pub pip_enabled: bool,
     pub pip_collapsed: bool,
@@ -74,6 +76,8 @@ impl Default for PokeZConfig {
             grayscale_custom_boy: true,
             skateboard_mode: true,
             following_pokemon: true,
+            overworld_wilds: true,
+            overworld_wild_density: 4,
             last_pokeball_id: 4,
             pip_enabled: true,
             pip_collapsed: true,
@@ -93,6 +97,7 @@ impl PokeZConfig {
         self.clock_override = self.clock_override.min(5);
         self.shiny_odds_mode = self.shiny_odds_mode.min(6);
         self.repel_mode = self.repel_mode.min(2);
+        self.overworld_wild_density = self.overworld_wild_density.clamp(1, 6);
         if self.last_pokeball_id == 0 || self.last_pokeball_id > 750 {
             self.last_pokeball_id = 4;
         }
@@ -194,6 +199,8 @@ mod tests {
             grayscale_custom_boy: false,
             skateboard_mode: false,
             following_pokemon: false,
+            overworld_wilds: false,
+            overworld_wild_density: 99,
             last_pokeball_id: 999,
             pip_enabled: true,
             pip_collapsed: false,
@@ -216,6 +223,8 @@ mod tests {
         assert!(!cfg.grayscale_custom_boy);
         assert!(!cfg.skateboard_mode);
         assert!(!cfg.following_pokemon);
+        assert!(!cfg.overworld_wilds);
+        assert_eq!(cfg.overworld_wild_density, 6);
         assert_eq!(cfg.last_pokeball_id, 4);
         assert!(cfg.disable_shiny_lock);
         assert!(cfg.no_random_encounters);
