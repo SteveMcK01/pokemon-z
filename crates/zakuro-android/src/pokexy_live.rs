@@ -994,22 +994,32 @@ impl FieldPosTracker {
         exclude_addrs: &[u32],
     ) -> Option<(u32, f32)> {
         let mut best: Option<(f32, f32, u32, f32)> = None;
-        let mut consider = |va: u32, p: [f32; 3], max_xz: f32| {
+        fn consider(
+            best: &mut Option<(f32, f32, u32, f32)>,
+            va: u32,
+            p: [f32; 3],
+            px: f32,
+            pz: f32,
+            ground_y: f32,
+            min_dy: f32,
+            max_xz: f32,
+            exclude_addrs: &[u32],
+        ) {
             if exclude_addrs.contains(&va) || !is_valid_world_pos(p) {
                 return;
             }
             let xz = ((p[0] - px).powi(2) + (p[2] - pz).powi(2)).sqrt();
             let dy = (p[1] - ground_y).abs();
             if xz <= max_xz && dy >= min_dy && dy <= 16.0 {
-                let replace = match best {
+                let replace = match *best {
                     None => true,
                     Some((bxz, bdy, _, _)) => xz < bxz - 0.05 || ((xz - bxz).abs() <= 0.05 && dy < bdy),
                 };
                 if replace {
-                    best = Some((xz, dy, va, p[1]));
+                    *best = Some((xz, dy, va, p[1]));
                 }
             }
-        };
+        }
 
         let field = mem
             .read_u32_checked(FIELD_ROOT_ADDR)
@@ -1048,7 +1058,17 @@ impl FieldPosTracker {
                 }
                 if buf.len() >= 12 {
                     for off in (0..=buf.len() - 12).step_by(4) {
-                        consider(obj.wrapping_add(off as u32), read_buf_vec3(&buf, off), 1.5);
+                        consider(
+                            &mut best,
+                            obj.wrapping_add(off as u32),
+                            read_buf_vec3(&buf, off),
+                            px,
+                            pz,
+                            ground_y,
+                            min_dy,
+                            1.5,
+                            exclude_addrs,
+                        );
                     }
                 }
                 if depth < 4 {
@@ -1073,7 +1093,17 @@ impl FieldPosTracker {
                 for off in (0..=chunk.len() - 12).step_by(4) {
                     let p = read_buf_vec3(&chunk, off);
                     if (p[0] - px).abs() <= 0.6 && (p[2] - pz).abs() <= 0.6 {
-                        consider(base.wrapping_add(off as u32), p, 0.85);
+                        consider(
+                            &mut best,
+                            base.wrapping_add(off as u32),
+                            p,
+                            px,
+                            pz,
+                            ground_y,
+                            min_dy,
+                            0.85,
+                            exclude_addrs,
+                        );
                     }
                 }
                 base = base.wrapping_add(0x3F80);
