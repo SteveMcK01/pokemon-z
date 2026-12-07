@@ -815,6 +815,9 @@ final class PokeZHudOverlay {
             infoTv.setEllipsize(TextUtils.TruncateAt.END);
             foeRow.addView(infoTv, new LinearLayout.LayoutParams(0, -2, 1f));
         }
+        if (uiMacroBusy) {
+            foeRow.addView(badge("SENDING…", 0xffd97706));
+        }
         dock.addView(foeRow);
 
         // 2. Corner Cluster Body: Main Commands | Fight 4-Moves | Inline Party
@@ -941,6 +944,7 @@ final class PokeZHudOverlay {
                                 card.setOnClickListener(v -> {
                                     battlePartyOpen = false;
                                     PokeZCompanion.nativeUiAction(21);
+                                    renderBattleDock();
                                 });
                             }
                             TextView nTv = txt(monName, 9, hp == 0 && !isEgg ? 0xfffca5a5 : 0xfff8fafc, true);

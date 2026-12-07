@@ -1373,7 +1373,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         };
         let system = system.as_mut().unwrap();
         one_screen.drain_requests();
-        one_screen.update_cros(system.cro.modules.iter().map(|m| m.name.as_str()));
+        one_screen.update_cros(
+            system.cro.modules.iter().map(|m| m.name.as_str()),
+            pz_cfg.one_screen_mode && pz_cfg.native_gen6_ui,
+        );
         let interpolate = settings.interpolate_on_main(second.is_some())
             && s.shared
             && system.gpu.shows_directly();
@@ -1418,6 +1421,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let mut configured = input.configured(&settings, &virtual_input, motion);
         one_screen.observe_buttons(
             configured.buttons.bits(),
+            configured.touch,
             pz_cfg.one_screen_mode && pz_cfg.native_gen6_ui,
         );
         if let (Some(external), Some((x, y, width, height))) = (&second, bridge::second_touch()) {
@@ -1438,14 +1442,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         {
             let open_tap = touch_ctrl.stylus_window_pos().is_some();
             if open_tap && !prev_open_battle_tap {
-                pokexy_field::request_ui_action(32);
+                pokexy_field::request_ui_action_if_idle(32);
             }
             prev_open_battle_tap = open_tap;
         } else {
             prev_open_battle_tap = false;
         }
         let user_active = !configured.buttons.is_empty() || configured.touch.is_some();
-        if let Some(msg) = field_ctrl.sync_before_frame(&mut system.memory, &pz_cfg, in_battle) {
+        let raw_bottom_visible = one_screen.bottom_visible(&pz_cfg);
+        if let Some(msg) = field_ctrl.sync_before_frame(
+            &mut system.memory,
+            &pz_cfg,
+            in_battle,
+            raw_bottom_visible,
+        ) {
             platform::message(app, &msg);
         }
         field_ctrl.apply_macro_input(&mut configured, user_active);

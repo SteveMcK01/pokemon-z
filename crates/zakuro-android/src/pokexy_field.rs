@@ -160,7 +160,7 @@ static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
 //   40..=45 : X-Menu 3DS slot 0..=5 (Pokédex, Pokémon, Bag, Trainer, Save, Options)
 //   46      : Close X-Menu (B tap)
 //   47      : Open raw 3DS Touch Screen (Amie / Super Training / PSS)
-const BATTLE_MOVE_COORDS: [(u16, u16); 4] = [(80, 62), (240, 62), (80, 142), (240, 142)];
+const BATTLE_MOVE_COORDS: [(u16, u16); 4] = [(80, 60), (240, 60), (80, 140), (240, 140)];
 const XMENU_SLOT_COORDS: [(u16, u16); 6] = [
     (62, 76),
     (160, 76),
@@ -184,6 +184,10 @@ pub fn request_throw_pokeball(ball_id: u16) {
 
 pub fn request_ui_action(action_code: u32) {
     PENDING_UI_ACTION.store(action_code, Ordering::Release);
+}
+
+pub fn request_ui_action_if_idle(action_code: u32) {
+    let _ = PENDING_UI_ACTION.compare_exchange(0, action_code, Ordering::AcqRel, Ordering::Acquire);
 }
 
 pub fn active_borrow_summary() -> Option<ActiveFieldBorrowSummary> {
@@ -231,133 +235,144 @@ pub fn choose_field_borrow_slot(
 
 /// Guest-frame-paced bottom-screen touch + A confirmation sequence after pinning the selected ball
 /// to Slot 1 of the Battle -> Bag -> Poké Balls pocket.
-pub fn build_quick_throw_macro() -> Vec<MacroStep> {
-    vec![
-        MacroStep {
-            touch: None,
-            buttons: PadState::B, // Ensure root battle menu even if Fight moves are open
-            frames: 3,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 6,
-        },
-        MacroStep {
-            touch: Some((48, 212)), // Battle bottom screen: BAG button
-            buttons: PadState::empty(),
-            frames: 5,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 18,
-        },
-        MacroStep {
-            touch: Some((236, 68)), // Top-right Poké Balls pocket button
-            buttons: PadState::empty(),
-            frames: 5,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 18,
-        },
-        MacroStep {
-            touch: Some((84, 54)), // First Poké Ball card in pocket
-            buttons: PadState::empty(),
-            frames: 5,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 14,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::A, // Confirm USE prompt
-            frames: 5,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 4,
-        },
-    ]
-}
-
-pub fn build_battle_move_macro(slot: u8, mega: bool) -> Vec<MacroStep> {
-    let mut steps = vec![
-        MacroStep {
-            touch: None,
-            buttons: PadState::B,
-            frames: 3,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 6,
-        },
-        MacroStep {
-            touch: Some((160, 100)), // FIGHT center panel
-            buttons: PadState::empty(),
-            frames: 5,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 14,
-        },
-    ];
-    if mega {
+pub fn build_quick_throw_macro(reset_b_first: bool) -> Vec<MacroStep> {
+    let mut steps = Vec::with_capacity(10);
+    if reset_b_first {
         steps.push(MacroStep {
-            touch: Some((160, 206)), // MEGA EVOLUTION button
-            buttons: PadState::empty(),
-            frames: 5,
+            touch: None,
+            buttons: PadState::B, // Return from any manually-opened battle sub-screen
+            frames: 8,
         });
         steps.push(MacroStep {
             touch: None,
             buttons: PadState::empty(),
+            frames: 30,
+        });
+    }
+    steps.extend([
+        MacroStep {
+            touch: Some((48, 212)), // Battle bottom screen: BAG button
+            buttons: PadState::empty(),
             frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 48,
+        },
+        MacroStep {
+            touch: Some((236, 72)), // Top-right Poké Balls pocket button
+            buttons: PadState::empty(),
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 36,
+        },
+        MacroStep {
+            touch: Some((84, 58)), // First Poké Ball card in pocket
+            buttons: PadState::empty(),
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 26,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::A, // Confirm USE prompt
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 6,
+        },
+    ]);
+    steps
+}
+
+pub fn build_battle_move_macro(slot: u8, mega: bool, reset_b_first: bool) -> Vec<MacroStep> {
+    let mut steps = Vec::with_capacity(8);
+    if reset_b_first {
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::B,
+            frames: 8,
+        });
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 30,
+        });
+    }
+    steps.extend([
+        MacroStep {
+            touch: Some((160, 100)), // FIGHT center panel
+            buttons: PadState::empty(),
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 38,
+        },
+    ]);
+    if mega {
+        steps.push(MacroStep {
+            touch: Some((160, 208)), // MEGA EVOLUTION button
+            buttons: PadState::empty(),
+            frames: 8,
+        });
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 16,
         });
     }
     let pt = BATTLE_MOVE_COORDS[(slot as usize).min(3)];
     steps.push(MacroStep {
         touch: Some(pt),
         buttons: PadState::empty(),
-        frames: 5,
+        frames: 8,
     });
     steps.push(MacroStep {
         touch: None,
         buttons: PadState::empty(),
-        frames: 4,
+        frames: 6,
     });
     steps
 }
 
-pub fn build_battle_main_tap_macro(pt: (u16, u16)) -> Vec<MacroStep> {
-    vec![
-        MacroStep {
+pub fn build_battle_main_tap_macro(pt: (u16, u16), reset_b_first: bool) -> Vec<MacroStep> {
+    let mut steps = Vec::with_capacity(4);
+    if reset_b_first {
+        steps.push(MacroStep {
             touch: None,
             buttons: PadState::B,
-            frames: 3,
+            frames: 8,
+        });
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 30,
+        });
+    }
+    steps.extend([
+        MacroStep {
+            touch: Some(pt),
+            buttons: PadState::empty(),
+            frames: 8,
         },
         MacroStep {
             touch: None,
             buttons: PadState::empty(),
             frames: 6,
         },
-        MacroStep {
-            touch: Some(pt),
-            buttons: PadState::empty(),
-            frames: 5,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 4,
-        },
-    ]
+    ]);
+    steps
 }
 
 pub fn build_button_tap_macro(buttons: PadState) -> Vec<MacroStep> {
@@ -365,12 +380,12 @@ pub fn build_button_tap_macro(buttons: PadState) -> Vec<MacroStep> {
         MacroStep {
             touch: None,
             buttons,
-            frames: 5,
+            frames: 8,
         },
         MacroStep {
             touch: None,
             buttons: PadState::empty(),
-            frames: 2,
+            frames: 4,
         },
     ]
 }
@@ -380,12 +395,12 @@ pub fn build_touch_tap_macro(pt: (u16, u16)) -> Vec<MacroStep> {
         MacroStep {
             touch: Some(pt),
             buttons: PadState::empty(),
-            frames: 5,
+            frames: 8,
         },
         MacroStep {
             touch: None,
             buttons: PadState::empty(),
-            frames: 4,
+            frames: 6,
         },
     ]
 }
@@ -402,6 +417,8 @@ pub fn build_interact_macro() -> Vec<MacroStep> {
 pub struct FieldAndBattleController {
     active_borrow: Option<ActiveBorrow>,
     macro_queue: VecDeque<MacroStep>,
+    prev_raw_bottom_in_battle: bool,
+    battle_needs_b_reset: bool,
 }
 
 impl FieldAndBattleController {
@@ -412,6 +429,8 @@ impl FieldAndBattleController {
     pub fn reset(&mut self) {
         self.active_borrow = None;
         self.macro_queue.clear();
+        self.prev_raw_bottom_in_battle = false;
+        self.battle_needs_b_reset = false;
         PENDING_UI_ACTION.store(0, Ordering::Release);
         publish_borrow_summary(None);
     }
@@ -472,8 +491,19 @@ impl FieldAndBattleController {
         mem: &mut Memory,
         cfg: &PokeZConfig,
         in_battle: bool,
+        raw_bottom_visible: bool,
     ) -> Option<String> {
         let mut toast: Option<String> = None;
+
+        if !in_battle {
+            self.prev_raw_bottom_in_battle = false;
+            self.battle_needs_b_reset = false;
+        } else {
+            if self.prev_raw_bottom_in_battle && !raw_bottom_visible {
+                self.battle_needs_b_reset = true;
+            }
+            self.prev_raw_bottom_in_battle = raw_bottom_visible;
+        }
 
         if in_battle && self.active_borrow.is_some() {
             toast = self.restore_active_borrow(mem, true);
@@ -644,9 +674,12 @@ impl FieldAndBattleController {
         if req_ball != 0 {
             if !in_battle {
                 toast = Some("Poké Ball Quick-Throw works during wild battles".to_owned());
+            } else if self.is_macro_busy() {
+                // Ignore duplicate tap while an action macro is still in flight
             } else if let Some(qty) = pin_pokeball_in_live_ram(mem, req_ball) {
+                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
                 self.macro_queue.clear();
-                self.macro_queue.extend(build_quick_throw_macro());
+                self.macro_queue.extend(build_quick_throw_macro(reset_b));
                 toast = Some(format!("Throwing Poké Ball (×{qty} in Bag)…"));
             } else {
                 toast = Some("Selected Poké Ball not in Bag".to_owned());
@@ -657,28 +690,46 @@ impl FieldAndBattleController {
         if ui_act != 0 {
             match ui_act {
                 1..=4 if in_battle => {
-                    self.macro_queue.clear();
-                    self.macro_queue
-                        .extend(build_battle_move_macro((ui_act - 1) as u8, false));
+                    if !self.is_macro_busy() {
+                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                        self.macro_queue.clear();
+                        self.macro_queue
+                            .extend(build_battle_move_macro((ui_act - 1) as u8, false, reset_b));
+                    }
                 }
                 11..=14 if in_battle => {
-                    self.macro_queue.clear();
-                    self.macro_queue
-                        .extend(build_battle_move_macro((ui_act - 11) as u8, true));
+                    if !self.is_macro_busy() {
+                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                        self.macro_queue.clear();
+                        self.macro_queue
+                            .extend(build_battle_move_macro((ui_act - 11) as u8, true, reset_b));
+                    }
                 }
                 20 if in_battle => {
-                    crate::one_screen::request_raw_bottom(true);
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_battle_main_tap_macro((48, 212)));
+                    if !self.is_macro_busy() {
+                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                        crate::one_screen::request_raw_bottom(true);
+                        self.macro_queue.clear();
+                        self.macro_queue
+                            .extend(build_battle_main_tap_macro((48, 212), reset_b));
+                    }
                 }
                 21 if in_battle => {
-                    crate::one_screen::request_raw_bottom(true);
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_battle_main_tap_macro((272, 212)));
+                    if !self.is_macro_busy() {
+                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                        crate::one_screen::request_raw_bottom(true);
+                        self.macro_queue.clear();
+                        self.macro_queue
+                            .extend(build_battle_main_tap_macro((272, 212), reset_b));
+                    }
                 }
                 22 if in_battle => {
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_battle_main_tap_macro((160, 214)));
+                    if !self.is_macro_busy() {
+                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                        self.macro_queue.clear();
+                        self.macro_queue
+                            .extend(build_battle_main_tap_macro((160, 214), reset_b));
+                    }
                 }
                 30 => {
                     self.macro_queue.clear();
@@ -693,6 +744,7 @@ impl FieldAndBattleController {
                     self.macro_queue.extend(build_touch_tap_macro((16, 16)));
                 }
                 40..=45 => {
+                    crate::one_screen::mark_x_menu_submenu_launched();
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
                     let pt = XMENU_SLOT_COORDS[(ui_act - 40) as usize];
@@ -769,36 +821,88 @@ mod tests {
 
     #[test]
     fn quick_throw_macro_has_expected_sequence_and_a_confirm() {
-        let steps = build_quick_throw_macro();
-        assert_eq!(steps.len(), 10);
-        assert_eq!(steps[0].buttons, PadState::B);
-        assert_eq!(steps[2].touch, Some((48, 212)));
-        assert_eq!(steps[4].touch, Some((236, 68)));
-        assert_eq!(steps[6].touch, Some((84, 54)));
-        assert_eq!(steps[8].buttons, PadState::A);
+        let steps = build_quick_throw_macro(false);
+        assert_eq!(steps.len(), 8);
+        assert_eq!(steps[0].touch, Some((48, 212)));
+        assert_eq!(steps[2].touch, Some((236, 72)));
+        assert_eq!(steps[4].touch, Some((84, 58)));
+        assert_eq!(steps[6].buttons, PadState::A);
+
+        let steps_with_b = build_quick_throw_macro(true);
+        assert_eq!(steps_with_b.len(), 10);
+        assert_eq!(steps_with_b[0].buttons, PadState::B);
+        assert_eq!(steps_with_b[2].touch, Some((48, 212)));
     }
 
     #[test]
     fn battle_move_and_action_macros_hit_expected_gen6_coords() {
-        let normal = build_battle_move_macro(2, false);
-        assert_eq!(normal.len(), 6);
-        assert_eq!(normal[0].buttons, PadState::B);
-        assert_eq!(normal[2].touch, Some((160, 100)));
-        assert_eq!(normal[4].touch, Some((80, 142)));
+        let normal = build_battle_move_macro(2, false, false);
+        assert_eq!(normal.len(), 4);
+        assert_eq!(normal[0].touch, Some((160, 100)));
+        assert_eq!(normal[2].touch, Some((80, 140)));
 
-        let mega = build_battle_move_macro(1, true);
+        let mega = build_battle_move_macro(1, true, true);
         assert_eq!(mega.len(), 8);
-        assert_eq!(mega[4].touch, Some((160, 206)));
-        assert_eq!(mega[6].touch, Some((240, 62)));
+        assert_eq!(mega[0].buttons, PadState::B);
+        assert_eq!(mega[2].touch, Some((160, 100)));
+        assert_eq!(mega[4].touch, Some((160, 208)));
+        assert_eq!(mega[6].touch, Some((240, 60)));
 
-        let run = build_battle_main_tap_macro((160, 214));
-        assert_eq!(run.len(), 4);
-        assert_eq!(run[2].touch, Some((160, 214)));
+        let run = build_battle_main_tap_macro((160, 214), false);
+        assert_eq!(run.len(), 2);
+        assert_eq!(run[0].touch, Some((160, 214)));
 
         let mut ctrl = FieldAndBattleController::default();
         assert!(!ctrl.is_macro_busy());
         ctrl.macro_queue.extend(mega);
         assert!(ctrl.is_macro_busy());
+    }
+
+    #[test]
+    fn battle_macro_ignores_duplicate_tap_while_busy() {
+        let cfg = PokeZConfig::default();
+        let mut mem = Memory::new(false, 0);
+        let mut ctrl = FieldAndBattleController::default();
+
+        request_ui_action(1);
+        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        assert!(ctrl.is_macro_busy());
+        let first_len = ctrl.macro_queue.len();
+        assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
+
+        // A second battle command while the first macro is still running is ignored
+        request_ui_action(22);
+        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        assert_eq!(ctrl.macro_queue.len(), first_len);
+        assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
+    }
+
+    #[test]
+    fn battle_macro_prepends_b_reset_only_after_raw_bottom_return() {
+        let cfg = PokeZConfig::default();
+        let mut mem = Memory::new(false, 0);
+        let mut ctrl = FieldAndBattleController::default();
+
+        // Standard Corner Cluster move without prior raw bottom screen -> no B reset
+        request_ui_action(1);
+        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
+        assert!(ctrl.macro_queue.front().unwrap().buttons.is_empty());
+        ctrl.macro_queue.clear();
+
+        // User reveals raw 3DS screen in battle, then returns to Corner Cluster
+        ctrl.sync_before_frame(&mut mem, &cfg, true, true);
+        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        request_ui_action(22);
+        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        assert_eq!(ctrl.macro_queue.front().unwrap().buttons, PadState::B);
+
+        // Next battle action after reset is consumed does not prepend B again
+        ctrl.macro_queue.clear();
+        request_ui_action(2);
+        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
+        assert!(ctrl.macro_queue.front().unwrap().buttons.is_empty());
     }
 
     #[test]
