@@ -20,11 +20,19 @@ const TILE_SIZE: f32 = 18.0;
 const TILE_HALF: f32 = 9.0;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
-const CONTACT_TRIGGER_DIST: f32 = 17.5;
+const CONTACT_TRIGGER_DIST: f32 = 19.0;
+const APPROACH_PREARM_DIST: f32 = 28.0;
+const APPROACH_MIN_SPEED: f32 = 0.35;
+const APPROACH_MIN_COS: f32 = 0.78;
+const APPROACH_MAX_PERP: f32 = 12.5;
 const ENGAGE_CANCEL_DIST: f32 = 40.0;
 const MAX_PATCH_BFS_TILES: usize = 160;
-const OFFSCREEN_DESPAWN_DIST: f32 = 260.0;
+const OFFSCREEN_DESPAWN_DIST: f32 = 175.0; // ~9.7 tiles, outside Kalos camera viewport
 const OFFSCREEN_GRACE_FRAMES: u32 = 420; // ~7 seconds at 60 FPS
+const HARD_DESPAWN_DIST: f32 = 340.0; // ~18.9 tiles immediate far cleanup
+const WILD_TTL_MIN_FRAMES: u32 = 2700; // ~45s at 60 FPS
+const WILD_TTL_SPAN_FRAMES: u32 = 900; // 45..=60s randomized natural lifetime
+const SHINY_TTL_FRAMES: u32 = 10_800; // ~3m (also protected while on screen)
 const SPAWN_COOLDOWN_FRAMES: u32 = 25;
 const POST_BATTLE_COOLDOWN_FRAMES: u32 = 150;
 const TRIGGER_TTL_FRAMES: u32 = 120;
@@ -206,6 +214,7 @@ struct ActiveWild {
     state_timer: u32,
     is_walking: bool,
     offscreen_frames: u32,
+    lifetime_frames: u32,
     hop_phase: f32,
     model: Arc<Scene3DModel>,
     animator: Option<PokemonAnimator>,
@@ -270,6 +279,8 @@ pub struct WildOverworldController {
     was_in_battle: bool,
     engaged_id: Option<u32>,
     pending_trigger: Option<(WildEncounterCommand, u32)>,
+    trigger_is_prearm: bool,
+    prev_player_pos: Option<[f32; 3]>,
     rng_state: u64,
     frame_tick: u32,
     next_id: u32,
@@ -297,6 +308,8 @@ impl WildOverworldController {
             was_in_battle: false,
             engaged_id: None,
             pending_trigger: None,
+            trigger_is_prearm: false,
+            prev_player_pos: None,
             rng_state: 0x5A17_C0DE_4C3D_1234,
             frame_tick: 0,
             next_id: 1,
@@ -317,6 +330,8 @@ impl WildOverworldController {
         self.was_in_battle = false;
         self.engaged_id = None;
         self.pending_trigger = None;
+        self.trigger_is_prearm = false;
+        self.prev_player_pos = None;
         self.frame_tick = 0;
         self.last_scan_tile = None;
         self.cached_nearby_tiles = 0;
@@ -351,7 +366,9 @@ impl WildOverworldController {
         if !cfg.overworld_wilds {
             self.wilds.clear();
             self.pending_trigger = None;
+            self.trigger_is_prearm = false;
             self.engaged_id = None;
+            self.prev_player_pos = None;
             if update_diag {
                 set_status("Disabled in Settings".to_owned());
             }
@@ -365,6 +382,8 @@ impl WildOverworldController {
                     self.wilds.retain(|w| w.id != id);
                 }
                 self.pending_trigger = None;
+                self.trigger_is_prearm = false;
+                self.prev_player_pos = None;
                 self.was_in_battle = true;
             }
             if update_diag {
@@ -390,7 +409,9 @@ impl WildOverworldController {
         if pose.zone_id as i32 != self.active_zone {
             self.wilds.clear();
             self.pending_trigger = None;
+            self.trigger_is_prearm = false;
             self.engaged_id = None;
+            self.prev_player_pos = None;
             self.has_ground_ref = false;
             self.last_scan_tile = None;
             self.cached_nearby_tiles = 0;
@@ -440,8 +461,8 @@ impl WildOverworldController {
                     .iter()
                     .any(|s| s.method == "Grass" || s.method == "Rough Terrain");
 
-                for dy in -11..=11 {
-                    for dx in -11..=11 {
+                for dy in -10..=10 {
+                    for dx in -10..=10 {
                         let t = provider.tile_at(ptx + dx, pty + dy);
                         let methods = tile_to_methods(t);
                         if !methods.is_empty() {
@@ -494,23 +515,38 @@ impl WildOverworldController {
             }
         }
 
-        // 2. Update roaming kinematics, offscreen grace despawn, and staggered 20 Hz skinning
+        // 2. Update roaming kinematics, Grayscale despawn rules, and staggered 20 Hz skinning
         let tick = self.frame_tick;
         let mut i = 0usize;
         while i < self.wilds.len() {
             let d_player = dist_xz(self.wilds[i].world_pos, p_pos);
-            if d_player > OFFSCREEN_DESPAWN_DIST {
-                self.wilds[i].offscreen_frames += 1;
-                if self.wilds[i].offscreen_frames > OFFSCREEN_GRACE_FRAMES {
-                    if self.engaged_id == Some(self.wilds[i].id) {
-                        self.engaged_id = None;
-                        self.pending_trigger = None;
+            let mut should_despawn = d_player > HARD_DESPAWN_DIST;
+            if !should_despawn {
+                if d_player > OFFSCREEN_DESPAWN_DIST {
+                    self.wilds[i].offscreen_frames = self.wilds[i].offscreen_frames.saturating_add(1);
+                    if self.wilds[i].offscreen_frames > OFFSCREEN_GRACE_FRAMES {
+                        should_despawn = true;
                     }
-                    self.wilds.swap_remove(i);
-                    continue;
+                } else {
+                    self.wilds[i].offscreen_frames = 0;
                 }
-            } else {
-                self.wilds[i].offscreen_frames = 0;
+            }
+            if !should_despawn && self.engaged_id != Some(self.wilds[i].id) {
+                self.wilds[i].lifetime_frames = self.wilds[i].lifetime_frames.saturating_sub(1);
+                if self.wilds[i].lifetime_frames == 0
+                    && (!self.wilds[i].is_shiny || d_player > OFFSCREEN_DESPAWN_DIST)
+                {
+                    should_despawn = true;
+                }
+            }
+            if should_despawn {
+                if self.engaged_id == Some(self.wilds[i].id) {
+                    self.engaged_id = None;
+                    self.pending_trigger = None;
+                    self.trigger_is_prearm = false;
+                }
+                self.wilds.swap_remove(i);
+                continue;
             }
 
             let is_engaged = self.engaged_id == Some(self.wilds[i].id) && self.pending_trigger.is_some();
@@ -596,35 +632,77 @@ impl WildOverworldController {
             i += 1;
         }
 
-        // 3. Evaluate physical-contact wild battle initiation & active trigger command
+        // 3. Evaluate physical-contact & predictive-approach wild battle initiation
         let default_cmd = if cfg.no_random_encounters {
             WildEncounterCommand::Vanilla
         } else {
             WildEncounterCommand::Suppress
         };
 
+        let (vel_x, vel_z, speed) = match self.prev_player_pos {
+            Some(prev) => {
+                let vx = p_pos[0] - prev[0];
+                let vz = p_pos[2] - prev[2];
+                (vx, vz, (vx * vx + vz * vz).sqrt())
+            }
+            None => (0.0, 0.0, 0.0),
+        };
+        let approaching_wild = |w_pos: [f32; 3]| -> bool {
+            let d = dist_xz(w_pos, p_pos);
+            if speed < APPROACH_MIN_SPEED || d <= 1e-3 || d > APPROACH_PREARM_DIST {
+                return false;
+            }
+            let dir_x = vel_x / speed;
+            let dir_z = vel_z / speed;
+            let to_x = w_pos[0] - p_pos[0];
+            let to_z = w_pos[2] - p_pos[2];
+            let fwd = to_x * dir_x + to_z * dir_z;
+            if fwd <= 0.0 || (fwd / d) < APPROACH_MIN_COS {
+                return false;
+            }
+            let perp = (to_x * dir_z - to_z * dir_x).abs();
+            perp <= APPROACH_MAX_PERP
+        };
+
         let mut cmd = default_cmd;
         if !cfg.no_random_encounters && self.post_battle_cooldown == 0 {
-            let mut cleared_stale = false;
-            if let Some(eid) = self.engaged_id {
-                let still_close = self
-                    .wilds
-                    .iter()
-                    .find(|w| w.id == eid)
-                    .is_some_and(|w| dist_xz(w.world_pos, p_pos) <= ENGAGE_CANCEL_DIST);
-                if !still_close && self.pending_trigger.is_some() {
-                    self.pending_trigger = None;
-                    self.engaged_id = None;
-                    cleared_stale = true;
+            if self.pending_trigger.is_some() {
+                let matched_idx = self
+                    .engaged_id
+                    .and_then(|eid| self.wilds.iter().position(|w| w.id == eid));
+                match matched_idx {
+                    None => {
+                        self.pending_trigger = None;
+                        self.trigger_is_prearm = false;
+                        self.engaged_id = None;
+                    }
+                    Some(idx) => {
+                        let d = dist_xz(self.wilds[idx].world_pos, p_pos);
+                        if self.trigger_is_prearm {
+                            if d <= CONTACT_TRIGGER_DIST {
+                                self.trigger_is_prearm = false;
+                                if let Some(anim) = self.wilds[idx].animator.as_mut() {
+                                    anim.trigger_cheer();
+                                }
+                            } else if !approaching_wild(self.wilds[idx].world_pos) {
+                                self.pending_trigger = None;
+                                self.trigger_is_prearm = false;
+                                self.engaged_id = None;
+                            }
+                        } else if d > ENGAGE_CANCEL_DIST {
+                            self.pending_trigger = None;
+                            self.trigger_is_prearm = false;
+                            self.engaged_id = None;
+                        }
+                    }
                 }
-            }
-            if !cleared_stale {
                 if let Some((trig, ttl)) = self.pending_trigger.as_mut() {
                     if *ttl > 0 {
                         *ttl -= 1;
                         cmd = *trig;
                     } else {
                         self.pending_trigger = None;
+                        self.trigger_is_prearm = false;
                         self.engaged_id = None;
                     }
                 }
@@ -639,10 +717,23 @@ impl WildOverworldController {
                         best_idx = Some(idx);
                     }
                 }
+                let mut is_prearm = false;
+                if best_idx.is_none() {
+                    for (idx, w) in self.wilds.iter().enumerate() {
+                        let d = dist_xz(w.world_pos, p_pos);
+                        if approaching_wild(w.world_pos) && d < best_dist {
+                            best_dist = d;
+                            best_idx = Some(idx);
+                            is_prearm = true;
+                        }
+                    }
+                }
                 if let Some(idx) = best_idx {
                     let w = &mut self.wilds[idx];
-                    if let Some(anim) = w.animator.as_mut() {
-                        anim.trigger_cheer();
+                    if !is_prearm {
+                        if let Some(anim) = w.animator.as_mut() {
+                            anim.trigger_cheer();
+                        }
                     }
                     let trig = WildEncounterCommand::Trigger {
                         species: w.species,
@@ -652,13 +743,17 @@ impl WildOverworldController {
                     };
                     self.engaged_id = Some(w.id);
                     self.pending_trigger = Some((trig, TRIGGER_TTL_FRAMES));
+                    self.trigger_is_prearm = is_prearm;
                     cmd = trig;
                 }
             }
         } else {
             self.pending_trigger = None;
+            self.trigger_is_prearm = false;
             self.engaged_id = None;
         }
+
+        self.prev_player_pos = Some(p_pos);
 
         // 4. Emit Scene3DInstance descriptors
         let mut instances = Vec::with_capacity(self.wilds.len());
@@ -685,7 +780,7 @@ impl WildOverworldController {
             if w.is_shiny {
                 bob_y += (w.hop_phase * 1.3).sin().abs() * 0.65;
             }
-            if self.engaged_id == Some(w.id) && self.pending_trigger.is_some() {
+            if self.engaged_id == Some(w.id) && self.pending_trigger.is_some() && !self.trigger_is_prearm {
                 bob_y += (self.frame_tick as f32 * 0.35).sin().abs() * 3.5;
             }
 
@@ -742,10 +837,10 @@ impl WildOverworldController {
         let mut chosen: Option<(i32, i32, u8, Vec<&DexZoneSlot>)> = None;
 
         for _ in 0..36 {
-            let dx = (next_u32(&mut self.rng_state) % 23) as i32 - 11;
-            let dz = (next_u32(&mut self.rng_state) % 23) as i32 - 11;
+            let dx = (next_u32(&mut self.rng_state) % 19) as i32 - 9;
+            let dz = (next_u32(&mut self.rng_state) % 19) as i32 - 9;
             let dist_sq_tiles = dx * dx + dz * dz;
-            if !(12..=132).contains(&dist_sq_tiles) {
+            if !(10..=85).contains(&dist_sq_tiles) {
                 continue;
             }
             let tx = ptx + dx;
@@ -830,6 +925,12 @@ impl WildOverworldController {
             None
         };
 
+        let lifetime_frames = if is_shiny {
+            SHINY_TTL_FRAMES
+        } else {
+            WILD_TTL_MIN_FRAMES + (next_u32(&mut self.rng_state) % (WILD_TTL_SPAN_FRAMES + 1))
+        };
+
         Some((
             ActiveWild {
                 id,
@@ -847,6 +948,7 @@ impl WildOverworldController {
                 state_timer: 30 + (next_u32(&mut self.rng_state) % 60),
                 is_walking: false,
                 offscreen_frames: 0,
+                lifetime_frames,
                 hop_phase: (id as f32) * 0.9,
                 model,
                 animator,
@@ -1119,7 +1221,7 @@ mod tests {
         let mut ctrl = WildOverworldController::new();
         let mut prov = FakeWildProvider {
             // Small patch: 6x3 = 18 tiles (cap 1); Medium patch: 8x5 = 40 tiles (cap 2)
-            grass_rects: vec![(12, 19, 17, 21), (11, 4, 18, 8)],
+            grass_rects: vec![(12, 19, 17, 21), (11, 6, 18, 10)],
             ..FakeWildProvider::default()
         };
         let mut cfg = PokeZConfig::default();
@@ -1142,7 +1244,7 @@ mod tests {
             .iter()
             .filter(|w| {
                 let (tx, ty) = world_to_tile(w.world_pos[0], w.world_pos[2]);
-                (11..=18).contains(&tx) && (4..=8).contains(&ty)
+                (11..=18).contains(&tx) && (6..=10).contains(&ty)
             })
             .count();
         assert_eq!(in_small, 1);
@@ -1164,7 +1266,8 @@ mod tests {
         assert_eq!(ctrl.wilds.len(), 1);
         let w_pos = ctrl.wilds[0].world_pos;
 
-        // 22.0u away: beyond CONTACT_TRIGGER_DIST (17.5u), must suppress rather than trigger
+        // Stationary at 22.0u (beyond CONTACT_TRIGGER_DIST = 19.0u): reset prev_player_pos first so
+        // velocity is zero, then confirm mid-range stationary stays Suppress.
         let mid_pose = SituationPose {
             zone_id: 260,
             tile_x: (w_pos[0] + 22.0 - TILE_HALF) / TILE_SIZE,
@@ -1174,6 +1277,7 @@ mod tests {
             world_z: w_pos[2],
             rot: 0,
         };
+        ctrl.prev_player_pos = None;
         let (_insts, cmd_mid, _) =
             ctrl.step_with_provider(&mut prov, Some(mid_pose), &cfg, false, "CRO+RAM");
         assert_eq!(cmd_mid, WildEncounterCommand::Suppress);
@@ -1188,6 +1292,7 @@ mod tests {
             ctrl.step_with_provider(&mut prov, Some(near_pose), &cfg, false, "CRO+RAM");
         assert!(matches!(cmd_near, WildEncounterCommand::Trigger { .. }));
         assert!(ctrl.pending_trigger.is_some());
+        assert!(!ctrl.trigger_is_prearm);
 
         // Walking past ENGAGE_CANCEL_DIST (40.0u) cancels the armed trigger
         let far_pose = SituationPose {
@@ -1199,5 +1304,173 @@ mod tests {
         assert_eq!(cmd_far, WildEncounterCommand::Suppress);
         assert!(ctrl.pending_trigger.is_none());
         assert!(ctrl.engaged_id.is_none());
+    }
+
+    #[test]
+    fn predictive_prearm_triggers_on_direct_approach_and_cancels_on_turn_away() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        let w_pos = ctrl.wilds[0].world_pos;
+        let wid = ctrl.wilds[0].id;
+
+        // 1. Tangential movement at 24.0u does not pre-arm
+        ctrl.prev_player_pos = None;
+        let tan_start = SituationPose {
+            world_x: w_pos[0] + 24.0,
+            world_z: w_pos[2] - 2.0,
+            ..pose
+        };
+        ctrl.step_with_provider(&mut prov, Some(tan_start), &cfg, false, "CRO+RAM");
+        let tan_next = SituationPose {
+            world_x: w_pos[0] + 24.0,
+            world_z: w_pos[2],
+            ..pose
+        };
+        let (_insts, cmd_tan, _) =
+            ctrl.step_with_provider(&mut prov, Some(tan_next), &cfg, false, "CRO+RAM");
+        assert_eq!(cmd_tan, WildEncounterCommand::Suppress);
+        assert!(!ctrl.trigger_is_prearm);
+
+        // 2. Direct approach (26.5u -> 24.0u) pre-arms Trigger before physical contact
+        ctrl.prev_player_pos = None;
+        let app_start = SituationPose {
+            world_x: w_pos[0] + 26.5,
+            world_z: w_pos[2],
+            ..pose
+        };
+        ctrl.step_with_provider(&mut prov, Some(app_start), &cfg, false, "CRO+RAM");
+        let app_step = SituationPose {
+            world_x: w_pos[0] + 24.0,
+            world_z: w_pos[2],
+            ..pose
+        };
+        let (_insts, cmd_app, _) =
+            ctrl.step_with_provider(&mut prov, Some(app_step), &cfg, false, "CRO+RAM");
+        assert!(matches!(cmd_app, WildEncounterCommand::Trigger { .. }));
+        assert!(ctrl.trigger_is_prearm);
+        assert_eq!(ctrl.engaged_id, Some(wid));
+
+        // 3. Stepping away before contact cancels the pre-armed trigger immediately
+        let back_step = SituationPose {
+            world_x: w_pos[0] + 26.5,
+            world_z: w_pos[2],
+            ..pose
+        };
+        let (_insts, cmd_back, _) =
+            ctrl.step_with_provider(&mut prov, Some(back_step), &cfg, false, "CRO+RAM");
+        assert_eq!(cmd_back, WildEncounterCommand::Suppress);
+        assert!(ctrl.pending_trigger.is_none());
+        assert!(!ctrl.trigger_is_prearm);
+        assert!(ctrl.engaged_id.is_none());
+    }
+
+    #[test]
+    fn grayscale_despawn_rules_ttl_offscreen_grace_hard_distance_and_shiny_protection() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+
+        // Place wild right at player distance = 100.0u (inside 175.0u) with short TTL = 2 frames
+        ctrl.wilds[0].world_pos = [pose.world_x + 100.0, 0.0, pose.world_z];
+        ctrl.wilds[0].target_pos = ctrl.wilds[0].world_pos;
+        ctrl.wilds[0].is_walking = false;
+        ctrl.wilds[0].state_timer = 999;
+        ctrl.wilds[0].is_shiny = false;
+        ctrl.wilds[0].lifetime_frames = 2;
+
+        // While in battle, TTL is paused completely
+        for _ in 0..10 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, true, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert_eq!(ctrl.wilds[0].lifetime_frames, 2);
+
+        // Two overworld frames deplete TTL and despawn the normal wild
+        ctrl.spawn_cooldown = 999;
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        assert_eq!(ctrl.wilds.len(), 1);
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        assert!(ctrl.wilds.is_empty());
+
+        // Spawn again and test Shiny protection at TTL = 0 while on-screen (< 175.0u)
+        ctrl.spawn_cooldown = 0;
+        for _ in 0..35 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        ctrl.wilds[0].world_pos = [pose.world_x + 100.0, 0.0, pose.world_z];
+        ctrl.wilds[0].is_walking = false;
+        ctrl.wilds[0].state_timer = 999;
+        ctrl.wilds[0].is_shiny = true;
+        ctrl.wilds[0].lifetime_frames = 1;
+        ctrl.spawn_cooldown = 999;
+
+        for _ in 0..5 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1, "shiny must not despawn while visible on screen");
+
+        // Moving shiny past OFFSCREEN_DESPAWN_DIST (200.0u > 175.0u) with TTL = 0 despawns it
+        ctrl.wilds[0].world_pos = [pose.world_x + 200.0, 0.0, pose.world_z];
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        assert!(ctrl.wilds.is_empty());
+
+        // Test 7-second offscreen grace + reset when back in range + hard distance cutoff (> 340u)
+        ctrl.spawn_cooldown = 0;
+        for _ in 0..35 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        ctrl.wilds[0].world_pos = [pose.world_x + 200.0, 0.0, pose.world_z];
+        ctrl.wilds[0].is_walking = false;
+        ctrl.wilds[0].state_timer = 999;
+        ctrl.wilds[0].lifetime_frames = 5000;
+        ctrl.spawn_cooldown = 999;
+
+        for _ in 0..400 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert_eq!(ctrl.wilds[0].offscreen_frames, 400);
+
+        // Bringing wild back inside 175.0u resets offscreen_frames to 0
+        ctrl.wilds[0].world_pos = [pose.world_x + 100.0, 0.0, pose.world_z];
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert_eq!(ctrl.wilds[0].offscreen_frames, 0);
+
+        // Moving to 200.0u for 421 frames triggers the 7s offscreen despawn
+        ctrl.wilds[0].world_pos = [pose.world_x + 200.0, 0.0, pose.world_z];
+        for _ in 0..=OFFSCREEN_GRACE_FRAMES {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert!(ctrl.wilds.is_empty());
+
+        // Hard far-distance cutoff (> 340.0u) despawns in a single frame
+        ctrl.spawn_cooldown = 0;
+        for _ in 0..35 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        ctrl.wilds[0].world_pos = [pose.world_x + 350.0, 0.0, pose.world_z];
+        ctrl.wilds[0].lifetime_frames = 5000;
+        ctrl.spawn_cooldown = 999;
+        ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, "CRO+RAM");
+        assert!(ctrl.wilds.is_empty());
     }
 }
