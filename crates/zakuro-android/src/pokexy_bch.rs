@@ -2105,73 +2105,80 @@ fn parse_model_materials(
         let mut coord_packed: [u32; 3] = [0; 3];
         let mut tev0_unit: Option<usize> = None;
 
-        if hdr.bc < 0x21 {
-            // Inline H3DTextureMappers at +0x18 (3 * 16 bytes)
+        let mappers_base: Option<usize> = if hdr.bc < 0x21 {
+            Some(entry + 0x18)
+        } else {
+            hdr.ptr(bch, reloc, entry + 0x18).map(|p| p as usize)
+        };
+        let mut mapper_has_wrap = [false; 3];
+        if let Some(base) = mappers_base {
             for u in 0..3usize {
-                let m_off = entry + 0x18 + u * 16;
-                if m_off + 4 <= bch.len() {
+                let m_off = base + u * 16;
+                if m_off + 16 <= bch.len() && bch[m_off..m_off + 16].iter().any(|&b| b != 0) {
                     unit_wraps[u] = (sanitize_wrap(bch[m_off + 1]), sanitize_wrap(bch[m_off + 2]));
+                    mapper_has_wrap[u] = true;
                 }
             }
-            // TexCommands (+0x10 ptr, +0x14 words) override wrap modes accurately via PICA regs 0x83/0x93/0x9B
-            if let (Some(tc_ptr), Some(tc_len)) = (
-                hdr.ptr(bch, reloc, entry + 0x10),
-                read_u32_le(bch, entry + 0x14),
-            ) {
-                let mut reg_vals = [0u32; 3];
-                let mut reg_masks = [0u32; 3];
-                for cmd in parse_pica_commands(bch, tc_ptr as usize, tc_len as usize) {
-                    let unit = match cmd.reg {
-                        0x0083 => Some(0usize),
-                        0x0093 => Some(1usize),
-                        0x009B => Some(2usize),
-                        _ => None,
-                    };
-                    if let Some(u) = unit {
-                        reg_vals[u] = (reg_vals[u] & !cmd.mask) | (cmd.param & cmd.mask);
-                        reg_masks[u] |= cmd.mask;
-                    }
-                }
-                for u in 0..3 {
-                    if (reg_masks[u] & 0x0000_FF00) != 0 {
-                        let wt = sanitize_wrap(((reg_vals[u] >> 8) & 7) as u8);
-                        let ws = sanitize_wrap(((reg_vals[u] >> 12) & 7) as u8);
-                        unit_wraps[u] = (ws, wt);
-                    }
+        }
+        // TexCommands (+0x10 ptr, +0x14 words) fallback ONLY when H3DTextureMapper is absent/zeroed;
+        // SPICA/GF BCHs store a dummy `0x2220` (Repeat/Repeat) placeholder here while real wraps live in H3DTextureMapper.
+        if let (Some(tc_ptr), Some(tc_len)) = (
+            hdr.ptr(bch, reloc, entry + 0x10),
+            read_u32_le(bch, entry + 0x14),
+        ) {
+            let mut reg_vals = [0u32; 3];
+            let mut reg_masks = [0u32; 3];
+            for cmd in parse_pica_commands(bch, tc_ptr as usize, tc_len as usize) {
+                let unit = match cmd.reg {
+                    0x0083 => Some(0usize),
+                    0x0093 => Some(1usize),
+                    0x009B => Some(2usize),
+                    _ => None,
+                };
+                if let Some(u) = unit {
+                    reg_vals[u] = (reg_vals[u] & !cmd.mask) | (cmd.param & cmd.mask);
+                    reg_masks[u] |= cmd.mask;
                 }
             }
-            // MaterialParams: TextureCoordinators at +12 + u*24 and FragmentCommands at +0xC8
-            if let Some(params_ptr) = hdr.ptr(bch, reloc, entry) {
-                let p = params_ptr as usize;
-                if p + 0xD0 <= bch.len() {
-                    for u in 0..3usize {
-                        let c_off = p + 12 + u * 24;
-                        if let (Some(pk), Some(sx), Some(sy), Some(rot), Some(tx), Some(ty)) = (
-                            read_u32_le(bch, c_off),
-                            read_f32_le(bch, c_off + 4),
-                            read_f32_le(bch, c_off + 8),
-                            read_f32_le(bch, c_off + 12),
-                            read_f32_le(bch, c_off + 16),
-                            read_f32_le(bch, c_off + 20),
-                        ) {
-                            coord_packed[u] = pk;
-                            mappings[u] = ((pk >> 16) & 0xFF) as u8;
-                            coords[u] = [sx, sy, rot, tx, ty];
-                        }
-                    }
-                    if let (Some(fc_ptr), Some(fc_len)) = (
-                        hdr.ptr(bch, reloc, p + 0xC8),
-                        read_u32_le(bch, p + 0xCC),
+            for u in 0..3 {
+                if !mapper_has_wrap[u] && (reg_masks[u] & 0x0000_FF00) != 0 {
+                    let wt = sanitize_wrap(((reg_vals[u] >> 8) & 7) as u8);
+                    let ws = sanitize_wrap(((reg_vals[u] >> 12) & 7) as u8);
+                    unit_wraps[u] = (ws, wt);
+                }
+            }
+        }
+        // MaterialParams: TextureCoordinators at +12 + u*24 and FragmentCommands at +0xC8
+        if let Some(params_ptr) = hdr.ptr(bch, reloc, entry) {
+            let p = params_ptr as usize;
+            if p + 0xD0 <= bch.len() {
+                for u in 0..3usize {
+                    let c_off = p + 12 + u * 24;
+                    if let (Some(pk), Some(sx), Some(sy), Some(rot), Some(tx), Some(ty)) = (
+                        read_u32_le(bch, c_off),
+                        read_f32_le(bch, c_off + 4),
+                        read_f32_le(bch, c_off + 8),
+                        read_f32_le(bch, c_off + 12),
+                        read_f32_le(bch, c_off + 16),
+                        read_f32_le(bch, c_off + 20),
                     ) {
-                        for cmd in parse_pica_commands(bch, fc_ptr as usize, fc_len as usize) {
-                            if cmd.reg == 0x00C0 {
-                                let rgb0 = cmd.param & 0xF;
-                                let rgb1 = (cmd.param >> 4) & 0xF;
-                                if (3..=5).contains(&rgb0) {
-                                    tev0_unit = Some((rgb0 - 3) as usize);
-                                } else if (3..=5).contains(&rgb1) {
-                                    tev0_unit = Some((rgb1 - 3) as usize);
-                                }
+                        coord_packed[u] = pk;
+                        mappings[u] = ((pk >> 16) & 0xFF) as u8;
+                        coords[u] = [sx, sy, rot, tx, ty];
+                    }
+                }
+                if let (Some(fc_ptr), Some(fc_len)) = (
+                    hdr.ptr(bch, reloc, p + 0xC8),
+                    read_u32_le(bch, p + 0xCC),
+                ) {
+                    for cmd in parse_pica_commands(bch, fc_ptr as usize, fc_len as usize) {
+                        if cmd.reg == 0x00C0 {
+                            let rgb0 = cmd.param & 0xF;
+                            let rgb1 = (cmd.param >> 4) & 0xF;
+                            if (3..=5).contains(&rgb0) {
+                                tev0_unit = Some((rgb0 - 3) as usize);
+                            } else if (3..=5).contains(&rgb1) {
+                                tev0_unit = Some((rgb1 - 3) as usize);
                             }
                         }
                     }
@@ -3458,5 +3465,137 @@ pub(crate) mod tests {
         assert_eq!(meshes[0].material_tex_name, "pm0720_00_Body1");
         assert_eq!(meshes[0].wrap_s, 3);
         assert_eq!(meshes[0].wrap_t, 2);
+    }
+
+    #[test]
+    fn texture_mapper_wraps_beat_dummy_0x2220_tex_commands_for_bc07_and_bc21() {
+        for bc in [0x07u8, 0x21u8] {
+            let contents_addr = 0x80usize;
+            let contents_len = 0x360usize;
+            let strings_addr = contents_addr + contents_len;
+            let strings = b"pm0720_00_Body1\0";
+            let pad_str = 16usize;
+            let commands_addr = strings_addr + pad_str;
+            let commands_len = 96usize;
+            let raw_addr = commands_addr + commands_len;
+
+            let vert_count = 3usize;
+            let vert_stride = 20usize;
+            let idx_count = 3usize;
+            let idxs_rel = (vert_count * vert_stride) as u32;
+            let reloc_addr = raw_addr + idxs_rel as usize + idx_count * 2;
+
+            let mut relocs: Vec<u32> = Vec::new();
+            let add_reloc = |r: &mut Vec<u32>, src: u32, tgt: u32, byte_off: u32| {
+                let addr = if tgt == 1 { byte_off } else { byte_off >> 2 };
+                r.push((src << 29) | (tgt << 25) | (addr & 0x01FF_FFFF));
+            };
+            let put32 = |b: &mut [u8], off: usize, v: u32| {
+                b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            };
+            let write_cmd = |b: &mut [u8], slot: usize, reg: u16, param: u32| {
+                b[slot..slot + 4].copy_from_slice(&param.to_le_bytes());
+                b[slot + 4..slot + 8].copy_from_slice(&(0x000F_0000u32 | reg as u32).to_le_bytes());
+            };
+
+            let mut buf = vec![0u8; reloc_addr];
+            buf[0..4].copy_from_slice(MAGIC_BCH);
+            buf[0x04] = bc;
+            buf[0x05] = bc;
+            put32(&mut buf, 0x08, contents_addr as u32);
+            put32(&mut buf, 0x0C, strings_addr as u32);
+            put32(&mut buf, 0x10, commands_addr as u32);
+            put32(&mut buf, 0x14, raw_addr as u32);
+            put32(&mut buf, 0x18, reloc_addr as u32);
+            put32(&mut buf, 0x1C, contents_len as u32);
+            put32(&mut buf, 0x20, pad_str as u32);
+            put32(&mut buf, 0x24, commands_len as u32);
+            put32(&mut buf, 0x28, (idxs_rel as usize + idx_count * 2) as u32);
+            buf[strings_addr..strings_addr + strings.len()].copy_from_slice(strings);
+
+            let model_rel = 0x50u32;
+            let mat_rel = 0xF0u32;
+            let params_rel = 0x160u32;
+            let mapper_rel = 0x240u32;
+            let mesh_rel = 0x280u32;
+            let sub_rel = 0x2C0u32;
+
+            put32(&mut buf, contents_addr, 0x40);
+            add_reloc(&mut relocs, 0, 0, 0);
+            put32(&mut buf, contents_addr + 4, 1);
+            put32(&mut buf, contents_addr + 0x40, model_rel);
+            add_reloc(&mut relocs, 0, 0, 0x40);
+
+            let m_abs = contents_addr + model_rel as usize;
+            put32(&mut buf, m_abs + 0x34, mat_rel);
+            add_reloc(&mut relocs, 0, 0, model_rel + 0x34);
+            put32(&mut buf, m_abs + 0x38, 1);
+            put32(&mut buf, m_abs + 0x40, mesh_rel);
+            add_reloc(&mut relocs, 0, 0, model_rel + 0x40);
+            put32(&mut buf, m_abs + 0x44, 1);
+
+            let mt = contents_addr + mat_rel as usize;
+            put32(&mut buf, mt, params_rel);
+            add_reloc(&mut relocs, 0, 0, mat_rel);
+            put32(&mut buf, mt + 0x10, 64);
+            add_reloc(&mut relocs, 0, 2, mat_rel + 0x10);
+            put32(&mut buf, mt + 0x14, 2);
+
+            let tex0_off = if bc >= 0x21 { 0x1C } else { 0x48 };
+            put32(&mut buf, mt + tex0_off, 0);
+            add_reloc(&mut relocs, 0, 1, mat_rel + tex0_off as u32);
+
+            // Real MirroredRepeat wrap modes live in H3DTextureMapper[0]
+            if bc < 0x21 {
+                buf[mt + 0x18 + 1] = 3; // WrapU = MirroredRepeat
+                buf[mt + 0x18 + 2] = 3; // WrapV = MirroredRepeat
+            } else {
+                put32(&mut buf, mt + 0x18, mapper_rel);
+                add_reloc(&mut relocs, 0, 0, mat_rel + 0x18);
+                let mp = contents_addr + mapper_rel as usize;
+                buf[mp + 1] = 3;
+                buf[mp + 2] = 3;
+            }
+            // Dummy 0x2220 (Repeat, Repeat) in TextureCommands must NOT clobber H3DTextureMapper
+            write_cmd(&mut buf, commands_addr + 64, 0x0083, 0x2220);
+
+            let ms = contents_addr + mesh_rel as usize;
+            put32(&mut buf, ms + 0x08, 0);
+            add_reloc(&mut relocs, 0, 2, mesh_rel + 0x08);
+            put32(&mut buf, ms + 0x0C, 12);
+            put32(&mut buf, ms + 0x10, sub_rel);
+            add_reloc(&mut relocs, 0, 0, mesh_rel + 0x10);
+            put32(&mut buf, ms + 0x14, 1);
+
+            let sb = contents_addr + sub_rel as usize;
+            put32(&mut buf, sb + 0x2C, 48);
+            add_reloc(&mut relocs, 0, 2, sub_rel + 0x2C);
+            put32(&mut buf, sb + 0x30, 4);
+
+            write_cmd(&mut buf, commands_addr, 0x0242, 1);
+            write_cmd(&mut buf, commands_addr + 8, 0x0201, 0x0B | (0x07 << 4));
+            write_cmd(&mut buf, commands_addr + 16, 0x02BB, 0x00 | (0x04 << 4));
+            write_cmd(&mut buf, commands_addr + 24, 0x0203, 0);
+            add_reloc(&mut relocs, 2, 6, 24);
+            write_cmd(&mut buf, commands_addr + 32, 0x0204, 0x10);
+            write_cmd(&mut buf, commands_addr + 40, 0x0205, ((vert_stride as u32) << 16) | (2 << 28));
+            write_cmd(&mut buf, commands_addr + 48, 0x0227, idxs_rel | 0x8000_0000);
+            add_reloc(&mut relocs, 2, 7, 48);
+            write_cmd(&mut buf, commands_addr + 56, 0x0228, idx_count as u32);
+            for ki in 0..idx_count {
+                let p = raw_addr + idxs_rel as usize + ki * 2;
+                buf[p..p + 2].copy_from_slice(&(ki as u16).to_le_bytes());
+            }
+            put32(&mut buf, 0x2C, (relocs.len() * 4) as u32);
+            for r in relocs {
+                buf.extend_from_slice(&r.to_le_bytes());
+            }
+
+            let meshes = extract_bch_meshes(&buf);
+            assert_eq!(meshes.len(), 1, "bc={bc:#x}");
+            assert_eq!(meshes[0].material_tex_name, "pm0720_00_Body1");
+            assert_eq!(meshes[0].wrap_s, 3, "bc={bc:#x} must keep MirroredRepeat wrapU");
+            assert_eq!(meshes[0].wrap_t, 3, "bc={bc:#x} must keep MirroredRepeat wrapV");
+        }
     }
 }

@@ -177,7 +177,8 @@ impl FollowerController {
             let tc = model.submeshes.iter().filter(|s| s.texture.is_some()).count();
             let (ws, wt) = model
                 .submeshes
-                .first()
+                .iter()
+                .max_by_key(|s| s.positions.len())
                 .map_or((0, 0), |s| (s.wrap_s, s.wrap_t));
             let cam = if st.locked {
                 format!(
@@ -191,8 +192,9 @@ impl FollowerController {
                 )
             };
             set_status(format!(
-                "#{species:03}{} ({sm}m/{vc}v/{tc}t w{ws},{wt}) · {cam}",
-                if is_shiny { "★" } else { "" }
+                "#{species:03}{} ({sm}m/{vc}v/{tc}t w{ws},{wt} y{:.1}) · {cam}",
+                if is_shiny { "★" } else { "" },
+                self.current_pos[1],
             ));
         }
 
