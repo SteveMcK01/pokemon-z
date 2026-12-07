@@ -349,38 +349,45 @@ impl PokemonModelLibrary {
             return None;
         }
 
-        // Normal textures (`6 + 8*m` in XY, `k + 1` in compact test GARC) + Shiny textures (`7 + 8*m` / `k + 2`)
-        let absorb_tex_entry = |entry_idx: usize, dst: &mut HashMap<String, Scene3DTexture>| {
-            if entry_idx >= count {
-                return;
-            }
-            if let Some(bytes) = self.entry_bytes(entry_idx) {
-                pokexy_bch::visit_entry_bchs(bytes, |bch| {
-                    if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
-                        if sp != species {
-                            return;
+        // Normal textures (`6 + 8*m` in XY, `k + 1` in compact test GARC) + Shiny textures (`7 + 8*m` / `k + 2`).
+        // IMPORTANT: Gen 6 species in `a/0/0/7` use internal GF dev IDs (e.g. `#653` Fennekin = `pm0720`,
+        // `#656` Froakie = `pm0723`) that differ from National Dex `species`, so when `used_entry0_table` is
+        // true we already know the exact entry from entry `0` and must NOT filter by `pmXXXX == species`!
+        let absorb_tex_entry =
+            |entry_idx: usize, check_species_tag: bool, dst: &mut HashMap<String, Scene3DTexture>| {
+                if entry_idx >= count {
+                    return;
+                }
+                if let Some(bytes) = self.entry_bytes(entry_idx) {
+                    pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                        if check_species_tag {
+                            if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
+                                if sp != species {
+                                    return;
+                                }
+                            }
                         }
-                    }
-                    for (k, v) in pokexy_bch::extract_bch_textures(bch) {
-                        dst.insert(k, v);
-                    }
-                });
-            }
-        };
+                        for (k, v) in pokexy_bch::extract_bch_textures(bch) {
+                            dst.insert(k, v);
+                        }
+                    });
+                }
+            };
 
-        absorb_tex_entry(norm_tex_entry, &mut tex_map);
+        absorb_tex_entry(norm_tex_entry, !used_entry0_table, &mut tex_map);
         if used_entry0_table && tex_map.is_empty() {
-            absorb_tex_entry(model_entry + 1, &mut tex_map);
+            absorb_tex_entry(model_entry + 1, false, &mut tex_map);
         }
         if shiny {
-            absorb_tex_entry(shiny_tex_entry, &mut tex_map);
+            absorb_tex_entry(shiny_tex_entry, !used_entry0_table, &mut tex_map);
         }
 
-        // Measure overall rest-pose bounding box & drop shadow/outline helper geometry
-        let mut min_y = f32::INFINITY;
+        // Measure rest-pose bounding box over ACTUALLY REFERENCED vertices only (never unreferenced buffer slots)
+        let mut raw_min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         let mut max_radius = 0.0f32;
         let mut valid_indices = Vec::new();
+        let mut ref_ys: Vec<f32> = Vec::new();
 
         for (i, m) in extracted_meshes.iter().enumerate() {
             let mat_l = m.material_tex_name.to_ascii_lowercase();
@@ -388,17 +395,32 @@ impl PokemonModelLibrary {
                 continue;
             }
             valid_indices.push(i);
-            for p in &m.positions {
-                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                    min_y = min_y.min(p[1]);
-                    max_y = max_y.max(p[1]);
-                    max_radius = max_radius.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+            for &vi in &m.indices {
+                if let Some(p) = m.positions.get(vi as usize) {
+                    if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                        raw_min_y = raw_min_y.min(p[1]);
+                        max_y = max_y.max(p[1]);
+                        max_radius = max_radius.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+                        ref_ys.push(p[1]);
+                    }
                 }
             }
         }
-        if valid_indices.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+        if valid_indices.is_empty() || !raw_min_y.is_finite() || !max_y.is_finite() {
             return None;
         }
+        // Guard against a single stray outlier vertex far below the paws while preserving exact contact otherwise
+        let min_y = if ref_ys.len() >= 32 {
+            ref_ys.sort_by(|a, b| a.total_cmp(b));
+            let p01 = ref_ys[ref_ys.len() / 100];
+            if raw_min_y < p01 - 0.15 * (max_y - p01).max(1.0) {
+                p01
+            } else {
+                raw_min_y
+            }
+        } else {
+            raw_min_y
+        };
 
         let fallback_tex = tex_map
             .iter()
@@ -457,7 +479,18 @@ fn resolve_texture(
             return Some(v.clone());
         }
     }
-    // Match suffix token (`body`, `eye`, `mouth`, `wing`)
+    // Match body-part keywords cleanly when prefix differs, avoiding normal/incandescence maps
+    for kw in ["body", "eye", "mouth", "wing", "tail", "fire", "hair", "ear"] {
+        if key.contains(kw) {
+            if let Some((_, v)) = tex_map
+                .iter()
+                .find(|(k, _)| k.contains(kw) && !k.ends_with("nor") && !k.ends_with("inc") && !k.ends_with("occ"))
+            {
+                return Some(v.clone());
+            }
+        }
+    }
+    // Match suffix token (`body1`, `eye1`, etc.)
     if let Some(suffix) = key.split('_').last() {
         if suffix.len() >= 3 {
             if let Some((_, v)) = tex_map.iter().find(|(k, _)| k.contains(suffix)) {
@@ -557,5 +590,35 @@ mod tests {
             fen_n.submeshes[0].texture.as_ref().unwrap().texels.last(),
             fen_s.submeshes[0].texture.as_ref().unwrap().texels.last()
         );
+    }
+
+    #[test]
+    fn loads_gen6_entry0_textures_even_when_internal_pm_id_differs_from_dex_species() {
+        let mut e0 = vec![0u8; 722 * 4];
+        let f_off = (653 - 1) * 4;
+        e0[f_off..f_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        e0[f_off + 2] = 1;
+
+        // Fennekin (#653) uses internal GF id `pm0720` in X/Y `a/0/0/7`
+        let fen_mesh = build_synthetic_bch("pm0720_00_Body1", 0, true);
+        let mut fen_norm = build_synthetic_bch("pm0720_00_Body1", 0, false);
+        let last = fen_norm.len() - 4;
+        fen_norm[last..last + 4].copy_from_slice(&[0xFF, 0xAA, 0x55, 0x11]);
+
+        let empty = vec![0u8; 8];
+        let total_entries = 4 + 8 * 722;
+        let mut slices: Vec<&[u8]> = vec![empty.as_slice(); total_entries];
+        slices[0] = e0.as_slice();
+        slices[12] = fen_mesh.as_slice();
+        slices[14] = fen_norm.as_slice();
+
+        let garc = build_test_garc(&slices);
+        let mut lib = PokemonModelLibrary::from_test_bytes(garc).expect("open gen6 a/0/0/7");
+        let model = lib.load(653, 0, false).expect("load fennekin #653 with pm0720 textures");
+        let tex = model.submeshes[0]
+            .texture
+            .as_ref()
+            .expect("entry0 texture with pm0720 != 653 must NOT be dropped");
+        assert_eq!(*tex.texels.last().unwrap(), [0xFF, 0xAA, 0x55, 0x11]);
     }
 }

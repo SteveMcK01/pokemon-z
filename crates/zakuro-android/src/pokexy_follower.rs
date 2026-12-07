@@ -14,7 +14,8 @@ use zakuro_gpu::scene3d::{Scene3DCameraHint, Scene3DInstance, Scene3DModel};
 use zakuro_gpu::Gpu;
 
 const TRAIL_CAP: usize = 64;
-const FOLLOW_ARC_DIST: f32 = 17.5;
+const FOLLOW_ARC_DIST: f32 = 22.0;
+const MIN_SEPARATION: f32 = 16.5;
 const BREADCRUMB_STEP: f32 = 2.0;
 
 static FOLLOWER_STATUS: RwLock<String> = RwLock::new(String::new());
@@ -40,6 +41,7 @@ pub struct FollowerController {
     current_pos: [f32; 3],
     current_yaw: f32,
     walk_phase: f32,
+    is_walking: bool,
     interact_hop: f32,
     prev_a_pressed: bool,
     active_key: Option<(u16, u8, bool)>,
@@ -64,6 +66,7 @@ impl FollowerController {
             current_pos: [0.0; 3],
             current_yaw: 0.0,
             walk_phase: 0.0,
+            is_walking: false,
             interact_hop: 0.0,
             prev_a_pressed: false,
             active_key: None,
@@ -205,8 +208,11 @@ impl FollowerController {
         } else {
             0.0
         };
-        let walk_bob = self.walk_phase.sin().abs() * 1.6 + hop_y;
-        let tilt_rad = self.walk_phase.sin() * 0.045;
+        let (walk_bob, tilt_rad) = if self.is_walking {
+            (self.walk_phase.sin().abs() * 1.15 + hop_y, self.walk_phase.sin() * 0.04)
+        } else {
+            (hop_y, 0.0)
+        };
 
         let hint = Scene3DCameraHint {
             player_world_pos: p_pos,
@@ -245,6 +251,7 @@ impl FollowerController {
             self.trail.push_front(p_pos);
             self.current_pos = back;
             self.current_yaw = player_yaw;
+            self.is_walking = false;
             self.last_zone_id = zone;
             self.last_player_pos = Some(p_pos);
             return;
@@ -267,22 +274,68 @@ impl FollowerController {
             self.trail.push_front(p_pos);
         }
 
-        let target = sample_trail_at_distance(&self.trail, FOLLOW_ARC_DIST).unwrap_or(self.current_pos);
+        let mut target = sample_trail_at_distance(&self.trail, FOLLOW_ARC_DIST).unwrap_or(self.current_pos);
+        // Never allow breadcrumb target to collapse onto player's heels during U-turns or loops
+        if dist_xz(target, p_pos) < MIN_SEPARATION {
+            let away_x = self.current_pos[0] - p_pos[0];
+            let away_z = self.current_pos[2] - p_pos[2];
+            let away_len = (away_x * away_x + away_z * away_z).sqrt();
+            let (ux, uz) = if away_len > 1e-3 {
+                (away_x / away_len, away_z / away_len)
+            } else {
+                (-player_yaw.sin(), -player_yaw.cos())
+            };
+            target[0] = p_pos[0] + ux * MIN_SEPARATION;
+            target[2] = p_pos[2] + uz * MIN_SEPARATION;
+            target[1] = p_pos[1];
+        }
+
         let dx = target[0] - self.current_pos[0];
         let dy = target[1] - self.current_pos[1];
         let dz = target[2] - self.current_pos[2];
         let rem = (dx * dx + dz * dz).sqrt();
-        if rem > 0.25 {
-            let lerp = if moved > 0.2 { 0.28 } else { 0.16 };
+        if rem > 0.35 || moved > 0.25 {
+            let lerp = if moved > 0.2 { 0.28 } else { 0.18 };
             self.current_pos[0] += dx * lerp;
-            self.current_pos[1] += dy * lerp;
             self.current_pos[2] += dz * lerp;
-            let desired_yaw = dx.atan2(dz);
-            self.current_yaw = lerp_angle(self.current_yaw, desired_yaw, 0.22);
+            if dy.abs() > 12.0 {
+                self.current_pos[1] = target[1];
+            } else {
+                self.current_pos[1] += dy * 0.35;
+            }
+            if rem > 0.35 {
+                let desired_yaw = dx.atan2(dz);
+                self.current_yaw = lerp_angle(self.current_yaw, desired_yaw, 0.22);
+            }
             self.walk_phase = (self.walk_phase + 0.28) % std::f32::consts::TAU;
+            self.is_walking = true;
         } else {
-            // Gentle idle breathing bob
-            self.walk_phase = (self.walk_phase + 0.06) % std::f32::consts::TAU;
+            // Settle Y firmly onto ground & turn gently toward the player
+            self.current_pos[1] += (p_pos[1] - self.current_pos[1]) * 0.35;
+            let to_px = p_pos[0] - self.current_pos[0];
+            let to_pz = p_pos[2] - self.current_pos[2];
+            if to_px * to_px + to_pz * to_pz > 1.0 {
+                let look_yaw = to_px.atan2(to_pz);
+                self.current_yaw = lerp_angle(self.current_yaw, look_yaw, 0.12);
+            }
+            self.walk_phase = (self.walk_phase + 0.05) % std::f32::consts::TAU;
+            self.is_walking = false;
+        }
+
+        // Hard minimum-separation floor so the follower never overlaps Calem's model
+        let sep = dist_xz(self.current_pos, p_pos);
+        let min_floor = MIN_SEPARATION * 0.85;
+        if sep < min_floor {
+            let (ux, uz) = if sep > 1e-3 {
+                (
+                    (self.current_pos[0] - p_pos[0]) / sep,
+                    (self.current_pos[2] - p_pos[2]) / sep,
+                )
+            } else {
+                (-player_yaw.sin(), -player_yaw.cos())
+            };
+            self.current_pos[0] = p_pos[0] + ux * min_floor;
+            self.current_pos[2] = p_pos[2] + uz * min_floor;
         }
 
         if self.interact_hop > 0.0 {
@@ -366,5 +419,37 @@ mod tests {
         fc.step_pose(&pose, false);
         assert_eq!(fc.last_zone_id, 42);
         assert!((fc.current_pos[2] - (500.0 - FOLLOW_ARC_DIST)).abs() < 1.0);
+    }
+
+    #[test]
+    fn follower_never_overlaps_player_during_uturn_or_circle() {
+        let mut fc = FollowerController::new();
+        let mut pose = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 25.0,
+            world_x: 200.0,
+            world_y: 0.0,
+            world_z: 200.0,
+            rot: 0,
+        };
+        fc.step_pose(&pose, false);
+
+        // Walk North (+Z) by 60 units
+        for i in 1..=30 {
+            pose.world_z = 200.0 + (i as f32) * 2.0;
+            fc.step_pose(&pose, false);
+        }
+        // Sharp 180° U-turn straight back South (-Z) through follower's position!
+        pose.rot = 32768;
+        for i in 1..=30 {
+            pose.world_z = 260.0 - (i as f32) * 2.0;
+            fc.step_pose(&pose, false);
+            let sep = dist_xz([pose.world_x, pose.world_y, pose.world_z], fc.current_pos);
+            assert!(
+                sep >= MIN_SEPARATION * 0.84,
+                "follower overlapped player at step {i}: sep={sep}"
+            );
+        }
     }
 }

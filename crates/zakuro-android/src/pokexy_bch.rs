@@ -582,28 +582,37 @@ fn parse_textures(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec
         let Some(cmd_len) = read_u32_le(bch, t + 4) else {
             continue;
         };
-        let format = bch[t + 0x18];
+        let hdr_format = bch[t + 0x18];
         let mipmaps = bch[t + 0x19];
         let name = hdr.read_cstr(bch, reloc, t + 0x1C);
 
         let mut width = 0u32;
         let mut height = 0u32;
         let mut raw_offset = 0usize;
+        let mut reg_format: Option<u8> = None;
         for cmd in parse_pica_commands(bch, cmd_ptr as usize, cmd_len as usize) {
             match cmd.reg {
                 0x0082 => {
-                    height = cmd.param & 0x7FF;
-                    width = (cmd.param >> 16) & 0x7FF;
+                    height = cmd.param & 0xFFFF;
+                    width = (cmd.param >> 16) & 0xFFFF;
                 }
                 0x0085 => {
                     raw_offset = hdr
                         .ptr(bch, reloc, cmd.slot_byte_offset)
                         .unwrap_or(cmd.param) as usize;
                 }
+                0x008E => {
+                    reg_format = Some((cmd.param & 0xFF) as u8);
+                }
                 _ => {}
             }
         }
-        if width > 0 && height > 0 && raw_offset > 0 && raw_offset < bch.len() {
+        let format = reg_format.unwrap_or(hdr_format);
+        if (1..=4096).contains(&width)
+            && (1..=4096).contains(&height)
+            && raw_offset > 0
+            && raw_offset < bch.len()
+        {
             out.push(BchTextureInfo {
                 name,
                 format,
@@ -644,6 +653,10 @@ fn is_mask_or_helper_texture(name: &str) -> bool {
         || l.ends_with("_h")
         || l.ends_with("_n")
         || l.ends_with("_s")
+        || l.ends_with("nor")
+        || l.ends_with("inc")
+        || l.ends_with("occ")
+        || l.ends_with("amb")
         || l.contains("_mask")
         || l.contains("hlight")
         || l.contains("hight")
@@ -651,6 +664,8 @@ fn is_mask_or_helper_texture(name: &str) -> bool {
         || l.contains("shadow")
         || l.contains("_rim")
         || l.contains("_env")
+        || l.contains("dummy")
+        || l.contains("proj")
 }
 
 fn remap_rgb(rgb: [u8; 3], palette: PaletteKind) -> [u8; 3] {
@@ -1118,6 +1133,7 @@ struct SubMeshRef {
 #[derive(Debug, Clone)]
 struct MeshRef {
     material_index: u16,
+    visible: bool,
     vertex_offset: usize,
     vertex_stride: usize,
     vertex_count: usize,
@@ -1177,6 +1193,27 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
         let Some(mesh_count) = read_u32_le(bch, m + 0x44) else {
             continue;
         };
+        // Optional H3DModel.MeshNodeVisibility bitfield in XY bc=0x07 at +0x7C (count at +0x80)
+        let vis_table: Option<(usize, usize)> = if hdr.bc <= 0x20 && m + 0x84 <= bch.len() {
+            match (
+                hdr.ptr(bch, reloc, m + 0x7C),
+                read_u32_le(bch, m + 0x80),
+            ) {
+                (Some(vp), Some(vc)) if vc > 0 && vc <= 1024 => {
+                    let vp = vp as usize;
+                    let byte_len = (vc as usize).div_ceil(8);
+                    let sec_end = hdr.contents_addr as usize + hdr.contents_len as usize;
+                    if vp >= hdr.contents_addr as usize && vp + byte_len <= sec_end.min(bch.len()) {
+                        Some((vp, vc as usize))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         for idx in 0..(mesh_count as usize).min(128) {
             let mh = meshes_ptr as usize + idx * 0x38; // Inline H3DMesh stride = 0x38
             if mh + 0x38 > bch.len() {
@@ -1184,6 +1221,13 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
             }
             let material_index = u16::from_le_bytes([bch[mh], bch[mh + 1]]);
             let flags = u16::from_le_bytes([bch[mh + 2], bch[mh + 3]]);
+            let node_index = u16::from_le_bytes([bch[mh + 4], bch[mh + 5]]) as usize;
+            let visible = match vis_table {
+                Some((vp, vc)) if node_index < vc => {
+                    ((bch[vp + node_index / 8] >> (node_index % 8)) & 1) != 0
+                }
+                _ => true,
+            };
             if hdr.bc != 8 && (flags & 1) != 0 {
                 // Skip silhouette outline pass in Pokémon X/Y bc=0x07 (Ohana3DS BCH.cs:1587,1606)
                 continue;
@@ -1428,6 +1472,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
             }
             out.push(MeshRef {
                 material_index,
+                visible,
                 vertex_offset,
                 vertex_stride,
                 vertex_count,
@@ -1910,7 +1955,20 @@ fn parse_model_material_tex0_names(
             break;
         }
         let tex0 = hdr.read_cstr(bch, reloc, entry + tex0_off);
-        names.push(tex0);
+        let picked = if !tex0.is_empty() && !is_mask_or_helper_texture(&tex0) {
+            tex0
+        } else {
+            let tex1 = hdr.read_cstr(bch, reloc, entry + tex0_off + 4);
+            let tex2 = hdr.read_cstr(bch, reloc, entry + tex0_off + 8);
+            if !tex1.is_empty() && !is_mask_or_helper_texture(&tex1) {
+                tex1
+            } else if !tex2.is_empty() && !is_mask_or_helper_texture(&tex2) {
+                tex2
+            } else {
+                tex0
+            }
+        };
+        names.push(picked);
     }
     names
 }
@@ -1986,8 +2044,12 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
     };
 
     let meshes = parse_meshes(bch, &hdr, &reloc);
+    let any_visible = meshes.iter().any(|m| m.visible);
     let mut out = Vec::with_capacity(meshes.len());
     for mesh in meshes {
+        if any_visible && !mesh.visible {
+            continue;
+        }
         let Some(pos_attr) = mesh.attrs.iter().find(|a| a.name == 0) else {
             continue;
         };
@@ -2556,5 +2618,104 @@ pub(crate) mod tests {
         assert_eq!(meshes[0].positions[1], [2.0, 2.0, 3.0]);
         assert_eq!(meshes[0].uvs[1], [10.0, 20.0]);
         assert_eq!(meshes[0].indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn extracts_bc07_pt_texture_with_reg_0x008e_and_skips_nor_inc_maps() {
+        let contents_addr = 0x80usize;
+        let contents_len = 0x140usize;
+        let strings_addr = contents_addr + contents_len;
+        let strings = b"pm0720_00_Body1\0pm0720_00_BodyNor\0\0\0\0\0\0\0"; // 40 B
+        let commands_addr = strings_addr + strings.len();
+        let commands_len = 64usize;
+        let raw_addr = commands_addr + commands_len;
+        let tex_bytes = 8 * 8 * 4;
+        let reloc_addr = raw_addr + tex_bytes * 2;
+
+        let mut relocs: Vec<u32> = Vec::new();
+        let add_reloc = |r: &mut Vec<u32>, src: u32, tgt: u32, byte_off: u32| {
+            let addr = if tgt == 1 { byte_off } else { byte_off >> 2 };
+            r.push((src << 29) | (tgt << 25) | (addr & 0x01FF_FFFF));
+        };
+        let put32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_cmd = |b: &mut [u8], slot: usize, reg: u16, param: u32| {
+            b[slot..slot + 4].copy_from_slice(&param.to_le_bytes());
+            b[slot + 4..slot + 8].copy_from_slice(&(0x000F_0000u32 | reg as u32).to_le_bytes());
+        };
+
+        let mut buf = vec![0u8; reloc_addr];
+        buf[0..4].copy_from_slice(MAGIC_BCH);
+        buf[0x04] = 0x07;
+        buf[0x05] = 0x07;
+        put32(&mut buf, 0x08, contents_addr as u32);
+        put32(&mut buf, 0x0C, strings_addr as u32);
+        put32(&mut buf, 0x10, commands_addr as u32);
+        put32(&mut buf, 0x14, raw_addr as u32);
+        put32(&mut buf, 0x18, reloc_addr as u32);
+        put32(&mut buf, 0x1C, contents_len as u32);
+        put32(&mut buf, 0x20, strings.len() as u32);
+        put32(&mut buf, 0x24, commands_len as u32);
+        put32(&mut buf, 0x28, (tex_bytes * 2) as u32);
+
+        buf[strings_addr..strings_addr + strings.len()].copy_from_slice(strings);
+
+        // Textures dict at contents + 0x24 -> array at contents+0xC0 with 2 H3DTexture structs (+0xD0, +0xF0)
+        put32(&mut buf, contents_addr + 0x24, 0xC0);
+        add_reloc(&mut relocs, 0, 0, 0x24);
+        put32(&mut buf, contents_addr + 0x28, 2);
+        put32(&mut buf, contents_addr + 0xC0, 0xD0);
+        add_reloc(&mut relocs, 0, 0, 0xC0);
+        put32(&mut buf, contents_addr + 0xC4, 0xF0);
+        add_reloc(&mut relocs, 0, 0, 0xC4);
+
+        // H3DTexture 0: Body1 (bch[t+0x18]=0xFF stale, true format=0 in reg 0x008E)
+        let t0 = contents_addr + 0xD0;
+        put32(&mut buf, t0, 0);
+        add_reloc(&mut relocs, 0, 2, 0xD0);
+        put32(&mut buf, t0 + 4, 8);
+        buf[t0 + 0x18] = 0xFF;
+        put32(&mut buf, t0 + 0x1C, 0);
+        add_reloc(&mut relocs, 0, 1, 0xD0 + 0x1C);
+        write_cmd(&mut buf, commands_addr, 0x0082, (8 << 16) | 8);
+        write_cmd(&mut buf, commands_addr + 8, 0x0085, 0);
+        add_reloc(&mut relocs, 2, 4, 8);
+        write_cmd(&mut buf, commands_addr + 16, 0x008E, 0); // RGBA8
+        write_cmd(&mut buf, commands_addr + 24, 0x023D, 1);
+
+        // H3DTexture 1: BodyNor (must be skipped by helper filter)
+        let t1 = contents_addr + 0xF0;
+        put32(&mut buf, t1, 32);
+        add_reloc(&mut relocs, 0, 2, 0xF0);
+        put32(&mut buf, t1 + 4, 8);
+        buf[t1 + 0x18] = 0;
+        put32(&mut buf, t1 + 0x1C, 16);
+        add_reloc(&mut relocs, 0, 1, 0xF0 + 0x1C);
+        write_cmd(&mut buf, commands_addr + 32, 0x0082, (8 << 16) | 8);
+        write_cmd(&mut buf, commands_addr + 40, 0x0085, tex_bytes as u32);
+        add_reloc(&mut relocs, 2, 4, 40);
+        write_cmd(&mut buf, commands_addr + 48, 0x008E, 0);
+        write_cmd(&mut buf, commands_addr + 56, 0x023D, 1);
+
+        // Wrap inside `PT` mini-container + LZ11 compression
+        put32(&mut buf, 0x2C, (relocs.len() * 4) as u32);
+        for r in relocs {
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut pt = Vec::new();
+        pt.extend_from_slice(b"PT");
+        pt.extend_from_slice(&1u16.to_le_bytes());
+        pt.extend_from_slice(&0x10u32.to_le_bytes());
+        pt.extend_from_slice(&((0x10 + buf.len()) as u32).to_le_bytes());
+        pt.resize(0x10, 0);
+        pt.extend_from_slice(&buf);
+
+        let mut texs = HashMap::new();
+        visit_entry_bchs(&pt, |bch| {
+            texs.extend(extract_bch_textures(bch));
+        });
+        assert!(texs.contains_key("pm0720_00_body1"), "Body1 should decode via 0x008E");
+        assert!(!texs.contains_key("pm0720_00_bodynor"), "Normal map must be skipped");
     }
 }

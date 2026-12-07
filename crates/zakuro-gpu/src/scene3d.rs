@@ -89,6 +89,7 @@ pub(crate) struct CapturedCamera {
     pub(crate) world_offset: [f32; 3],
     pub(crate) target: CapturedTarget,
     pub(crate) score: f32,
+    pub(crate) hits: u32,
     pub(crate) mode: u8,
     pub(crate) proj_slot: usize,
     pub(crate) view_slot: usize,
@@ -98,6 +99,7 @@ pub(crate) struct Scene3DState {
     pub(crate) hint: Scene3DCameraHint,
     pub(crate) instances: Vec<Scene3DInstance>,
     pub(crate) last_slots: Option<(usize, usize, u8)>,
+    pub(crate) clusters: Vec<CapturedCamera>,
     pub(crate) captured: Option<CapturedCamera>,
     pub(crate) draws_scanned: u32,
     pub(crate) proj_seen: u32,
@@ -113,6 +115,7 @@ impl Default for Scene3DState {
             hint: Scene3DCameraHint::default(),
             instances: Vec::new(),
             last_slots: None,
+            clusters: Vec::with_capacity(8),
             captured: None,
             draws_scanned: 0,
             proj_seen: 0,
@@ -129,10 +132,48 @@ impl Default for Scene3DState {
 
 impl Scene3DState {
     pub(crate) fn begin_list(&mut self) {
+        self.clusters.clear();
         self.captured = None;
         self.draws_scanned = 0;
         self.proj_seen = 0;
         self.view_seen = 0;
+    }
+
+    fn record_capture(&mut self, cap: CapturedCamera) {
+        let same_view = |a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]| -> bool {
+            (0..3).all(|r| (0..4).all(|c| (a[r][c] - b[r][c]).abs() <= 1e-2))
+        };
+        if let Some(existing) = self.clusters.iter_mut().find(|c| {
+            c.proj_slot == cap.proj_slot
+                && c.view_slot == cap.view_slot
+                && c.mode == cap.mode
+                && (c.world_offset[0] - cap.world_offset[0]).abs() <= 1e-2
+                && (c.world_offset[2] - cap.world_offset[2]).abs() <= 1e-2
+                && same_view(&c.view, &cap.view)
+        }) {
+            existing.hits = existing.hits.saturating_add(1);
+            if cap.score < existing.score {
+                let hits = existing.hits;
+                *existing = CapturedCamera { hits, ..cap };
+            }
+        } else if self.clusters.len() < 8 {
+            self.clusters.push(CapturedCamera { hits: 1, ..cap });
+        } else if let Some((idx, worst)) = self
+            .clusters
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
+        {
+            if worst.hits <= 1 && cap.score < worst.score {
+                self.clusters[idx] = CapturedCamera { hits: 1, ..cap };
+            }
+        }
+        // Pick the shared scene ViewMtx cluster with the most draw calls (tie-break by best score)
+        self.captured = self
+            .clusters
+            .iter()
+            .max_by(|a, b| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
+            .copied();
     }
 
     pub(crate) fn end_list(&mut self, drawn: u32) {
@@ -194,9 +235,7 @@ impl Scene3DState {
                 eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
             };
             if let Some(cap) = cap {
-                if self.captured.is_none_or(|c| cap.score < c.score) {
-                    self.captured = Some(cap);
-                }
+                self.record_capture(cap);
                 return;
             }
         }
@@ -232,9 +271,7 @@ impl Scene3DState {
                     }
                     if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
                         cap.target.rotated_90 = rot90;
-                        if self.captured.is_none_or(|c| cap.score < c.score) {
-                            self.captured = Some(cap);
-                        }
+                        self.record_capture(cap);
                     }
                 }
             }
@@ -245,9 +282,7 @@ impl Scene3DState {
         if self.captured.is_none() {
             for ps in 0..=max_slot {
                 if let Some(cap) = eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target) {
-                    if self.captured.is_none_or(|c| cap.score < c.score) {
-                        self.captured = Some(cap);
-                    }
+                    self.record_capture(cap);
                 }
             }
         }
@@ -392,6 +427,7 @@ fn eval_slot_pair(
                 world_offset: offset,
                 target,
                 score,
+                hits: 1,
                 mode,
                 proj_slot: ps,
                 view_slot: vs,
@@ -451,6 +487,7 @@ fn eval_combined_vp(
                 world_offset: offset,
                 target,
                 score,
+                hits: 1,
                 mode: 3,
                 proj_slot: ps,
                 view_slot: ps,
@@ -570,5 +607,69 @@ mod tests {
         let ccap = st.captured.expect("should capture chunk-local telephoto camera");
         assert_eq!(ccap.mode, 2);
         assert_eq!(ccap.world_offset, [7920.0, 0.0, 8640.0]);
+    }
+
+    #[test]
+    fn prefers_majority_world_view_cluster_over_single_shifted_prop_modelview() {
+        let mut world_u = vec![[0.0f32; 4]; 40];
+        world_u[20] = [0.0, 2.4, 0.0, 0.0];
+        world_u[21] = [-1.44, 0.0, 0.0, 0.0];
+        world_u[22] = [0.0, 0.0, -1.005, -2.0];
+        world_u[23] = [0.0, 0.0, -1.0, 0.0];
+        // Shared terrain/world View matrix (slightly off-center vertically)
+        world_u[10] = [1.0, 0.0, 0.0, -180.0];
+        world_u[11] = [0.0, 0.8, 0.6, -158.0];
+        world_u[12] = [0.0, -0.6, 0.8, -342.0];
+
+        // 1 shifted prop ModelView that happens to center player at exact (0,0) NDC
+        let mut prop_u = world_u.clone();
+        prop_u[11] = [0.0, 0.8, 0.6, -144.0];
+
+        let mut st = Scene3DState::default();
+        st.hint = Scene3DCameraHint {
+            player_world_pos: [180.0, 0.0, 240.0],
+            enabled: true,
+        };
+        let dummy_model = Arc::new(Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 16.0,
+            max_radius: 8.0,
+        });
+        st.instances.push(Scene3DInstance {
+            model: dummy_model,
+            world_pos: [180.0, 0.0, 220.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+        });
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        st.observe_draw(&prop_u, target);
+        for _ in 0..5 {
+            st.observe_draw(&world_u, target);
+        }
+        let cap = st.captured.expect("majority world View wins");
+        assert_eq!(cap.hits, 5);
+        assert!((cap.view[1][3] - (-158.0)).abs() < 1e-3);
     }
 }

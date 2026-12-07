@@ -656,6 +656,8 @@ struct PosCandidate {
     init: [f32; 3],
     is_camera: bool,
     exact_dist: f32,
+    y_err: f32,
+    y_bias: f32,
 }
 
 #[derive(Default)]
@@ -665,6 +667,7 @@ struct FieldPosTracker {
     did_heap_cam_scan: bool,
     locked_addr: Option<u32>,
     locked_is_camera: bool,
+    locked_y_bias: f32,
     candidates: Vec<PosCandidate>,
     prev_pos: Option<[f32; 3]>,
     last_rot: u16,
@@ -784,6 +787,7 @@ impl FieldPosTracker {
         self.did_heap_cam_scan = false;
         self.locked_addr = None;
         self.locked_is_camera = false;
+        self.locked_y_bias = 0.0;
         self.candidates.clear();
         self.prev_pos = None;
         self.last_src = "Sit6";
@@ -841,11 +845,26 @@ impl FieldPosTracker {
                 if let Some(cam_target_va) = scan_drawn_camera_in_buf(obj, &buf, expected_aspect) {
                     if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
                         if !self.candidates.iter().any(|c| c.addr == cam_target_va) {
+                            let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
+                                Some(sref) => {
+                                    let xz = ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt();
+                                    let ye = (init[1] - sref[1]).abs();
+                                    let yb = if xz <= 40.0 && init[1] > sref[1] + 3.0 {
+                                        (init[1] - sref[1]).clamp(0.0, 28.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    (ye, yb)
+                                }
+                                None => (0.0, 0.0),
+                            };
                             self.candidates.push(PosCandidate {
                                 addr: cam_target_va,
                                 init,
                                 is_camera: true,
-                                exact_dist: 0.0,
+                                exact_dist: y_err * 4.0,
+                                y_err,
+                                y_bias,
                             });
                         }
                     }
@@ -858,10 +877,17 @@ impl FieldPosTracker {
                                 continue;
                             }
                             if (p[0] - sref[0]).abs() <= 20.0
-                                && (p[1] - sref[1]).abs() <= 40.0
+                                && (p[1] - sref[1]).abs() <= 30.0
                                 && (p[2] - sref[2]).abs() <= 20.0
                             {
-                                let d = ((p[0] - sref[0]).powi(2) + (p[2] - sref[2]).powi(2)).sqrt();
+                                let xz = ((p[0] - sref[0]).powi(2) + (p[2] - sref[2]).powi(2)).sqrt();
+                                let y_err = (p[1] - sref[1]).abs();
+                                let y_bias = if p[1] > sref[1] + 3.0 {
+                                    (p[1] - sref[1]).clamp(0.0, 28.0)
+                                } else {
+                                    0.0
+                                };
+                                let d = xz + y_err * 4.0;
                                 let va = obj.wrapping_add(off as u32);
                                 if !self.candidates.iter().any(|c| c.addr == va) {
                                     self.candidates.push(PosCandidate {
@@ -869,6 +895,8 @@ impl FieldPosTracker {
                                         init: p,
                                         is_camera: false,
                                         exact_dist: d,
+                                        y_err,
+                                        y_bias,
                                     });
                                 }
                             }
@@ -894,11 +922,26 @@ impl FieldPosTracker {
                 if mem.read_bytes_checked(base, &mut chunk) {
                     if let Some(cam_target_va) = scan_drawn_camera_in_buf(base, &chunk, expected_aspect) {
                         if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
+                            let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
+                                Some(sref) => {
+                                    let xz = ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt();
+                                    let ye = (init[1] - sref[1]).abs();
+                                    let yb = if xz <= 40.0 && init[1] > sref[1] + 3.0 {
+                                        (init[1] - sref[1]).clamp(0.0, 28.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    (ye, yb)
+                                }
+                                None => (0.0, 0.0),
+                            };
                             self.candidates.push(PosCandidate {
                                 addr: cam_target_va,
                                 init,
                                 is_camera: true,
-                                exact_dist: 0.0,
+                                exact_dist: y_err * 4.0,
+                                y_err,
+                                y_bias,
                             });
                             break;
                         }
@@ -909,10 +952,11 @@ impl FieldPosTracker {
                 }
             }
         }
-        // Keep cameras + tightest exact matches (non-camera sorted by proximity to Situation6 ref)
+        // Rank direct grounded feet `Field` actors above elevated `Field` targets and `Cam`
         self.candidates.sort_by(|a, b| {
             a.is_camera
                 .cmp(&b.is_camera)
+                .then_with(|| (a.y_err > 3.0).cmp(&(b.y_err > 3.0)))
                 .then_with(|| a.exact_dist.total_cmp(&b.exact_dist))
         });
         if self.candidates.len() > 24 {
@@ -960,13 +1004,15 @@ impl FieldPosTracker {
             self.reset_zone(sit_pose.zone_id as i32);
         }
         if let Some(addr) = self.locked_addr {
-            if let Some(p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
+            if let Some(mut p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
+                p[1] -= self.locked_y_bias;
                 let src = if self.locked_is_camera { "Cam" } else { "Field" };
                 let rot = self.update_rot(p, sit_pose.rot);
                 self.last_src = src;
                 return Some((p, rot, src));
             }
             self.locked_addr = None;
+            self.locked_y_bias = 0.0;
             self.candidates.clear();
         }
         if self.candidates.is_empty() || frame.saturating_sub(self.last_discover_frame) >= 60 {
@@ -980,19 +1026,22 @@ impl FieldPosTracker {
         }
         let mut fallback_cam: Option<[f32; 3]> = None;
         for cand in &self.candidates {
-            let Some(cur) = mem.read_vec3_checked(cand.addr).filter(|&v| is_valid_world_pos(v)) else {
+            let Some(mut cur) = mem.read_vec3_checked(cand.addr).filter(|&v| is_valid_world_pos(v)) else {
                 continue;
             };
             let moved = ((cur[0] - cand.init[0]).powi(2) + (cur[2] - cand.init[2]).powi(2)).sqrt();
             if (0.25..=120.0).contains(&moved) {
+                cur[1] -= cand.y_bias;
                 self.locked_addr = Some(cand.addr);
                 self.locked_is_camera = cand.is_camera;
+                self.locked_y_bias = cand.y_bias;
                 let src = if cand.is_camera { "Cam" } else { "Field" };
                 let rot = self.update_rot(cur, sit_pose.rot);
                 self.last_src = src;
                 return Some((cur, rot, src));
             }
             if cand.is_camera && fallback_cam.is_none() {
+                cur[1] -= cand.y_bias;
                 fallback_cam = Some(cur);
             }
         }
@@ -1697,5 +1746,50 @@ mod tests {
         assert_eq!(src1, "Field");
         assert!((p1[0] - 387.0).abs() < 0.01);
         assert!(rot1 > 12000 && rot1 < 20000); // Facing East (~16384)
+    }
+
+    #[test]
+    fn field_pos_tracker_prefers_grounded_feet_y_and_removes_elevated_bias() {
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]), // Field root (elevated cam look-at at +0x40)
+            (0x0849_0000, vec![0u8; 0x200]), // Player feet at +0x20
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_vec3(0x0848_0040, [369.0, 28.0, 495.0]); // Elevated +18 above feet Y=10
+        ram.write_vec3(0x0849_0020, [369.0, 10.0, 495.0]); // True grounded feet Y=10
+
+        let sit = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 27.0,
+            world_x: 369.0,
+            world_y: 10.0,
+            world_z: 495.0,
+            rot: 0,
+        };
+        let mut tracker = FieldPosTracker::default();
+        assert!(tracker.poll_live_pos(&mut ram, 0, sit, 1, 1.17).is_none());
+
+        // Both move together +18 East -> must lock onto grounded feet Y=10, NOT Y=28!
+        ram.write_vec3(0x0848_0040, [387.0, 28.0, 495.0]);
+        ram.write_vec3(0x0849_0020, [387.0, 10.0, 495.0]);
+        let (p, _, src) = tracker.poll_live_pos(&mut ram, 0, sit, 2, 1.17).expect("grounded feet");
+        assert_eq!(src, "Field");
+        assert!((p[1] - 10.0).abs() < 0.01, "expected grounded y=10, got {}", p[1]);
+
+        // Test 2: When ONLY the elevated look-at target exists & moves, y_bias grounds it to Y=10
+        let mut ram2 = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]),
+        ]);
+        ram2.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram2.write_vec3(0x0848_0040, [369.0, 28.0, 495.0]);
+        let mut tracker2 = FieldPosTracker::default();
+        assert!(tracker2.poll_live_pos(&mut ram2, 0, sit, 1, 1.17).is_none());
+        ram2.write_vec3(0x0848_0040, [387.0, 29.5, 495.0]); // Stepped up +1.5 on a bridge
+        let (p2, _, _) = tracker2.poll_live_pos(&mut ram2, 0, sit, 2, 1.17).expect("de-biased elevated");
+        assert!((p2[1] - 11.5).abs() < 0.01, "expected de-biased y=11.5, got {}", p2[1]);
     }
 }

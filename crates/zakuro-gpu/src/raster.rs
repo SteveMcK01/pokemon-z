@@ -3782,7 +3782,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
         let mut sh_uv = Vec::with_capacity(13);
         let mut sh_idx = Vec::with_capacity(36);
         sh_pos.push([0.0f32, 0.0, 0.0]);
-        sh_col.push([0.0, 0.0, 0.0, 0.42]);
+        sh_col.push([0.0, 0.0, 0.0, 0.52]);
         sh_uv.push([0.5, 0.5]);
         for s in 0..12 {
             let ang = (s as f32) * std::f32::consts::TAU / 12.0;
@@ -3802,7 +3802,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                 let sr = inst.shadow_radius;
                 let sh_mat = [
                     [sr, 0.0, 0.0, inst.world_pos[0]],
-                    [0.0, 1.0, 0.0, inst.world_pos[1] + 0.18],
+                    [0.0, 1.0, 0.0, inst.world_pos[1] + 0.12],
                     [0.0, 0.0, sr, inst.world_pos[2]],
                     [0.0, 0.0, 0.0, 1.0],
                 ];
