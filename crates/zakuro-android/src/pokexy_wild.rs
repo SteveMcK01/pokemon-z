@@ -797,7 +797,7 @@ impl WildOverworldController {
                     if d > 3.5 {
                         [(dx / d) * 0.85, (-dz / d) * 0.85]
                     } else {
-                        let phase = ((self.contact_frames / 6) as usize) % 4;
+                        let phase = ((self.contact_frames / 14) as usize) % 4;
                         let dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)];
                         let mut picked = None;
                         for step in 0..4 {
