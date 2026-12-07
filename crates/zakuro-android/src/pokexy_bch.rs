@@ -3506,11 +3506,22 @@ pub(crate) mod tests {
             put32(&mut buf, 0x0C, strings_addr as u32);
             put32(&mut buf, 0x10, commands_addr as u32);
             put32(&mut buf, 0x14, raw_addr as u32);
-            put32(&mut buf, 0x18, reloc_addr as u32);
-            put32(&mut buf, 0x1C, contents_len as u32);
-            put32(&mut buf, 0x20, pad_str as u32);
-            put32(&mut buf, 0x24, commands_len as u32);
-            put32(&mut buf, 0x28, (idxs_rel as usize + idx_count * 2) as u32);
+            let raw_len = (idxs_rel as usize + idx_count * 2) as u32;
+            if bc >= 0x21 {
+                put32(&mut buf, 0x18, 0);
+                put32(&mut buf, 0x1C, reloc_addr as u32);
+                put32(&mut buf, 0x20, contents_len as u32);
+                put32(&mut buf, 0x24, pad_str as u32);
+                put32(&mut buf, 0x28, commands_len as u32);
+                put32(&mut buf, 0x2C, raw_len);
+                put32(&mut buf, 0x30, 0);
+            } else {
+                put32(&mut buf, 0x18, reloc_addr as u32);
+                put32(&mut buf, 0x1C, contents_len as u32);
+                put32(&mut buf, 0x20, pad_str as u32);
+                put32(&mut buf, 0x24, commands_len as u32);
+                put32(&mut buf, 0x28, raw_len);
+            }
             buf[strings_addr..strings_addr + strings.len()].copy_from_slice(strings);
 
             let model_rel = 0x50u32;
@@ -3586,7 +3597,11 @@ pub(crate) mod tests {
                 let p = raw_addr + idxs_rel as usize + ki * 2;
                 buf[p..p + 2].copy_from_slice(&(ki as u16).to_le_bytes());
             }
-            put32(&mut buf, 0x2C, (relocs.len() * 4) as u32);
+            put32(
+                &mut buf,
+                if bc >= 0x21 { 0x34 } else { 0x2C },
+                (relocs.len() * 4) as u32,
+            );
             for r in relocs {
                 buf.extend_from_slice(&r.to_le_bytes());
             }
