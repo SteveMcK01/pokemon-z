@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
@@ -93,6 +94,14 @@ final class PokeZSprites {
         return Bitmap.createBitmap(packed, 2, w, w, h, Bitmap.Config.ARGB_8888);
     }
 
+    private static void applySpriteBitmap(ImageView iv, Bitmap bmp) {
+        BitmapDrawable bd = new BitmapDrawable(iv.getResources(), bmp);
+        bd.setFilterBitmap(false);
+        bd.setAntiAlias(false);
+        iv.setImageDrawable(bd);
+        iv.setBackground(null);
+    }
+
     static ImageView pokemonIconView(Context ctx, int speciesId, int sizeDp, int fallbackTint) {
         float d = ctx.getResources().getDisplayMetrics().density;
         ImageView iv = new ImageView(ctx);
@@ -107,8 +116,7 @@ final class PokeZSprites {
         iv.setTag(speciesId);
         Bitmap cached = speciesId > 0 ? POKEMON_CACHE.get(speciesId) : null;
         if (cached != null) {
-            iv.setImageBitmap(cached);
-            iv.setBackground(null);
+            applySpriteBitmap(iv, cached);
             return;
         }
         GradientDrawable placeholder = new GradientDrawable();
@@ -125,8 +133,7 @@ final class PokeZSprites {
             MAIN.post(() -> {
                 Object tag = iv.getTag();
                 if (tag instanceof Integer && (Integer) tag == speciesId) {
-                    iv.setImageBitmap(bmp);
-                    iv.setBackground(null);
+                    applySpriteBitmap(iv, bmp);
                 }
             });
         });
@@ -146,8 +153,7 @@ final class PokeZSprites {
         iv.setTag(itemId);
         Bitmap cached = itemId > 0 ? ITEM_CACHE.get(itemId) : null;
         if (cached != null) {
-            iv.setImageBitmap(cached);
-            iv.setBackground(null);
+            applySpriteBitmap(iv, cached);
             return;
         }
         GradientDrawable placeholder = new GradientDrawable();
@@ -164,8 +170,7 @@ final class PokeZSprites {
             MAIN.post(() -> {
                 Object tag = iv.getTag();
                 if (tag instanceof Integer && (Integer) tag == itemId) {
-                    iv.setImageBitmap(bmp);
-                    iv.setBackground(null);
+                    applySpriteBitmap(iv, bmp);
                 }
             });
         });

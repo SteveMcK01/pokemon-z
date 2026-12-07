@@ -1676,7 +1676,11 @@ final class PokeZMenuHub {
                     pchip.setPadding(dp(4), dp(4), dp(4), dp(4));
                     pchip.setBackground(boxBg(psel ? KALOS_NAVY : BG_CARD, psel ? KALOS_CYAN : STROKE_SUB, psel ? 2 : 1, 7));
                     pchip.addView(PokeZSprites.pokemonIconView(activity, partySp, 26, KALOS_BLUE));
-                    if (pm != null && !pm.optBoolean("is_egg")) {
+                    boolean pIsEgg = pm != null && pm.optBoolean("is_egg");
+                    TextView pNameLbl = txt(pIsEgg ? "Egg" : speciesName(partySp), 8, 0xffffffff, true);
+                    pNameLbl.setSingleLine(true);
+                    pchip.addView(pNameLbl);
+                    if (pm != null && !pIsEgg) {
                         pchip.addView(txt(pm.optInt("hp") + "/" + pm.optInt("hp_max"), 8, 0xffe2e8f0, false));
                     }
                     pchip.setOnClickListener(v -> {
