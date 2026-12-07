@@ -497,6 +497,30 @@ pub fn match_situation_slice(buf: &[u8]) -> Option<u16> {
     parse_situation_slice(buf).map(|p| p.zone_id)
 }
 
+pub fn synthesize_player_battler_from_party(party: &[PartyMonSummary]) -> Option<LivePlayerBattler> {
+    let lead = party
+        .iter()
+        .find(|m| !m.is_egg && m.hp > 0)
+        .or_else(|| party.iter().find(|m| !m.is_egg))?;
+    let moves = lead
+        .moves
+        .iter()
+        .copied()
+        .filter(|&id| id != 0 && id <= 621)
+        .map(|id| LiveBattleMove {
+            id,
+            pp: 0,
+            pp_max: 0,
+        })
+        .collect();
+    Some(LivePlayerBattler {
+        species: lead.species,
+        hp: lead.hp,
+        hp_max: lead.hp_max.max(1),
+        moves,
+    })
+}
+
 /// Parses an active Gen 6 battle entity (`BtlPoke`) verifying species `1..=721` and sane HP/PP.
 pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
     if buf.len() < BTL_POKE_SIZE {
@@ -1511,30 +1535,72 @@ impl LiveZoneTracker {
         let in_battle = in_battle_scene || flag_in_battle;
         LIVE_IN_BATTLE.store(in_battle, Ordering::Release);
 
+        let party = read_live_overworld_party(mem, delta);
         let mut player_battler = None;
         let mut enemy_battler = None;
         if in_battle {
-            if let Some(ptr) = read_u32(mem, BATTLE_PLAYER_PTR_ADDR) {
-                if (0x0800_0000..0x1000_0000).contains(&ptr)
-                    && mem.is_readable(ptr, BTL_POKE_SIZE as u32)
-                {
-                    let mut buf = [0u8; BTL_POKE_SIZE];
-                    mem.read_bytes(ptr, &mut buf);
-                    player_battler = parse_btlpoke_slice(&buf);
+            for ptr_addr in [
+                BATTLE_PLAYER_PTR_ADDR,
+                addr_with_delta(BATTLE_PLAYER_PTR_ADDR, delta),
+            ] {
+                if let Some(ptr) = read_u32(mem, ptr_addr) {
+                    if (0x0800_0000..0x1000_0000).contains(&ptr)
+                        && mem.is_readable(ptr, BTL_POKE_SIZE as u32)
+                    {
+                        let mut buf = [0u8; BTL_POKE_SIZE];
+                        mem.read_bytes(ptr, &mut buf);
+                        if let Some(pb) = parse_btlpoke_slice(&buf) {
+                            player_battler = Some(pb);
+                            break;
+                        }
+                    }
                 }
             }
-            let enemies = read_party_array(mem, BATTLE_ENEMY_BASE_ADDR);
-            enemy_battler = enemies
-                .iter()
-                .find(|m| m.hp > 0)
-                .cloned()
-                .or_else(|| enemies.into_iter().next());
+            if player_battler.is_none() && !party.is_empty() {
+                let mut scan_addr = 0x081F_B180u32;
+                while scan_addr <= 0x081F_B480 {
+                    if let Some(ptr) = read_u32(mem, scan_addr) {
+                        if (0x0800_0000..0x1000_0000).contains(&ptr)
+                            && mem.is_readable(ptr, BTL_POKE_SIZE as u32)
+                        {
+                            let mut buf = [0u8; BTL_POKE_SIZE];
+                            mem.read_bytes(ptr, &mut buf);
+                            if let Some(pb) = parse_btlpoke_slice(&buf) {
+                                if party.iter().any(|m| !m.is_egg && m.species == pb.species) {
+                                    player_battler = Some(pb);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    scan_addr = scan_addr.wrapping_add(4);
+                }
+            }
+            if player_battler.is_none() {
+                player_battler = synthesize_player_battler_from_party(&party);
+            }
+
+            for enemy_addr in [
+                BATTLE_ENEMY_BASE_ADDR,
+                addr_with_delta(BATTLE_ENEMY_BASE_ADDR, delta),
+                0x081F_F734,
+                0x081F_F754,
+            ] {
+                let enemies = read_party_array(mem, enemy_addr);
+                if !enemies.is_empty() {
+                    enemy_battler = enemies
+                        .iter()
+                        .find(|m| m.hp > 0)
+                        .cloned()
+                        .or_else(|| enemies.into_iter().next());
+                    break;
+                }
+            }
         }
         let enemy_caught = enemy_battler
             .as_ref()
             .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
 
-        let party = read_live_overworld_party(mem, delta);
         let follower_mon = party
             .iter()
             .find(|m| !m.is_egg && m.hp > 0 && (1..=721).contains(&m.species))
@@ -2083,5 +2149,42 @@ mod tests {
         assert_eq!(src2, "Field");
         assert!((p_zone2[1] - 4.5).abs() < 0.01);
         assert_eq!(rot_zone2, rot_north);
+    }
+
+    #[test]
+    fn synthesizes_player_battler_from_lead_conscious_party_member() {
+        let mk = |slot: usize, species: u16, hp: u16, is_egg: bool, moves: [u16; 4]| PartyMonSummary {
+            slot,
+            species,
+            form: 0,
+            nickname: format!("Mon{slot}"),
+            level: 6,
+            exp: 200,
+            hp,
+            hp_max: 21,
+            held_item: 0,
+            ability: 66,
+            nature: 10,
+            moves,
+            ivs: [15; 6],
+            evs: [0; 6],
+            is_shiny: false,
+            is_egg,
+            egg_cycles: 0,
+            egg_steps: 0,
+            egg_steps_flame: 0,
+        };
+        let party = vec![
+            mk(1, 16, 0, false, [16, 28, 0, 0]),    // fainted Pidgey
+            mk(2, 133, 21, true, [33, 0, 0, 0]),    // Egg Eevee
+            mk(3, 653, 15, false, [52, 10, 39, 336]), // conscious Fennekin
+        ];
+        let btl = synthesize_player_battler_from_party(&party).unwrap();
+        assert_eq!(btl.species, 653);
+        assert_eq!(btl.hp, 15);
+        assert_eq!(btl.hp_max, 21);
+        assert_eq!(btl.moves.len(), 4);
+        assert_eq!(btl.moves[0].id, 52);
+        assert_eq!(btl.moves[0].pp_max, 0);
     }
 }

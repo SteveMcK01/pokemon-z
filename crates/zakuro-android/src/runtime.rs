@@ -620,6 +620,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
+    let mut prev_open_battle_tap = false;
     let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
     if !launch.rooms {
@@ -1008,6 +1009,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     pokexy_fashion::clear();
                     active_aspect = None;
                     last_display_key = None;
+                    prev_open_battle_tap = false;
                     touch_ctrl.clear();
                     bridge::clear_input();
                     next_frame = Instant::now();
@@ -1427,6 +1429,21 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
         let in_battle_scene = one_screen.scene() == one_screen::SceneKind::Battle;
         let in_battle = in_battle_scene || pokexy_live::live_in_battle();
+        if in_battle_scene
+            && pz_cfg.one_screen_mode
+            && pz_cfg.native_gen6_ui
+            && !one_screen.bottom_visible(&pz_cfg)
+            && configured.touch.is_none()
+            && !field_ctrl.is_macro_busy()
+        {
+            let open_tap = touch_ctrl.stylus_window_pos().is_some();
+            if open_tap && !prev_open_battle_tap {
+                pokexy_field::request_ui_action(32);
+            }
+            prev_open_battle_tap = open_tap;
+        } else {
+            prev_open_battle_tap = false;
+        }
         let user_active = !configured.buttons.is_empty() || configured.touch.is_some();
         if let Some(msg) = field_ctrl.sync_before_frame(&mut system.memory, &pz_cfg, in_battle) {
             platform::message(app, &msg);

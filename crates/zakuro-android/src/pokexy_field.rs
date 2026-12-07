@@ -156,6 +156,7 @@ static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
 //   21      : Battle Pokémon/Switch (opens 3DS screen -> taps Pokémon)
 //   22      : Battle Run
 //   30 / 31 : Tap A / B
+//   32      : Tap open 3DS battle wallpaper (16, 16) to advance text without hitting Fight/Bag/Run
 //   40..=45 : X-Menu 3DS slot 0..=5 (Pokédex, Pokémon, Bag, Trainer, Save, Options)
 //   46      : Close X-Menu (B tap)
 //   47      : Open raw 3DS Touch Screen (Amie / Super Training / PSS)
@@ -686,6 +687,10 @@ impl FieldAndBattleController {
                 31 => {
                     self.macro_queue.clear();
                     self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                }
+                32 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro((16, 16)));
                 }
                 40..=45 => {
                     crate::one_screen::request_x_menu_open(false);
