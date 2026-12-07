@@ -4,6 +4,7 @@
 //! behind the player, loads the lead conscious party Pokémon's real 3D `BCH\0` model and shiny/normal
 //! textures zero-copy from `a/0/0/7`, and feeds a hardware-depth-tested `Scene3DInstance` to Vulkan.
 
+use crate::pokexy_anim::PokemonAnimator;
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_live::{self, SituationPose};
 use crate::pokexy_models::PokemonModelLibrary;
@@ -46,6 +47,7 @@ pub struct FollowerController {
     prev_a_pressed: bool,
     active_key: Option<(u16, u8, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
+    active_animator: Option<PokemonAnimator>,
     active_fail_status: String,
     status_tick: u32,
 }
@@ -71,6 +73,7 @@ impl FollowerController {
             prev_a_pressed: false,
             active_key: None,
             active_model: None,
+            active_animator: None,
             active_fail_status: String::new(),
             status_tick: 0,
         }
@@ -94,6 +97,7 @@ impl FollowerController {
         self.interact_hop = 0.0;
         self.active_key = None;
         self.active_model = None;
+        self.active_animator = None;
         self.active_fail_status.clear();
         self.status_tick = 0;
         set_status("Waiting for overworld".to_owned());
@@ -142,14 +146,21 @@ impl FollowerController {
             return;
         };
 
-        // Load/cache the real 3D model + one-shot diagnostics when party lead changes (NEVER per-frame!)
+        // Load/cache the real 3D model + skeletal animator when party lead changes (NEVER per-frame!)
         let key = (species, form, is_shiny);
         if self.active_key != Some(key) {
             self.active_key = Some(key);
-            self.active_model = self
+            self.active_animator = self
                 .library
                 .as_mut()
-                .and_then(|lib| lib.load(species, form, is_shiny));
+                .and_then(|lib| lib.load_animated(species, form, is_shiny));
+            self.active_model = if let Some(anim) = &self.active_animator {
+                Some(anim.rest_snapshot())
+            } else {
+                self.library
+                    .as_mut()
+                    .and_then(|lib| lib.load(species, form, is_shiny))
+            };
             if self.active_model.is_none() {
                 let n = self.library.as_ref().map_or(0, |l| l.entry_count());
                 let diag = self
@@ -164,10 +175,31 @@ impl FollowerController {
                 self.active_fail_status.clear();
             }
         }
-        let Some(model) = self.active_model.as_ref().cloned() else {
+        let Some(static_model) = self.active_model.as_ref().cloned() else {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
             return;
+        };
+
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        let a_just_pressed = a_pressed && !self.prev_a_pressed;
+        self.prev_a_pressed = a_pressed;
+
+        self.step_pose(&pose, a_just_pressed);
+        if a_just_pressed && dist_xz(p_pos, self.current_pos) <= 28.0 {
+            if let Some(anim) = self.active_animator.as_mut() {
+                anim.trigger_cheer();
+            }
+        }
+
+        let (model, has_skeletal, clips) = if let Some(anim) = self.active_animator.as_mut() {
+            (
+                anim.step(self.is_walking, self.walk_phase),
+                anim.has_skeletal_clips(),
+                anim.clip_count,
+            )
+        } else {
+            (static_model, false, 0)
         };
 
         if update_diag {
@@ -192,17 +224,11 @@ impl FollowerController {
                 )
             };
             set_status(format!(
-                "#{species:03}{} ({sm}m/{vc}v/{tc}t w{ws},{wt} y{:.1}) · {cam}",
+                "#{species:03}{} ({sm}m/{vc}v/{tc}t a{clips} w{ws},{wt} y{:.1}) · {cam}",
                 if is_shiny { "★" } else { "" },
                 self.current_pos[1],
             ));
         }
-
-        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
-        let a_just_pressed = a_pressed && !self.prev_a_pressed;
-        self.prev_a_pressed = a_pressed;
-
-        self.step_pose(&pose, a_just_pressed);
 
         // Compute natural world scale so any Gen 1-6 Pokémon stands at balanced Kalos overworld size
         let target_height = (13.0 + (model.height / 95.0).clamp(0.0, 1.0) * 11.0).clamp(13.0, 24.0);
@@ -214,8 +240,18 @@ impl FollowerController {
         } else {
             0.0
         };
-        let (walk_bob, tilt_rad) = if self.is_walking {
-            (self.walk_phase.sin().abs() * 1.15 + hop_y, self.walk_phase.sin() * 0.04)
+        let (walk_bob, tilt_rad) = if has_skeletal {
+            let b = if self.is_walking {
+                self.walk_phase.sin().abs() * 0.20 + hop_y * 0.35
+            } else {
+                hop_y * 0.35
+            };
+            (b, 0.0)
+        } else if self.is_walking {
+            (
+                self.walk_phase.sin().abs() * 1.15 + hop_y,
+                self.walk_phase.sin() * 0.04,
+            )
         } else {
             (hop_y, 0.0)
         };

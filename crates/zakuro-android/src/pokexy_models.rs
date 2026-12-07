@@ -5,6 +5,7 @@
 //! via binary search on `pmXXXX_YY` BCH string tags and caching decoded `Scene3DModel`s in memory.
 
 use crate::garc::GarcIndex;
+use crate::pokexy_anim::{self, Gf1MotionPack, PokemonAnimator};
 use crate::pokexy_bch;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ pub struct PokemonModelLibrary {
     index: GarcIndex,
     found_entries: HashMap<(u16, u8), Option<usize>>,
     cache: HashMap<(u16, u8, bool), Option<Arc<Scene3DModel>>>,
+    anim_cache: HashMap<(u16, u8, bool), Option<PokemonAnimator>>,
 }
 
 impl PokemonModelLibrary {
@@ -52,6 +54,7 @@ impl PokemonModelLibrary {
             index,
             found_entries: HashMap::new(),
             cache: HashMap::new(),
+            anim_cache: HashMap::new(),
         })
     }
 
@@ -67,6 +70,7 @@ impl PokemonModelLibrary {
             index,
             found_entries: HashMap::new(),
             cache: HashMap::new(),
+            anim_cache: HashMap::new(),
         })
     }
 
@@ -312,20 +316,173 @@ impl PokemonModelLibrary {
         model
     }
 
+    /// Loads & caches a skeletal-animated Pokémon instance (bind skinning + `PB`/`PK` `GF1MotionPack`).
+    pub fn load_animated(
+        &mut self,
+        species: u16,
+        form: u8,
+        shiny: bool,
+    ) -> Option<PokemonAnimator> {
+        if !(1..=721).contains(&species) {
+            return None;
+        }
+        let key = (species, form, shiny);
+        if let Some(cached) = self.anim_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.anim_cache.len() >= MAX_CACHED_MODELS {
+            self.anim_cache.clear();
+        }
+        let anim = self.load_animated_uncached(species, form, shiny);
+        self.anim_cache.insert(key, anim.clone());
+        anim
+    }
+
+    fn resolve_model_slots(
+        &mut self,
+        species: u16,
+        form: u8,
+    ) -> Option<(usize, usize, usize, bool)> {
+        if let Some((m_ent, n_ent, s_ent)) = self.lookup_entry0_model_slot(species, form) {
+            Some((m_ent, n_ent, s_ent, true))
+        } else if let Some(m_ent) = self.find_model_entry(species, form) {
+            Some((m_ent, m_ent + 1, m_ent + 2, false))
+        } else {
+            log::warn!(
+                "3D Follower: no model entry matched species=#{species:03} form={form} in {} entries",
+                self.index.entries().len()
+            );
+            None
+        }
+    }
+
+    fn absorb_species_textures(
+        &self,
+        species: u16,
+        model_entry: usize,
+        norm_tex_entry: usize,
+        shiny_tex_entry: usize,
+        used_entry0_table: bool,
+        shiny: bool,
+        tex_map: &mut HashMap<String, Scene3DTexture>,
+    ) {
+        let count = self.index.entries().len();
+        let absorb_tex_entry =
+            |entry_idx: usize, check_species_tag: bool, dst: &mut HashMap<String, Scene3DTexture>| {
+                if entry_idx >= count {
+                    return;
+                }
+                if let Some(bytes) = self.entry_bytes(entry_idx) {
+                    pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                        if check_species_tag {
+                            if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
+                                if sp != species {
+                                    return;
+                                }
+                            }
+                        }
+                        for (k, v) in pokexy_bch::extract_bch_textures(bch) {
+                            dst.insert(k, v);
+                        }
+                    });
+                }
+            };
+
+        absorb_tex_entry(norm_tex_entry, !used_entry0_table, tex_map);
+        if used_entry0_table && tex_map.is_empty() {
+            absorb_tex_entry(model_entry + 1, false, tex_map);
+        }
+        if shiny {
+            absorb_tex_entry(shiny_tex_entry, !used_entry0_table, tex_map);
+        }
+    }
+
+    fn load_motion_pack(&self, entry_idx: usize) -> Option<Gf1MotionPack> {
+        let bytes = self.entry_bytes(entry_idx)?;
+        let sec0 = pokexy_bch::extract_gf_container_section0(bytes)?;
+        pokexy_anim::parse_gf1_motion_pack(&sec0)
+    }
+
+    fn load_animated_uncached(
+        &mut self,
+        species: u16,
+        form: u8,
+        shiny: bool,
+    ) -> Option<PokemonAnimator> {
+        let (model_entry, norm_tex_entry, shiny_tex_entry, used_entry0_table) =
+            self.resolve_model_slots(species, form)?;
+
+        let mut extracted_skinned = None;
+        let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
+        if let Some(bytes) = self.entry_bytes(model_entry) {
+            pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                if extracted_skinned.is_none() {
+                    if let Some(sk) = pokexy_bch::extract_bch_skinned_model(bch) {
+                        extracted_skinned = Some(sk);
+                    }
+                }
+                for (k, v) in pokexy_bch::extract_bch_textures(bch) {
+                    tex_map.insert(k, v);
+                }
+            });
+        }
+        let mut skinned = extracted_skinned?;
+        self.absorb_species_textures(
+            species,
+            model_entry,
+            norm_tex_entry,
+            shiny_tex_entry,
+            used_entry0_table,
+            shiny,
+            &mut tex_map,
+        );
+
+        skinned.meshes.retain(|m| !is_helper_mesh(&m.material_tex_name));
+        if skinned.meshes.is_empty() {
+            return None;
+        }
+        let fallback_tex = pick_fallback_tex(&tex_map);
+        let mut mesh_textures = Vec::with_capacity(skinned.meshes.len());
+        let mut mesh_alpha = Vec::with_capacity(skinned.meshes.len());
+        for m in &skinned.meshes {
+            let tex =
+                resolve_texture(&tex_map, &m.material_tex_name).or_else(|| fallback_tex.clone());
+            let lower = m.material_tex_name.to_ascii_lowercase();
+            let alpha =
+                lower.contains("smoke") || lower.contains("flame") || lower.contains("glow");
+            mesh_textures.push(tex);
+            mesh_alpha.push(alpha);
+        }
+
+        let pb_pack = if used_entry0_table {
+            self.load_motion_pack(model_entry + 5)
+        } else {
+            None
+        };
+        let pk_pack = if used_entry0_table {
+            self.load_motion_pack(model_entry + 6)
+        } else {
+            None
+        };
+        let anim = PokemonAnimator::build(
+            &skinned,
+            &mesh_textures,
+            &mesh_alpha,
+            pb_pack.as_ref(),
+            pk_pack.as_ref(),
+        )?;
+        log::info!(
+            "3D Follower: animated #{species:03} f{form} (entry {model_entry}) -> bones={} clips={} skeletal={}",
+            skinned.bones.len(),
+            anim.clip_count,
+            anim.has_skeletal_clips()
+        );
+        Some(anim)
+    }
+
     fn load_uncached(&mut self, species: u16, form: u8, shiny: bool) -> Option<Scene3DModel> {
         let (model_entry, norm_tex_entry, shiny_tex_entry, used_entry0_table) =
-            if let Some((m_ent, n_ent, s_ent)) = self.lookup_entry0_model_slot(species, form) {
-                (m_ent, n_ent, s_ent, true)
-            } else if let Some(m_ent) = self.find_model_entry(species, form) {
-                (m_ent, m_ent + 1, m_ent + 2, false)
-            } else {
-                log::warn!(
-                    "3D Follower: no model entry matched species=#{species:03} form={form} in {} entries",
-                    self.index.entries().len()
-                );
-                return None;
-            };
-        let count = self.index.entries().len();
+            self.resolve_model_slots(species, form)?;
 
         let mut extracted_meshes = Vec::new();
         let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
@@ -349,38 +506,15 @@ impl PokemonModelLibrary {
             return None;
         }
 
-        // Normal textures (`6 + 8*m` in XY, `k + 1` in compact test GARC) + Shiny textures (`7 + 8*m` / `k + 2`).
-        // IMPORTANT: Gen 6 species in `a/0/0/7` use internal GF dev IDs (e.g. `#653` Fennekin = `pm0720`,
-        // `#656` Froakie = `pm0723`) that differ from National Dex `species`, so when `used_entry0_table` is
-        // true we already know the exact entry from entry `0` and must NOT filter by `pmXXXX == species`!
-        let absorb_tex_entry =
-            |entry_idx: usize, check_species_tag: bool, dst: &mut HashMap<String, Scene3DTexture>| {
-                if entry_idx >= count {
-                    return;
-                }
-                if let Some(bytes) = self.entry_bytes(entry_idx) {
-                    pokexy_bch::visit_entry_bchs(bytes, |bch| {
-                        if check_species_tag {
-                            if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
-                                if sp != species {
-                                    return;
-                                }
-                            }
-                        }
-                        for (k, v) in pokexy_bch::extract_bch_textures(bch) {
-                            dst.insert(k, v);
-                        }
-                    });
-                }
-            };
-
-        absorb_tex_entry(norm_tex_entry, !used_entry0_table, &mut tex_map);
-        if used_entry0_table && tex_map.is_empty() {
-            absorb_tex_entry(model_entry + 1, false, &mut tex_map);
-        }
-        if shiny {
-            absorb_tex_entry(shiny_tex_entry, !used_entry0_table, &mut tex_map);
-        }
+        self.absorb_species_textures(
+            species,
+            model_entry,
+            norm_tex_entry,
+            shiny_tex_entry,
+            used_entry0_table,
+            shiny,
+            &mut tex_map,
+        );
 
         // Measure rest-pose bounding box over ACTUALLY REFERENCED vertices only (never unreferenced buffer slots)
         let mut raw_min_y = f32::INFINITY;
@@ -390,8 +524,7 @@ impl PokemonModelLibrary {
         let mut ref_ys: Vec<f32> = Vec::new();
 
         for (i, m) in extracted_meshes.iter().enumerate() {
-            let mat_l = m.material_tex_name.to_ascii_lowercase();
-            if mat_l.contains("shadow") || mat_l.contains("silhouette") || mat_l.contains("outline") {
+            if is_helper_mesh(&m.material_tex_name) {
                 continue;
             }
             valid_indices.push(i);
@@ -422,22 +555,7 @@ impl PokemonModelLibrary {
             raw_min_y
         };
 
-        let fallback_tex = tex_map
-            .iter()
-            .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k) && k.contains("body"))
-            .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-            .or_else(|| {
-                tex_map
-                    .iter()
-                    .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k))
-                    .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-            })
-            .or_else(|| {
-                tex_map
-                    .iter()
-                    .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-            })
-            .map(|(_, v)| v.clone());
+        let fallback_tex = pick_fallback_tex(&tex_map);
 
         let mut submeshes = Vec::with_capacity(valid_indices.len());
         for i in valid_indices {
@@ -472,6 +590,30 @@ impl PokemonModelLibrary {
             max_radius: max_radius.max(1.0),
         })
     }
+}
+
+fn is_helper_mesh(mat_name: &str) -> bool {
+    let mat_l = mat_name.to_ascii_lowercase();
+    mat_l.contains("shadow") || mat_l.contains("silhouette") || mat_l.contains("outline")
+}
+
+fn pick_fallback_tex(tex_map: &HashMap<String, Scene3DTexture>) -> Option<Scene3DTexture> {
+    tex_map
+        .iter()
+        .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k) && k.contains("body"))
+        .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .or_else(|| {
+            tex_map
+                .iter()
+                .filter(|(k, _)| !pokexy_bch::is_mask_or_helper_texture(k))
+                .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        })
+        .or_else(|| {
+            tex_map
+                .iter()
+                .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        })
+        .map(|(_, v)| v.clone())
 }
 
 fn resolve_texture(
@@ -666,5 +808,54 @@ mod tests {
         });
         let picked = resolve_texture(&map, "pm0720_00_Body2").expect("deterministic albedo match");
         assert_eq!(picked.texels[0], [0xAA, 0x55, 0x11, 0xFF]);
+    }
+
+    #[test]
+    fn loads_animated_pokemon_asset_with_pb_gf1_motion_pack_at_entry_plus_5() {
+        let mut e0 = vec![0u8; 722 * 4];
+        let f_off = (653 - 1) * 4;
+        e0[f_off..f_off + 2].copy_from_slice(&1u16.to_le_bytes()); // model 1 -> entry 12, PB at 12 + 5 = 17
+        e0[f_off + 2] = 1;
+
+        let fen_mesh = crate::pokexy_bch::tests::build_synthetic_skinned_bch();
+        let fen_norm = build_synthetic_bch("BodyTex", 0, false);
+
+        // Wrap synthetic GF1MotionPack inside a "PB" 1-section container at entry 17
+        let gf1_pack = crate::pokexy_anim::test_helpers::build_synthetic_gf1_motion_pack(5.0, 2.0);
+        let mut pb_container = Vec::new();
+        pb_container.extend_from_slice(b"PB");
+        pb_container.extend_from_slice(&1u16.to_le_bytes());
+        let sec0_start = 12u32;
+        let sec0_end = sec0_start + gf1_pack.len() as u32;
+        pb_container.extend_from_slice(&sec0_start.to_le_bytes());
+        pb_container.extend_from_slice(&sec0_end.to_le_bytes());
+        pb_container.extend_from_slice(&gf1_pack);
+
+        let empty = vec![0u8; 8];
+        let total_entries = 4 + 8 * 722;
+        let mut slices: Vec<&[u8]> = vec![empty.as_slice(); total_entries];
+        slices[0] = e0.as_slice();
+        slices[12] = fen_mesh.as_slice();
+        slices[14] = fen_norm.as_slice();
+        slices[17] = pb_container.as_slice();
+
+        let garc = build_test_garc(&slices);
+        let mut lib = PokemonModelLibrary::from_test_bytes(garc).expect("open gen6 a/0/0/7");
+        let mut anim = lib
+            .load_animated(653, 0, false)
+            .expect("load animated #653 with PB motion pack at entry + 5");
+        assert!(anim.has_skeletal_clips());
+        assert_eq!(anim.clip_count, 1);
+
+        let f0 = anim.rest_snapshot();
+        let p0 = f0.submeshes[0].positions[0];
+        let mut moved = anim.step(true, 1.0);
+        for _ in 0..4 {
+            moved = anim.step(true, 1.4);
+        }
+        assert_eq!(moved.submeshes.len(), f0.submeshes.len());
+        let p1 = moved.submeshes[0].positions[0];
+        let disp = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+        assert!(disp > 1e-2, "PB GF1 motion pack must animate vertices, disp={disp}");
     }
 }

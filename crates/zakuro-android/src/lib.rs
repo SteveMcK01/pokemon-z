@@ -27,6 +27,8 @@ mod one_screen;
 #[cfg(target_os = "android")]
 mod platform;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_anim;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_bch;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_config;

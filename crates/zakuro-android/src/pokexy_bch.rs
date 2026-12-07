@@ -233,6 +233,55 @@ fn parse_gf_container_ranges(buf: &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(out)
 }
 
+fn looks_like_gf1_motion_pack(buf: &[u8]) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    let Some(anims_count) = read_u32_le(buf, 0).map(|v| v as usize) else {
+        return false;
+    };
+    if anims_count == 0 || anims_count > 256 {
+        return false;
+    }
+    let table_end = match 4usize.checked_add(anims_count * 4) {
+        Some(t) if t <= buf.len() => t,
+        _ => return false,
+    };
+    let Some(skel_off) = read_u32_le(buf, 4).map(|v| v as usize) else {
+        return false;
+    };
+    skel_off >= table_end && skel_off < buf.len()
+}
+
+/// Unpacks section 0 from a GameFreak mini-container (`PB`, `PK`, etc.), handling optional
+/// outer and/or inner Nintendo 3DS LZ11 (`0x11`) compression safely.
+pub fn extract_gf_container_section0(entry: &[u8]) -> Option<Vec<u8>> {
+    fn unpack(slice: &[u8], depth: usize) -> Option<Vec<u8>> {
+        if depth >= 4 || slice.is_empty() {
+            return None;
+        }
+        if let Some(children) = parse_gf_container_ranges(slice) {
+            let (s, e) = children[0];
+            let sec = &slice[s..e];
+            if !looks_like_gf1_motion_pack(sec) && sec.first() == Some(&0x11) {
+                if let Some(decomp) = decompress_lz11(sec, 6 * 1024 * 1024) {
+                    return Some(decomp);
+                }
+            }
+            return Some(sec.to_vec());
+        }
+        if !looks_like_gf1_motion_pack(slice) && slice.first() == Some(&0x11) {
+            let decomp = decompress_lz11(slice, 6 * 1024 * 1024)?;
+            return unpack(&decomp, depth + 1);
+        }
+        if looks_like_gf1_motion_pack(slice) {
+            return Some(slice.to_vec());
+        }
+        None
+    }
+    unpack(entry, 0)
+}
+
 /// Finds all byte ranges `(start, end)` containing `BCH\0` assets inside a raw entry or
 /// GameFreak mini-container (`PC`/`MM`/`CM`/`GR`, up to depth 3).
 pub fn find_bch_ranges(buf: &[u8]) -> Vec<(usize, usize)> {
@@ -1179,7 +1228,8 @@ struct MeshRef {
     vertex_count: usize,
     attrs: Vec<MeshAttr>,
     pos_offset: [f32; 3],
-    fixed_bone_idx: u8,
+    fixed_bone_indices: [u8; 4],
+    fixed_bone_weights: [f32; 4],
     submeshes: Vec<SubMeshRef>,
 }
 
@@ -1421,12 +1471,26 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 cur_off += attr_size(format, elements);
             }
 
-            let mut fixed_bone_idx = 0u8;
+            let mut fixed_bone_indices = [0u8; 4];
+            let mut fixed_bone_weights = [1.0f32, 0.0, 0.0, 0.0];
+            let raw_ws = uniforms[8][3];
+            let weight_scale = if raw_ws == 0.0 || !raw_ws.is_finite() {
+                1.0
+            } else {
+                raw_ws
+            };
             for slot in 0..12 {
                 if (fixed_known & (1u16 << slot)) != 0 {
                     let name = ((buf_perm >> (slot * 4)) & 0xF) as u8;
                     if name == 7 {
-                        fixed_bone_idx = fixed_vecs[slot][0].round().clamp(0.0, 255.0) as u8;
+                        for k in 0..4 {
+                            fixed_bone_indices[k] =
+                                fixed_vecs[slot][k].round().clamp(0.0, 255.0) as u8;
+                        }
+                    } else if name == 8 {
+                        for k in 0..4 {
+                            fixed_bone_weights[k] = fixed_vecs[slot][k] * weight_scale;
+                        }
                     }
                 }
             }
@@ -1559,7 +1623,8 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 vertex_count,
                 attrs,
                 pos_offset: [uniforms[6][0], uniforms[6][1], uniforms[6][2]],
-                fixed_bone_idx,
+                fixed_bone_indices,
+                fixed_bone_weights,
                 submeshes,
             });
         }
@@ -2020,6 +2085,44 @@ pub struct ExtractedBchMesh {
 }
 
 #[derive(Debug, Clone)]
+pub struct BchBone {
+    pub name: String,
+    pub flags: u32,
+    pub parent: i16,
+    pub scale: [f32; 3],
+    pub rotation: [f32; 3],
+    pub translation: [f32; 3],
+    pub inv_bind: [f32; 12],
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedSkinnedSubMesh {
+    pub skinning: u8,
+    pub bone_palette: Vec<u16>,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedSkinnedMesh {
+    pub material_tex_name: String,
+    pub bind_positions: Vec<[f32; 3]>,
+    pub bind_normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub bone_indices: Vec<[u8; 4]>,
+    pub bone_weights: Vec<[f32; 4]>,
+    pub weight_elements: u8,
+    pub submeshes: Vec<ExtractedSkinnedSubMesh>,
+    pub wrap_s: u8,
+    pub wrap_t: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedBchSkinnedModel {
+    pub bones: Vec<BchBone>,
+    pub meshes: Vec<ExtractedSkinnedMesh>,
+}
+
+#[derive(Debug, Clone)]
 struct ExtractedMaterialInfo {
     tex_name: String,
     src_coord: u8,
@@ -2216,7 +2319,7 @@ fn parse_model_materials(
     mats
 }
 
-fn mul_3x4(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
+pub(crate) fn mul_3x4(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
     let mut out = [0.0f32; 12];
     for r in 0..3 {
         for c in 0..4 {
@@ -2230,13 +2333,28 @@ fn mul_3x4(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
     out
 }
 
-fn parse_model_rest_bones(
+pub(crate) fn trs_to_3x4(scale: [f32; 3], rotation: [f32; 3], translation: [f32; 3]) -> [f32; 12] {
+    let (sx_r, cx_r) = rotation[0].sin_cos();
+    let (sy_r, cy_r) = rotation[1].sin_cos();
+    let (sz_r, cz_r) = rotation[2].sin_cos();
+    let rx_m = [1.0, 0.0, 0.0, 0.0, 0.0, cx_r, -sx_r, 0.0, 0.0, sx_r, cx_r, 0.0];
+    let ry_m = [cy_r, 0.0, sy_r, 0.0, 0.0, 1.0, 0.0, 0.0, -sy_r, 0.0, cy_r, 0.0];
+    let rz_m = [cz_r, -sz_r, 0.0, 0.0, sz_r, cz_r, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let sc_m = [scale[0], 0.0, 0.0, 0.0, 0.0, scale[1], 0.0, 0.0, 0.0, 0.0, scale[2], 0.0];
+    let mut local = mul_3x4(&mul_3x4(&mul_3x4(&rz_m, &ry_m), &rx_m), &sc_m);
+    local[3] = translation[0];
+    local[7] = translation[1];
+    local[11] = translation[2];
+    local
+}
+
+fn parse_model_bones(
     bch: &[u8],
     hdr: &BchHeader,
     reloc: &HashMap<u32, u32>,
     model_struct: usize,
-) -> Vec<[f32; 12]> {
-    if hdr.bc > 0x20 {
+) -> Vec<BchBone> {
+    if hdr.bc < 7 || hdr.bc > 0x20 {
         return Vec::new();
     }
     let Some(bones_ptr) = hdr.ptr(bch, reloc, model_struct + 0x70) else {
@@ -2246,37 +2364,66 @@ fn parse_model_rest_bones(
         return Vec::new();
     };
     let n = (bone_count as usize).min(256);
-    let mut world = Vec::with_capacity(n);
+    let mut bones = Vec::with_capacity(n);
     for i in 0..n {
         let off = bones_ptr as usize + i * 100;
-        if off + 44 > bch.len() {
+        if off + 0x60 > bch.len() {
             break;
         }
+        let flags = read_u32_le(bch, off).unwrap_or(0);
         let parent = i16::from_le_bytes([bch[off + 4], bch[off + 5]]);
-        let sx = read_f32_le(bch, off + 8).unwrap_or(1.0);
-        let sy = read_f32_le(bch, off + 12).unwrap_or(1.0);
-        let sz = read_f32_le(bch, off + 16).unwrap_or(1.0);
-        let rx = read_f32_le(bch, off + 20).unwrap_or(0.0);
-        let ry = read_f32_le(bch, off + 24).unwrap_or(0.0);
-        let rz = read_f32_le(bch, off + 28).unwrap_or(0.0);
-        let tx = read_f32_le(bch, off + 32).unwrap_or(0.0);
-        let ty = read_f32_le(bch, off + 36).unwrap_or(0.0);
-        let tz = read_f32_le(bch, off + 40).unwrap_or(0.0);
+        let scale = [
+            read_f32_le(bch, off + 8).unwrap_or(1.0),
+            read_f32_le(bch, off + 12).unwrap_or(1.0),
+            read_f32_le(bch, off + 16).unwrap_or(1.0),
+        ];
+        let rotation = [
+            read_f32_le(bch, off + 20).unwrap_or(0.0),
+            read_f32_le(bch, off + 24).unwrap_or(0.0),
+            read_f32_le(bch, off + 28).unwrap_or(0.0),
+        ];
+        let translation = [
+            read_f32_le(bch, off + 32).unwrap_or(0.0),
+            read_f32_le(bch, off + 36).unwrap_or(0.0),
+            read_f32_le(bch, off + 40).unwrap_or(0.0),
+        ];
+        let mut inv_bind = [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        for (j, slot) in inv_bind.iter_mut().enumerate() {
+            *slot = read_f32_le(bch, off + 0x2C + j * 4).unwrap_or(*slot);
+        }
+        let name = hdr
+            .ptr(bch, reloc, off + 0x5C)
+            .and_then(|p| read_cstr_lossy(bch, p as usize))
+            .unwrap_or_default();
+        bones.push(BchBone {
+            name,
+            flags,
+            parent,
+            scale,
+            rotation,
+            translation,
+            inv_bind,
+        });
+    }
+    bones
+}
 
-        let (sx_r, cx_r) = rx.sin_cos();
-        let (sy_r, cy_r) = ry.sin_cos();
-        let (sz_r, cz_r) = rz.sin_cos();
-        let rx_m = [1.0, 0.0, 0.0, 0.0, 0.0, cx_r, -sx_r, 0.0, 0.0, sx_r, cx_r, 0.0];
-        let ry_m = [cy_r, 0.0, sy_r, 0.0, 0.0, 1.0, 0.0, 0.0, -sy_r, 0.0, cy_r, 0.0];
-        let rz_m = [cz_r, -sz_r, 0.0, 0.0, sz_r, cz_r, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        let sc_m = [sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, sz, 0.0];
-        let mut local = mul_3x4(&mul_3x4(&mul_3x4(&rz_m, &ry_m), &rx_m), &sc_m);
-        local[3] = tx;
-        local[7] = ty;
-        local[11] = tz;
-
-        let wm = if parent >= 0 && (parent as usize) < world.len() {
-            mul_3x4(&world[parent as usize], &local)
+fn parse_model_rest_bones(
+    bch: &[u8],
+    hdr: &BchHeader,
+    reloc: &HashMap<u32, u32>,
+    model_struct: usize,
+) -> Vec<[f32; 12]> {
+    let bones = parse_model_bones(bch, hdr, reloc, model_struct);
+    let mut world = Vec::with_capacity(bones.len());
+    for bone in &bones {
+        let local = trs_to_3x4(bone.scale, bone.rotation, bone.translation);
+        let wm = if bone.parent >= 0 && (bone.parent as usize) < world.len() {
+            mul_3x4(&world[bone.parent as usize], &local)
         } else {
             local
         };
@@ -2410,7 +2557,7 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             }
             let bslot = bone_idx_attr
                 .map(|ba| read_attr_floats(v_slice, ba)[0].round().clamp(0.0, 255.0) as u8)
-                .unwrap_or(mesh.fixed_bone_idx);
+                .unwrap_or(mesh.fixed_bone_indices[0]);
             base_bone_slots.push(bslot);
         }
 
@@ -2420,47 +2567,52 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
                 .iter()
                 .any(|sm| sm.skinning == 2 && !sm.bone_palette.is_empty());
 
+fn decode_submesh_triangles(bch: &[u8], sm: &SubMeshRef) -> Vec<u32> {
+    let read_idx = |k: usize| -> u32 {
+        if sm.is_16bit {
+            u16::from_le_bytes([
+                bch[sm.index_offset + k * 2],
+                bch[sm.index_offset + k * 2 + 1],
+            ]) as u32
+        } else {
+            bch[sm.index_offset + k] as u32
+        }
+    };
+    let mut sm_tris = Vec::with_capacity(sm.index_count);
+    match sm.primitive_mode {
+        1 => {
+            for k in 2..sm.index_count {
+                let (a, b, c) = if k % 2 == 0 {
+                    (read_idx(k - 2), read_idx(k - 1), read_idx(k))
+                } else {
+                    (read_idx(k - 1), read_idx(k - 2), read_idx(k))
+                };
+                if a != b && b != c && a != c {
+                    sm_tris.extend_from_slice(&[a, b, c]);
+                }
+            }
+        }
+        2 => {
+            for k in 2..sm.index_count {
+                sm_tris.extend_from_slice(&[read_idx(0), read_idx(k - 1), read_idx(k)]);
+            }
+        }
+        _ => {
+            for k in (0..sm.index_count.saturating_sub(2)).step_by(3) {
+                sm_tris.extend_from_slice(&[read_idx(k), read_idx(k + 1), read_idx(k + 2)]);
+            }
+        }
+    }
+    sm_tris
+}
+
         let (positions, normals, uvs, indices) = if needs_rigid {
             let mut pos = Vec::new();
             let mut nrm = Vec::new();
             let mut uv = Vec::new();
             let mut idxs = Vec::new();
             for sm in &mesh.submeshes {
-                let read_idx = |k: usize| -> u32 {
-                    if sm.is_16bit {
-                        u16::from_le_bytes([
-                            bch[sm.index_offset + k * 2],
-                            bch[sm.index_offset + k * 2 + 1],
-                        ]) as u32
-                    } else {
-                        bch[sm.index_offset + k] as u32
-                    }
-                };
-                let mut sm_tris = Vec::new();
-                match sm.primitive_mode {
-                    1 => {
-                        for k in 2..sm.index_count {
-                            let (a, b, c) = if k % 2 == 0 {
-                                (read_idx(k - 2), read_idx(k - 1), read_idx(k))
-                            } else {
-                                (read_idx(k - 1), read_idx(k - 2), read_idx(k))
-                            };
-                            if a != b && b != c && a != c {
-                                sm_tris.extend_from_slice(&[a, b, c]);
-                            }
-                        }
-                    }
-                    2 => {
-                        for k in 2..sm.index_count {
-                            sm_tris.extend_from_slice(&[read_idx(0), read_idx(k - 1), read_idx(k)]);
-                        }
-                    }
-                    _ => {
-                        for k in (0..sm.index_count.saturating_sub(2)).step_by(3) {
-                            sm_tris.extend_from_slice(&[read_idx(k), read_idx(k + 1), read_idx(k + 2)]);
-                        }
-                    }
-                }
+                let sm_tris = decode_submesh_triangles(bch, sm);
                 let base_v = pos.len() as u32;
                 let bone_m = if sm.skinning == 2 && !sm.bone_palette.is_empty() {
                     Some(&sm.bone_palette)
@@ -2500,40 +2652,7 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
         } else {
             let mut indices = Vec::new();
             for sm in &mesh.submeshes {
-                let read_idx = |k: usize| -> u32 {
-                    if sm.is_16bit {
-                        u16::from_le_bytes([
-                            bch[sm.index_offset + k * 2],
-                            bch[sm.index_offset + k * 2 + 1],
-                        ]) as u32
-                    } else {
-                        bch[sm.index_offset + k] as u32
-                    }
-                };
-                match sm.primitive_mode {
-                    1 => {
-                        for k in 2..sm.index_count {
-                            let (a, b, c) = if k % 2 == 0 {
-                                (read_idx(k - 2), read_idx(k - 1), read_idx(k))
-                            } else {
-                                (read_idx(k - 1), read_idx(k - 2), read_idx(k))
-                            };
-                            if a != b && b != c && a != c {
-                                indices.extend_from_slice(&[a, b, c]);
-                            }
-                        }
-                    }
-                    2 => {
-                        for k in 2..sm.index_count {
-                            indices.extend_from_slice(&[read_idx(0), read_idx(k - 1), read_idx(k)]);
-                        }
-                    }
-                    _ => {
-                        for k in (0..sm.index_count.saturating_sub(2)).step_by(3) {
-                            indices.extend_from_slice(&[read_idx(k), read_idx(k + 1), read_idx(k + 2)]);
-                        }
-                    }
-                }
+                indices.extend_from_slice(&decode_submesh_triangles(bch, sm));
             }
             (base_positions, base_normals, base_uvs, indices)
         };
@@ -2553,6 +2672,142 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
         });
     }
     out
+}
+
+/// Extracts all visible meshes in unbaked bind space along with full skeleton bones,
+/// `inv_bind` matrices, per-vertex bone indices/weights, and submesh bone palettes.
+pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel> {
+    let hdr = BchHeader::parse(bch)?;
+    let reloc = hdr.reloc_map(bch);
+    let model0_ptr = {
+        let dict_base = hdr.contents_addr as usize;
+        hdr.ptr(bch, &reloc, dict_base)
+            .and_then(|models_ptr| hdr.ptr(bch, &reloc, models_ptr as usize))
+    };
+    let bones = model0_ptr
+        .map(|m_struct| parse_model_bones(bch, &hdr, &reloc, m_struct as usize))
+        .unwrap_or_default();
+    let mats = model0_ptr
+        .map(|m_struct| parse_model_materials(bch, &hdr, &reloc, m_struct as usize))
+        .unwrap_or_default();
+
+    let meshes = parse_meshes(bch, &hdr, &reloc);
+    let any_visible = meshes.iter().any(|m| m.visible);
+    let mut out_meshes = Vec::with_capacity(meshes.len());
+    for mesh in meshes {
+        if any_visible && !mesh.visible {
+            continue;
+        }
+        let Some(pos_attr) = mesh.attrs.iter().find(|a| a.name == 0) else {
+            continue;
+        };
+        let nrm_attr = mesh.attrs.iter().find(|a| a.name == 1);
+        let bone_idx_attr = mesh.attrs.iter().find(|a| a.name == 7);
+        let bone_wt_attr = mesh.attrs.iter().find(|a| a.name == 8);
+        let weight_elements = bone_wt_attr.map_or(4u8, |wa| wa.elements.clamp(1, 4));
+        let mat_info = mats.get(mesh.material_index as usize);
+        let want_uv_attr = mat_info.map_or(4u8, |m| 4 + m.src_coord);
+        let uv_attr = mesh
+            .attrs
+            .iter()
+            .find(|a| a.name == want_uv_attr)
+            .or_else(|| mesh.attrs.iter().find(|a| a.name == 4));
+        let uv_mat = mat_info.map_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], |m| m.uv_mat);
+
+        let mut bind_positions = Vec::with_capacity(mesh.vertex_count);
+        let mut bind_normals = Vec::with_capacity(mesh.vertex_count);
+        let mut uvs = Vec::with_capacity(mesh.vertex_count);
+        let mut bone_indices = Vec::with_capacity(mesh.vertex_count);
+        let mut bone_weights = Vec::with_capacity(mesh.vertex_count);
+
+        for vi in 0..mesh.vertex_count {
+            let v_off = mesh.vertex_offset + vi * mesh.vertex_stride;
+            let v_slice = &bch[v_off..v_off + mesh.vertex_stride];
+            let p = read_attr_floats(v_slice, pos_attr);
+            bind_positions.push([
+                p[0] + mesh.pos_offset[0],
+                p[1] + mesh.pos_offset[1],
+                p[2] + mesh.pos_offset[2],
+            ]);
+            if let Some(na) = nrm_attr {
+                let n = read_attr_floats(v_slice, na);
+                bind_normals.push([n[0], n[1], n[2]]);
+            } else {
+                bind_normals.push([0.0, 1.0, 0.0]);
+            }
+            if let Some(ua) = uv_attr {
+                let uv = read_attr_floats(v_slice, ua);
+                let tu = uv_mat[0] * uv[0] + uv_mat[1] * uv[1] + uv_mat[2];
+                let tv = uv_mat[3] * uv[0] + uv_mat[4] * uv[1] + uv_mat[5];
+                uvs.push([tu, tv]);
+            } else {
+                uvs.push([0.5, 0.5]);
+            }
+            let b_idx = if let Some(ba) = bone_idx_attr {
+                let f = read_attr_floats(v_slice, ba);
+                [
+                    f[0].round().clamp(0.0, 255.0) as u8,
+                    f[1].round().clamp(0.0, 255.0) as u8,
+                    f[2].round().clamp(0.0, 255.0) as u8,
+                    f[3].round().clamp(0.0, 255.0) as u8,
+                ]
+            } else {
+                mesh.fixed_bone_indices
+            };
+            bone_indices.push(b_idx);
+
+            let mut b_wt = if let Some(wa) = bone_wt_attr {
+                read_attr_floats(v_slice, wa)
+            } else {
+                mesh.fixed_bone_weights
+            };
+            for (c, w) in b_wt.iter_mut().enumerate() {
+                if c >= weight_elements as usize || !w.is_finite() || *w < 0.0 {
+                    *w = 0.0;
+                }
+            }
+            if b_wt.iter().sum::<f32>() <= 1e-6 {
+                b_wt = [1.0, 0.0, 0.0, 0.0];
+            }
+            bone_weights.push(b_wt);
+        }
+
+        let mut submeshes = Vec::with_capacity(mesh.submeshes.len());
+        for sm in &mesh.submeshes {
+            let indices = decode_submesh_triangles(bch, sm);
+            if indices.len() >= 3 {
+                submeshes.push(ExtractedSkinnedSubMesh {
+                    skinning: sm.skinning,
+                    bone_palette: sm.bone_palette.clone(),
+                    indices,
+                });
+            }
+        }
+        if submeshes.is_empty() {
+            continue;
+        }
+        let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
+        let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
+        out_meshes.push(ExtractedSkinnedMesh {
+            material_tex_name,
+            bind_positions,
+            bind_normals,
+            uvs,
+            bone_indices,
+            bone_weights,
+            weight_elements,
+            submeshes,
+            wrap_s,
+            wrap_t,
+        });
+    }
+    if out_meshes.is_empty() {
+        return None;
+    }
+    Some(ExtractedBchSkinnedModel {
+        bones,
+        meshes: out_meshes,
+    })
 }
 
 /// Scans a BCH string table for `pmXXXX_YY` or `pmXXX_YY` species tags (case-insensitive).
@@ -3612,5 +3867,182 @@ pub(crate) mod tests {
             assert_eq!(meshes[0].wrap_s, 3, "bc={bc:#x} must keep MirroredRepeat wrapU");
             assert_eq!(meshes[0].wrap_t, 3, "bc={bc:#x} must keep MirroredRepeat wrapV");
         }
+    }
+
+    pub(crate) fn build_synthetic_skinned_bch() -> Vec<u8> {
+        let put32 = |buf: &mut Vec<u8>, off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let putf32 = |buf: &mut Vec<u8>, off: usize, v: f32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let add_reloc = |relocs: &mut Vec<u32>, src: u32, dst: u32, off: u32| {
+            relocs.push((dst << 29) | (src << 25) | (off >> 2));
+        };
+        let write_cmd = |buf: &mut Vec<u8>, off: usize, reg: u16, param: u32| {
+            put32(buf, off, param);
+            put32(buf, off + 4, (0xFu32 << 16) | (reg as u32));
+        };
+
+        let contents_addr = 0x80usize;
+        let strings_addr = 0x400usize;
+        let commands_addr = 0x440usize;
+        let raw_addr = 0x540usize;
+
+        let model_rel = 0x10u32;
+        let mat_rel = 0x100u32;
+        let params_rel = 0x190u32;
+        let mesh_rel = 0x1A0u32;
+        let sub_rel = 0x200u32;
+        let bones_rel = 0x240u32;
+
+        // Vertex layout: pos f32x3 (12) + bone_idx u8x2 (2) + bone_wt u8x2 (2) = 16 bytes/vert
+        let vert_stride = 16usize;
+        let idxs_rel = 0x40u32;
+        let reloc_addr = raw_addr + 0x80;
+        let mut buf = vec![0u8; reloc_addr];
+        let mut relocs = Vec::new();
+
+        buf[0..4].copy_from_slice(b"BCH\0");
+        buf[4] = 0x08; // backwardCompatibility < 0x21
+        put32(&mut buf, 0x08, contents_addr as u32);
+        put32(&mut buf, 0x0C, strings_addr as u32);
+        put32(&mut buf, 0x10, commands_addr as u32);
+        put32(&mut buf, 0x14, raw_addr as u32);
+        put32(&mut buf, 0x18, reloc_addr as u32);
+        put32(&mut buf, 0x1C, (strings_addr - contents_addr) as u32);
+        put32(&mut buf, 0x20, (commands_addr - strings_addr) as u32);
+        put32(&mut buf, 0x24, (raw_addr - commands_addr) as u32);
+        put32(&mut buf, 0x28, (reloc_addr - raw_addr) as u32);
+
+        // String table: "Root\0Child\0BodyTex\0"
+        let strs = b"Root\0Child\0BodyTex\0";
+        buf[strings_addr..strings_addr + strs.len()].copy_from_slice(strs);
+
+        put32(&mut buf, contents_addr, 4);
+        add_reloc(&mut relocs, 0, 0, 0);
+        put32(&mut buf, contents_addr + 4, model_rel);
+        add_reloc(&mut relocs, 0, 0, 4);
+
+        let m_abs = contents_addr + model_rel as usize;
+        put32(&mut buf, m_abs + 0x34, mat_rel);
+        add_reloc(&mut relocs, 0, 0, model_rel + 0x34);
+        put32(&mut buf, m_abs + 0x38, 1);
+        put32(&mut buf, m_abs + 0x40, mesh_rel);
+        add_reloc(&mut relocs, 0, 0, model_rel + 0x40);
+        put32(&mut buf, m_abs + 0x44, 1);
+        put32(&mut buf, m_abs + 0x70, bones_rel);
+        add_reloc(&mut relocs, 0, 0, model_rel + 0x70);
+        put32(&mut buf, m_abs + 0x74, 2);
+
+        // 2 Bones (100 bytes each): Root (-1), Child (parent 0, ty=2.0, inv_bind ty=-2.0)
+        for bi in 0..2 {
+            let bo = contents_addr + bones_rel as usize + bi * 100;
+            let parent: i16 = if bi == 0 { -1 } else { 0 };
+            buf[bo + 4..bo + 6].copy_from_slice(&parent.to_le_bytes());
+            putf32(&mut buf, bo + 8, 1.0);
+            putf32(&mut buf, bo + 12, 1.0);
+            putf32(&mut buf, bo + 16, 1.0);
+            if bi == 1 {
+                putf32(&mut buf, bo + 36, 2.0);
+            }
+            let inv = [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, if bi == 1 { -2.0 } else { 0.0 }, //
+                0.0, 0.0, 1.0, 0.0,
+            ];
+            for (k, &v) in inv.iter().enumerate() {
+                putf32(&mut buf, bo + 0x2C + k * 4, v);
+            }
+            let name_off = if bi == 0 { 0u32 } else { 5u32 };
+            put32(&mut buf, bo + 0x5C, name_off);
+            add_reloc(&mut relocs, 0, 1, bones_rel + (bi as u32) * 100 + 0x5C);
+        }
+
+        let mt = contents_addr + mat_rel as usize;
+        put32(&mut buf, mt, params_rel);
+        add_reloc(&mut relocs, 0, 0, mat_rel);
+        put32(&mut buf, mt + 0x10, 88);
+        add_reloc(&mut relocs, 0, 2, mat_rel + 0x10);
+        put32(&mut buf, mt + 0x14, 2);
+        buf[mt + 0x18 + 1] = 2; // inline H3DTextureMapper[0].WrapU = Repeat (bc < 0x21)
+        buf[mt + 0x18 + 2] = 2; // inline H3DTextureMapper[0].WrapV = Repeat (bc < 0x21)
+        put32(&mut buf, mt + 0x48, 11); // "BodyTex"
+        add_reloc(&mut relocs, 0, 1, mat_rel + 0x48);
+
+        let ms = contents_addr + mesh_rel as usize;
+        put32(&mut buf, ms + 0x08, 0);
+        add_reloc(&mut relocs, 0, 2, mesh_rel + 0x08);
+        put32(&mut buf, ms + 0x0C, 18);
+        put32(&mut buf, ms + 0x10, sub_rel);
+        add_reloc(&mut relocs, 0, 0, mesh_rel + 0x10);
+        put32(&mut buf, ms + 0x14, 1);
+
+        let sb = contents_addr + sub_rel as usize;
+        buf[sb] = 1; // Smooth skinning
+        buf[sb + 2..sb + 4].copy_from_slice(&2u16.to_le_bytes()); // bone_count = 2
+        buf[sb + 4..sb + 6].copy_from_slice(&0u16.to_le_bytes());
+        buf[sb + 6..sb + 8].copy_from_slice(&1u16.to_le_bytes());
+        put32(&mut buf, sb + 0x2C, 72);
+        add_reloc(&mut relocs, 0, 2, sub_rel + 0x2C);
+        put32(&mut buf, sb + 0x30, 4);
+
+        // VSH uniform 8 (w = weight_scale = 1/255) via 0x02C0/0x02C1 float32 stream
+        write_cmd(&mut buf, commands_addr, 0x02C0, 0x8000_0008);
+        // PICA commands put param first (+0) then register/mask word (+4); uni_idx & 3 == 0 writes W
+        putf32(&mut buf, commands_addr + 8, 1.0 / 255.0);
+        put32(&mut buf, commands_addr + 12, (0xFu32 << 16) | 0x02C1);
+        write_cmd(&mut buf, commands_addr + 16, 0x0242, 2);
+        // 3 attrs: slot0=pos(0, f32x3 = 0xB), slot1=bone_idx(7, u8x2 = 0x5), slot2=bone_wt(8, u8x2 = 0x5)
+        let fmt_word = 0xB | (0x5 << 4) | (0x5 << 8);
+        write_cmd(&mut buf, commands_addr + 24, 0x0201, fmt_word);
+        let perm_word = 0u32 | (7u32 << 4) | (8u32 << 8);
+        write_cmd(&mut buf, commands_addr + 32, 0x02BB, perm_word);
+        write_cmd(&mut buf, commands_addr + 40, 0x0203, 0);
+        add_reloc(&mut relocs, 2, 6, 40);
+        write_cmd(&mut buf, commands_addr + 48, 0x0204, 0x7654_0210);
+        write_cmd(
+            &mut buf,
+            commands_addr + 56,
+            0x0205,
+            ((vert_stride as u32) << 16) | (3 << 28),
+        );
+        // Pad to submesh command byte 72
+        write_cmd(&mut buf, commands_addr + 72, 0x0227, idxs_rel | 0x8000_0000);
+        add_reloc(&mut relocs, 2, 7, 72);
+        write_cmd(&mut buf, commands_addr + 80, 0x0228, 3);
+
+        for vi in 0..3usize {
+            let vo = raw_addr + vi * vert_stride;
+            putf32(&mut buf, vo, vi as f32);
+            putf32(&mut buf, vo + 4, 2.0);
+            putf32(&mut buf, vo + 8, 0.0);
+            buf[vo + 12] = 0; // palette slot 0 (Root)
+            buf[vo + 13] = 1; // palette slot 1 (Child)
+            buf[vo + 14] = 64; // ~0.25
+            buf[vo + 15] = 191; // ~0.75
+            let ip = raw_addr + idxs_rel as usize + vi * 2;
+            buf[ip..ip + 2].copy_from_slice(&(vi as u16).to_le_bytes());
+        }
+        put32(&mut buf, 0x2C, (relocs.len() * 4) as u32);
+        for r in relocs {
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn extracts_skinned_model_bones_inv_bind_and_smooth_weights() {
+        let buf = build_synthetic_skinned_bch();
+        let skinned = extract_bch_skinned_model(&buf).expect("skinned model");
+        assert_eq!(skinned.bones.len(), 2);
+        assert_eq!(skinned.bones[0].name, "Root");
+        assert_eq!(skinned.bones[1].name, "Child");
+        assert!((skinned.bones[1].inv_bind[7] + 2.0).abs() < 1e-5);
+        assert_eq!(skinned.meshes.len(), 1);
+        assert_eq!(skinned.meshes[0].submeshes[0].skinning, 1);
+        assert_eq!(skinned.meshes[0].submeshes[0].bone_palette, vec![0, 1]);
+        assert!((skinned.meshes[0].bone_weights[0][0] - (64.0 / 255.0)).abs() < 1e-4);
+        assert!((skinned.meshes[0].bone_weights[0][1] - (191.0 / 255.0)).abs() < 1e-4);
     }
 }
