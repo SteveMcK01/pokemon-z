@@ -58,6 +58,9 @@ final class PokeZCompanion {
     static native void nativeUseFieldMove(int moveId);
     static native void nativeRestoreFieldMove();
     static native void nativeQuickThrowBall(int itemId);
+    static native int nativeUiStateBits();
+    static native void nativeSetRawBottomScreen(boolean show);
+    static native void nativeUiAction(int actionCode);
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;

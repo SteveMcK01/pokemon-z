@@ -22,6 +22,7 @@ pub struct PokeZConfig {
     pub one_screen_sub_style: u8,
     pub full_screen_3d: bool,
     pub battle_auto_hide: bool,
+    pub native_gen6_ui: bool,
     /// 0 = System, 1 = Morning (08:00), 2 = Day (14:00), 3 = Evening (18:00), 4 = Mega Hour (20:30), 5 = Night (22:00)
     pub clock_override: u8,
     pub trade_evo_fixes: bool,
@@ -61,6 +62,7 @@ impl Default for PokeZConfig {
             one_screen_sub_style: 0,
             full_screen_3d: true,
             battle_auto_hide: true,
+            native_gen6_ui: true,
             clock_override: 0,
             trade_evo_fixes: true,
             catch_em_all: true,
@@ -184,6 +186,7 @@ mod tests {
             one_screen_sub_style: 9,
             full_screen_3d: false,
             battle_auto_hide: true,
+            native_gen6_ui: false,
             clock_override: 9,
             trade_evo_fixes: true,
             catch_em_all: false,

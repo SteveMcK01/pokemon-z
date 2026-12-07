@@ -147,6 +147,27 @@ static ACTIVE_BORROW_SUMMARY: RwLock<Option<ActiveFieldBorrowSummary>> = RwLock:
 static PENDING_FIELD_MOVE: AtomicU16 = AtomicU16::new(0);
 static PENDING_RESTORE_FIELD: AtomicBool = AtomicBool::new(false);
 static PENDING_THROW_BALL: AtomicU16 = AtomicU16::new(0);
+static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
+
+// Eidos Single-Screen UI action codes (mirrored in PokeZHudOverlay.java):
+//   1..=4   : Battle Move slot 0..=3 (normal)
+//   11..=14 : Battle Move slot 0..=3 + Mega Evolution
+//   20      : Battle Bag (opens 3DS screen -> taps Bag)
+//   21      : Battle Pokémon/Switch (opens 3DS screen -> taps Pokémon)
+//   22      : Battle Run
+//   30 / 31 : Tap A / B
+//   40..=45 : X-Menu 3DS slot 0..=5 (Pokédex, Pokémon, Bag, Trainer, Save, Options)
+//   46      : Close X-Menu (B tap)
+//   47      : Open raw 3DS Touch Screen (Amie / Super Training / PSS)
+const BATTLE_MOVE_COORDS: [(u16, u16); 4] = [(80, 62), (240, 62), (80, 142), (240, 142)];
+const XMENU_SLOT_COORDS: [(u16, u16); 6] = [
+    (62, 76),
+    (160, 76),
+    (258, 76),
+    (62, 164),
+    (160, 164),
+    (258, 164),
+];
 
 pub fn request_field_move(move_id: u16) {
     PENDING_FIELD_MOVE.store(move_id, Ordering::Release);
@@ -158,6 +179,10 @@ pub fn request_restore_field_move() {
 
 pub fn request_throw_pokeball(ball_id: u16) {
     PENDING_THROW_BALL.store(ball_id, Ordering::Release);
+}
+
+pub fn request_ui_action(action_code: u32) {
+    PENDING_UI_ACTION.store(action_code, Ordering::Release);
 }
 
 pub fn active_borrow_summary() -> Option<ActiveFieldBorrowSummary> {
@@ -208,6 +233,16 @@ pub fn choose_field_borrow_slot(
 pub fn build_quick_throw_macro() -> Vec<MacroStep> {
     vec![
         MacroStep {
+            touch: None,
+            buttons: PadState::B, // Ensure root battle menu even if Fight moves are open
+            frames: 3,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 6,
+        },
+        MacroStep {
             touch: Some((48, 212)), // Battle bottom screen: BAG button
             buttons: PadState::empty(),
             frames: 5,
@@ -250,6 +285,110 @@ pub fn build_quick_throw_macro() -> Vec<MacroStep> {
     ]
 }
 
+pub fn build_battle_move_macro(slot: u8, mega: bool) -> Vec<MacroStep> {
+    let mut steps = vec![
+        MacroStep {
+            touch: None,
+            buttons: PadState::B,
+            frames: 3,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 6,
+        },
+        MacroStep {
+            touch: Some((160, 100)), // FIGHT center panel
+            buttons: PadState::empty(),
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 14,
+        },
+    ];
+    if mega {
+        steps.push(MacroStep {
+            touch: Some((160, 206)), // MEGA EVOLUTION button
+            buttons: PadState::empty(),
+            frames: 5,
+        });
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 8,
+        });
+    }
+    let pt = BATTLE_MOVE_COORDS[(slot as usize).min(3)];
+    steps.push(MacroStep {
+        touch: Some(pt),
+        buttons: PadState::empty(),
+        frames: 5,
+    });
+    steps.push(MacroStep {
+        touch: None,
+        buttons: PadState::empty(),
+        frames: 4,
+    });
+    steps
+}
+
+pub fn build_battle_main_tap_macro(pt: (u16, u16)) -> Vec<MacroStep> {
+    vec![
+        MacroStep {
+            touch: None,
+            buttons: PadState::B,
+            frames: 3,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 6,
+        },
+        MacroStep {
+            touch: Some(pt),
+            buttons: PadState::empty(),
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 4,
+        },
+    ]
+}
+
+pub fn build_button_tap_macro(buttons: PadState) -> Vec<MacroStep> {
+    vec![
+        MacroStep {
+            touch: None,
+            buttons,
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 2,
+        },
+    ]
+}
+
+pub fn build_touch_tap_macro(pt: (u16, u16)) -> Vec<MacroStep> {
+    vec![
+        MacroStep {
+            touch: Some(pt),
+            buttons: PadState::empty(),
+            frames: 5,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 4,
+        },
+    ]
+}
+
 pub fn build_interact_macro() -> Vec<MacroStep> {
     vec![MacroStep {
         touch: None,
@@ -265,9 +404,14 @@ pub struct FieldAndBattleController {
 }
 
 impl FieldAndBattleController {
+    pub fn is_macro_busy(&self) -> bool {
+        !self.macro_queue.is_empty()
+    }
+
     pub fn reset(&mut self) {
         self.active_borrow = None;
         self.macro_queue.clear();
+        PENDING_UI_ACTION.store(0, Ordering::Release);
         publish_borrow_summary(None);
     }
 
@@ -376,6 +520,19 @@ impl FieldAndBattleController {
                     };
                     if spec.is_obstacle {
                         self.macro_queue.clear();
+                        if crate::one_screen::is_x_menu_open_live() {
+                            crate::one_screen::request_x_menu_open(false);
+                            self.macro_queue.push_back(MacroStep {
+                                touch: None,
+                                buttons: PadState::B,
+                                frames: 4,
+                            });
+                            self.macro_queue.push_back(MacroStep {
+                                touch: None,
+                                buttons: PadState::empty(),
+                                frames: 12,
+                            });
+                        }
                         self.macro_queue.extend(build_interact_macro());
                         toast = Some(format!(
                             "{} ready on {} — activating",
@@ -432,6 +589,19 @@ impl FieldAndBattleController {
                                 });
                                 if spec.is_obstacle {
                                     self.macro_queue.clear();
+                                    if crate::one_screen::is_x_menu_open_live() {
+                                        crate::one_screen::request_x_menu_open(false);
+                                        self.macro_queue.push_back(MacroStep {
+                                            touch: None,
+                                            buttons: PadState::B,
+                                            frames: 4,
+                                        });
+                                        self.macro_queue.push_back(MacroStep {
+                                            touch: None,
+                                            buttons: PadState::empty(),
+                                            frames: 12,
+                                        });
+                                    }
                                     self.macro_queue.extend(build_interact_macro());
                                 }
                                 toast = Some(format!(
@@ -479,6 +649,63 @@ impl FieldAndBattleController {
                 toast = Some(format!("Throwing Poké Ball (×{qty} in Bag)…"));
             } else {
                 toast = Some("Selected Poké Ball not in Bag".to_owned());
+            }
+        }
+
+        let ui_act = PENDING_UI_ACTION.swap(0, Ordering::AcqRel);
+        if ui_act != 0 {
+            match ui_act {
+                1..=4 if in_battle => {
+                    self.macro_queue.clear();
+                    self.macro_queue
+                        .extend(build_battle_move_macro((ui_act - 1) as u8, false));
+                }
+                11..=14 if in_battle => {
+                    self.macro_queue.clear();
+                    self.macro_queue
+                        .extend(build_battle_move_macro((ui_act - 11) as u8, true));
+                }
+                20 if in_battle => {
+                    crate::one_screen::request_raw_bottom(true);
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_battle_main_tap_macro((48, 212)));
+                }
+                21 if in_battle => {
+                    crate::one_screen::request_raw_bottom(true);
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_battle_main_tap_macro((272, 212)));
+                }
+                22 if in_battle => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_battle_main_tap_macro((160, 214)));
+                }
+                30 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_button_tap_macro(PadState::A));
+                }
+                31 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                }
+                40..=45 => {
+                    crate::one_screen::request_x_menu_open(false);
+                    crate::one_screen::request_raw_bottom(true);
+                    let pt = XMENU_SLOT_COORDS[(ui_act - 40) as usize];
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro(pt));
+                }
+                46 => {
+                    crate::one_screen::request_x_menu_open(false);
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                }
+                47 => {
+                    crate::one_screen::request_x_menu_open(false);
+                    crate::one_screen::request_raw_bottom(true);
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                }
+                _ => {}
             }
         }
 
@@ -538,11 +765,35 @@ mod tests {
     #[test]
     fn quick_throw_macro_has_expected_sequence_and_a_confirm() {
         let steps = build_quick_throw_macro();
-        assert_eq!(steps.len(), 8);
-        assert_eq!(steps[0].touch, Some((48, 212)));
-        assert_eq!(steps[2].touch, Some((236, 68)));
-        assert_eq!(steps[4].touch, Some((84, 54)));
-        assert_eq!(steps[6].buttons, PadState::A);
+        assert_eq!(steps.len(), 10);
+        assert_eq!(steps[0].buttons, PadState::B);
+        assert_eq!(steps[2].touch, Some((48, 212)));
+        assert_eq!(steps[4].touch, Some((236, 68)));
+        assert_eq!(steps[6].touch, Some((84, 54)));
+        assert_eq!(steps[8].buttons, PadState::A);
+    }
+
+    #[test]
+    fn battle_move_and_action_macros_hit_expected_gen6_coords() {
+        let normal = build_battle_move_macro(2, false);
+        assert_eq!(normal.len(), 6);
+        assert_eq!(normal[0].buttons, PadState::B);
+        assert_eq!(normal[2].touch, Some((160, 100)));
+        assert_eq!(normal[4].touch, Some((80, 142)));
+
+        let mega = build_battle_move_macro(1, true);
+        assert_eq!(mega.len(), 8);
+        assert_eq!(mega[4].touch, Some((160, 206)));
+        assert_eq!(mega[6].touch, Some((240, 62)));
+
+        let run = build_battle_main_tap_macro((160, 214));
+        assert_eq!(run.len(), 4);
+        assert_eq!(run[2].touch, Some((160, 214)));
+
+        let mut ctrl = FieldAndBattleController::default();
+        assert!(!ctrl.is_macro_busy());
+        ctrl.macro_queue.extend(mega);
+        assert!(ctrl.is_macro_busy());
     }
 
     #[test]

@@ -3,6 +3,11 @@
 use crate::pokexy_config::PokeZConfig;
 use crate::settings::{Advanced, Layout};
 use crate::touch_controls::bits;
+use std::sync::atomic::{AtomicI8, AtomicU32, Ordering};
+
+static PENDING_RAW_BOTTOM: AtomicI8 = AtomicI8::new(-1);
+static PENDING_X_MENU: AtomicI8 = AtomicI8::new(-1);
+static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneKind {
@@ -11,6 +16,49 @@ pub enum SceneKind {
     Cutscene,
     Battle,
     Menu,
+}
+
+impl SceneKind {
+    fn code(self) -> u32 {
+        match self {
+            Self::BootOrTitle => 0,
+            Self::Overworld => 1,
+            Self::Cutscene => 2,
+            Self::Battle => 3,
+            Self::Menu => 4,
+        }
+    }
+}
+
+pub fn request_raw_bottom(show: bool) {
+    PENDING_RAW_BOTTOM.store(if show { 1 } else { 0 }, Ordering::Release);
+}
+
+pub fn request_x_menu_open(open: bool) {
+    PENDING_X_MENU.store(if open { 1 } else { 0 }, Ordering::Release);
+}
+
+pub fn ui_state_bits() -> u32 {
+    LIVE_UI_STATE_BITS.load(Ordering::Acquire)
+}
+
+pub fn is_x_menu_open_live() -> bool {
+    (LIVE_UI_STATE_BITS.load(Ordering::Acquire) & (1 << 1)) != 0
+}
+
+pub fn publish_ui_state(
+    in_battle: bool,
+    x_menu_open: bool,
+    raw_bottom_visible: bool,
+    macro_busy: bool,
+    scene: SceneKind,
+) {
+    let bits = ((in_battle as u32) << 0)
+        | ((x_menu_open as u32) << 1)
+        | ((raw_bottom_visible as u32) << 2)
+        | ((macro_busy as u32) << 3)
+        | ((scene.code() & 0xF) << 4);
+    LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
 fn normalize_cro_name(name: &str) -> String {
@@ -116,6 +164,7 @@ pub struct OneScreenState {
     manual_override: Option<bool>,
     battle_pad_override: Option<bool>,
     x_peek: bool,
+    x_menu_open: bool,
     prev_x_down: bool,
     prev_b_down: bool,
 }
@@ -128,6 +177,7 @@ impl Default for OneScreenState {
             manual_override: None,
             battle_pad_override: None,
             x_peek: false,
+            x_menu_open: false,
             prev_x_down: false,
             prev_b_down: false,
         }
@@ -137,10 +187,40 @@ impl Default for OneScreenState {
 impl OneScreenState {
     pub fn reset(&mut self) {
         *self = Self::default();
+        PENDING_RAW_BOTTOM.store(-1, Ordering::Release);
+        PENDING_X_MENU.store(-1, Ordering::Release);
+        LIVE_UI_STATE_BITS.store(0, Ordering::Release);
     }
 
     pub fn scene(&self) -> SceneKind {
         self.scene
+    }
+
+    pub fn x_menu_open(&self) -> bool {
+        self.x_menu_open
+    }
+
+    pub fn drain_requests(&mut self) {
+        match PENDING_RAW_BOTTOM.swap(-1, Ordering::AcqRel) {
+            0 => self.manual_override = Some(false),
+            1 => {
+                self.manual_override = Some(true);
+                self.x_menu_open = false;
+            }
+            2 => self.manual_override = None,
+            _ => {}
+        }
+        match PENDING_X_MENU.swap(-1, Ordering::AcqRel) {
+            0 => self.x_menu_open = false,
+            1 => {
+                if self.scene == SceneKind::Overworld {
+                    self.x_menu_open = true;
+                    self.x_peek = false;
+                    self.manual_override = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn update_cros<'a, I: IntoIterator<Item = &'a str>>(&mut self, modules: I) {
@@ -158,6 +238,7 @@ impl OneScreenState {
             self.manual_override = None;
             self.battle_pad_override = None;
             self.x_peek = false;
+            self.x_menu_open = false;
             self.scene = new_scene;
         }
     }
@@ -176,7 +257,7 @@ impl OneScreenState {
         next
     }
 
-    pub fn observe_buttons(&mut self, pad_bits: u32) {
+    pub fn observe_buttons(&mut self, pad_bits: u32, native_gen6_ui: bool) {
         let x_down = (pad_bits & bits::X) != 0;
         let b_down = (pad_bits & bits::B) != 0;
         let x_pressed = x_down && !self.prev_x_down;
@@ -186,28 +267,37 @@ impl OneScreenState {
 
         if self.scene == SceneKind::Overworld {
             if x_pressed {
-                self.x_peek = !self.x_peek;
-                self.manual_override = None;
-            } else if b_pressed && self.x_peek {
+                if native_gen6_ui {
+                    self.x_menu_open = !self.x_menu_open;
+                    self.x_peek = false;
+                    self.manual_override = None;
+                } else {
+                    self.x_peek = !self.x_peek;
+                    self.manual_override = None;
+                }
+            } else if b_pressed {
                 self.x_peek = false;
+                self.x_menu_open = false;
             }
         }
     }
 
-    pub fn toggle_manual(&mut self) -> bool {
-        let next = !self.bottom_visible();
+    pub fn toggle_manual(&mut self, cfg: &PokeZConfig) -> bool {
+        let next = !self.bottom_visible(cfg);
         self.manual_override = Some(next);
         self.x_peek = false;
+        self.x_menu_open = false;
         next
     }
 
-    pub fn bottom_visible(&self) -> bool {
+    pub fn bottom_visible(&self, cfg: &PokeZConfig) -> bool {
         if let Some(forced) = self.manual_override {
             return forced;
         }
         match self.scene {
             SceneKind::Overworld | SceneKind::Cutscene => self.x_peek,
-            SceneKind::BootOrTitle | SceneKind::Battle | SceneKind::Menu => true,
+            SceneKind::Battle => !(cfg.one_screen_mode && cfg.native_gen6_ui),
+            SceneKind::BootOrTitle | SceneKind::Menu => true,
         }
     }
 }
@@ -438,36 +528,74 @@ mod tests {
 
     #[test]
     fn overworld_x_peek_manual_toggle_and_battle_reset() {
+        let mut cfg = PokeZConfig::default();
+        cfg.native_gen6_ui = false;
         let mut st = OneScreenState::default();
-        assert!(st.bottom_visible()); // BootOrTitle shows bottom screen
+        assert!(st.bottom_visible(&cfg)); // BootOrTitle shows bottom screen
 
         st.update_cros(["DllField"]);
-        assert!(!st.bottom_visible()); // Overworld auto-hides
+        assert!(!st.bottom_visible(&cfg)); // Overworld auto-hides
 
         // Press X -> reveals X-Menu
-        st.observe_buttons(bits::X);
-        assert!(st.bottom_visible());
-        st.observe_buttons(0);
-        assert!(st.bottom_visible());
+        st.observe_buttons(bits::X, false);
+        assert!(st.bottom_visible(&cfg));
+        st.observe_buttons(0, false);
+        assert!(st.bottom_visible(&cfg));
 
         // Press B -> dismisses X-Menu
-        st.observe_buttons(bits::B);
-        assert!(!st.bottom_visible());
-        st.observe_buttons(0);
+        st.observe_buttons(bits::B, false);
+        assert!(!st.bottom_visible(&cfg));
+        st.observe_buttons(0, false);
 
         // Manual PIP toggle forces shown until scene changes
-        assert!(st.toggle_manual());
-        assert!(st.bottom_visible());
-        assert!(!st.toggle_manual());
-        assert!(!st.bottom_visible());
+        assert!(st.toggle_manual(&cfg));
+        assert!(st.bottom_visible(&cfg));
+        assert!(!st.toggle_manual(&cfg));
+        assert!(!st.bottom_visible(&cfg));
 
-        // Entering Battle clears manual override and auto-shows
+        // Entering Battle clears manual override and auto-shows when native_gen6_ui is off
         st.update_cros(["DllField", "DllBattle"]);
-        assert!(st.bottom_visible());
+        assert!(st.bottom_visible(&cfg));
 
         // Returning to Overworld auto-hides
         st.update_cros(["DllField"]);
-        assert!(!st.bottom_visible());
+        assert!(!st.bottom_visible(&cfg));
+    }
+
+    #[test]
+    fn native_gen6_ui_hides_battle_and_toggles_x_menu_with_raw_override() {
+        let cfg = PokeZConfig::default();
+        let mut st = OneScreenState::default();
+        st.update_cros(["DllField"]);
+        assert!(!st.bottom_visible(&cfg));
+        assert!(!st.x_menu_open());
+
+        // Overworld X press opens native Kalos X-Menu without showing raw 3DS screen
+        st.observe_buttons(bits::X, true);
+        assert!(st.x_menu_open());
+        assert!(!st.bottom_visible(&cfg));
+        st.observe_buttons(0, true);
+
+        // Press B closes native X-Menu
+        st.observe_buttons(bits::B, true);
+        assert!(!st.x_menu_open());
+        st.observe_buttons(0, true);
+
+        // Battle defaults to hidden raw 3DS bottom screen when native_gen6_ui is enabled
+        st.update_cros(["DllField", "DllBattle"]);
+        assert!(!st.bottom_visible(&cfg));
+
+        // Request raw 3DS screen toggle (e.g., Bag / Switch / 3DS fallback)
+        request_raw_bottom(true);
+        st.drain_requests();
+        assert!(st.bottom_visible(&cfg));
+        request_raw_bottom(false);
+        st.drain_requests();
+        assert!(!st.bottom_visible(&cfg));
+
+        // Opening 3DS Bag/Party/Amie Menu scene always reveals 3DS screen
+        st.update_cros(["DllField", "DllBag"]);
+        assert!(st.bottom_visible(&cfg));
     }
 
     #[test]

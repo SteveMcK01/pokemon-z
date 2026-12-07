@@ -270,6 +270,34 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeQuickT
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUiStateBits(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jint {
+    crate::one_screen::ui_state_bits() as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSetRawBottomScreen(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    show: jboolean,
+) {
+    crate::one_screen::request_raw_bottom(show != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUiAction(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    action_code: jint,
+) {
+    if let Ok(code) = u32::try_from(action_code) {
+        pokexy_field::request_ui_action(code);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeLiveFashionJson(
     env: JNIEnv<'_>,
     _: JObject<'_>,

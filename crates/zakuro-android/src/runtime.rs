@@ -531,7 +531,7 @@ fn apply_touch_actions(
     }
     if actions.toggled_pip {
         if pz_cfg.one_screen_mode {
-            let shown = one_screen.toggle_manual();
+            let shown = one_screen.toggle_manual(&pz_cfg);
             platform::message(
                 app,
                 if shown {
@@ -839,7 +839,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     if let (Some(s), Some(system)) = (&mut surface, &mut system) {
                         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
                         let safe = bridge::safe_rect(ww, wh);
-                        let sub_visible = one_screen.bottom_visible();
+                        let sub_visible = one_screen.bottom_visible(&pz_cfg);
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
                             let desired = one_screen::effective_display(
@@ -1035,7 +1035,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 Command::Swap | Command::CycleLayout => {
                     if matches!(command, Command::Swap) {
                         if pz_cfg.one_screen_mode && second.is_none() {
-                            let shown = one_screen.toggle_manual();
+                            let shown = one_screen.toggle_manual(&pz_cfg);
                             platform::message(
                                 app,
                                 if shown { "Bottom screen shown" } else { "Bottom screen hidden" },
@@ -1370,6 +1370,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             None
         };
         let system = system.as_mut().unwrap();
+        one_screen.drain_requests();
         one_screen.update_cros(system.cro.modules.iter().map(|m| m.name.as_str()));
         let interpolate = settings.interpolate_on_main(second.is_some())
             && s.shared
@@ -1413,7 +1414,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         blowing.store(input.held(&settings, &virtual_input, Binding::Blow), std::sync::atomic::Ordering::Relaxed);
         let mut configured = input.configured(&settings, &virtual_input, motion);
-        one_screen.observe_buttons(configured.buttons.bits());
+        one_screen.observe_buttons(
+            configured.buttons.bits(),
+            pz_cfg.one_screen_mode && pz_cfg.native_gen6_ui,
+        );
         if let (Some(external), Some((x, y, width, height))) = (&second, bridge::second_touch()) {
             configured.touch =
                 geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
@@ -1428,6 +1432,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         field_ctrl.apply_macro_input(&mut configured, user_active);
+        one_screen.drain_requests();
+        one_screen::publish_ui_state(
+            in_battle,
+            one_screen.x_menu_open(),
+            one_screen.bottom_visible(&pz_cfg),
+            field_ctrl.is_macro_busy(),
+            one_screen.scene(),
+        );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
@@ -1561,7 +1573,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if vsync || present_start >= next_present {
             let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
             let safe = bridge::safe_rect(ww, wh);
-            let sub_visible = one_screen.bottom_visible();
+            let sub_visible = one_screen.bottom_visible(&pz_cfg);
             if second.is_none() {
                 let desired = one_screen::effective_display(
                     &geometry::display(&settings, false, false),

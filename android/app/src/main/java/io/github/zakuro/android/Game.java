@@ -173,8 +173,11 @@ public final class Game extends NativeActivity {
     };
     private final Runnable mapTick = new Runnable() {
         public void run() {
-            if (pokezHud != null && !menuOpen && !isFinishing() && pokezHud.isLiveMapActive()) {
-                pokezHud.tickMapFast();
+            if (pokezHud != null && !menuOpen && !isFinishing()) {
+                pokezHud.tickFastUi();
+                if (pokezHud.isLiveMapActive()) {
+                    pokezHud.tickMapFast();
+                }
             }
             hud.postDelayed(this, 160);
         }
@@ -230,10 +233,15 @@ public final class Game extends NativeActivity {
         stats = new android.widget.TextView(this); stats.setTextColor(0xffffffff); stats.setBackgroundColor(0x99000000); stats.setTextSize(13); stats.setTypeface(android.graphics.Typeface.MONOSPACE);
         stats.setPadding(dp(6), dp(3), dp(6), dp(3)); stats.setVisibility(android.view.View.GONE);
         panel(stats, android.view.Gravity.TOP | android.view.Gravity.START, false);
-        pokezHud = new PokeZHudOverlay(this, id);
+        pokezHud = new PokeZHudOverlay(this, id, new PokeZHudOverlay.HostActions() {
+            @Override public void openCompanion(int initialTab) { openCompanionDirect(initialTab); }
+            @Override public void openWardrobe() { openWardrobeDirect(); }
+            @Override public void openSettings() { openSettingsDirect(); }
+        });
         panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.START, true, -2, -2, dp(8), dp(34));
         panel(pokezHud.repelBannerView(), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(8));
         panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(56));
+        panel(pokezHud.xMenuView(), android.view.Gravity.CENTER, false, -2, -2, 0, 0);
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);
             String[] labels={"L","↑","↓","←","→","Select","Start","Y","X","B","A","R","ZL","ZR","L3","R3"};
@@ -382,6 +390,46 @@ public final class Game extends NativeActivity {
                     nativeCommand(RESUME);
                 },
                 this::pauseMenu,
+                null,
+                null);
+    }
+    private void openCompanionDirect(int initialTab) {
+        if (menuOpen) return;
+        nativeCommand(PAUSE);
+        PokeZCompanion.show(
+                this,
+                palette,
+                getIntent().getStringExtra("game_id"),
+                true,
+                initialTab,
+                () -> nativeCommand(RESUME));
+    }
+    private void openWardrobeDirect() {
+        if (menuOpen) return;
+        nativeCommand(PAUSE);
+        PokeZFashionDialog.show(
+                this,
+                palette,
+                getIntent().getStringExtra("game_id"),
+                true,
+                () -> {
+                    nativeReloadPokeZConfig();
+                    if (pokezHud != null) pokezHud.reloadConfig();
+                },
+                () -> nativeCommand(RESUME));
+    }
+    private void openSettingsDirect() {
+        if (menuOpen) return;
+        nativeCommand(PAUSE);
+        PokeZConfig.showSettingsDialog(
+                this,
+                palette,
+                () -> {
+                    nativeReloadPokeZConfig();
+                    if (pokezHud != null) pokezHud.reloadConfig();
+                    nativeCommand(RESUME);
+                },
+                () -> nativeCommand(RESUME),
                 null,
                 null);
     }

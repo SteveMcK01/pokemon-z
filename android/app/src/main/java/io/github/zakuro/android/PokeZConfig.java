@@ -54,6 +54,7 @@ final class PokeZConfig {
     int oneScreenSubStyle = 0; // 0=Floating Sheet, 1=Large Top Split, 2=Full Swap
     boolean fullScreen3d = true;
     boolean battleAutoHide = true;
+    boolean nativeGen6Ui = true;
     int clockOverride = 0; // 0..5
     boolean tradeEvoFixes = true;
     boolean catchEmAll = true;
@@ -116,6 +117,7 @@ final class PokeZConfig {
             cfg.oneScreenSubStyle = obj.optInt("one_screen_sub_style", cfg.oneScreenSubStyle);
             cfg.fullScreen3d = obj.optBoolean("full_screen_3d", cfg.fullScreen3d);
             cfg.battleAutoHide = obj.optBoolean("battle_auto_hide", cfg.battleAutoHide);
+            cfg.nativeGen6Ui = obj.optBoolean("native_gen6_ui", cfg.nativeGen6Ui);
             cfg.clockOverride = obj.optInt("clock_override", cfg.clockOverride);
             cfg.tradeEvoFixes = obj.optBoolean("trade_evo_fixes", cfg.tradeEvoFixes);
             cfg.catchEmAll = obj.optBoolean("catch_em_all", cfg.catchEmAll);
@@ -158,6 +160,7 @@ final class PokeZConfig {
             obj.put("one_screen_sub_style", oneScreenSubStyle);
             obj.put("full_screen_3d", fullScreen3d);
             obj.put("battle_auto_hide", battleAutoHide);
+            obj.put("native_gen6_ui", nativeGen6Ui);
             obj.put("clock_override", clockOverride);
             obj.put("trade_evo_fixes", tradeEvoFixes);
             obj.put("catch_em_all", catchEmAll);
@@ -330,6 +333,13 @@ final class PokeZConfig {
         battleAutoHideCheck.setChecked(cfg.battleAutoHide);
         battleAutoHideCheck.setMinHeight(p.dp(46));
         content.addView(battleAutoHideCheck);
+
+        CheckBox nativeGen6UiCheck = new CheckBox(activity);
+        nativeGen6UiCheck.setText("Eidos Native Gen 6 Battle & X-Menu UI (full-screen 3D)");
+        nativeGen6UiCheck.setTextColor(p.ink);
+        nativeGen6UiCheck.setChecked(cfg.nativeGen6Ui);
+        nativeGen6UiCheck.setMinHeight(p.dp(46));
+        content.addView(nativeGen6UiCheck);
 
         TextView qolHeading = new TextView(activity);
         qolHeading.setText("Gameplay QoL");
@@ -597,6 +607,7 @@ final class PokeZConfig {
                     int checkedSub = subGroup.getCheckedRadioButtonId() - 0x2300;
                     cfg.oneScreenSubStyle = Math.max(0, Math.min(2, checkedSub));
                     cfg.battleAutoHide = battleAutoHideCheck.isChecked();
+                    cfg.nativeGen6Ui = nativeGen6UiCheck.isChecked();
                     cfg.tradeEvoFixes = tradeEvoCheck.isChecked();
                     cfg.catchEmAll = catchAllCheck.isChecked();
                     cfg.hmFreedom = hmFreedomCheck.isChecked();
