@@ -23,7 +23,7 @@ use crate::pokexy_save::{
 };
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::RwLock;
 use zakuro_core::memory::Memory;
 use zakuro_core::services::hid::{InputState, PadState};
