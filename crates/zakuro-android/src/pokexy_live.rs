@@ -665,7 +665,6 @@ struct FieldPosTracker {
     last_zone_id: i32,
     last_discover_frame: u32,
     did_heap_cam_scan: bool,
-    did_bridge_actor_scan: bool,
     locked_addr: Option<u32>,
     locked_is_camera: bool,
     locked_y_bias: f32,
@@ -791,7 +790,6 @@ impl FieldPosTracker {
         self.last_zone_id = zone_id;
         self.last_discover_frame = 0;
         self.did_heap_cam_scan = false;
-        self.did_bridge_actor_scan = false;
         self.locked_addr = None;
         self.locked_is_camera = false;
         self.locked_y_bias = 0.0;
@@ -824,37 +822,50 @@ impl FieldPosTracker {
                     .filter(|&p| is_field_heap_ptr(p))
             });
         if let Some(field_root) = field {
+            let mut cam_ptrs = std::collections::HashSet::new();
+            let mut cam_ranges: Vec<(u32, u32)> = Vec::new();
+            let mut cam_scan_addrs: Vec<(u32, usize)> = Vec::new();
             let mut queue = std::collections::VecDeque::new();
             let mut visited = std::collections::HashSet::new();
             queue.push_back((field_root, 0u8, 0x200usize));
 
-            // Direct verified path: [field + 0xD8] -> [+0x21C] (CameraSystem, larger scan window) -> [+0xB0C]
+            // Quarantined CameraSystem (`[fsys + 0x21C]`) + CameraController (`[csys + 0xB0C]`):
+            // scanned ONLY for DrawnCamera targets, NEVER indexed as `Field` player actors.
             if let Some(fsys) = mem.read_u32_checked(field_root.wrapping_add(0xD8)).filter(|&p| is_field_heap_ptr(p)) {
                 queue.push_back((fsys, 1, 0x300));
                 if let Some(csys) = mem.read_u32_checked(fsys.wrapping_add(0x21C)).filter(|&p| is_field_heap_ptr(p)) {
-                    queue.push_back((csys, 1, 0xC00));
+                    cam_ptrs.insert(csys);
+                    cam_ranges.push((csys, csys.saturating_add(0xC00)));
+                    cam_scan_addrs.push((csys, 0xC00));
                     if let Some(cctrl) = mem.read_u32_checked(csys.wrapping_add(0xB0C)).filter(|&p| is_field_heap_ptr(p)) {
-                        queue.push_back((cctrl, 2, 0x200));
+                        cam_ptrs.insert(cctrl);
+                        cam_ranges.push((cctrl, cctrl.saturating_add(0x200)));
+                        cam_scan_addrs.push((cctrl, 0x200));
                     }
                 }
             }
 
-            let mut buf = Vec::new();
-            while let Some((obj, depth, scan_len)) = queue.pop_front() {
-                if visited.len() >= 160 {
-                    break;
-                }
-                if !visited.insert(obj) {
-                    continue;
-                }
-                buf.resize(scan_len, 0);
-                if !mem.read_bytes_checked(obj, &mut buf) {
-                    buf.resize(0x100, 0);
-                    if !mem.read_bytes_checked(obj, &mut buf) {
+            let mut cam_buf = Vec::new();
+            for (caddr, clen) in cam_scan_addrs {
+                cam_buf.resize(clen, 0);
+                if !mem.read_bytes_checked(caddr, &mut cam_buf) {
+                    cam_buf.resize(0x100, 0);
+                    if !mem.read_bytes_checked(caddr, &mut cam_buf) {
                         continue;
                     }
                 }
-                if let Some(cam_target_va) = scan_drawn_camera_in_buf(obj, &buf, expected_aspect) {
+                for off in (0..=cam_buf.len().saturating_sub(4)).step_by(4) {
+                    let ptr = u32::from_le_bytes([
+                        cam_buf[off],
+                        cam_buf[off + 1],
+                        cam_buf[off + 2],
+                        cam_buf[off + 3],
+                    ]);
+                    if is_field_heap_ptr(ptr) {
+                        cam_ptrs.insert(ptr);
+                    }
+                }
+                if let Some(cam_target_va) = scan_drawn_camera_in_buf(caddr, &cam_buf, expected_aspect) {
                     if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
                         if !self.candidates.iter().any(|c| c.addr == cam_target_va) {
                             let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
@@ -881,9 +892,34 @@ impl FieldPosTracker {
                         }
                     }
                 }
+            }
+
+            let in_cam_region = |va: u32| -> bool {
+                cam_ptrs.contains(&va) || cam_ranges.iter().any(|&(s, e)| va >= s && va < e)
+            };
+
+            let mut buf = Vec::new();
+            while let Some((obj, depth, scan_len)) = queue.pop_front() {
+                if visited.len() >= 220 {
+                    break;
+                }
+                if cam_ptrs.contains(&obj) || !visited.insert(obj) {
+                    continue;
+                }
+                buf.resize(scan_len, 0);
+                if !mem.read_bytes_checked(obj, &mut buf) {
+                    buf.resize(0x100, 0);
+                    if !mem.read_bytes_checked(obj, &mut buf) {
+                        continue;
+                    }
+                }
                 if let Some(sref) = sit_ref.filter(|&p| is_valid_world_pos(p)) {
                     if buf.len() >= 12 {
                         for off in (0..=buf.len() - 12).step_by(4) {
+                            let va = obj.wrapping_add(off as u32);
+                            if in_cam_region(va) {
+                                continue;
+                            }
                             let p = read_buf_vec3(&buf, off);
                             if !is_valid_world_pos(p) {
                                 continue;
@@ -900,7 +936,6 @@ impl FieldPosTracker {
                                     0.0
                                 };
                                 let d = xz + y_err * 4.0;
-                                let va = obj.wrapping_add(off as u32);
                                 if !self.candidates.iter().any(|c| c.addr == va) {
                                     self.candidates.push(PosCandidate {
                                         addr: va,
@@ -915,10 +950,10 @@ impl FieldPosTracker {
                         }
                     }
                 }
-                if depth < 3 {
+                if depth < 4 {
                     for off in (0..=buf.len().saturating_sub(4)).step_by(4) {
                         let ptr = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-                        if is_field_heap_ptr(ptr) && !visited.contains(&ptr) {
+                        if is_field_heap_ptr(ptr) && !visited.contains(&ptr) && !in_cam_region(ptr) {
                             queue.push_back((ptr, depth + 1, 0x200));
                         }
                     }
@@ -983,137 +1018,6 @@ impl FieldPosTracker {
         }
     }
 
-    fn find_true_3d_actor_at_xz<R: RamRead>(
-        &self,
-        mem: &mut R,
-        delta: i32,
-        px: f32,
-        pz: f32,
-        ground_y: f32,
-        min_dy: f32,
-        exclude_addrs: &[u32],
-    ) -> Option<(u32, f32)> {
-        let mut best: Option<(f32, f32, u32, f32)> = None;
-        fn consider(
-            best: &mut Option<(f32, f32, u32, f32)>,
-            va: u32,
-            p: [f32; 3],
-            px: f32,
-            pz: f32,
-            ground_y: f32,
-            min_dy: f32,
-            max_xz: f32,
-            exclude_addrs: &[u32],
-        ) {
-            if exclude_addrs.contains(&va) || !is_valid_world_pos(p) {
-                return;
-            }
-            let xz = ((p[0] - px).powi(2) + (p[2] - pz).powi(2)).sqrt();
-            let dy = (p[1] - ground_y).abs();
-            if xz <= max_xz && dy >= min_dy && dy <= 16.0 {
-                let replace = match *best {
-                    None => true,
-                    Some((bxz, bdy, _, _)) => xz < bxz - 0.05 || ((xz - bxz).abs() <= 0.05 && dy < bdy),
-                };
-                if replace {
-                    *best = Some((xz, dy, va, p[1]));
-                }
-            }
-        }
-
-        let field = mem
-            .read_u32_checked(FIELD_ROOT_ADDR)
-            .filter(|&p| is_field_heap_ptr(p))
-            .or_else(|| {
-                mem.read_u32_checked(addr_with_delta(FIELD_ROOT_ADDR, delta))
-                    .filter(|&p| is_field_heap_ptr(p))
-            });
-        if let Some(field_root) = field {
-            let mut queue = std::collections::VecDeque::new();
-            let mut visited = std::collections::HashSet::new();
-            queue.push_back((field_root, 0u8, 0x200usize));
-            if let Some(fsys) = mem.read_u32_checked(field_root.wrapping_add(0xD8)).filter(|&p| is_field_heap_ptr(p)) {
-                queue.push_back((fsys, 1, 0x300));
-                if let Some(csys) = mem.read_u32_checked(fsys.wrapping_add(0x21C)).filter(|&p| is_field_heap_ptr(p)) {
-                    queue.push_back((csys, 1, 0xC00));
-                    if let Some(cctrl) = mem.read_u32_checked(csys.wrapping_add(0xB0C)).filter(|&p| is_field_heap_ptr(p)) {
-                        queue.push_back((cctrl, 2, 0x200));
-                    }
-                }
-            }
-            let mut buf = Vec::new();
-            while let Some((obj, depth, scan_len)) = queue.pop_front() {
-                if visited.len() >= 260 {
-                    break;
-                }
-                if !visited.insert(obj) {
-                    continue;
-                }
-                buf.resize(scan_len, 0);
-                if !mem.read_bytes_checked(obj, &mut buf) {
-                    buf.resize(0x100, 0);
-                    if !mem.read_bytes_checked(obj, &mut buf) {
-                        continue;
-                    }
-                }
-                if buf.len() >= 12 {
-                    for off in (0..=buf.len() - 12).step_by(4) {
-                        consider(
-                            &mut best,
-                            obj.wrapping_add(off as u32),
-                            read_buf_vec3(&buf, off),
-                            px,
-                            pz,
-                            ground_y,
-                            min_dy,
-                            1.5,
-                            exclude_addrs,
-                        );
-                    }
-                }
-                if depth < 4 {
-                    for off in (0..=buf.len().saturating_sub(4)).step_by(4) {
-                        let ptr = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-                        if is_field_heap_ptr(ptr) && !visited.contains(&ptr) {
-                            queue.push_back((ptr, depth + 1, 0x200));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((_, _, va, y)) = best {
-            return Some((va, y));
-        }
-
-        // Bounded field heap scan for 3D player entity coordinates matching (px, pz)
-        let mut chunk = vec![0u8; 0x4000];
-        let mut base = 0x0840_0000u32;
-        while base < 0x0868_0000 {
-            if mem.read_bytes_checked(base, &mut chunk) {
-                for off in (0..=chunk.len() - 12).step_by(4) {
-                    let p = read_buf_vec3(&chunk, off);
-                    if (p[0] - px).abs() <= 0.6 && (p[2] - pz).abs() <= 0.6 {
-                        consider(
-                            &mut best,
-                            base.wrapping_add(off as u32),
-                            p,
-                            px,
-                            pz,
-                            ground_y,
-                            min_dy,
-                            0.85,
-                            exclude_addrs,
-                        );
-                    }
-                }
-                base = base.wrapping_add(0x3F80);
-            } else {
-                base = base.wrapping_add(0x1000);
-            }
-        }
-        best.map(|(_, _, va, y)| (va, y))
-    }
-
     fn update_rot(&mut self, pos: [f32; 3], fallback_rot: u16) -> u16 {
         if let Some(prev) = self.prev_pos {
             let dx = pos[0] - prev[0];
@@ -1167,34 +1071,25 @@ impl FieldPosTracker {
                             let cam_dy = cam[1] - self.cam_probe_init_y;
                             let field_dy = p[1] - self.locked_init_y;
                             if cam_dy.abs() >= 1.25 && field_dy.abs() < 0.25 {
-                                let mut upgraded: Option<(u32, f32, f32, f32)> = None;
+                                let mut best_upgrade: Option<(f32, u32, f32, f32, f32)> = None;
                                 for alt in &self.alt_grounded {
                                     let Some(ap) = mem.read_vec3_checked(alt.addr).filter(|&v| is_valid_world_pos(v)) else {
                                         continue;
                                     };
-                                    let xz_match = ((ap[0] - p[0]).powi(2) + (ap[2] - p[2]).powi(2)).sqrt() <= 6.0;
+                                    let xz_match = ((ap[0] - p[0]).powi(2) + (ap[2] - p[2]).powi(2)).sqrt() <= 2.5;
                                     let ady = ap[1] - alt.init[1];
-                                    if xz_match && (0.5..=16.0).contains(&ady.abs()) && ady * cam_dy > 0.0 {
-                                        upgraded = Some((alt.addr, alt.init[1], alt.y_bias, ap[1]));
-                                        break;
+                                    let abs_ady = ady.abs();
+                                    if xz_match && (0.5..=14.0).contains(&abs_ady) && ady * cam_dy > 0.0 {
+                                        let replace = match best_upgrade {
+                                            None => true,
+                                            Some((b_ady, _, _, _, _)) => abs_ady < b_ady,
+                                        };
+                                        if replace {
+                                            best_upgrade = Some((abs_ady, alt.addr, alt.init[1], alt.y_bias, ap[1]));
+                                        }
                                     }
                                 }
-                                if upgraded.is_none() && !self.did_bridge_actor_scan {
-                                    self.did_bridge_actor_scan = true;
-                                    let ground_y = self.locked_init_y - self.locked_y_bias;
-                                    if let Some((new_addr, new_y)) = self.find_true_3d_actor_at_xz(
-                                        mem,
-                                        delta,
-                                        p[0],
-                                        p[2],
-                                        ground_y,
-                                        0.5,
-                                        &[addr, cam_addr],
-                                    ) {
-                                        upgraded = Some((new_addr, new_y, 0.0, new_y));
-                                    }
-                                }
-                                if let Some((new_addr, new_init_y, new_y_bias, new_y)) = upgraded {
+                                if let Some((_, new_addr, new_init_y, new_y_bias, new_y)) = best_upgrade {
                                     self.locked_addr = Some(new_addr);
                                     self.locked_init_y = new_init_y;
                                     self.locked_y_bias = new_y_bias;
@@ -1203,23 +1098,43 @@ impl FieldPosTracker {
                             }
                         }
                     }
-                } else if !self.did_bridge_actor_scan {
-                    self.did_bridge_actor_scan = true;
-                    let ground_y = p[1] - self.locked_y_bias;
-                    if let Some((new_addr, new_y)) = self.find_true_3d_actor_at_xz(
-                        mem,
-                        delta,
-                        p[0],
-                        p[2],
-                        ground_y,
-                        0.0,
-                        &[addr],
-                    ) {
-                        self.locked_addr = Some(new_addr);
+                } else {
+                    if frame.saturating_sub(self.last_discover_frame) >= 30 {
+                        self.discover_candidates(
+                            mem,
+                            delta,
+                            Some([p[0], p[1] - self.locked_y_bias, p[2]]),
+                            frame,
+                            expected_aspect,
+                        );
+                    }
+                    let mut upgrade_field: Option<(PosCandidate, [f32; 3])> = None;
+                    for &cand in &self.candidates {
+                        if cand.is_camera || cand.y_err > 3.0 {
+                            continue;
+                        }
+                        let Some(cur) = mem.read_vec3_checked(cand.addr).filter(|&v| is_valid_world_pos(v)) else {
+                            continue;
+                        };
+                        let moved = ((cur[0] - cand.init[0]).powi(2) + (cur[2] - cand.init[2]).powi(2)).sqrt();
+                        if (0.25..=120.0).contains(&moved) {
+                            upgrade_field = Some((cand, cur));
+                            break;
+                        }
+                    }
+                    if let Some((cand, cur)) = upgrade_field {
+                        self.locked_addr = Some(cand.addr);
                         self.locked_is_camera = false;
-                        self.locked_init_y = new_y;
-                        self.locked_y_bias = 0.0;
-                        p[1] = new_y;
+                        self.locked_y_bias = cand.y_bias;
+                        self.locked_init_y = cand.init[1];
+                        self.alt_grounded = self
+                            .candidates
+                            .iter()
+                            .copied()
+                            .filter(|c| !c.is_camera && c.addr != cand.addr && c.y_err <= 3.0)
+                            .take(24)
+                            .collect();
+                        p = cur;
                     }
                 }
                 p[1] -= self.locked_y_bias;
@@ -2086,37 +2001,44 @@ mod tests {
     }
 
     #[test]
-    fn field_pos_tracker_ignores_cinematic_cam_dy_and_upgrades_via_3d_actor_scan() {
-        let make_ram = || {
-            let mut cam_sys = vec![0u8; 0xC00];
-            let write_f = |b: &mut [u8], off: usize, f: f32| {
-                b[off..off + 4].copy_from_slice(&f.to_le_bytes());
-            };
-            let dc = 0x800usize;
-            write_f(&mut cam_sys, dc, 500.0);
-            write_f(&mut cam_sys, dc + 4, 138.0);
-            write_f(&mut cam_sys, dc + 8, 615.0);
-            write_f(&mut cam_sys, dc + 0x0C, 500.0);
-            write_f(&mut cam_sys, dc + 0x10, 18.0);
-            write_f(&mut cam_sys, dc + 0x14, 495.0);
-            write_f(&mut cam_sys, dc + 0x30, 169.7);
-            write_f(&mut cam_sys, dc + 0x58, 30.0);
-            write_f(&mut cam_sys, dc + 0x5C, 1.17);
-
-            let mut ram = MockRam(vec![
-                (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
-                (0x0848_0000, vec![0u8; 0x200]), // Flat actor copy at +0x20
-                (0x0849_0000, vec![0u8; 0x300]),
-                (0x084B_0000, vec![0u8; 0x200]), // Real 3D bridge actor slot at +0x40
-                (0x0850_0000, cam_sys),
-            ]);
-            ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
-            ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
-            ram.write_u32(0x0848_0000 + 0xEC, 0x084B_0000);
-            ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
-            ram.write_vec3(0x0848_0020, [369.0, 0.0, 495.0]);
-            ram
+    fn field_pos_tracker_quarantines_camera_system_from_field_actors_on_bridges() {
+        let mut cam_sys = vec![0u8; 0xC00];
+        let mut cam_ctrl = vec![0u8; 0x200];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
         };
+        let dc = 0x800usize;
+        write_f(&mut cam_sys, dc, 369.0);
+        write_f(&mut cam_sys, dc + 4, 120.0);
+        write_f(&mut cam_sys, dc + 8, 615.0);
+        write_f(&mut cam_sys, dc + 0x0C, 369.0);
+        write_f(&mut cam_sys, dc + 0x10, 0.0);
+        write_f(&mut cam_sys, dc + 0x14, 495.0);
+        write_f(&mut cam_sys, dc + 0x30, 169.7);
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 1.17);
+        // Poisoned camera look-at targets inside BOTH csys (+0x100) and cctrl (+0x20) matching sit_ref with y_err=0!
+        write_f(&mut cam_sys, 0x100, 369.0);
+        write_f(&mut cam_sys, 0x104, 0.0);
+        write_f(&mut cam_sys, 0x108, 495.0);
+        write_f(&mut cam_ctrl, 0x20, 369.0);
+        write_f(&mut cam_ctrl, 0x24, 0.0);
+        write_f(&mut cam_ctrl, 0x28, 495.0);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]), // Field root
+            (0x0849_0000, vec![0u8; 0x300]), // FieldSys (depth 1 -> points to csys +0x21C and player +0x40)
+            (0x084B_0000, vec![0u8; 0x200]), // True Field player entity (depth 2 at +0x40)
+            (0x0850_0000, cam_sys),          // CameraSystem (quarantined)
+            (0x0851_0000, cam_ctrl),         // CameraController (quarantined)
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x40, 0x084B_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+        ram.write_u32(0x0850_0000 + 0xB0C, 0x0851_0000);
+        ram.write_vec3(0x084B_0040, [369.0, 0.0, 495.0]);
 
         let mut sit = SituationPose {
             zone_id: 259,
@@ -2127,42 +2049,39 @@ mod tests {
             world_z: 495.0,
             rot: 0,
         };
-
-        // Case A: Cinematic bridge camera raises cam[1] by +22.0 with NO 3D actor at Y > 0 -> must NOT float onto head!
-        let mut ram_cam_only = make_ram();
-        let mut tracker_cam = FieldPosTracker::default();
-        assert!(tracker_cam.poll_live_pos(&mut ram_cam_only, 0, sit, 1, 1.17).is_some());
-        ram_cam_only.write_vec3(0x0848_0020, [369.0, 0.0, 477.0]);
-        assert_eq!(tracker_cam.poll_live_pos(&mut ram_cam_only, 0, sit, 2, 1.17).unwrap().2, "Field");
-        ram_cam_only.write_vec3(0x0848_0020, [369.0, 0.0, 459.0]);
-        ram_cam_only.write_vec3(0x0850_080C, [500.0, 40.0, 459.0]);
-        let (p_no_float, _, _) = tracker_cam.poll_live_pos(&mut ram_cam_only, 0, sit, 3, 1.17).unwrap();
+        let mut tracker = FieldPosTracker::default();
+        assert_eq!(tracker.poll_live_pos(&mut ram, 0, sit, 1, 1.17).unwrap().2, "Cam");
         assert!(
-            p_no_float[1].abs() < 0.01,
-            "cinematic camera Y+22 must NOT lift follower onto player's head, got y={}",
-            p_no_float[1]
+            tracker
+                .candidates
+                .iter()
+                .filter(|c| !c.is_camera)
+                .all(|c| c.addr < 0x0850_0000 || c.addr >= 0x0852_0000),
+            "csys/cctrl addresses must NEVER enter Field candidates"
         );
 
-        // Case B: When a real 3D actor exists at matching (X, Z) with Y=6.5, targeted bridge scan upgrades to it
-        // and seamless zone transition (259 -> 260) keeps locked_addr & last_rot intact!
-        let mut ram = make_ram();
-        let mut tracker = FieldPosTracker::default();
-        assert!(tracker.poll_live_pos(&mut ram, 0, sit, 1, 1.17).is_some());
-        ram.write_vec3(0x0848_0020, [369.0, 0.0, 477.0]);
+        // Flat walk North: poisoned csys/cctrl move identically in XZ while real player 0x084B_0040 moves too
+        ram.write_vec3(0x0850_0100, [369.0, 0.0, 477.0]);
+        ram.write_vec3(0x0851_0020, [369.0, 0.0, 477.0]);
+        ram.write_vec3(0x084B_0040, [369.0, 0.0, 477.0]);
         assert_eq!(tracker.poll_live_pos(&mut ram, 0, sit, 2, 1.17).unwrap().2, "Field");
+        assert_eq!(tracker.locked_addr, Some(0x084B_0040));
 
-        ram.write_vec3(0x0848_0020, [369.0, 0.0, 459.0]);
-        ram.write_vec3(0x084B_0040, [369.0, 6.5, 459.0]);
-        ram.write_vec3(0x0850_080C, [500.0, 24.5, 459.0]);
+        // On bridge: cinematic camera targets in csys/cctrl surge +18.0, real player steps to Y=4.5 -> must report Y=4.5!
+        ram.write_vec3(0x0850_0100, [369.0, 18.0, 459.0]);
+        ram.write_vec3(0x0851_0020, [369.0, 18.0, 459.0]);
+        ram.write_vec3(0x0850_080C, [369.0, 18.0, 459.0]);
+        ram.write_vec3(0x084B_0040, [369.0, 4.5, 459.0]);
         let (p_bridge, rot_north, _) = tracker.poll_live_pos(&mut ram, 0, sit, 3, 1.17).unwrap();
-        assert!((p_bridge[1] - 6.5).abs() < 0.01, "expected upgraded 3D actor y=6.5, got {}", p_bridge[1]);
+        assert!((p_bridge[1] - 4.5).abs() < 0.01, "expected bridge y=4.5, got {}", p_bridge[1]);
         assert_eq!(rot_north, 32768);
 
+        // Seamless zone border transition (259 -> 260) preserves locked_addr & rot
         sit.zone_id = 260;
         sit.rot = 0;
         let (p_zone2, rot_zone2, src2) = tracker.poll_live_pos(&mut ram, 0, sit, 4, 1.17).unwrap();
         assert_eq!(src2, "Field");
-        assert!((p_zone2[2] - 459.0).abs() < 0.01);
+        assert!((p_zone2[1] - 4.5).abs() < 0.01);
         assert_eq!(rot_zone2, rot_north);
     }
 }
