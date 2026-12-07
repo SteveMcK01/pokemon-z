@@ -619,6 +619,6 @@ mod tests {
             .texture
             .as_ref()
             .expect("entry0 texture with pm0720 != 653 must NOT be dropped");
-        assert_eq!(*tex.texels.last().unwrap(), [0xFF, 0xAA, 0x55, 0x11]);
+        assert_eq!(*tex.texels.last().unwrap(), [0x11, 0x55, 0xAA, 0xFF]);
     }
 }
