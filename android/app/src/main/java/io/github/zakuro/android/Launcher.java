@@ -219,6 +219,7 @@ public final class Launcher extends Activity {
     @Override protected void onResume() { super.onResume(); if (list != null) { showLibrary(); update(); } }
     @Override protected void onActivityResult(int request, int result, Intent intent) {
         super.onActivityResult(request, result, intent);
+        if (PokeZFashionDialog.handleActivityResult(this, request, result, intent)) return;
         if(request==READ_IISU && result==RESULT_OK && intent!=null && intent.getData()!=null) {
             pendingIisu=intent.getData();
             try {

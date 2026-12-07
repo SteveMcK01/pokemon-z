@@ -2,10 +2,13 @@ package io.github.zakuro.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -18,6 +21,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
+import java.lang.ref.WeakReference;
 import org.json.JSONObject;
 
 /**
@@ -38,6 +42,53 @@ final class PokeZFashionDialog {
     static native String nativeUnlockBoutiqueClothes(String mainPath);
     static native String nativeCustomAssetsStatusJson();
     static native void nativeGrantSkateboardLive();
+    static native String nativeImportSmWalkPackFd(int fd, String filesDir);
+    static native String nativeSmWalkPackStatusJson(String filesDir);
+
+    static final int REQ_SM_WALK_PACK = 0x5A4D;
+    private static volatile WeakReference<TextView> sSmStatusTv;
+    private static volatile Palette sSmPalette;
+
+    static boolean handleActivityResult(Activity act, int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQ_SM_WALK_PACK) return false;
+        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return true;
+        final Uri uri = data.getData();
+        final Handler h = new Handler(Looper.getMainLooper());
+        Toast.makeText(act, "Scanning Sun/Moon / USUM Walk/Run animations...", Toast.LENGTH_LONG).show();
+        new Thread(() -> {
+            String msg;
+            boolean ok = false;
+            try (ParcelFileDescriptor pfd = act.getContentResolver().openFileDescriptor(uri, "r")) {
+                if (pfd == null) throw new IllegalStateException("Cannot open selected file");
+                String filesDir = act.getFilesDir().getAbsolutePath();
+                String raw = nativeImportSmWalkPackFd(pfd.detachFd(), filesDir);
+                JSONObject res = new JSONObject(raw == null ? "{}" : raw);
+                ok = res.optBoolean("ok", false);
+                msg = res.optString(ok ? "message" : "error",
+                        ok ? "Imported Walk/Run pack!" : "Import failed");
+            } catch (Exception e) {
+                msg = "Walk/Run import failed: " + e.getMessage();
+            }
+            final String toastMsg = msg;
+            final boolean finalOk = ok;
+            final String statusRaw = nativeSmWalkPackStatusJson(act.getFilesDir().getAbsolutePath());
+            h.post(() -> {
+                Toast.makeText(act, toastMsg, Toast.LENGTH_LONG).show();
+                TextView tv = sSmStatusTv != null ? sSmStatusTv.get() : null;
+                if (tv != null) {
+                    try {
+                        JSONObject st = new JSONObject(statusRaw == null ? "{}" : statusRaw);
+                        tv.setText(st.optString("status", toastMsg));
+                        boolean imp = st.optBoolean("imported", finalOk);
+                        Palette pal = sSmPalette;
+                        tv.setTextColor(imp ? KALOS_GOLD : (pal != null ? pal.muted : 0xffaaaaaa));
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        }, "zakuro-sm-import").start();
+        return true;
+    }
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;
@@ -916,6 +967,36 @@ final class PokeZFashionDialog {
         TextView tv = label(texStatus, 11, hasTex && gs.textures ? KALOS_GOLD : p.muted, false);
         tv.setPadding(0, dp(4), 0, 0);
         c.addView(tv);
+
+        boolean smImported = false;
+        String smStatus = "Sun/Moon Walk/Run Pack: Not imported (optional decrypted SM/USUM ROM or a/0/9/4)";
+        try {
+            JSONObject smObj = new JSONObject(nativeSmWalkPackStatusJson(activity.getFilesDir().getAbsolutePath()));
+            smImported = smObj.optBoolean("imported", false);
+            smStatus = smObj.optString("status", smStatus);
+        } catch (Exception ignored) {
+        }
+        TextView smTv = label(smStatus, 11, smImported ? KALOS_GOLD : p.muted, smImported);
+        smTv.setPadding(0, dp(4), 0, 0);
+        c.addView(smTv);
+        sSmStatusTv = new WeakReference<>(smTv);
+        sSmPalette = p;
+
+        Button smBtn = new Button(activity);
+        smBtn.setText("Import Sun/Moon / USUM Walk/Run Pack…");
+        smBtn.setAllCaps(false);
+        smBtn.setTextSize(12);
+        smBtn.setBackground(p.button(Palette.SECONDARY));
+        smBtn.setTextColor(p.label(p.ink));
+        smBtn.setOnClickListener(v -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE);
+            activity.startActivityForResult(pick, REQ_SM_WALK_PACK);
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(38));
+        slp.topMargin = dp(6);
+        c.addView(smBtn, slp);
 
         bodyHost.addView(c);
     }

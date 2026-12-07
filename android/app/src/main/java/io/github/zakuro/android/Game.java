@@ -743,6 +743,10 @@ public final class Game extends NativeActivity {
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> application.startActivity(next));
         }
     }
+    @Override protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        PokeZFashionDialog.handleActivityResult(this, requestCode, resultCode, data);
+    }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused) fullscreen();

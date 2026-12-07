@@ -187,8 +187,8 @@ pub fn compress_lz11(src: &[u8]) -> Vec<u8> {
 // GameFreak Mini-Container & BCH Range Scanner
 // ---------------------------------------------------------------------------
 
-/// Parses a GameFreak 2-ASCII-letter mini-container (`[u8; 2]`, `count: u16`, `(count+1)*u32` offsets).
-fn parse_gf_container_ranges(buf: &[u8]) -> Option<Vec<(usize, usize)>> {
+/// Parses a GameFreak 2-ASCII-letter mini-container preserving slot indices (`None` for empty slices).
+pub fn parse_gf_container_slots(buf: &[u8]) -> Option<Vec<Option<(usize, usize)>>> {
     if buf.len() < 12 {
         return None;
     }
@@ -224,13 +224,26 @@ fn parse_gf_container_ranges(buf: &[u8]) -> Option<Vec<(usize, usize)>> {
     let mut out = Vec::with_capacity(count);
     for w in offsets.windows(2) {
         if w[1] > w[0] {
-            out.push((w[0], w[1]));
+            out.push(Some((w[0], w[1])));
+        } else {
+            out.push(None);
         }
     }
-    if out.is_empty() {
+    if out.iter().all(Option::is_none) {
         return None;
     }
     Some(out)
+}
+
+/// Parses a GameFreak 2-ASCII-letter mini-container (`[u8; 2]`, `count: u16`, `(count+1)*u32` offsets).
+fn parse_gf_container_ranges(buf: &[u8]) -> Option<Vec<(usize, usize)>> {
+    let slots = parse_gf_container_slots(buf)?;
+    let out: Vec<(usize, usize)> = slots.into_iter().flatten().collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn looks_like_gf1_motion_pack(buf: &[u8]) -> bool {
@@ -2807,41 +2820,50 @@ pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel>
     })
 }
 
-/// Scans a BCH string table for `pmXXXX_YY` or `pmXXX_YY` species tags (case-insensitive).
-pub fn extract_bch_species_tag(bch: &[u8]) -> Option<(u16, u8)> {
-    let hdr = BchHeader::parse(bch)?;
-    let s_start = hdr.strings_addr as usize;
-    let s_end = s_start + hdr.strings_len as usize;
-    let str_sec = bch.get(s_start..s_end)?;
-    for raw in str_sec.split(|&b| b == 0) {
-        let Ok(s) = std::str::from_utf8(raw) else {
+/// Scans raw bytes for an ASCII `pmXXXX_YY` or `pmXXX_YY` tag with `1 <= id <= 999`.
+pub fn extract_pm_tag_in_bytes(bytes: &[u8]) -> Option<(u16, u8)> {
+    for i in 0..bytes.len().saturating_sub(7) {
+        if !bytes[i].eq_ignore_ascii_case(&b'p') || !bytes[i + 1].eq_ignore_ascii_case(&b'm') {
             continue;
-        };
-        let bytes = s.as_bytes();
-        for i in 0..bytes.len().saturating_sub(7) {
-            if !bytes[i].eq_ignore_ascii_case(&b'p') || !bytes[i + 1].eq_ignore_ascii_case(&b'm') {
-                continue;
-            }
-            for digits in [4usize, 3usize] {
-                let us = i + 2 + digits;
-                if us + 2 < bytes.len()
-                    && bytes[i + 2..us].iter().all(|b| b.is_ascii_digit())
-                    && bytes[us] == b'_'
-                    && bytes[us + 1..us + 3].iter().all(|b| b.is_ascii_digit())
-                {
-                    if let (Ok(sp), Ok(form)) = (
-                        std::str::from_utf8(&bytes[i + 2..us]).ok()?.parse::<u16>(),
-                        std::str::from_utf8(&bytes[us + 1..us + 3]).ok()?.parse::<u8>(),
-                    ) {
-                        if (1..=721).contains(&sp) {
-                            return Some((sp, form));
-                        }
+        }
+        for digits in [4usize, 3usize] {
+            let us = i + 2 + digits;
+            if us + 2 < bytes.len()
+                && bytes[i + 2..us].iter().all(|b| b.is_ascii_digit())
+                && bytes[us] == b'_'
+                && bytes[us + 1..us + 3].iter().all(|b| b.is_ascii_digit())
+            {
+                if let (Ok(sp), Ok(form)) = (
+                    std::str::from_utf8(&bytes[i + 2..us]).ok()?.parse::<u16>(),
+                    std::str::from_utf8(&bytes[us + 1..us + 3]).ok()?.parse::<u8>(),
+                ) {
+                    if (1..=999).contains(&sp) {
+                        return Some((sp, form));
                     }
                 }
             }
         }
     }
     None
+}
+
+/// Scans a BCH string table for any `pmXXXX_YY` or `pmXXX_YY` tag (`1..=999`, including Gen 6 dev IDs).
+pub fn extract_bch_pm_tag(bch: &[u8]) -> Option<(u16, u8)> {
+    let hdr = BchHeader::parse(bch)?;
+    let s_start = hdr.strings_addr as usize;
+    let s_end = s_start + hdr.strings_len as usize;
+    let str_sec = bch.get(s_start..s_end)?;
+    for raw in str_sec.split(|&b| b == 0) {
+        if let Some(tag) = extract_pm_tag_in_bytes(raw) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// Scans a BCH string table for `pmXXXX_YY` or `pmXXX_YY` species tags (`1..=721`).
+pub fn extract_bch_species_tag(bch: &[u8]) -> Option<(u16, u8)> {
+    extract_bch_pm_tag(bch).filter(|&(sp, _)| (1..=721).contains(&sp))
 }
 
 fn visit_bch_recursive<F: FnMut(&[u8]) -> bool>(slice: &[u8], depth: usize, f: &mut F) -> bool {

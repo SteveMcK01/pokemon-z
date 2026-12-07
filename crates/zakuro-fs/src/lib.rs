@@ -98,6 +98,10 @@ impl RomImage {
     pub fn open(path: impl AsRef<Path>) -> Result<RomImage, FsError> {
         let path = path.as_ref().to_path_buf();
         let file = std::fs::File::open(&path)?;
+        Self::from_file(path, file)
+    }
+
+    pub fn from_file(path: PathBuf, file: std::fs::File) -> Result<RomImage, FsError> {
         // SAFETY: the ROM is a regular file we only ever read.
         let map = unsafe { Mmap::map(&file)? };
         Ok(RomImage { path, map })
@@ -213,6 +217,15 @@ impl Dlc {
 impl Title {
     pub fn load(path: impl AsRef<Path>) -> Result<Title, FsError> {
         let image = Arc::new(RomImage::open(path)?);
+        Title::load_image(image)
+    }
+
+    pub fn load_from_file(path: PathBuf, file: std::fs::File) -> Result<Title, FsError> {
+        let image = Arc::new(RomImage::from_file(path, file)?);
+        Title::load_image(image)
+    }
+
+    pub fn load_image(image: Arc<RomImage>) -> Result<Title, FsError> {
         let data = image.data();
 
         let ncch_offset = if Ncsd::detect(data) {

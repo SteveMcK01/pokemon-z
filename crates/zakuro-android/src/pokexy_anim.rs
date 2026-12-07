@@ -1,13 +1,13 @@
-//! Pokémon X/Y `GF1MotionPack` Skeletal Motion Decoder & CPU Linear-Blend-Skinning Animator.
+//! Pokémon X/Y (`GF1MotionPack`) & Sun/Moon Overworld (`GFL2` `GFMotion`) Animator.
 //!
 //! Decodes GameFreak's `GF1` skeletal motion binary format (`a/0/0/7` `+5` `PB` battle packs and
-//! `+6` `PK` overworld/Amie packs), evaluates constant/linear/Hermite keyframes with shortest-angle
-//! cross-fading and layered anatomical walk cycles, and skins `BCH\0` bind meshes into
-//! `zakuro_gpu::scene3d::Scene3DModel` at 30 Hz with zero heap churn in the skinning buffers.
+//! `+6` `PK` Amie packs) as well as optional BYOD Sun/Moon & USUM overworld `GFL2` `GFMotion`
+//! Idle/Walk/Run animations (`0x00060000`), evaluates all keyframes with quaternion blending and
+//! exact 3DS `IsSegmentScaleCompensate` FK, and skins bind meshes at 30 Hz with zero heap churn.
 
-use crate::pokexy_bch::{mul_3x4, trs_to_3x4, BchBone, ExtractedBchSkinnedModel};
+use crate::pokexy_bch::{mul_3x4, BchBone, ExtractedBchSkinnedModel};
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 use zakuro_gpu::scene3d::{Scene3DModel, Scene3DSubMesh, Scene3DTexture};
 
@@ -392,68 +392,315 @@ pub fn parse_gf1_motion_pack(data: &[u8]) -> Option<Gf1MotionPack> {
     })
 }
 
+/// Decodes GameFreak's `GFL2` `GFMotion` (`0x00060000`) format used by Sun/Moon & USUM (`a/0/9/4`).
+#[derive(Debug, Clone)]
+pub struct Gfl2BoneTrack {
+    pub name: String,
+    pub is_axis_angle: bool,
+    /// `[Tx, Ty, Tz, Rx, Ry, Rz, Sx, Sy, Sz]`
+    pub channels: [Option<MotCurve>; 9],
+}
+
+#[derive(Debug, Clone)]
+pub struct Gfl2Motion {
+    pub frames_count: u32,
+    pub bones: Vec<Gfl2BoneTrack>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SmMotionSet {
+    pub idle: Option<Gfl2Motion>,
+    pub walk: Option<Gfl2Motion>,
+    pub run: Option<Gfl2Motion>,
+}
+
+fn read_gfl2_curve(
+    data: &[u8],
+    cur: &mut usize,
+    cflags: u32,
+    frames_count: u32,
+) -> Option<Option<MotCurve>> {
+    match cflags & 7 {
+        3 => {
+            let v = read_f32(data, *cur)?;
+            *cur += 4;
+            Some(Some(MotCurve::Const(v)))
+        }
+        cf @ (4 | 5) => {
+            let count = read_u32(data, *cur)? as usize;
+            *cur += 4;
+            if count > 4096 {
+                return None;
+            }
+            let frame16 = frames_count > 0xFF;
+            let mut frames = Vec::with_capacity(count);
+            for _ in 0..count {
+                let f = if frame16 {
+                    let v = read_u16(data, *cur)?;
+                    *cur += 2;
+                    v as f32
+                } else {
+                    let v = *data.get(*cur)?;
+                    *cur += 1;
+                    v as f32
+                };
+                frames.push(f);
+            }
+            *cur = (*cur + 3) & !3;
+            let mut keys = Vec::with_capacity(count);
+            if cf == 5 {
+                for f in frames {
+                    let v = read_f32(data, *cur)?;
+                    let s = read_f32(data, *cur + 4)?;
+                    *cur += 8;
+                    keys.push((f, v, s));
+                }
+            } else {
+                let val_scale = read_f32(data, *cur)?;
+                let val_offset = read_f32(data, *cur + 4)?;
+                let slope_scale = read_f32(data, *cur + 8)?;
+                let slope_offset = read_f32(data, *cur + 12)?;
+                *cur += 16;
+                for f in frames {
+                    let v_raw = read_u16(data, *cur)? as f32;
+                    let s_raw = read_u16(data, *cur + 2)? as f32;
+                    *cur += 4;
+                    let v = (v_raw / 65535.0) * val_scale + val_offset;
+                    let s = (s_raw / 65535.0) * slope_scale + slope_offset;
+                    keys.push((f, v, s));
+                }
+            }
+            Some(Some(MotCurve::Hermite(keys)))
+        }
+        _ => Some(None),
+    }
+}
+
+/// Parses a single `GFL2` `GFMotion` (`0x00060000`) clip (SPICA `GFMotion` + `GFSkeletonMot`).
+pub fn parse_gfl2_motion(data: &[u8]) -> Option<Gfl2Motion> {
+    if data.len() < 20 || read_u32(data, 0)? != 0x0006_0000 {
+        return None;
+    }
+    let sect_count = read_u32(data, 4)? as usize;
+    if sect_count == 0 || sect_count > 16 || 8 + sect_count * 12 > data.len() {
+        return None;
+    }
+    let mut sub_addr: Option<usize> = None;
+    let mut skel_addr: Option<usize> = None;
+    for i in 0..sect_count {
+        let base = 8 + i * 12;
+        let name = read_u32(data, base)?;
+        let addr = read_u32(data, base + 8)? as usize;
+        if name == 0 {
+            sub_addr = Some(addr);
+        } else if name == 1 {
+            skel_addr = Some(addr);
+        }
+    }
+    let sub = sub_addr?;
+    let frames_count = read_u32(data, sub)?.max(1);
+    let skel = skel_addr?;
+    let bone_names_count = read_u32(data, skel)? as usize;
+    let bone_names_len = read_u32(data, skel + 4)? as usize;
+    if bone_names_count > MAX_BONES {
+        return None;
+    }
+    let names_start = skel + 8;
+    let mut cur = names_start;
+    let mut names = Vec::with_capacity(bone_names_count);
+    for _ in 0..bone_names_count {
+        let slen = *data.get(cur)? as usize;
+        cur += 1;
+        let s = String::from_utf8_lossy(data.get(cur..cur + slen)?)
+            .trim_end_matches('\0')
+            .to_owned();
+        cur += slen;
+        names.push(s);
+    }
+    cur = names_start.checked_add(bone_names_len)?;
+
+    let mut bones = Vec::with_capacity(bone_names_count);
+    for name in names {
+        let mut flags = read_u32(data, cur)?;
+        let _length = read_u32(data, cur + 4)?;
+        cur += 8;
+        let is_axis_angle = (flags >> 31) == 0;
+        let mut channels: [Option<MotCurve>; 9] = [None, None, None, None, None, None, None, None, None];
+        // GFL2 element order: 0..3 = Scale, 3..6 = Rotation, 6..9 = Translation
+        for elem in 0..9 {
+            let curve = read_gfl2_curve(data, &mut cur, flags & 7, frames_count)?;
+            let ch = match elem {
+                0..=2 => elem + 6,
+                3..=5 => elem,
+                _ => elem - 6,
+            };
+            if curve.is_some() {
+                channels[ch] = curve;
+            }
+            flags >>= 3;
+        }
+        bones.push(Gfl2BoneTrack {
+            name,
+            is_axis_angle,
+            channels,
+        });
+    }
+    Some(Gfl2Motion {
+        frames_count,
+        bones,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BonePose {
+    trans: [f32; 3],
+    rot: [f32; 4],
+    scale: [f32; 3],
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedBoneTrack {
     bone_idx: usize,
-    is_world_space: bool,
+    is_root: bool,
+    is_axis_angle: bool,
+    has_rot: bool,
     channels: [Option<MotCurve>; 9],
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMotion {
     pub frames_count: f32,
+    lock_root_xz: bool,
     tracks: Vec<ResolvedBoneTrack>,
     world_space_flags: Vec<bool>,
 }
 
+fn build_bone_name_maps(bch_bones: &[BchBone]) -> (HashMap<&str, usize>, HashMap<String, usize>) {
+    let mut exact_map = HashMap::with_capacity(bch_bones.len());
+    let mut lower_map = HashMap::with_capacity(bch_bones.len());
+    for (i, b) in bch_bones.iter().enumerate() {
+        if !b.name.is_empty() {
+            exact_map.entry(b.name.as_str()).or_insert(i);
+            lower_map.entry(b.name.to_ascii_lowercase()).or_insert(i);
+        }
+    }
+    (exact_map, lower_map)
+}
+
+fn map_bone_name(
+    name: &str,
+    exact_map: &HashMap<&str, usize>,
+    lower_map: &HashMap<String, usize>,
+) -> Option<usize> {
+    exact_map
+        .get(name)
+        .copied()
+        .or_else(|| lower_map.get(&name.to_ascii_lowercase()).copied())
+}
+
 impl ResolvedMotion {
     pub fn from_gf1(motion: &Gf1Motion, bch_bones: &[BchBone]) -> Self {
-        let mut exact_map = HashMap::with_capacity(bch_bones.len());
-        let mut lower_map = HashMap::with_capacity(bch_bones.len());
-        for (i, b) in bch_bones.iter().enumerate() {
-            if !b.name.is_empty() {
-                exact_map.entry(b.name.as_str()).or_insert(i);
-                lower_map
-                    .entry(b.name.to_ascii_lowercase())
-                    .or_insert(i);
-            }
-        }
+        let (exact_map, lower_map) = build_bone_name_maps(bch_bones);
         let mut tracks = Vec::with_capacity(motion.bones.len());
         let mut world_space_flags = vec![false; bch_bones.len()];
         for bt in &motion.bones {
-            let mapped = exact_map
-                .get(bt.name.as_str())
-                .copied()
-                .or_else(|| lower_map.get(&bt.name.to_ascii_lowercase()).copied());
-            if let Some(bone_idx) = mapped {
+            if let Some(bone_idx) = map_bone_name(&bt.name, &exact_map, &lower_map) {
                 let has_all_trans =
                     bt.channels[0].is_some() && bt.channels[1].is_some() && bt.channels[2].is_some();
-                if bt.is_world_space && has_all_trans {
+                let is_world = bt.is_world_space && has_all_trans;
+                if is_world {
                     world_space_flags[bone_idx] = true;
                 }
+                let has_rot = bt.channels[3].is_some() || bt.channels[4].is_some() || bt.channels[5].is_some();
                 tracks.push(ResolvedBoneTrack {
                     bone_idx,
-                    is_world_space: bt.is_world_space && has_all_trans,
+                    is_root: false,
+                    is_axis_angle: false,
+                    has_rot,
                     channels: bt.channels.clone(),
                 });
             }
         }
         Self {
             frames_count: motion.frames_count.max(1) as f32,
+            lock_root_xz: false,
             tracks,
             world_space_flags,
         }
     }
 
-    fn apply_at(&self, frame: f32, out_trs: &mut [[f32; 9]]) {
+    pub fn from_gfl2(motion: &Gfl2Motion, bch_bones: &[BchBone], lock_root_xz: bool) -> Self {
+        let (exact_map, lower_map) = build_bone_name_maps(bch_bones);
+        let mut tracks = Vec::with_capacity(motion.bones.len());
+        let world_space_flags = vec![false; bch_bones.len()];
+        for bt in &motion.bones {
+            if let Some(bone_idx) = map_bone_name(&bt.name, &exact_map, &lower_map) {
+                let b = &bch_bones[bone_idx];
+                let is_root = b.parent < 0 || b.name.eq_ignore_ascii_case("origin");
+                let has_rot = bt.channels[3].is_some() || bt.channels[4].is_some() || bt.channels[5].is_some();
+                tracks.push(ResolvedBoneTrack {
+                    bone_idx,
+                    is_root,
+                    is_axis_angle: bt.is_axis_angle,
+                    has_rot,
+                    channels: bt.channels.clone(),
+                });
+            }
+        }
+        Self {
+            frames_count: motion.frames_count.max(1) as f32,
+            lock_root_xz,
+            tracks,
+            world_space_flags,
+        }
+    }
+
+    fn apply_at(
+        &self,
+        frame: f32,
+        bch_rest_rot: &[[f32; 3]],
+        rest_poses: &[BonePose],
+        out_poses: &mut [BonePose],
+    ) {
         for tr in &self.tracks {
-            if let Some(slot) = out_trs.get_mut(tr.bone_idx) {
-                for (ci, opt) in tr.channels.iter().enumerate() {
-                    if let Some(curve) = opt {
-                        slot[ci] = curve.eval(frame);
-                    }
+            let bi = tr.bone_idx;
+            if bi >= out_poses.len() {
+                continue;
+            }
+            let mut tx = rest_poses[bi].trans[0];
+            let mut ty = rest_poses[bi].trans[1];
+            let mut tz = rest_poses[bi].trans[2];
+            if !(self.lock_root_xz && tr.is_root) {
+                if let Some(c) = &tr.channels[0] {
+                    tx = c.eval(frame);
+                }
+                if let Some(c) = &tr.channels[2] {
+                    tz = c.eval(frame);
                 }
             }
+            if let Some(c) = &tr.channels[1] {
+                ty = c.eval(frame);
+            }
+            out_poses[bi].trans = [tx, ty, tz];
+
+            if tr.has_rot {
+                let r0 = bch_rest_rot[bi];
+                let rx = tr.channels[3].as_ref().map_or(r0[0], |c| c.eval(frame));
+                let ry = tr.channels[4].as_ref().map_or(r0[1], |c| c.eval(frame));
+                let rz = tr.channels[5].as_ref().map_or(r0[2], |c| c.eval(frame));
+                out_poses[bi].rot = if tr.is_axis_angle {
+                    axis_angle_half_to_quat(rx, ry, rz)
+                } else {
+                    euler_zyx_to_quat(rx, ry, rz)
+                };
+            }
+
+            let s0 = rest_poses[bi].scale;
+            out_poses[bi].scale = [
+                tr.channels[6].as_ref().map_or(s0[0], |c| c.eval(frame)),
+                tr.channels[7].as_ref().map_or(s0[1], |c| c.eval(frame)),
+                tr.channels[8].as_ref().map_or(s0[2], |c| c.eval(frame)),
+            ];
         }
     }
 }
@@ -473,64 +720,127 @@ struct PreparedSkinMesh {
 struct SkinBoneMeta {
     flags: u32,
     parent: i16,
-    rest_trs: [f32; 9],
+    rest_euler: [f32; 3],
     inv_bind: [f32; 12],
 }
 
 /// Animated 3D Pokémon instance holding bind-pose skinning buffers, pre-resolved in-game
-/// `GF1` battle (`PB`) and Pokémon-Amie (`PK`) clips, and reusable scratch arrays for
-/// zero-churn 30 Hz CPU skinning across all 721 Gen 1–6 Pokémon.
+/// `GF1` battle/Amie (`PB`/`PK`) and BYOD Sun/Moon overworld (`GFL2`) Idle/Walk/Run clips,
+/// with quaternion blending and zero-churn 30 Hz CPU skinning across all 721 Gen 1–6 Pokémon.
 #[derive(Debug, Clone)]
 pub struct PokemonAnimator {
     bones: Vec<SkinBoneMeta>,
     prepared_meshes: Vec<PreparedSkinMesh>,
     working_model: Scene3DModel,
-    base_min_y: f32,
-    base_height: f32,
-    base_max_radius: f32,
 
     idle_clip: Option<ResolvedMotion>,
+    sm_walk_clip: Option<ResolvedMotion>,
+    sm_run_clip: Option<ResolvedMotion>,
     cheer_clip: Option<ResolvedMotion>,
     pub clip_count: usize,
+    has_sm_walk: bool,
 
     idle_frame: f32,
+    walk_frame: f32,
+    run_frame: f32,
     cheer_frame: f32,
     cheer_active: bool,
     force_pose: bool,
     cheer_blend: f32,
     walk_blend: f32,
+    run_blend: f32,
     frame_div: u32,
 
     // Scratch buffers reused every 30 Hz skinning tick
-    rest_trs: Vec<[f32; 9]>,
-    blend_trs: Vec<[f32; 9]>,
-    cheer_trs: Vec<[f32; 9]>,
+    rest_eulers: Vec<[f32; 3]>,
+    rest_poses: Vec<BonePose>,
+    blend_poses: Vec<BonePose>,
+    tmp_poses: Vec<BonePose>,
     world_mats: Vec<[f32; 12]>,
     skin_mats: Vec<[f32; 12]>,
     last_snapshot: Arc<Scene3DModel>,
 }
 
 #[inline]
-fn lerp_shortest_angle(a: f32, b: f32, t: f32) -> f32 {
-    let d = (b - a + PI).rem_euclid(TAU) - PI;
-    a + d * t
+fn euler_zyx_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
+    let (sx, cx) = (rx * 0.5).sin_cos();
+    let (sy, cy) = (ry * 0.5).sin_cos();
+    let (sz, cz) = (rz * 0.5).sin_cos();
+    [
+        cz * sx * cy - sz * cx * sy,
+        cz * cx * sy + sz * sx * cy,
+        sz * cx * cy - cz * sx * sy,
+        cz * cx * cy + sz * sx * sy,
+    ]
 }
 
-fn blend_trs_array(dst: &mut [[f32; 9]], other: &[[f32; 9]], weight: f32) {
+#[inline]
+fn axis_angle_half_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
+    let len = (rx * rx + ry * ry + rz * rz).sqrt();
+    if len <= 1e-6 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let (s, c) = len.sin_cos();
+    let inv = s / len;
+    [rx * inv, ry * inv, rz * inv, c]
+}
+
+#[inline]
+fn nlerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if dot < 0.0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    let one_m = 1.0 - t;
+    let q = [
+        a[0] * one_m + b[0] * t,
+        a[1] * one_m + b[1] * t,
+        a[2] * one_m + b[2] * t,
+        a[3] * one_m + b[3] * t,
+    ];
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-6 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        a
+    }
+}
+
+fn quat_trs_to_3x4(scale: [f32; 3], q: [f32; 4], trans: [f32; 3]) -> [f32; 12] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    [
+        (1.0 - 2.0 * (yy + zz)) * scale[0],
+        2.0 * (xy - wz) * scale[1],
+        2.0 * (xz + wy) * scale[2],
+        trans[0],
+        2.0 * (xy + wz) * scale[0],
+        (1.0 - 2.0 * (xx + zz)) * scale[1],
+        2.0 * (yz - wx) * scale[2],
+        trans[1],
+        2.0 * (xz - wy) * scale[0],
+        2.0 * (yz + wx) * scale[1],
+        (1.0 - 2.0 * (xx + yy)) * scale[2],
+        trans[2],
+    ]
+}
+
+fn blend_poses(dst: &mut [BonePose], other: &[BonePose], weight: f32) {
     let one_m = 1.0 - weight;
     for (d, o) in dst.iter_mut().zip(other.iter()) {
-        // Translation [0..3]
         for k in 0..3 {
-            d[k] = d[k] * one_m + o[k] * weight;
+            d.trans[k] = d.trans[k] * one_m + o.trans[k] * weight;
+            d.scale[k] = d.scale[k] * one_m + o.scale[k] * weight;
         }
-        // Euler rotation [3..6]
-        for k in 3..6 {
-            d[k] = lerp_shortest_angle(d[k], o[k], weight);
-        }
-        // Scale [6..9]
-        for k in 6..9 {
-            d[k] = d[k] * one_m + o[k] * weight;
-        }
+        d.rot = nlerp_quat(d.rot, o.rot, weight);
     }
 }
 
@@ -574,35 +884,32 @@ fn pick_cheer_clip<'a>(pack: &'a Gf1MotionPack, exclude_slot: Option<u16>) -> Op
 
 impl PokemonAnimator {
     /// Builds a ready-to-step skeletal animator from a skinned BCH model, resolved textures,
-    /// and optional battle (`PB`) / overworld (`PK`) `GF1MotionPack` data.
+    /// XY `PB`/`PK` packs, and optional BYOD Sun/Moon `GFL2` Idle/Walk/Run motions.
     pub fn build(
         skinned: &ExtractedBchSkinnedModel,
         mesh_textures: &[Option<Scene3DTexture>],
         mesh_alpha: &[bool],
         pb_pack: Option<&Gf1MotionPack>,
         pk_pack: Option<&Gf1MotionPack>,
+        sm_clips: Option<&SmMotionSet>,
     ) -> Option<Self> {
         let mut bone_metas = Vec::with_capacity(skinned.bones.len());
-        let mut rest_trs = Vec::with_capacity(skinned.bones.len());
+        let mut rest_eulers = Vec::with_capacity(skinned.bones.len());
+        let mut rest_poses = Vec::with_capacity(skinned.bones.len());
         for b in &skinned.bones {
-            let trs = [
-                b.translation[0],
-                b.translation[1],
-                b.translation[2],
-                b.rotation[0],
-                b.rotation[1],
-                b.rotation[2],
-                b.scale[0],
-                b.scale[1],
-                b.scale[2],
-            ];
+            let pose = BonePose {
+                trans: b.translation,
+                rot: euler_zyx_to_quat(b.rotation[0], b.rotation[1], b.rotation[2]),
+                scale: b.scale,
+            };
             bone_metas.push(SkinBoneMeta {
                 flags: b.flags,
                 parent: b.parent,
-                rest_trs: trs,
+                rest_euler: b.rotation,
                 inv_bind: b.inv_bind,
             });
-            rest_trs.push(trs);
+            rest_eulers.push(b.rotation);
+            rest_poses.push(pose);
         }
 
         let num_bones = bone_metas.len();
@@ -689,8 +996,6 @@ impl PokemonAnimator {
             return None;
         }
 
-        // Select idle clip (battle PB slot 1 -> PB first -> PK slot 1 -> PK first)
-        // and cheer clip (battle PB slots 4, 5, 6, 2, 3 excluding idle -> PK fallback)
         let mut idle_slot_picked: Option<u16> = None;
         let idle_raw = pb_pack
             .and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty()))
@@ -705,11 +1010,29 @@ impl PokemonAnimator {
             .and_then(pick_amie_cheer)
             .or_else(|| pb_pack.and_then(|p| pick_cheer_clip(p, idle_slot_picked)));
 
-        let idle_clip = idle_raw
-            .filter(|_| !skinned.bones.is_empty())
-            .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones));
+        let has_bones = !skinned.bones.is_empty();
+        let sm_walk_clip = sm_clips
+            .and_then(|s| s.walk.as_ref())
+            .filter(|_| has_bones)
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true));
+        let sm_run_clip = sm_clips
+            .and_then(|s| s.run.as_ref())
+            .filter(|_| has_bones)
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true));
+        let has_sm_walk = sm_walk_clip.is_some() || sm_run_clip.is_some();
+
+        let sm_idle_clip = sm_clips
+            .and_then(|s| s.idle.as_ref())
+            .filter(|_| has_bones && has_sm_walk)
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, false));
+
+        let idle_clip = sm_idle_clip.or_else(|| {
+            idle_raw
+                .filter(|_| has_bones)
+                .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones))
+        });
         let cheer_clip = cheer_raw
-            .filter(|_| !skinned.bones.is_empty())
+            .filter(|_| has_bones)
             .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones));
 
         let mut clip_count = 0usize;
@@ -726,8 +1049,8 @@ impl PokemonAnimator {
             height: 1.0,
             max_radius: 1.0,
         };
-        let blend_trs = rest_trs.clone();
-        let cheer_trs = rest_trs.clone();
+        let blend_poses = rest_poses.clone();
+        let tmp_poses = rest_poses.clone();
         let world_mats = vec![identity_3x4(); num_bones];
         let skin_mats = vec![identity_3x4(); num_bones];
         let last_snapshot = Arc::new(working_model.clone());
@@ -736,22 +1059,26 @@ impl PokemonAnimator {
             bones: bone_metas,
             prepared_meshes,
             working_model,
-            base_min_y: 0.0,
-            base_height: 1.0,
-            base_max_radius: 1.0,
             idle_clip,
+            sm_walk_clip,
+            sm_run_clip,
             cheer_clip,
             clip_count,
+            has_sm_walk,
             idle_frame: 0.0,
+            walk_frame: 0.0,
+            run_frame: 0.0,
             cheer_frame: 0.0,
             cheer_active: false,
             force_pose: false,
             cheer_blend: 0.0,
             walk_blend: 0.0,
+            run_blend: 0.0,
             frame_div: 0,
-            rest_trs,
-            blend_trs,
-            cheer_trs,
+            rest_eulers,
+            rest_poses,
+            blend_poses,
+            tmp_poses,
             world_mats,
             skin_mats,
             last_snapshot,
@@ -760,19 +1087,20 @@ impl PokemonAnimator {
         // Evaluate initial frame (idle frame 0 or rest pose) and capture grounded bounding box once
         anim.skin_current_pose();
         let (min_y, max_y, max_r) = compute_bounds(&anim.working_model.submeshes);
-        anim.base_min_y = min_y;
-        anim.base_height = (max_y - min_y).max(0.01);
-        anim.base_max_radius = max_r.max(0.01);
-        anim.working_model.min_y = anim.base_min_y;
-        anim.working_model.height = anim.base_height;
-        anim.working_model.max_radius = anim.base_max_radius;
+        anim.working_model.min_y = min_y;
+        anim.working_model.height = (max_y - min_y).max(0.01);
+        anim.working_model.max_radius = max_r.max(0.01);
         anim.last_snapshot = Arc::new(anim.working_model.clone());
 
         Some(anim)
     }
 
     pub fn has_skeletal_clips(&self) -> bool {
-        self.idle_clip.is_some()
+        self.idle_clip.is_some() || self.has_sm_walk
+    }
+
+    pub fn has_sm_walk_clips(&self) -> bool {
+        self.has_sm_walk
     }
 
     pub fn has_cheer_clip(&self) -> bool {
@@ -791,10 +1119,14 @@ impl PokemonAnimator {
         }
     }
 
-    /// Advances real in-game skeletal playback (`PB` battle idle / `PK` Amie cheer) at 30 Hz.
-    pub fn step(&mut self, is_walking: bool) -> Arc<Scene3DModel> {
-        let target_walk = if is_walking { 1.0 } else { 0.0 };
-        self.walk_blend += (target_walk - self.walk_blend) * 0.20;
+    /// Advances authentic Idle / Walk / Run / Cheer playback at 30 Hz from follower speed.
+    pub fn step(&mut self, move_speed: f32) -> Arc<Scene3DModel> {
+        let moving = move_speed > 0.25;
+        let running = move_speed >= 2.6 && self.sm_run_clip.is_some();
+        let target_walk = if moving { 1.0 } else { 0.0 };
+        let target_run = if running { 1.0 } else { 0.0 };
+        self.walk_blend += (target_walk - self.walk_blend) * 0.22;
+        self.run_blend += (target_run - self.run_blend) * 0.18;
 
         if !self.has_skeletal_clips() && !self.cheer_active && self.cheer_blend <= 0.0 {
             return Arc::clone(&self.last_snapshot);
@@ -809,9 +1141,22 @@ impl PokemonAnimator {
 
         let dt_frames = 1.0f32;
         if let Some(idle) = &self.idle_clip {
-            let speed = 1.0 + self.walk_blend * 0.35;
+            let speed = if self.has_sm_walk {
+                1.0
+            } else {
+                1.0 + self.walk_blend * 0.35
+            };
             self.idle_frame = (self.idle_frame + dt_frames * speed) % idle.frames_count;
         }
+        if let Some(walk) = &self.sm_walk_clip {
+            let pace = (0.85 + move_speed * 0.35).clamp(0.85, 1.85);
+            self.walk_frame = (self.walk_frame + dt_frames * pace) % walk.frames_count;
+        }
+        if let Some(run) = &self.sm_run_clip {
+            let pace = (0.90 + move_speed * 0.25).clamp(0.90, 1.95);
+            self.run_frame = (self.run_frame + dt_frames * pace) % run.frames_count;
+        }
+
         if self.cheer_active {
             if let Some(cheer) = &self.cheer_clip {
                 self.cheer_frame += dt_frames;
@@ -840,48 +1185,83 @@ impl PokemonAnimator {
             return;
         }
 
-        // 1. Evaluate base pose (in-game idle clip or rest TRS — never custom per-bone overrides)
-        self.blend_trs.copy_from_slice(&self.rest_trs);
+        // 1. Base Idle pose (Sun/Moon overworld idle when Walk/Run active, else XY battle idle)
+        self.blend_poses.copy_from_slice(&self.rest_poses);
         if let Some(idle) = &self.idle_clip {
-            idle.apply_at(self.idle_frame, &mut self.blend_trs);
+            idle.apply_at(
+                self.idle_frame,
+                &self.rest_eulers,
+                &self.rest_poses,
+                &mut self.blend_poses,
+            );
         }
 
-        // 2. Smoothly cross-fade in-game Amie/battle cheer clip if active
-        if self.cheer_blend > 0.005 {
-            if let Some(cheer) = &self.cheer_clip {
-                self.cheer_trs.copy_from_slice(&self.rest_trs);
-                cheer.apply_at(self.cheer_frame, &mut self.cheer_trs);
-                blend_trs_array(&mut self.blend_trs, &self.cheer_trs, self.cheer_blend);
+        // 2. Smooth quaternion NLERP into genuine Sun/Moon Walk cycle
+        if self.walk_blend > 0.005 {
+            if let Some(walk) = &self.sm_walk_clip {
+                self.tmp_poses.copy_from_slice(&self.rest_poses);
+                walk.apply_at(
+                    self.walk_frame,
+                    &self.rest_eulers,
+                    &self.rest_poses,
+                    &mut self.tmp_poses,
+                );
+                blend_poses(&mut self.blend_poses, &self.tmp_poses, self.walk_blend);
             }
         }
 
-        // 3. Forward kinematics + skinning matrices (exact 3DS IsSegmentScaleCompensate + IsWorldSpace)
+        // 3. Smooth quaternion NLERP into Sun/Moon Run cycle at high speeds / skates
+        if self.run_blend > 0.005 {
+            if let Some(run) = &self.sm_run_clip {
+                self.tmp_poses.copy_from_slice(&self.rest_poses);
+                run.apply_at(
+                    self.run_frame,
+                    &self.rest_eulers,
+                    &self.rest_poses,
+                    &mut self.tmp_poses,
+                );
+                blend_poses(&mut self.blend_poses, &self.tmp_poses, self.run_blend);
+            }
+        }
+
+        // 4. Cross-fade in-game Amie / battle cheer clip on A-button interact
+        if self.cheer_blend > 0.005 {
+            if let Some(cheer) = &self.cheer_clip {
+                self.tmp_poses.copy_from_slice(&self.rest_poses);
+                cheer.apply_at(
+                    self.cheer_frame,
+                    &self.rest_eulers,
+                    &self.rest_poses,
+                    &mut self.tmp_poses,
+                );
+                blend_poses(&mut self.blend_poses, &self.tmp_poses, self.cheer_blend);
+            }
+        }
+
+        // 5. Forward kinematics + skinning matrices (exact 3DS IsSegmentScaleCompensate + IsWorldSpace)
         let active_motion = if self.cheer_blend > 0.5 {
             self.cheer_clip.as_ref()
         } else {
             self.idle_clip.as_ref()
         };
         for (bi, meta) in self.bones.iter().enumerate() {
-            let t = &self.blend_trs[bi];
-            let trans = [t[0], t[1], t[2]];
-            let rot = [t[3], t[4], t[5]];
-            let scale = [t[6], t[7], t[8]];
+            let p = &self.blend_poses[bi];
             let has_parent = meta.parent >= 0 && (meta.parent as usize) < bi;
             let parent_idx = meta.parent as usize;
 
             let local = if has_parent && (meta.flags & H3D_BONE_FLAG_SEGMENT_SCALE_COMPENSATE) != 0 {
-                let ps = &self.blend_trs[parent_idx][6..9];
-                let mut rs = trs_to_3x4(scale, rot, [0.0; 3]);
+                let ps = &self.blend_poses[parent_idx].scale;
+                let mut rs = quat_trs_to_3x4(p.scale, p.rot, [0.0; 3]);
                 for r in 0..3 {
                     let inv = if ps[r].abs() > 1e-6 { 1.0 / ps[r] } else { 1.0 };
                     rs[r * 4] *= inv;
                     rs[r * 4 + 1] *= inv;
                     rs[r * 4 + 2] *= inv;
-                    rs[r * 4 + 3] = trans[r];
+                    rs[r * 4 + 3] = p.trans[r];
                 }
                 rs
             } else {
-                trs_to_3x4(scale, rot, trans)
+                quat_trs_to_3x4(p.scale, p.rot, p.trans)
             };
 
             let mut wm = if has_parent {
@@ -893,9 +1273,9 @@ impl PokemonAnimator {
                 .and_then(|m| m.world_space_flags.get(bi).copied())
                 .unwrap_or(false);
             if is_world {
-                wm[3] = trans[0];
-                wm[7] = trans[1];
-                wm[11] = trans[2];
+                wm[3] = p.trans[0];
+                wm[7] = p.trans[1];
+                wm[11] = p.trans[2];
             }
             self.world_mats[bi] = wm;
             self.skin_mats[bi] = mul_3x4(&wm, &meta.inv_bind);
@@ -1102,6 +1482,87 @@ pub(crate) mod test_helpers {
 
         pack
     }
+
+    pub fn build_synthetic_gfl2_motion(
+        bone_name: &str,
+        tx_end: f32,
+        axis_angle_ry_end: f32,
+        ty_quant_end: f32,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0006_0000u32.to_le_bytes()); // Magic
+        out.extend_from_slice(&2u32.to_le_bytes()); // Section count: SubHeader + SkeletalAnim
+        // Section 0 (offset 8..20), Section 1 (offset 20..32)
+        let sub_addr = 32u32;
+        let skel_addr = 60u32;
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&sub_addr.to_le_bytes());
+
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&skel_addr.to_le_bytes());
+
+        // SubHeader at offset 32 (16 bytes + 12 pad = 28 bytes -> offset 60): FramesCount = 10
+        out.extend_from_slice(&10u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        while out.len() < skel_addr as usize {
+            out.push(0);
+        }
+
+        // SkeletalAnim at offset 60
+        out.extend_from_slice(&1u32.to_le_bytes()); // BoneNamesCount = 1
+        let name_bytes = bone_name.as_bytes();
+        let names_len_raw = 1 + name_bytes.len();
+        let names_len_aligned = (names_len_raw + 3) & !3;
+        out.extend_from_slice(&(names_len_aligned as u32).to_le_bytes());
+        out.push(name_bytes.len() as u8);
+        out.extend_from_slice(name_bytes);
+        while out.len() < (skel_addr as usize + 8 + names_len_aligned) {
+            out.push(0);
+        }
+
+        // Bone track: IsAxisAngle (bit 31 = 0),
+        // elem 4 (Ry) = Const(axis_angle_ry_end) (mode 3 << 12),
+        // elem 6 (Tx) = Float32 Hermite (mode 5 << 18),
+        // elem 7 (Ty) = Quant u16 Hermite (mode 4 << 21)
+        let flags: u32 = (3u32 << (4 * 3)) | (5u32 << (6 * 3)) | (4u32 << (7 * 3));
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // length
+
+        // Elem 4 (Const f32)
+        out.extend_from_slice(&axis_angle_ry_end.to_le_bytes());
+
+        // Elem 6 (Float32 Hermite: 2 keys frames 0, 10 -> Tx 0..tx_end)
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.push(0);
+        out.push(10);
+        while (out.len() & 3) != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&0.0f32.to_le_bytes());
+        out.extend_from_slice(&0.0f32.to_le_bytes());
+        out.extend_from_slice(&tx_end.to_le_bytes());
+        out.extend_from_slice(&0.0f32.to_le_bytes());
+
+        // Elem 7 (Quantized u16 Hermite: frames 0, 10 -> Ty 0..ty_quant_end)
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.push(0);
+        out.push(10);
+        while (out.len() & 3) != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&ty_quant_end.to_le_bytes()); // val_scale
+        out.extend_from_slice(&0.0f32.to_le_bytes()); // val_offset
+        out.extend_from_slice(&0.0f32.to_le_bytes()); // slope_scale
+        out.extend_from_slice(&0.0f32.to_le_bytes()); // slope_offset
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1214,7 +1675,7 @@ mod tests {
                 }],
             }],
         };
-        let mut animator = PokemonAnimator::build(&skinned, &[None], &[false], Some(&pb), None)
+        let mut animator = PokemonAnimator::build(&skinned, &[None], &[false], Some(&pb), None, None)
             .expect("animator");
         assert!(animator.has_skeletal_clips());
 
@@ -1226,9 +1687,64 @@ mod tests {
 
         // Advancing real GF1 clip moves smooth vertex 2 along Child's animated Linear Tx track
         for _ in 0..4 {
-            animator.step(true);
+            animator.step(1.2);
         }
-        let stepped = animator.step(true);
+        let stepped = animator.step(1.2);
         assert!(stepped.submeshes[0].positions[2][0] > 0.25);
+    }
+
+    #[test]
+    fn parses_synthetic_gfl2_motion_axis_angle_and_quantized_hermite() {
+        // Axis-angle half-vector with len = FRAC_PI_2 / 2 rotates +Z -> +X (pi/2 around Y)
+        let half_ry = FRAC_PI_2 * 0.5;
+        let raw = test_helpers::build_synthetic_gfl2_motion("Child", 3.0, half_ry, 6.0);
+        let mot = parse_gfl2_motion(&raw).expect("valid GFL2 GFMotion");
+        assert_eq!(mot.frames_count, 10);
+        assert_eq!(mot.bones.len(), 1);
+        assert!(mot.bones[0].is_axis_angle);
+        assert!((mot.bones[0].channels[0].as_ref().unwrap().eval(10.0) - 3.0).abs() < 1e-4);
+        assert!((mot.bones[0].channels[1].as_ref().unwrap().eval(10.0) - 6.0).abs() < 1e-3);
+
+        // Verify root-XZ lock preserves rest Tx/Tz on Origin while rotating Child via AxisAngle
+        let bch_bones = vec![
+            BchBone {
+                name: "Origin".to_owned(),
+                flags: 0,
+                parent: -1,
+                scale: [1.0, 1.0, 1.0],
+                rotation: [0.0; 3],
+                translation: [0.0; 3],
+                inv_bind: identity_3x4(),
+            },
+            BchBone {
+                name: "Child".to_owned(),
+                flags: 0,
+                parent: 0,
+                scale: [1.0, 1.0, 1.0],
+                rotation: [0.0; 3],
+                translation: [0.0; 3],
+                inv_bind: identity_3x4(),
+            },
+        ];
+        let origin_raw = test_helpers::build_synthetic_gfl2_motion("Origin", 10.0, half_ry, 2.0);
+        let origin_mot = parse_gfl2_motion(&origin_raw).expect("valid Origin motion");
+        let resolved = ResolvedMotion::from_gfl2(&origin_mot, &bch_bones, true);
+        let rest_eulers = vec![[0.0; 3]; 2];
+        let rest_poses = vec![
+            BonePose {
+                trans: [0.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0; 3],
+            };
+            2
+        ];
+        let mut out = rest_poses.clone();
+        resolved.apply_at(10.0, &rest_eulers, &rest_poses, &mut out);
+        // Root Tx stays locked at 0.0 while Ty (2.0) and AxisAngle pi/2 quat apply!
+        assert!(out[0].trans[0].abs() < 1e-5);
+        assert!((out[0].trans[1] - 2.0).abs() < 1e-3);
+        let expected_q = axis_angle_half_to_quat(0.0, half_ry, 0.0);
+        assert!((out[0].rot[1] - expected_q[1]).abs() < 1e-4);
+        assert!((out[0].rot[3] - expected_q[3]).abs() < 1e-4);
     }
 }

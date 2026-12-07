@@ -1225,7 +1225,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 if let Some(dir) = files_dir.as_deref().or(data_dir) {
                     crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg, settings.language as u8);
                 }
-                follower.attach_title(title);
+                follower.attach_title(title, files_dir.as_deref().or(data_dir));
             })
             .map_err(|e| e.to_string())?;
             loaded.set_clock_override(pz_cfg.clock_override_hour_min());

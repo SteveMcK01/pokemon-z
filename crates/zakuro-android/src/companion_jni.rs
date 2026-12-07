@@ -2,7 +2,7 @@
 
 use crate::{
     pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map, pokexy_pc,
-    pokexy_save, pokexy_types,
+    pokexy_save, pokexy_sm_anim, pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
@@ -393,4 +393,35 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeGr
     _: JObject<'_>,
 ) {
     pokexy_live::request_grant_skateboard();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeImportSmWalkPackFd(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    fd: jint,
+    files_dir: JString<'_>,
+) -> jstring {
+    let Ok(dir_str): Result<String, _> = env.get_string(&files_dir).map(Into::into) else {
+        return return_json(env, &error_json("invalid filesDir path"));
+    };
+    let cache_path = pokexy_sm_anim::default_cache_path(Path::new(&dir_str));
+    let json = match pokexy_sm_anim::import_sm_walk_pack_from_fd(fd, &cache_path) {
+        Ok(sum) => serde_json::to_string(&sum).unwrap_or_else(|e| error_json(&e.to_string())),
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeSmWalkPackStatusJson(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    files_dir: JString<'_>,
+) -> jstring {
+    let Ok(dir_str): Result<String, _> = env.get_string(&files_dir).map(Into::into) else {
+        return return_json(env, &error_json("invalid filesDir path"));
+    };
+    let cache_path = pokexy_sm_anim::default_cache_path(Path::new(&dir_str));
+    return_json(env, &pokexy_sm_anim::status_json(&cache_path))
 }

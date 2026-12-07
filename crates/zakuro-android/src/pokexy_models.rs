@@ -7,7 +7,9 @@
 use crate::garc::GarcIndex;
 use crate::pokexy_anim::{self, Gf1MotionPack, PokemonAnimator};
 use crate::pokexy_bch;
+use crate::pokexy_sm_anim::{self, SmWalkPackLibrary};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zakuro_fs::{RomImage, Title};
 use zakuro_gpu::scene3d::{Scene3DModel, Scene3DSubMesh, Scene3DTexture};
@@ -36,6 +38,9 @@ pub struct PokemonModelLibrary {
     found_entries: HashMap<(u16, u8), Option<usize>>,
     cache: HashMap<(u16, u8, bool), Option<Arc<Scene3DModel>>>,
     anim_cache: HashMap<(u16, u8, bool), Option<PokemonAnimator>>,
+    sm_pack_path: Option<PathBuf>,
+    sm_walk: Option<SmWalkPackLibrary>,
+    sm_gen: u32,
 }
 
 impl PokemonModelLibrary {
@@ -55,7 +60,29 @@ impl PokemonModelLibrary {
             found_entries: HashMap::new(),
             cache: HashMap::new(),
             anim_cache: HashMap::new(),
+            sm_pack_path: None,
+            sm_walk: None,
+            sm_gen: 0,
         })
+    }
+
+    pub fn attach_sm_walk_pack(&mut self, files_dir: &Path) {
+        let path = pokexy_sm_anim::default_cache_path(files_dir);
+        self.sm_walk = SmWalkPackLibrary::open(&path);
+        self.sm_pack_path = Some(path);
+        self.sm_gen = pokexy_sm_anim::pack_generation();
+        self.anim_cache.clear();
+    }
+
+    pub fn check_sm_walk_pack_reload(&mut self) -> bool {
+        let cur_gen = pokexy_sm_anim::pack_generation();
+        if cur_gen == self.sm_gen {
+            return false;
+        }
+        self.sm_gen = cur_gen;
+        self.sm_walk = self.sm_pack_path.as_deref().and_then(SmWalkPackLibrary::open);
+        self.anim_cache.clear();
+        true
     }
 
     pub fn entry_count(&self) -> usize {
@@ -71,6 +98,9 @@ impl PokemonModelLibrary {
             found_entries: HashMap::new(),
             cache: HashMap::new(),
             anim_cache: HashMap::new(),
+            sm_pack_path: None,
+            sm_walk: None,
+            sm_gen: 0,
         })
     }
 
@@ -413,9 +443,13 @@ impl PokemonModelLibrary {
             self.resolve_model_slots(species, form)?;
 
         let mut extracted_skinned = None;
+        let mut xy_pm_tag = None;
         let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
         if let Some(bytes) = self.entry_bytes(model_entry) {
             pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                if xy_pm_tag.is_none() {
+                    xy_pm_tag = pokexy_bch::extract_bch_pm_tag(bch);
+                }
                 if extracted_skinned.is_none() {
                     if let Some(sk) = pokexy_bch::extract_bch_skinned_model(bch) {
                         extracted_skinned = Some(sk);
@@ -464,12 +498,17 @@ impl PokemonModelLibrary {
         } else {
             None
         };
+        let sm_clips = self
+            .sm_walk
+            .as_ref()
+            .and_then(|s| s.get_motions(species, form, xy_pm_tag));
         let anim = PokemonAnimator::build(
             &skinned,
             &mesh_textures,
             &mesh_alpha,
             pb_pack.as_ref(),
             pk_pack.as_ref(),
+            sm_clips.as_ref(),
         )?;
         log::info!(
             "3D Follower: animated #{species:03} f{form} (entry {model_entry}) -> bones={} pb_clips={} pk_clips={} skeletal={}",
@@ -850,9 +889,9 @@ mod tests {
 
         let f0 = anim.rest_snapshot();
         let p0 = f0.submeshes[0].positions[0];
-        let mut moved = anim.step(true);
+        let mut moved = anim.step(1.2);
         for _ in 0..4 {
-            moved = anim.step(true);
+            moved = anim.step(1.2);
         }
         assert_eq!(moved.submeshes.len(), f0.submeshes.len());
         let p1 = moved.submeshes[0].positions[0];

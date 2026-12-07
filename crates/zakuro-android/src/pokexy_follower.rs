@@ -9,6 +9,7 @@ use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_live::{self, SituationPose};
 use crate::pokexy_models::PokemonModelLibrary;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use zakuro_fs::Title;
 use zakuro_gpu::scene3d::{Scene3DCameraHint, Scene3DInstance, Scene3DModel};
@@ -43,6 +44,7 @@ pub struct FollowerController {
     current_yaw: f32,
     walk_phase: f32,
     walk_bob_blend: f32,
+    last_move_speed: f32,
     is_walking: bool,
     interact_hop: f32,
     prev_a_pressed: bool,
@@ -70,6 +72,7 @@ impl FollowerController {
             current_yaw: 0.0,
             walk_phase: 0.0,
             walk_bob_blend: 0.0,
+            last_move_speed: 0.0,
             is_walking: false,
             interact_hop: 0.0,
             prev_a_pressed: false,
@@ -81,9 +84,13 @@ impl FollowerController {
         }
     }
 
-    pub fn attach_title(&mut self, title: &Title) {
+    pub fn attach_title(&mut self, title: &Title, files_dir: Option<&Path>) {
         self.clear();
-        self.library = PokemonModelLibrary::open(title);
+        let mut lib = PokemonModelLibrary::open(title);
+        if let (Some(l), Some(dir)) = (lib.as_mut(), files_dir) {
+            l.attach_sm_walk_pack(dir);
+        }
+        self.library = lib;
         let n = self.library.as_ref().map_or(0, |l| l.entry_count());
         set_status(if n > 0 {
             format!("Library indexed ({n} entries)")
@@ -97,6 +104,7 @@ impl FollowerController {
         self.last_zone_id = -1;
         self.last_player_pos = None;
         self.walk_bob_blend = 0.0;
+        self.last_move_speed = 0.0;
         self.interact_hop = 0.0;
         self.active_key = None;
         self.active_model = None;
@@ -149,6 +157,17 @@ impl FollowerController {
             return;
         };
 
+        // Hot-reload newly imported BYOD Sun/Moon Walk/Run pack without rebooting the ROM
+        if update_diag {
+            if self
+                .library
+                .as_mut()
+                .is_some_and(PokemonModelLibrary::check_sm_walk_pack_reload)
+            {
+                self.active_key = None;
+            }
+        }
+
         // Load/cache the real 3D model + skeletal animator when party lead changes (NEVER per-frame!)
         let key = (species, form, is_shiny);
         if self.active_key != Some(key) {
@@ -195,16 +214,18 @@ impl FollowerController {
             }
         }
 
-        let (model, has_skeletal, has_cheer, clips) = if let Some(anim) = self.active_animator.as_mut() {
-            (
-                anim.step(self.is_walking),
-                anim.has_skeletal_clips(),
-                anim.has_cheer_clip(),
-                anim.clip_count,
-            )
-        } else {
-            (static_model, false, false, 0)
-        };
+        let (model, has_skeletal, has_sm_walk, has_cheer, clips) =
+            if let Some(anim) = self.active_animator.as_mut() {
+                (
+                    anim.step(self.last_move_speed),
+                    anim.has_skeletal_clips(),
+                    anim.has_sm_walk_clips(),
+                    anim.has_cheer_clip(),
+                    anim.clip_count,
+                )
+            } else {
+                (static_model, false, false, false, 0)
+            };
 
         if update_diag {
             let st = gpu.scene3d_stats();
@@ -227,8 +248,13 @@ impl FollowerController {
                     st.draws_scanned, st.proj_seen, st.view_seen
                 )
             };
+            let anim_tag = if has_sm_walk {
+                format!("a{clips}+SM")
+            } else {
+                format!("a{clips}")
+            };
             set_status(format!(
-                "#{species:03}{} ({sm}m/{vc}v/{tc}t a{clips} w{ws},{wt} y{:.1}) · {cam}",
+                "#{species:03}{} ({sm}m/{vc}v/{tc}t {anim_tag} w{ws},{wt} y{:.1}) · {cam}",
                 if is_shiny { "★" } else { "" },
                 self.current_pos[1],
             ));
@@ -247,7 +273,11 @@ impl FollowerController {
             0.0
         };
         let base_hop = if has_cheer { hop_y * 0.25 } else { hop_y };
-        let trot_bob = self.walk_phase.sin().abs() * 0.65 * self.walk_bob_blend;
+        let trot_bob = if has_sm_walk {
+            0.0
+        } else {
+            self.walk_phase.sin().abs() * 0.65 * self.walk_bob_blend
+        };
         let walk_bob = trot_bob + base_hop;
         let tilt_rad = if has_skeletal {
             0.0
@@ -273,6 +303,7 @@ impl FollowerController {
 
     /// Pure kinematics step for player trail tracking, warp reset, smooth yaw, and hop trigger.
     pub(crate) fn step_pose(&mut self, pose: &SituationPose, a_just_pressed: bool) {
+        let prev_follower_pos = self.current_pos;
         let p_pos = [pose.world_x, pose.world_y, pose.world_z];
         let zone = pose.zone_id as i32;
         let player_yaw = (pose.rot as f32) * std::f32::consts::TAU / 65536.0;
@@ -293,6 +324,8 @@ impl FollowerController {
             self.current_pos = back;
             self.current_yaw = player_yaw;
             self.is_walking = false;
+            self.last_move_speed = 0.0;
+            self.walk_bob_blend = 0.0;
             self.last_zone_id = zone;
             self.last_player_pos = Some(p_pos);
             return;
@@ -393,6 +426,11 @@ impl FollowerController {
             // Hop cheerfully when player interacts nearby
             self.interact_hop = 1.0;
         }
+        self.last_move_speed = if self.is_walking {
+            dist_xz(prev_follower_pos, self.current_pos)
+        } else {
+            0.0
+        };
     }
 }
 
