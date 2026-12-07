@@ -239,10 +239,11 @@ public final class Game extends NativeActivity {
             @Override public void openSettings() { openSettingsDirect(); }
             @Override public void openMenuHub(int initialTab, boolean openedByXButton) { openMenuHubDirect(initialTab, openedByXButton); }
         });
-        panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.START, true, -2, -2, dp(8), dp(34));
+        panel(pokezHud.locationView(), android.view.Gravity.TOP | android.view.Gravity.START, false, -2, -2, dp(10), dp(10));
+        panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.END, true, -2, -2, dp(10), dp(10));
         panel(pokezHud.repelBannerView(), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(8));
         panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(52));
-        panel(pokezHud.xMenuView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(52));
+        panel(pokezHud.xMenuView(), android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL, false, -2, -2, dp(10), 0);
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);
             String[] labels={"L","↑","↓","←","→","Select","Start","Y","X","B","A","R","ZL","ZR","L3","R3"};

@@ -762,26 +762,28 @@ impl FieldAndBattleController {
                     self.macro_queue.clear();
                     self.macro_queue.extend(build_button_tap_macro(PadState::B));
                 }
-                48 => {
+                48 | 49 | 50 => {
+                    let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
-                    toast = Some("Opened classic 3DS PSS screen".to_owned());
-                }
-                49 => {
-                    crate::one_screen::request_x_menu_open(false);
-                    crate::one_screen::request_raw_bottom(true);
-                    toast = Some("Opened classic 3DS Pokémon-Amie — use top arrows if needed".to_owned());
-                }
-                50 => {
-                    crate::one_screen::request_x_menu_open(false);
-                    crate::one_screen::request_raw_bottom(true);
-                    toast = Some("Opened classic 3DS Super Training — use top arrows if needed".to_owned());
+                    if was_x_open {
+                        self.macro_queue.clear();
+                        self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                    }
+                    toast = Some(match ui_act {
+                        48 => "Opened classic 3DS PSS screen".to_owned(),
+                        49 => "Opened classic 3DS Pokémon-Amie — use top arrows if needed".to_owned(),
+                        _ => "Opened classic 3DS Super Training — use top arrows if needed".to_owned(),
+                    });
                 }
                 51 if !in_battle => {
+                    let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_button_tap_macro(PadState::X));
+                    if !was_x_open {
+                        self.macro_queue.clear();
+                        self.macro_queue.extend(build_button_tap_macro(PadState::X));
+                    }
                     toast = Some("Classic 3DS screen open — tap Save to save your game".to_owned());
                 }
                 _ => {}
