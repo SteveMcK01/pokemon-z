@@ -350,7 +350,7 @@ impl PokemonModelLibrary {
         }
 
         // Normal textures (`6 + 8*m` in XY, `k + 1` in compact test GARC) + Shiny textures (`7 + 8*m` / `k + 2`)
-        let mut absorb_tex_entry = |entry_idx: usize| {
+        let absorb_tex_entry = |entry_idx: usize, dst: &mut HashMap<String, Scene3DTexture>| {
             if entry_idx >= count {
                 return;
             }
@@ -362,18 +362,18 @@ impl PokemonModelLibrary {
                         }
                     }
                     for (k, v) in pokexy_bch::extract_bch_textures(bch) {
-                        tex_map.insert(k, v);
+                        dst.insert(k, v);
                     }
                 });
             }
         };
 
-        absorb_tex_entry(norm_tex_entry);
+        absorb_tex_entry(norm_tex_entry, &mut tex_map);
         if used_entry0_table && tex_map.is_empty() {
-            absorb_tex_entry(model_entry + 1);
+            absorb_tex_entry(model_entry + 1, &mut tex_map);
         }
         if shiny {
-            absorb_tex_entry(shiny_tex_entry);
+            absorb_tex_entry(shiny_tex_entry, &mut tex_map);
         }
 
         // Measure overall rest-pose bounding box & drop shadow/outline helper geometry
