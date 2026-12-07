@@ -167,7 +167,7 @@ pub(crate) trait WildDataProvider {
 }
 
 struct LiveWildProvider<'a> {
-    library: &'a mut Option<PokemonModelLibrary>,
+    library: Option<&'a mut PokemonModelLibrary>,
 }
 
 impl WildDataProvider for LiveWildProvider<'_> {
@@ -192,7 +192,7 @@ impl WildDataProvider for LiveWildProvider<'_> {
     }
 
     fn load_visual(&mut self, species: u16, form: u8, shiny: bool) -> Option<LoadedWildVisual> {
-        let lib = self.library.as_mut()?;
+        let lib = self.library.as_deref_mut()?;
         if let Some(anim) = lib.load_animated(species, form, shiny) {
             Some(LoadedWildVisual::Animated(anim))
         } else {
@@ -261,7 +261,7 @@ impl WildOverworldController {
 
     pub fn step_frame(
         &mut self,
-        library: &mut Option<PokemonModelLibrary>,
+        library: Option<&mut PokemonModelLibrary>,
         pose: Option<SituationPose>,
         cfg: &PokeZConfig,
         in_battle: bool,
