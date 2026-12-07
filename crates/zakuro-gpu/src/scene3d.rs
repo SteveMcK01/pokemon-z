@@ -182,7 +182,7 @@ impl Scene3DState {
             return;
         }
         self.draws_scanned += 1;
-        if self.draws_scanned > 160 && self.captured.is_some() {
+        if self.draws_scanned > 96 || (self.draws_scanned > 48 && self.captured.is_some()) {
             return;
         }
 

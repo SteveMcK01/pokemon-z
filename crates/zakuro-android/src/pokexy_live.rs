@@ -21,8 +21,11 @@ static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
 static PENDING_GRANT_SKATEBOARD: AtomicBool = AtomicBool::new(false);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
+static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
 static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
+
+const FIELD_ROOT_ADDR: u32 = 0x08C5_4044;
 
 const KNOWN_SITUATION_ADDRS: [u32; 2] = [0x08C6_7190, 0x08C6_E884];
 /// Live `Situation6` struct in XY v1.5 RAM (`+0x02` current `zone_id`, `+0x06` rot, `+0x10/+0x14/+0x18` X/Y/Z).
@@ -100,6 +103,7 @@ pub struct LiveHudSnapshot {
     pub player_tx: f32,
     pub player_ty: f32,
     pub player_rot: u16,
+    pub pos_src: String,
     pub in_battle: bool,
     pub player_battler: Option<LivePlayerBattler>,
     pub enemy_battler: Option<PartyMonSummary>,
@@ -192,7 +196,14 @@ pub fn refresh_party_only(mem: &mut zakuro_core::memory::Memory) {
     if let Ok(mut guard) = LIVE_HUD.write() {
         if let Some(snap) = guard.as_mut() {
             snap.party = party;
+            publish_live_hud_json(snap);
         }
+    }
+}
+
+fn publish_live_hud_json(snap: &LiveHudSnapshot) {
+    if let Ok(json) = serde_json::to_string(snap) {
+        *LIVE_HUD_JSON.write().unwrap_or_else(|e| e.into_inner()) = json;
     }
 }
 
@@ -345,37 +356,38 @@ pub fn pin_pokeball_in_live_ram(
 }
 
 pub fn live_hud_json() -> String {
-    let guard = LIVE_HUD.read().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some(snap) => serde_json::to_string(snap).unwrap_or_else(|_| "{}".to_owned()),
-        None => serde_json::json!({
-            "zone_id": live_zone_id(),
-            "zone_source": live_zone_source(),
-            "ram_delta": live_ram_delta(),
-            "player_tx": 0.0,
-            "player_ty": 0.0,
-            "player_rot": 0,
-            "in_battle": false,
-            "player_battler": null,
-            "enemy_battler": null,
-            "party": [],
-            "daycare": [],
-            "egg_available": false,
-            "badges": 0,
-            "badge_mask": 0,
-            "owned_field_items": 0,
-            "active_field_borrow": null,
-            "level_cap": 12,
-            "hard_level_cap": false,
-            "repel_steps": 0,
-            "repel_item": 0,
-            "repel_prompt": false,
-            "repel_counts": [0, 0, 0],
-            "pokeballs": [],
-            "enemy_caught": null,
-        })
-        .to_string(),
+    let cached = LIVE_HUD_JSON.read().unwrap_or_else(|e| e.into_inner());
+    if !cached.is_empty() {
+        return cached.clone();
     }
+    serde_json::json!({
+        "zone_id": live_zone_id(),
+        "zone_source": live_zone_source(),
+        "ram_delta": live_ram_delta(),
+        "player_tx": 0.0,
+        "player_ty": 0.0,
+        "player_rot": 0,
+        "pos_src": "None",
+        "in_battle": false,
+        "player_battler": null,
+        "enemy_battler": null,
+        "party": [],
+        "daycare": [],
+        "egg_available": false,
+        "badges": 0,
+        "badge_mask": 0,
+        "owned_field_items": 0,
+        "active_field_borrow": null,
+        "level_cap": 12,
+        "hard_level_cap": false,
+        "repel_steps": 0,
+        "repel_item": 0,
+        "repel_prompt": false,
+        "repel_counts": [0, 0, 0],
+        "pokeballs": [],
+        "enemy_caught": null,
+    })
+    .to_string()
 }
 
 pub fn clear_live_zone() {
@@ -386,6 +398,9 @@ pub fn clear_live_zone() {
     PENDING_REPEL_ITEM.store(0, Ordering::Release);
     DISMISS_REPEL_FLAG.store(false, Ordering::Release);
     *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = None;
+    LIVE_HUD_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
+    *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn read_u8(mem: &mut zakuro_core::memory::Memory, addr: u32) -> Option<u8> {
@@ -635,9 +650,336 @@ fn read_daycare_slot(
     }
 }
 
+#[derive(Clone, Copy)]
+struct PosCandidate {
+    addr: u32,
+    init: [f32; 3],
+    is_camera: bool,
+    exact_dist: f32,
+}
+
+#[derive(Default)]
+struct FieldPosTracker {
+    last_zone_id: i32,
+    last_discover_frame: u32,
+    locked_addr: Option<u32>,
+    locked_is_camera: bool,
+    candidates: Vec<PosCandidate>,
+    prev_pos: Option<[f32; 3]>,
+    last_rot: u16,
+    last_src: &'static str,
+}
+
+trait RamRead {
+    fn read_bytes_checked(&mut self, addr: u32, out: &mut [u8]) -> bool;
+    fn read_u32_checked(&mut self, addr: u32) -> Option<u32> {
+        let mut b = [0u8; 4];
+        if self.read_bytes_checked(addr, &mut b) {
+            Some(u32::from_le_bytes(b))
+        } else {
+            None
+        }
+    }
+    fn read_vec3_checked(&mut self, addr: u32) -> Option<[f32; 3]> {
+        let mut b = [0u8; 12];
+        if !self.read_bytes_checked(addr, &mut b) {
+            return None;
+        }
+        Some([
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        ])
+    }
+}
+
+impl RamRead for zakuro_core::memory::Memory {
+    fn read_bytes_checked(&mut self, addr: u32, out: &mut [u8]) -> bool {
+        if !self.is_readable(addr, out.len() as u32) {
+            return false;
+        }
+        self.read_bytes(addr, out);
+        true
+    }
+}
+
+fn is_field_heap_ptr(addr: u32) -> bool {
+    (0x0800_0000..0x0E00_0000).contains(&addr)
+        && (addr & 3) == 0
+        && !(0x08C6_0000..0x08D0_0000).contains(&addr)
+}
+
+fn is_valid_world_pos(p: [f32; 3]) -> bool {
+    p[0].is_finite()
+        && p[1].is_finite()
+        && p[2].is_finite()
+        && p[0].abs() < 20_000.0
+        && p[1].abs() < 5_000.0
+        && p[2].abs() < 20_000.0
+        && (p[0].abs() > 0.1 || p[2].abs() > 0.1)
+}
+
+fn read_buf_f32(buf: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_buf_vec3(buf: &[u8], off: usize) -> [f32; 3] {
+    [
+        read_buf_f32(buf, off),
+        read_buf_f32(buf, off + 4),
+        read_buf_f32(buf, off + 8),
+    ]
+}
+
+/// Scans an in-memory object buffer for XY's live `DrawnCamera` structure (`aspect ~ 5/3`,
+/// `fov` in `15..=60`, `distance` at `+0x30` matching `|pos - target|`) and returns the live target `vec3` VA.
+pub fn scan_drawn_camera_in_buf(base: u32, buf: &[u8]) -> Option<u32> {
+    if buf.len() < 0x60 {
+        return None;
+    }
+    let limit = buf.len() - 0x60;
+    for off in (0..=limit).step_by(4) {
+        let fov = read_buf_f32(buf, off + 0x58);
+        let aspect = read_buf_f32(buf, off + 0x5C);
+        let dist = read_buf_f32(buf, off + 0x30);
+        if !fov.is_finite()
+            || !aspect.is_finite()
+            || !dist.is_finite()
+            || !(15.0..=60.0).contains(&fov)
+            || (aspect - 5.0 / 3.0).abs() > 0.03
+            || !(30.0..=2000.0).contains(&dist)
+        {
+            continue;
+        }
+        for (p_off, t_off) in [
+            (0x00usize, 0x0Cusize),
+            (0x00, 0x10),
+            (0x04, 0x10),
+            (0x0C, 0x00),
+            (0x10, 0x00),
+        ] {
+            let p = read_buf_vec3(buf, off + p_off);
+            let t = read_buf_vec3(buf, off + t_off);
+            if !is_valid_world_pos(p) || !is_valid_world_pos(t) {
+                continue;
+            }
+            let d = ((p[0] - t[0]).powi(2) + (p[1] - t[1]).powi(2) + (p[2] - t[2]).powi(2)).sqrt();
+            if (d - dist).abs() <= (dist * 0.15).max(15.0) {
+                // DrawnCamera floats above the player target on +Y
+                let target_off = if t[1] <= p[1] { t_off } else { p_off };
+                return Some(base.wrapping_add((off + target_off) as u32));
+            }
+        }
+    }
+    None
+}
+
+impl FieldPosTracker {
+    fn reset_zone(&mut self, zone_id: i32) {
+        self.last_zone_id = zone_id;
+        self.last_discover_frame = 0;
+        self.locked_addr = None;
+        self.locked_is_camera = false;
+        self.candidates.clear();
+        self.prev_pos = None;
+        self.last_src = "Sit6";
+    }
+
+    fn discover_candidates<R: RamRead>(
+        &mut self,
+        mem: &mut R,
+        delta: i32,
+        sit_ref: Option<[f32; 3]>,
+        frame: u32,
+    ) {
+        self.last_discover_frame = frame;
+        self.candidates.clear();
+
+        let field = mem
+            .read_u32_checked(FIELD_ROOT_ADDR)
+            .filter(|&p| is_field_heap_ptr(p))
+            .or_else(|| {
+                mem.read_u32_checked(addr_with_delta(FIELD_ROOT_ADDR, delta))
+                    .filter(|&p| is_field_heap_ptr(p))
+            });
+        let Some(field_root) = field else {
+            return;
+        };
+
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        queue.push_back((field_root, 0u8, 0x200usize));
+
+        // Direct verified path: [field + 0xD8] -> [+0x21C] (CameraSystem, larger scan window) -> [+0xB0C]
+        if let Some(fsys) = mem.read_u32_checked(field_root.wrapping_add(0xD8)).filter(|&p| is_field_heap_ptr(p)) {
+            queue.push_back((fsys, 1, 0x300));
+            if let Some(csys) = mem.read_u32_checked(fsys.wrapping_add(0x21C)).filter(|&p| is_field_heap_ptr(p)) {
+                queue.push_back((csys, 1, 0xC00));
+                if let Some(cctrl) = mem.read_u32_checked(csys.wrapping_add(0xB0C)).filter(|&p| is_field_heap_ptr(p)) {
+                    queue.push_back((cctrl, 2, 0x200));
+                }
+            }
+        }
+
+        let mut buf = Vec::new();
+        while let Some((obj, depth, scan_len)) = queue.pop_front() {
+            if visited.len() >= 160 {
+                break;
+            }
+            if !visited.insert(obj) {
+                continue;
+            }
+            buf.resize(scan_len, 0);
+            if !mem.read_bytes_checked(obj, &mut buf) {
+                buf.resize(0x100, 0);
+                if !mem.read_bytes_checked(obj, &mut buf) {
+                    continue;
+                }
+            }
+            if let Some(cam_target_va) = scan_drawn_camera_in_buf(obj, &buf) {
+                if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
+                    if !self.candidates.iter().any(|c| c.addr == cam_target_va) {
+                        self.candidates.push(PosCandidate {
+                            addr: cam_target_va,
+                            init,
+                            is_camera: true,
+                            exact_dist: 0.0,
+                        });
+                    }
+                }
+            }
+            if let Some(sref) = sit_ref.filter(|&p| is_valid_world_pos(p)) {
+                if buf.len() >= 12 {
+                    for off in (0..=buf.len() - 12).step_by(4) {
+                        let p = read_buf_vec3(&buf, off);
+                        if !is_valid_world_pos(p) {
+                            continue;
+                        }
+                        if (p[0] - sref[0]).abs() <= 20.0
+                            && (p[1] - sref[1]).abs() <= 40.0
+                            && (p[2] - sref[2]).abs() <= 20.0
+                        {
+                            let d = ((p[0] - sref[0]).powi(2) + (p[2] - sref[2]).powi(2)).sqrt();
+                            let va = obj.wrapping_add(off as u32);
+                            if !self.candidates.iter().any(|c| c.addr == va) {
+                                self.candidates.push(PosCandidate {
+                                    addr: va,
+                                    init: p,
+                                    is_camera: false,
+                                    exact_dist: d,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if depth < 3 {
+                for off in (0..=buf.len().saturating_sub(4)).step_by(4) {
+                    let ptr = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                    if is_field_heap_ptr(ptr) && !visited.contains(&ptr) {
+                        queue.push_back((ptr, depth + 1, 0x200));
+                    }
+                }
+            }
+        }
+        // Keep cameras + tightest exact matches (non-camera sorted by proximity to Situation6 ref)
+        self.candidates.sort_by(|a, b| {
+            a.is_camera
+                .cmp(&b.is_camera)
+                .then_with(|| a.exact_dist.total_cmp(&b.exact_dist))
+        });
+        if self.candidates.len() > 24 {
+            // Preserve at least one camera candidate if present
+            let cam = self.candidates.iter().find(|c| c.is_camera).copied();
+            self.candidates.truncate(23);
+            if let Some(c) = cam {
+                if !self.candidates.iter().any(|x| x.addr == c.addr) {
+                    self.candidates.push(c);
+                }
+            }
+        }
+    }
+
+    fn update_rot(&mut self, pos: [f32; 3], fallback_rot: u16) -> u16 {
+        if let Some(prev) = self.prev_pos {
+            let dx = pos[0] - prev[0];
+            let dz = pos[2] - prev[2];
+            if dx * dx + dz * dz >= 0.0625 {
+                let rad = dx.atan2(dz).rem_euclid(std::f32::consts::TAU);
+                self.last_rot = (rad * 65536.0 / std::f32::consts::TAU).round() as u16;
+                self.prev_pos = Some(pos);
+                return self.last_rot;
+            }
+        } else {
+            self.prev_pos = Some(pos);
+            self.last_rot = fallback_rot;
+        }
+        if self.last_rot != 0 {
+            self.last_rot
+        } else {
+            fallback_rot
+        }
+    }
+
+    fn poll_live_pos<R: RamRead>(
+        &mut self,
+        mem: &mut R,
+        delta: i32,
+        sit_pose: SituationPose,
+        frame: u32,
+    ) -> Option<([f32; 3], u16, &'static str)> {
+        if self.last_zone_id != sit_pose.zone_id as i32 {
+            self.reset_zone(sit_pose.zone_id as i32);
+        }
+        if let Some(addr) = self.locked_addr {
+            if let Some(p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
+                let src = if self.locked_is_camera { "Cam" } else { "Field" };
+                let rot = self.update_rot(p, sit_pose.rot);
+                self.last_src = src;
+                return Some((p, rot, src));
+            }
+            self.locked_addr = None;
+            self.candidates.clear();
+        }
+        if self.candidates.is_empty() || frame.saturating_sub(self.last_discover_frame) >= 60 {
+            self.discover_candidates(
+                mem,
+                delta,
+                Some([sit_pose.world_x, sit_pose.world_y, sit_pose.world_z]),
+                frame,
+            );
+        }
+        let mut fallback_cam: Option<[f32; 3]> = None;
+        for cand in &self.candidates {
+            let Some(cur) = mem.read_vec3_checked(cand.addr).filter(|&v| is_valid_world_pos(v)) else {
+                continue;
+            };
+            let moved = ((cur[0] - cand.init[0]).powi(2) + (cur[2] - cand.init[2]).powi(2)).sqrt();
+            if (0.25..=120.0).contains(&moved) {
+                self.locked_addr = Some(cand.addr);
+                self.locked_is_camera = cand.is_camera;
+                let src = if cand.is_camera { "Cam" } else { "Field" };
+                let rot = self.update_rot(cur, sit_pose.rot);
+                self.last_src = src;
+                return Some((cur, rot, src));
+            }
+            if cand.is_camera && fallback_cam.is_none() {
+                fallback_cam = Some(cur);
+            }
+        }
+        if let Some(cam) = fallback_cam {
+            let rot = self.update_rot(cam, sit_pose.rot);
+            self.last_src = "Cam";
+            return Some((cam, rot, "Cam"));
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct LiveZoneTracker {
     situation_base: Option<u32>,
+    field_pos: FieldPosTracker,
     frame_counter: u32,
     scan_cooldown: u32,
     last_logged_zone: i32,
@@ -803,10 +1145,20 @@ impl LiveZoneTracker {
             force_refresh = true;
         }
 
-        if let Some((addr, pose)) = read_live_situation_direct(mem, delta) {
+        if let Some((addr, mut pose)) = read_live_situation_direct(mem, delta) {
             if self.situation_base != Some(addr) {
                 log::info!("Radar: locked live Situation6 at 0x{addr:08X} (zone {})", pose.zone_id);
                 self.situation_base = Some(addr);
+            }
+            if let Some((xyz, rot, _)) =
+                self.field_pos.poll_live_pos(mem, delta, pose, self.frame_counter)
+            {
+                pose.world_x = xyz[0];
+                pose.world_y = xyz[1];
+                pose.world_z = xyz[2];
+                pose.tile_x = (xyz[0] - 9.0) / 18.0;
+                pose.tile_y = (xyz[2] - 9.0) / 18.0;
+                pose.rot = rot;
             }
             self.last_pose = Some(pose);
             *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
@@ -814,7 +1166,17 @@ impl LiveZoneTracker {
                 self.publish_zone(pose.zone_id as i32, 1);
             }
         } else if let Some(base) = self.situation_base {
-            if let Some(pose) = check_situation_addr(mem, base) {
+            if let Some(mut pose) = check_situation_addr(mem, base) {
+                if let Some((xyz, rot, _)) =
+                    self.field_pos.poll_live_pos(mem, delta, pose, self.frame_counter)
+                {
+                    pose.world_x = xyz[0];
+                    pose.world_y = xyz[1];
+                    pose.world_z = xyz[2];
+                    pose.tile_x = (xyz[0] - 9.0) / 18.0;
+                    pose.tile_y = (xyz[2] - 9.0) / 18.0;
+                    pose.rot = rot;
+                }
                 self.last_pose = Some(pose);
                 *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
                 if pose.zone_id as i32 != live_zone_id() {
@@ -829,17 +1191,25 @@ impl LiveZoneTracker {
         // Push smooth real-time coordinate updates into cached LIVE_HUD between full refreshes
         if self.frame_counter.is_multiple_of(4) {
             if let Some(pose) = self.last_pose {
+                let src = if self.field_pos.last_src.is_empty() {
+                    "Sit6"
+                } else {
+                    self.field_pos.last_src
+                };
                 if let Ok(mut guard) = LIVE_HUD.write() {
                     if let Some(snap) = guard.as_mut() {
                         if snap.zone_id != pose.zone_id as i32
-                            || (snap.player_tx - pose.tile_x).abs() >= 0.10
-                            || (snap.player_ty - pose.tile_y).abs() >= 0.10
+                            || (snap.player_tx - pose.tile_x).abs() >= 0.05
+                            || (snap.player_ty - pose.tile_y).abs() >= 0.05
                             || snap.player_rot != pose.rot
+                            || snap.pos_src != src
                         {
                             snap.zone_id = pose.zone_id as i32;
                             snap.player_tx = pose.tile_x;
                             snap.player_ty = pose.tile_y;
                             snap.player_rot = pose.rot;
+                            snap.pos_src = src.to_owned();
+                            publish_live_hud_json(snap);
                         }
                     }
                 }
@@ -1027,6 +1397,11 @@ impl LiveZoneTracker {
             rot: 0,
         });
 
+        let pos_src = if self.field_pos.last_src.is_empty() {
+            "Sit6".to_owned()
+        } else {
+            self.field_pos.last_src.to_owned()
+        };
         let snapshot = LiveHudSnapshot {
             zone_id,
             zone_source: live_zone_source(),
@@ -1034,6 +1409,7 @@ impl LiveZoneTracker {
             player_tx: pose.tile_x,
             player_ty: pose.tile_y,
             player_rot: pose.rot,
+            pos_src,
             in_battle,
             player_battler,
             enemy_battler,
@@ -1057,6 +1433,7 @@ impl LiveZoneTracker {
             pokeballs,
             enemy_caught,
         };
+        publish_live_hud_json(&snapshot);
         *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
         toast
     }
@@ -1187,5 +1564,98 @@ mod tests {
             grant_key_item_in_pouch(&mut raw, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW),
             Ok(false)
         );
+    }
+
+    struct MockRam(Vec<(u32, Vec<u8>)>);
+
+    impl MockRam {
+        fn write_u32(&mut self, addr: u32, v: u32) {
+            for (base, buf) in &mut self.0 {
+                if addr >= *base && (addr - *base) as usize + 4 <= buf.len() {
+                    let off = (addr - *base) as usize;
+                    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                    return;
+                }
+            }
+        }
+        fn write_vec3(&mut self, addr: u32, v: [f32; 3]) {
+            for (i, &f) in v.iter().enumerate() {
+                self.write_u32(addr + (i as u32) * 4, f.to_bits());
+            }
+        }
+    }
+
+    impl RamRead for MockRam {
+        fn read_bytes_checked(&mut self, addr: u32, out: &mut [u8]) -> bool {
+            for (base, buf) in &self.0 {
+                if addr >= *base {
+                    let off = (addr - *base) as usize;
+                    if off + out.len() <= buf.len() {
+                        out.copy_from_slice(&buf[off..off + out.len()]);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn detects_xy_drawn_camera_target_and_locks_onto_moving_field_player() {
+        let mut cam_sys = vec![0u8; 0xC00];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        };
+        // Place DrawnCamera at +0x800 inside CameraSystem: pos (369, 120, 615), target (369, 0, 495)
+        let dc = 0x800usize;
+        write_f(&mut cam_sys, dc, 369.0);
+        write_f(&mut cam_sys, dc + 4, 120.0);
+        write_f(&mut cam_sys, dc + 8, 615.0);
+        write_f(&mut cam_sys, dc + 0x0C, 369.0);
+        write_f(&mut cam_sys, dc + 0x10, 0.0);
+        write_f(&mut cam_sys, dc + 0x14, 495.0);
+        write_f(&mut cam_sys, dc + 0x30, 169.7); // |(0, 120, 120)|
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 5.0 / 3.0);
+
+        let cam_target_va = scan_drawn_camera_in_buf(0x0850_0000, &cam_sys).expect("camera target");
+        assert_eq!(cam_target_va, 0x0850_080C);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]), // Field root
+            (0x0849_0000, vec![0u8; 0x300]), // FieldSys
+            (0x084A_0000, vec![0u8; 0x100]), // Player entity (live moving!)
+            (0x0850_0000, cam_sys),
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+        ram.write_u32(0x0849_0000 + 0x40, 0x084A_0000);
+        // Put frozen copy in FieldSys and live player copy in Player entity
+        ram.write_vec3(0x0849_0080, [369.0, 0.0, 495.0]);
+        ram.write_vec3(0x084A_0020, [369.0, 0.0, 495.0]);
+
+        let sit = SituationPose {
+            zone_id: 259,
+            tile_x: 20.0,
+            tile_y: 27.0,
+            world_x: 369.0,
+            world_y: 0.0,
+            world_z: 495.0,
+            rot: 0,
+        };
+        let mut tracker = FieldPosTracker::default();
+        // Before stepping: falls back cleanly to DrawnCamera target
+        let (p0, _, src0) = tracker.poll_live_pos(&mut ram, 0, sit, 1).expect("cam initial");
+        assert_eq!(src0, "Cam");
+        assert!((p0[0] - 369.0).abs() < 0.01);
+
+        // Player steps +18 units East (+X); Field entity updates while FieldSys copy stays frozen
+        ram.write_vec3(0x084A_0020, [387.0, 0.0, 495.0]);
+        let (p1, rot1, src1) = tracker.poll_live_pos(&mut ram, 0, sit, 4).expect("field locked");
+        assert_eq!(src1, "Field");
+        assert!((p1[0] - 387.0).abs() < 0.01);
+        assert!(rot1 > 12000 && rot1 < 20000); // Facing East (~16384)
     }
 }

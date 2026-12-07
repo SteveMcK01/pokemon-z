@@ -97,31 +97,41 @@ impl PokemonModelLibrary {
         None
     }
 
-    fn find_mesh_entry_around(&self, hit: usize, species: u16) -> Option<usize> {
+    fn find_mesh_entry_around(&self, hit: usize, species: u16, form: u8) -> Option<usize> {
         let count = self.index.entries().len();
-        let start = hit.saturating_sub(4);
-        let end = (hit + 3).min(count - 1);
-        for cand in start..=end {
-            if let Some(bytes) = self.entry_bytes(cand) {
-                let mut has_mesh = false;
-                let mut same_sp = false;
-                pokexy_bch::visit_entry_bchs(bytes, |bch| {
-                    if let Some((sp, _)) = pokexy_bch::extract_bch_species_tag(bch) {
-                        if sp == species {
-                            same_sp = true;
+        if count == 0 {
+            return None;
+        }
+        let start = hit.saturating_sub(12);
+        let end = (hit + 12).min(count - 1);
+        // Pass 1: exact (species, form) with mesh geometry
+        // Pass 2: (species, 0) fallback with mesh geometry
+        for want_exact in [true, false] {
+            if want_exact && form == 0 {
+                continue;
+            }
+            for cand in start..=end {
+                if let Some(bytes) = self.entry_bytes(cand) {
+                    let mut has_mesh = false;
+                    let mut matched_tag = false;
+                    pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                        if let Some((sp, f)) = pokexy_bch::extract_bch_species_tag(bch) {
+                            if sp == species && (if want_exact { f == form } else { f == 0 || f == form }) {
+                                matched_tag = true;
+                            }
                         }
+                        if !pokexy_bch::extract_bch_meshes(bch).is_empty() {
+                            has_mesh = true;
+                        }
+                    });
+                    if matched_tag && has_mesh {
+                        return Some(cand);
                     }
-                    if !pokexy_bch::extract_bch_meshes(bch).is_empty() {
-                        has_mesh = true;
-                    }
-                });
-                if same_sp && has_mesh {
-                    return Some(cand);
                 }
             }
         }
-        // Fallback: walk backward from `hit` in case the mesh BCH doesn't repeat the pmXXXX tag
-        let back_start = hit.saturating_sub(3);
+        // Fallback: walk backward in the species block in case mesh BCH doesn't repeat pmXXXX tag
+        let back_start = hit.saturating_sub(9);
         for cand in (back_start..=hit.min(count - 1)).rev() {
             if let Some(bytes) = self.entry_bytes(cand) {
                 let mut has_mesh = false;
@@ -138,57 +148,25 @@ impl PokemonModelLibrary {
         None
     }
 
-    /// Compact probe summary when a species fails to load (used once in UI diagnostics).
-    pub fn debug_probe_summary(&self, _species: u16) -> String {
-        let count = self.index.entries().len();
-        let hex4 = |idx: usize| -> String {
-            match self.entry_bytes(idx) {
-                Some(b) if b.len() >= 4 => format!("{:02X}{:02X}{:02X}{:02X}", b[0], b[1], b[2], b[3]),
-                Some(b) => format!("len{}", b.len()),
-                None => "none".to_owned(),
-            }
-        };
-        let mut tags = 0usize;
-        let mut bchs = 0usize;
-        for idx in 0..count.min(40) {
-            if let Some(bytes) = self.entry_bytes(idx) {
-                if pokexy_bch::probe_entry_species_tag(bytes).is_some() {
-                    tags += 1;
-                }
-                pokexy_bch::visit_entry_bchs(bytes, |_| bchs += 1);
-            }
-        }
-        format!("e0={} e9={} bch={bchs} tags={tags}", hex4(0), hex4(9))
-    }
-
-    /// Binary-searches `a/0/0/7` for `(species, form)`, with a strided fallback scan so every
-    /// species `#001..=#721` resolves reliably regardless of untagged header or form gaps.
-    fn find_model_entry(&mut self, species: u16, form: u8) -> Option<usize> {
-        if let Some(&cached) = self.found_entries.get(&(species, form)) {
-            return cached;
-        }
+    fn binary_search_species_hit(&self, species: u16) -> Option<usize> {
         let count = self.index.entries().len();
         if count == 0 {
             return None;
         }
-        let target = (species, form);
         let mut lo = 0usize;
         let mut hi = count - 1;
-        let mut hit_idx: Option<usize> = None;
-
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let Some((found_idx, found_tag)) = self.nearest_tagged_entry(mid) else {
+            let Some((found_idx, (sp, _))) = self.nearest_tagged_entry(mid) else {
                 if mid + 10 >= hi {
                     break;
                 }
                 lo = mid + 1;
                 continue;
             };
-            if found_tag == target {
-                hit_idx = Some(found_idx);
-                break;
-            } else if found_tag < target {
+            if sp == species {
+                return Some(found_idx);
+            } else if sp < species {
                 lo = found_idx.max(mid) + 1;
             } else {
                 if found_idx.min(mid) == 0 {
@@ -197,11 +175,49 @@ impl PokemonModelLibrary {
                 hi = found_idx.min(mid) - 1;
             }
         }
+        None
+    }
 
-        let mut res = hit_idx.and_then(|hit| self.find_mesh_entry_around(hit, species));
-        if res.is_none() && form != 0 {
-            res = self.find_model_entry(species, 0);
+    /// One-shot diagnostic string explaining why a species failed to load (called only when `active_key` changes).
+    pub fn diagnose_species(&mut self, species: u16, form: u8) -> String {
+        let hit = self.binary_search_species_hit(species);
+        let Some(h) = hit else {
+            return format!("miss(lib={})", self.index.entries().len());
+        };
+        let count = self.index.entries().len();
+        let start = h.saturating_sub(9);
+        let end = (h + 2).min(count - 1);
+        let mut diag = String::new();
+        for cand in start..=end {
+            if let Some(bytes) = self.entry_bytes(cand) {
+                pokexy_bch::visit_entry_bchs(bytes, |bch| {
+                    if diag.is_empty() {
+                        diag = pokexy_bch::diagnose_bch_meshes(bch);
+                    }
+                });
+                if !diag.is_empty() {
+                    break;
+                }
+            }
         }
+        if diag.is_empty() {
+            diag = "noBchInWindow".to_owned();
+        }
+        format!("hit={h} {diag} f={form}")
+    }
+
+    /// Binary-searches `a/0/0/7` by `species` (so Megas before base form never misdirect search),
+    /// then scans the local species block for `(species, form)` / `(species, 0)` with a bounded fallback.
+    fn find_model_entry(&mut self, species: u16, form: u8) -> Option<usize> {
+        if let Some(&cached) = self.found_entries.get(&(species, form)) {
+            return cached;
+        }
+        let count = self.index.entries().len();
+        if count == 0 {
+            return None;
+        }
+        let hit_idx = self.binary_search_species_hit(species);
+        let mut res = hit_idx.and_then(|hit| self.find_mesh_entry_around(hit, species, form));
         if res.is_none() {
             // Bounded strided fallback scan across a/0/0/7 entries
             let mut idx = 0usize;
@@ -209,7 +225,7 @@ impl PokemonModelLibrary {
                 if let Some(bytes) = self.entry_bytes(idx) {
                     if let Some((sp, f)) = pokexy_bch::probe_entry_species_tag(bytes) {
                         if sp == species && (f == form || f == 0) {
-                            if let Some(found) = self.find_mesh_entry_around(idx, species) {
+                            if let Some(found) = self.find_mesh_entry_around(idx, species, form) {
                                 res = Some(found);
                                 break;
                             }

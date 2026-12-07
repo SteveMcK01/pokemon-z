@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::RwLock;
 
 static LIVE_ZONE_MAP: RwLock<Option<ZoneMapSnapshot>> = RwLock::new(None);
+static LIVE_ZONE_MAP_JSON: RwLock<String> = RwLock::new(String::new());
 static CACHED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_CHUNK_KEY: AtomicI32 = AtomicI32::new(-1);
 static REQUESTED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
@@ -59,11 +60,11 @@ pub struct ZoneMapSnapshot {
 }
 
 pub fn zone_map_json() -> String {
-    let guard = LIVE_ZONE_MAP.read().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some(snap) => serde_json::to_string(snap).unwrap_or_else(|_| "{}".to_owned()),
-        None => serde_json::json!({ "zone_id": -1 }).to_string(),
+    let cached = LIVE_ZONE_MAP_JSON.read().unwrap_or_else(|e| e.into_inner());
+    if !cached.is_empty() {
+        return cached.clone();
     }
+    r#"{"zone_id":-1}"#.to_owned()
 }
 
 pub fn request_zone_map(zone_id: i32) {
@@ -77,6 +78,7 @@ pub fn clear() {
     CACHED_CHUNK_KEY.store(-1, Ordering::Release);
     REQUESTED_ZONE_ID.store(-1, Ordering::Release);
     *LIVE_ZONE_MAP.write().unwrap_or_else(|e| e.into_inner()) = None;
+    LIVE_ZONE_MAP_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Unpacks a Gen 6 Mini container (`ZO`, `MM`, `GR`) into borrowed subfile slices.
@@ -666,9 +668,11 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Op
         &zone_names,
         player_tile,
     ) {
+        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
         CACHED_ZONE_ID.store(target, Ordering::Release);
         CACHED_CHUNK_KEY.store(chunk_key, Ordering::Release);
         *LIVE_ZONE_MAP.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        *LIVE_ZONE_MAP_JSON.write().unwrap_or_else(|e| e.into_inner()) = json;
     } else {
         CACHED_ZONE_ID.store(target, Ordering::Release);
         CACHED_CHUNK_KEY.store(chunk_key, Ordering::Release);

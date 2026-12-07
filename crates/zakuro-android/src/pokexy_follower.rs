@@ -44,6 +44,7 @@ pub struct FollowerController {
     prev_a_pressed: bool,
     active_key: Option<(u16, u8, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
+    active_fail_status: String,
     status_tick: u32,
 }
 
@@ -67,6 +68,7 @@ impl FollowerController {
             prev_a_pressed: false,
             active_key: None,
             active_model: None,
+            active_fail_status: String::new(),
             status_tick: 0,
         }
     }
@@ -89,6 +91,7 @@ impl FollowerController {
         self.interact_hop = 0.0;
         self.active_key = None;
         self.active_model = None;
+        self.active_fail_status.clear();
         self.status_tick = 0;
         set_status("Waiting for overworld".to_owned());
     }
@@ -136,7 +139,7 @@ impl FollowerController {
             return;
         };
 
-        // Load/cache the real 3D model when party lead changes
+        // Load/cache the real 3D model + one-shot diagnostics when party lead changes (NEVER per-frame!)
         let key = (species, form, is_shiny);
         if self.active_key != Some(key) {
             self.active_key = Some(key);
@@ -144,17 +147,23 @@ impl FollowerController {
                 .library
                 .as_mut()
                 .and_then(|lib| lib.load(species, form, is_shiny));
+            if self.active_model.is_none() {
+                let n = self.library.as_ref().map_or(0, |l| l.entry_count());
+                let diag = self
+                    .library
+                    .as_mut()
+                    .map(|lib| lib.diagnose_species(species, form))
+                    .unwrap_or_else(|| "noLib".to_owned());
+                self.active_fail_status =
+                    format!("No 3D model #{species:03} f{form} (lib={n} {diag})");
+                set_status(self.active_fail_status.clone());
+            } else {
+                self.active_fail_status.clear();
+            }
         }
         let Some(model) = self.active_model.as_ref().cloned() else {
             gpu.set_scene3d(Scene3DCameraHint::default(), Vec::new());
             self.prev_a_pressed = a_pressed;
-            let n = self.library.as_ref().map_or(0, |l| l.entry_count());
-            let probe = self
-                .library
-                .as_ref()
-                .map(|l| l.debug_probe_summary(species))
-                .unwrap_or_default();
-            set_status(format!("No 3D model #{species:03} f{form} (lib={n} {probe})"));
             return;
         };
 

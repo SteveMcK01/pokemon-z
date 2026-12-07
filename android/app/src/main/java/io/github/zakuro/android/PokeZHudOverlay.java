@@ -67,6 +67,7 @@ final class PokeZHudOverlay {
     private JSONObject lastMapObj;
     private int lastPipShellState = -1;
     private int lastPipRepelBadge = -1;
+    private int fastMapTickCount = 0;
 
     PokeZHudOverlay(Activity activity, String titleId) {
         this.activity = activity;
@@ -118,11 +119,12 @@ final class PokeZHudOverlay {
         return cfg.pipEnabled && !cfg.pipCollapsed && pipScreen == 0 && dexReady && !inBattle;
     }
 
-    /** High-frequency minimap update (~120 ms) while MAP PiP tab is open so dot & chunks follow smoothly. */
+    /** High-frequency minimap update (~160 ms) while MAP PiP tab is open so dot & chunks follow smoothly. */
     void tickMapFast() {
         if (!isLiveMapActive()) return;
         String raw = PokeZCompanion.nativeLiveHudJson();
-        if (raw != null && !raw.equals(lastLiveJson)) {
+        boolean liveChanged = raw != null && !raw.equals(lastLiveJson);
+        if (liveChanged) {
             lastLiveJson = raw;
             try {
                 lastLiveObj = new JSONObject(raw);
@@ -130,26 +132,35 @@ final class PokeZHudOverlay {
             }
         }
         int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
-        String mapRaw = PokeZCompanion.nativeZoneMapJson();
-        if (mapRaw != null && !mapRaw.equals(lastMapJson)) {
-            lastMapJson = mapRaw;
-            try {
-                lastMapObj = new JSONObject(mapRaw);
-                pipMapView.setMapData(lastMapObj);
-            } catch (Exception ignored) {
+        boolean needMapPoll = lastMapObj == null
+                || (zoneId >= 0 && lastMapObj.optInt("zone_id", -1) != zoneId)
+                || (fastMapTickCount++ % 5 == 0);
+        boolean mapChanged = false;
+        if (needMapPoll) {
+            String mapRaw = PokeZCompanion.nativeZoneMapJson();
+            if (mapRaw != null && !mapRaw.equals(lastMapJson)) {
+                lastMapJson = mapRaw;
+                mapChanged = true;
+                try {
+                    lastMapObj = new JSONObject(mapRaw);
+                    pipMapView.setMapData(lastMapObj);
+                } catch (Exception ignored) {
+                }
             }
         }
         if (zoneId >= 0 && (lastMapObj == null || lastMapObj.optInt("zone_id", -1) != zoneId)) {
             PokeZCompanion.nativeRequestZoneMap(zoneId);
         }
-        if (lastLiveObj != null) {
+        if (liveChanged && lastLiveObj != null) {
             pipMapView.updatePlayer(
                     (float) lastLiveObj.optDouble("player_tx"),
                     (float) lastLiveObj.optDouble("player_ty"),
                     lastLiveObj.optInt("player_rot"),
                     zoneId >= 0);
         }
-        updatePipMapHeader();
+        if (liveChanged || mapChanged) {
+            updatePipMapHeader();
+        }
     }
 
     void tick() {

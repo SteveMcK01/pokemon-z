@@ -167,6 +167,10 @@ final class PokeZMapView extends View {
     }
 
     void updatePlayer(float tx, float ty, int rot, boolean valid) {
+        if (valid == hasPlayer && rot == playerRot
+                && Math.abs(tx - playerX) < 0.02f && Math.abs(ty - playerY) < 0.02f) {
+            return;
+        }
         this.playerX = tx;
         this.playerY = ty;
         this.playerRot = rot;
@@ -273,8 +277,8 @@ final class PokeZMapView extends View {
         }
 
         boolean inBounds = playerInExtractedBounds();
-        float focusX = inBounds ? (playerX - originX) : (mapW * 0.5f);
-        float focusY = inBounds ? (playerY - originY) : (mapH * 0.5f);
+        float focusX = inBounds ? (playerX - originX + 0.5f) : (mapW * 0.5f);
+        float focusY = inBounds ? (playerY - originY + 0.5f) : (mapH * 0.5f);
         float pxPan = miniMode ? 0f : panX;
         float pyPan = miniMode ? 0f : panY;
         float baseLeft = getWidth() * 0.5f - focusX * zoom + pxPan;
@@ -445,8 +449,8 @@ final class PokeZMapView extends View {
 
     private void pickNearestPoi(float sx, float sy) {
         boolean inBounds = playerInExtractedBounds();
-        float focusX = inBounds ? (playerX - originX) : (mapW * 0.5f);
-        float focusY = inBounds ? (playerY - originY) : (mapH * 0.5f);
+        float focusX = inBounds ? (playerX - originX + 0.5f) : (mapW * 0.5f);
+        float focusY = inBounds ? (playerY - originY + 0.5f) : (mapH * 0.5f);
         float baseLeft = getWidth() * 0.5f - focusX * zoom + panX;
         float baseTop = getHeight() * 0.5f - focusY * zoom + panY;
 

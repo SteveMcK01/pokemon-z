@@ -373,7 +373,13 @@ impl BchHeader {
         if !matches!(source_sec, 2 | 3) {
             return match target_sec {
                 7 => self.raw_data_addr,
-                12 => self.raw_ext_addr,
+                12 => {
+                    if self.bc < 0x21 {
+                        self.raw_data_addr
+                    } else {
+                        self.raw_ext_addr
+                    }
+                }
                 _ => self.section_addr(target_sec),
             };
         }
@@ -402,16 +408,30 @@ impl BchHeader {
             let mut ptr_addr = val & 0x01FF_FFFF;
             let target_raw = (val >> 25) & 0x0F;
             let source_raw = val >> 29;
+            if target_raw == 14 {
+                // BaseAddress sentinel (= 0): never overwrite or shift existing value.
+                continue;
+            }
             let target = (target_raw as i32 + self.legacy_reloc_diff(target_raw)).max(0) as u32;
             if target != 1 {
                 ptr_addr <<= 2;
             }
             let slot = self.section_addr(source_raw).wrapping_add(ptr_addr);
             if let Some(raw_val) = read_u32_le(bch, slot as usize) {
-                map.insert(
-                    slot,
-                    raw_val.wrapping_add(self.section_addr_for_reloc(source_raw, target)),
-                );
+                let relocated = if matches!(source_raw, 2 | 3) {
+                    // Match Ohana3DS BCH.cs: mask bit 31 before OR'ing Index16 flag so an
+                    // already-set bit 31 never wraps to 0 via wrapping_add(1 << 31).
+                    match target {
+                        7 => (raw_val.wrapping_add(self.raw_data_addr) & 0x7FFF_FFFF) | 0x8000_0000,
+                        8 => raw_val.wrapping_add(self.raw_data_addr) & 0x7FFF_FFFF,
+                        12 => (raw_val.wrapping_add(self.raw_ext_addr) & 0x7FFF_FFFF) | 0x8000_0000,
+                        13 => raw_val.wrapping_add(self.raw_ext_addr) & 0x7FFF_FFFF,
+                        _ => raw_val.wrapping_add(self.section_addr_for_reloc(source_raw, target)),
+                    }
+                } else {
+                    raw_val.wrapping_add(self.section_addr_for_reloc(source_raw, target))
+                };
+                map.insert(slot, relocated);
             }
         }
         Some(map)
@@ -472,6 +492,11 @@ fn parse_pica_commands(bch: &[u8], addr: usize, words_len: usize) -> Vec<PicaCmd
         let mut id = (command & 0xFFFF) as u16;
         let extra = ((command >> 20) & 0x7FF) as usize;
         let consecutive = (command >> 31) != 0;
+
+        if id == 0x023D {
+            // GPUREG_CMDBUF_JUMP1 / PICACommand.blockEnd (Ohana3DS PICACommandReader.cs)
+            break;
+        }
 
         if consecutive {
             let mut slot = param_slot;
@@ -1101,14 +1126,6 @@ struct MeshRef {
     submeshes: Vec<SubMeshRef>,
 }
 
-fn align_offset(off: usize, format: u8) -> usize {
-    match format {
-        2 => (off + 1) & !1,
-        3 => (off + 3) & !3,
-        _ => off,
-    }
-}
-
 fn attr_size(format: u8, elements: u8) -> usize {
     let elem_bytes = match format {
         2 => 2,
@@ -1166,6 +1183,11 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 break;
             }
             let material_index = u16::from_le_bytes([bch[mh], bch[mh + 1]]);
+            let flags = u16::from_le_bytes([bch[mh + 2], bch[mh + 3]]);
+            if hdr.bc != 8 && (flags & 1) != 0 {
+                // Skip silhouette outline pass in Pokémon X/Y bc=0x07 (Ohana3DS BCH.cs:1587,1606)
+                continue;
+            }
             let Some(enable_ptr) = hdr.ptr(bch, reloc, mh + 0x08) else {
                 continue;
             };
@@ -1175,12 +1197,14 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
             let sub_ptr = hdr.ptr(bch, reloc, mh + 0x10);
             let sub_count = read_u32_le(bch, mh + 0x14).unwrap_or(0);
 
-            // Parse EnableCommands (SPICA `H3DMesh.Deserialize` + `PICACommandReader`)
+            // Parse EnableCommands (SPICA `H3DMesh.Deserialize` + `Ohana3DS` Buffer0 attributes)
+            let mut buf_base_addr = 0usize;
             let mut vertex_offset = 0usize;
             let mut buf_formats: u64 = 0;
             let mut buf_attrs: u64 = 0;
             let mut buf_perm: u64 = 0;
             let mut vertex_stride = 0usize;
+            let mut attr_count_buf0 = 0usize;
             let mut attr_total = 0usize;
             let mut uniforms = [[0.0f32; 4]; 96];
             let mut uni_idx = 0u32;
@@ -1189,21 +1213,29 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
 
             for cmd in parse_pica_commands(bch, enable_ptr as usize, enable_len as usize) {
                 match cmd.reg {
-                    0x0201 => buf_formats |= cmd.param as u64,
-                    0x0202 => buf_formats |= (cmd.param as u64) << 32,
+                    0x0200 => {
+                        buf_base_addr = hdr
+                            .ptr(bch, reloc, cmd.slot_byte_offset)
+                            .unwrap_or(cmd.param) as usize;
+                    }
+                    0x0201 => buf_formats = (buf_formats & !0xFFFF_FFFF) | cmd.param as u64,
+                    0x0202 => {
+                        buf_formats = (buf_formats & 0xFFFF_FFFF) | ((cmd.param as u64) << 32)
+                    }
                     0x0203 => {
                         vertex_offset = hdr
                             .ptr(bch, reloc, cmd.slot_byte_offset)
                             .unwrap_or(cmd.param) as usize;
                     }
-                    0x0204 => buf_attrs |= cmd.param as u64,
+                    0x0204 => buf_attrs = (buf_attrs & !0xFFFF_FFFF) | cmd.param as u64,
                     0x0205 => {
-                        buf_attrs |= ((cmd.param & 0xFFFF) as u64) << 32;
+                        buf_attrs = (buf_attrs & 0xFFFF_FFFF) | (((cmd.param & 0xFFFF) as u64) << 32);
                         vertex_stride = ((cmd.param >> 16) & 0xFF) as usize;
+                        attr_count_buf0 = ((cmd.param >> 28) & 0xF) as usize;
                     }
                     0x0242 => attr_total = (cmd.param as usize + 1).min(12),
-                    0x02BB => buf_perm |= cmd.param as u64,
-                    0x02BC => buf_perm |= (cmd.param as u64) << 32,
+                    0x02BB => buf_perm = (buf_perm & !0xFFFF_FFFF) | cmd.param as u64,
+                    0x02BC => buf_perm = (buf_perm & 0xFFFF_FFFF) | ((cmd.param as u64) << 32),
                     0x02C0 => {
                         uni_idx = (cmd.param & 0xFF) << 2;
                         uni_32 = (cmd.param >> 31) != 0;
@@ -1234,22 +1266,32 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 }
             }
 
+            if vertex_offset == 0 {
+                vertex_offset = buf_base_addr;
+            } else if buf_base_addr > 0 && vertex_offset < hdr.raw_data_addr as usize {
+                vertex_offset = vertex_offset.saturating_add(buf_base_addr);
+            }
             if vertex_offset == 0 || vertex_stride == 0 || vertex_offset >= bch.len() {
                 continue;
             }
 
             let mut attrs = Vec::new();
             let mut cur_off = 0usize;
-            for i in 0..attr_total {
-                if ((buf_formats >> (48 + i)) & 1) != 0 {
+            let n_attrs = if attr_count_buf0 > 0 { attr_count_buf0 } else { attr_total };
+            for i in 0..n_attrs.min(12) {
+                if attr_count_buf0 == 0 && ((buf_formats >> (48 + i)) & 1) != 0 {
                     continue; // Fixed attribute
                 }
                 let perm_idx = ((buf_attrs >> (i * 4)) & 0xF) as usize;
+                if perm_idx >= 12 {
+                    // PICA200 explicit buffer alignment padding nibble (0xC..=0xF = 4..=16 bytes)
+                    cur_off += (perm_idx - 11) * 4;
+                    continue;
+                }
                 let name = ((buf_perm >> (perm_idx * 4)) & 0xF) as u8;
                 let fmt = ((buf_formats >> (perm_idx * 4)) & 0xF) as u8;
                 let format = fmt & 3;
                 let elements = (fmt >> 2) + 1;
-                cur_off = align_offset(cur_off, format);
                 let scale = match name {
                     0 => uniforms[7][0],
                     1 => uniforms[7][1],
@@ -2114,6 +2156,26 @@ pub fn visit_entry_bchs<F: FnMut(&[u8])>(entry: &[u8], mut f: F) {
     });
 }
 
+/// Returns a compact one-shot diagnostic string describing why mesh extraction succeeded/failed on `bch`.
+pub fn diagnose_bch_meshes(bch: &[u8]) -> String {
+    let Some(hdr) = BchHeader::parse(bch) else {
+        return format!("badHdr(len={})", bch.len());
+    };
+    let Some(reloc) = hdr.build_reloc_map(bch) else {
+        return format!("bc={:02X} badReloc", hdr.bc);
+    };
+    let dict_base = hdr.contents_addr as usize;
+    let mods = read_u32_le(bch, dict_base + 4).unwrap_or(0);
+    let m0_ptr = hdr
+        .ptr(bch, &reloc, dict_base)
+        .and_then(|arr| hdr.ptr(bch, &reloc, arr as usize));
+    let msh = m0_ptr
+        .and_then(|m| read_u32_le(bch, m as usize + 0x44))
+        .unwrap_or(0);
+    let parsed = parse_meshes(bch, &hdr, &reloc).len();
+    format!("bc={:02X} mods={mods} msh={msh} parsed={parsed}", hdr.bc)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2358,5 +2420,133 @@ pub(crate) mod tests {
         pc_lz.resize(0x10, 0);
         pc_lz.extend_from_slice(&fen_lz);
         assert_eq!(probe_entry_species_tag(&pc_lz), Some((653, 0)));
+    }
+
+    #[test]
+    fn extracts_legacy_bc07_relocated_mesh_with_bit31_and_padding() {
+        let contents_addr = 0x80usize;
+        let contents_len = 0x260usize;
+        let strings_addr = contents_addr + contents_len;
+        let strings = b"pm0653_00_BodyA1\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"; // 32 B
+        let commands_addr = strings_addr + strings.len();
+        let commands_len = 96usize;
+        let raw_addr = commands_addr + commands_len;
+
+        let vert_count = 3usize;
+        let vert_stride = 20usize; // Pos f32*3 (12) + 4B padding nibble (0xC) + UV i16*2 (4) = 20
+        let idx_count = 3usize;
+        let raw_len = vert_count * vert_stride + idx_count * 2;
+        let reloc_addr = raw_addr + raw_len;
+
+        let mut relocs: Vec<u32> = Vec::new();
+        let mut buf = vec![0u8; reloc_addr];
+        buf[0..4].copy_from_slice(MAGIC_BCH);
+        buf[0x04] = 0x07; // Pokémon X/Y bc = 0x07 (no RawExt header fields)
+        buf[0x05] = 0x07;
+        buf[0x08..0x0C].copy_from_slice(&(contents_addr as u32).to_le_bytes());
+        buf[0x0C..0x10].copy_from_slice(&(strings_addr as u32).to_le_bytes());
+        buf[0x10..0x14].copy_from_slice(&(commands_addr as u32).to_le_bytes());
+        buf[0x14..0x18].copy_from_slice(&(raw_addr as u32).to_le_bytes());
+        buf[0x18..0x1C].copy_from_slice(&(reloc_addr as u32).to_le_bytes());
+        buf[0x1C..0x20].copy_from_slice(&(contents_len as u32).to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&(commands_len as u32).to_le_bytes());
+        buf[0x28..0x2C].copy_from_slice(&(raw_len as u32).to_le_bytes());
+
+        buf[strings_addr..strings_addr + strings.len()].copy_from_slice(strings);
+
+        // Relative Contents offsets relocated via reloc table (source=0 -> target=0/2)
+        let model_ptr_rel = 0x40u32;
+        let model_rel = 0x50u32;
+        let meshes_rel = 0xC0u32;
+        let faces_arr_rel = 0x170u32;
+        let add_reloc = |r: &mut Vec<u32>, src: u32, tgt: u32, byte_off: u32| {
+            let addr = if tgt == 1 { byte_off } else { byte_off >> 2 };
+            r.push((src << 29) | (tgt << 25) | (addr & 0x01FF_FFFF));
+        };
+        let put32 = |b: &mut [u8], off: usize, v: u32| {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Root Models dict at contents + 0
+        put32(&mut buf, contents_addr, model_ptr_rel);
+        add_reloc(&mut relocs, 0, 0, 0);
+        put32(&mut buf, contents_addr + 4, 1);
+        put32(&mut buf, contents_addr + model_ptr_rel as usize, model_rel);
+        add_reloc(&mut relocs, 0, 0, model_ptr_rel);
+
+        // Model.Meshes at +0x40 (count = 2: mesh 0 silhouette skipped, mesh 1 visible)
+        let m_abs = contents_addr + model_rel as usize;
+        put32(&mut buf, m_abs + 0x40, meshes_rel);
+        add_reloc(&mut relocs, 0, 0, model_rel + 0x40);
+        put32(&mut buf, m_abs + 0x44, 2);
+
+        // Mesh 0: silhouette flag bit 0 set -> must be skipped cleanly
+        let msh0 = contents_addr + meshes_rel as usize;
+        buf[msh0 + 2] = 1;
+        // Mesh 1: visible, EnableCommands at commands+0 (8 words), sub_count=0 (legacy faces table)
+        let msh1 = msh0 + 0x38;
+        put32(&mut buf, msh1 + 0x08, 0);
+        add_reloc(&mut relocs, 0, 2, meshes_rel + 0x38 + 0x08);
+        put32(&mut buf, msh1 + 0x0C, 12);
+
+        // Legacy faces row for idx=1 at meshes_rel + 2*0x38 + 1*0x1C
+        let row1_rel = meshes_rel + 2 * 0x38 + 0x1C;
+        put32(&mut buf, contents_addr + row1_rel as usize + 0x10, faces_arr_rel);
+        add_reloc(&mut relocs, 0, 0, row1_rel + 0x10);
+        put32(&mut buf, contents_addr + row1_rel as usize + 0x14, 1);
+
+        // Face entry at faces_arr_rel: bit 31 already set + reloffset of index buffer
+        let idxs_rel = (vert_count * vert_stride) as u32;
+        put32(&mut buf, contents_addr + faces_arr_rel as usize, idxs_rel | 0x8000_0000);
+        add_reloc(&mut relocs, 0, 7, faces_arr_rel);
+        put32(&mut buf, contents_addr + faces_arr_rel as usize + 4, idx_count as u32);
+
+        // EnableCommands WITHOUT 0x0242, testing 0x0205 attr_count_buf0=3 + 0xC padding nibble + 0x023D blockEnd
+        let write_cmd = |b: &mut [u8], slot: usize, reg: u16, param: u32| {
+            b[slot..slot + 4].copy_from_slice(&param.to_le_bytes());
+            b[slot + 4..slot + 8].copy_from_slice(&(0x000F_0000u32 | reg as u32).to_le_bytes());
+        };
+        let fmt_low: u32 = 0x0B | (0x06 << 4); // attr0 Pos f32*3, attr1 UV i16*2
+        let perm_low: u32 = 0x00 | (0x04 << 4);
+        let cfg1: u32 = 0x00 | (0x0C << 4) | (0x01 << 8); // attr0, 4B pad nibble (0xC), attr1
+        let cfg2: u32 = ((vert_stride as u32) << 16) | (3 << 28); // 3 slots total
+        write_cmd(&mut buf, commands_addr, 0x0201, fmt_low);
+        write_cmd(&mut buf, commands_addr + 8, 0x02BB, perm_low);
+        write_cmd(&mut buf, commands_addr + 16, 0x0203, 0); // relocated via source=2 target=6 (Vertex)
+        add_reloc(&mut relocs, 2, 6, 16);
+        write_cmd(&mut buf, commands_addr + 24, 0x0204, cfg1);
+        write_cmd(&mut buf, commands_addr + 32, 0x0205, cfg2);
+        write_cmd(&mut buf, commands_addr + 40, 0x023D, 1); // blockEnd
+        // Trailing command after blockEnd that would clobber stride if blockEnd were ignored:
+        write_cmd(&mut buf, commands_addr + 48, 0x0205, 0);
+
+        // Write vertex positions + UVs after the 4B padding gap
+        for vi in 0..vert_count {
+            let p = raw_addr + vi * vert_stride;
+            buf[p..p + 4].copy_from_slice(&(vi as f32 + 1.0).to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&(2.0f32).to_le_bytes());
+            buf[p + 8..p + 12].copy_from_slice(&(3.0f32).to_le_bytes());
+            // Bytes 12..16 = 4B padding nibble; bytes 16..20 = UV i16*2
+            buf[p + 16..p + 18].copy_from_slice(&10i16.to_le_bytes());
+            buf[p + 18..p + 20].copy_from_slice(&20i16.to_le_bytes());
+        }
+        for ki in 0..idx_count {
+            let p = raw_addr + idxs_rel as usize + ki * 2;
+            buf[p..p + 2].copy_from_slice(&(ki as u16).to_le_bytes());
+        }
+
+        // Write reloc table + reloc_len
+        let reloc_len = relocs.len() * 4;
+        buf[0x2C..0x30].copy_from_slice(&(reloc_len as u32).to_le_bytes());
+        for r in relocs {
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+
+        let meshes = extract_bch_meshes(&buf);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].positions[1], [2.0, 2.0, 3.0]);
+        assert_eq!(meshes[0].uvs[1], [10.0, 20.0]);
+        assert_eq!(meshes[0].indices, vec![0, 1, 2]);
     }
 }

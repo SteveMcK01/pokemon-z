@@ -176,7 +176,7 @@ public final class Game extends NativeActivity {
             if (pokezHud != null && !menuOpen && !isFinishing() && pokezHud.isLiveMapActive()) {
                 pokezHud.tickMapFast();
             }
-            hud.postDelayed(this, 120);
+            hud.postDelayed(this, 160);
         }
     };
     public void updateNativeStats(String text) { runOnUiThread(() -> nativeStats = text == null ? "" : text); }
