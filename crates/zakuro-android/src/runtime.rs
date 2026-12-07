@@ -15,6 +15,7 @@ use crate::{
     pokexy_map,
     pokexy_patches::PokeZPatcher,
     pokexy_pc,
+    pokexy_wild,
     sensors::Sensors,
     settings::{Advanced, Binding, Layout, RightStick},
     touch_controls::TouchController,
