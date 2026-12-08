@@ -151,6 +151,20 @@ final class PokeZSprites {
         return iv;
     }
 
+    static ImageView pokeballIconView(Context ctx, int itemId, int sizeDp) {
+        android.graphics.drawable.Drawable hd = PokeZTheme.optionalResDrawable(ctx, "pokeball_hd_" + itemId);
+        if (hd != null) {
+            float d = ctx.getResources().getDisplayMetrics().density;
+            ImageView iv = new ImageView(ctx);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            int px = Math.round(sizeDp * d);
+            iv.setLayoutParams(new android.widget.LinearLayout.LayoutParams(px, px));
+            iv.setImageDrawable(hd);
+            return iv;
+        }
+        return itemIconView(ctx, itemId, sizeDp);
+    }
+
     static void bindItemIcon(ImageView iv, int itemId) {
         iv.setTag(itemId);
         Bitmap cached = itemId > 0 ? ITEM_CACHE.get(itemId) : null;

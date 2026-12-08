@@ -216,25 +216,36 @@ final class PokeZTheme {
     }
 
     static Drawable battleMoveCard(Context ctx, int typeColor) {
-        int topC = (mixColor(typeColor, 0xffffffff, 0.28f) & 0x00FFFFFF) | 0xe6000000;
-        int midC = (typeColor & 0x00FFFFFF) | 0xe4000000;
-        int botC = (mixColor(typeColor, 0xff08101e, 0.42f) & 0x00FFFFFF) | 0xec000000;
-        int strokeC = (mixColor(typeColor, 0xffffffff, 0.56f) & 0x00FFFFFF) | 0xdd000000;
+        int topC = (mixColor(typeColor, 0xffffffff, 0.24f) & 0x00FFFFFF) | 0xf2000000;
+        int midC = (typeColor & 0x00FFFFFF) | 0xf4000000;
+        int botC = (mixColor(typeColor, 0xff08101e, 0.36f) & 0x00FFFFFF) | 0xf8000000;
+        int strokeC = (mixColor(typeColor, 0xffffffff, 0.72f) & 0x00FFFFFF) | 0xee000000;
 
         GradientDrawable base = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{topC, midC, botC});
         base.setCornerRadius(dp(ctx, 11));
-        base.setStroke(Math.max(1, dp(ctx, 1.2f)), strokeC);
+        base.setStroke(Math.max(1, dp(ctx, 1.4f)), strokeC);
 
         GradientDrawable sheen = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x3cffffff, 0x00ffffff});
+                new int[]{0x2cffffff, 0x00ffffff});
         sheen.setCornerRadius(dp(ctx, 10));
 
         LayerDrawable ld = new LayerDrawable(new Drawable[]{base, sheen});
         int ins = Math.max(1, dp(ctx, 1));
         ld.setLayerInset(1, ins, ins, ins, dp(ctx, 14));
+        return ld;
+    }
+
+    static Drawable battleLowerDeckBg(Context ctx) {
+        GradientDrawable hairline = new GradientDrawable();
+        hairline.setColor(0x667dd3fc);
+        GradientDrawable navyBody = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xf40e1c32, 0xfc08111f});
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{hairline, navyBody});
+        ld.setLayerInset(1, 0, Math.max(1, dp(ctx, 1)), 0, 0);
         return ld;
     }
 
@@ -293,13 +304,38 @@ final class PokeZTheme {
         return d;
     }
 
+    static GradientDrawable battleCarouselTrack(Context ctx) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xcc1a3154, 0xd810203a});
+        d.setCornerRadius(dp(ctx, 26));
+        d.setStroke(Math.max(1, dp(ctx, 1.2f)), 0x887dd3fc);
+        return d;
+    }
+
+    static GradientDrawable ballCircleArrowBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(0xcc172b4a);
+        d.setStroke(Math.max(1, dp(ctx, 1f)), 0x997dd3fc);
+        return d;
+    }
+
     static Drawable ballSpotlightBg(Context ctx) {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.OVAL);
         d.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        d.setColors(new int[]{0xaa38bdf8, 0x551d4ed8, 0x110b1629});
-        d.setGradientRadius(dp(ctx, 24));
-        d.setStroke(Math.max(1, dp(ctx, 1.2f)), 0xbbbae6fd);
+        d.setColors(new int[]{0xdd7dd3fc, 0x661d4ed8, 0x220c1a33});
+        d.setGradientRadius(dp(ctx, 27));
+        d.setStroke(Math.max(1, dp(ctx, 1.8f)), 0xeeccf2ff);
+        return d;
+    }
+
+    static GradientDrawable ballQtyPillBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0xf5f8fafc);
+        d.setCornerRadius(dp(ctx, 8));
+        d.setStroke(Math.max(1, dp(ctx, 0.8f)), 0xff94a3b8);
         return d;
     }
 
