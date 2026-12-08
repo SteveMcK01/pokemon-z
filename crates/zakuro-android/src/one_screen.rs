@@ -351,6 +351,7 @@ pub fn effective_display(
     cfg: &PokeZConfig,
     sub_visible: bool,
     aspect_override: Option<f32>,
+    in_battle: bool,
 ) -> Advanced {
     if !cfg.one_screen_mode {
         return base.clone();
@@ -362,7 +363,21 @@ pub fn effective_display(
     }
 
     if !sub_visible {
-        out.layout = Layout::TopOnly;
+        let w = ww.max(1) as f32;
+        let h = wh.max(1) as f32;
+        let window_aspect = w / h;
+        let top_aspect = out.top_width / 240.0;
+        if in_battle && cfg.native_gen6_ui && window_aspect < top_aspect - 0.02 {
+            out.layout = Layout::Custom;
+            out.top_x = 0;
+            out.top_y = 0;
+            out.top_size = 100;
+            out.bottom_x = 0;
+            out.bottom_y = 0;
+            out.bottom_size = 0;
+        } else {
+            out.layout = Layout::TopOnly;
+        }
         return out;
     }
 
@@ -679,36 +694,55 @@ mod tests {
         let mut cfg = PokeZConfig::default();
 
         // Hidden -> TopOnly with optional full-screen aspect width
-        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25));
+        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25), false);
         assert_eq!(hidden.layout, Layout::TopOnly);
         assert_eq!(hidden.top_width, 300.0);
         assert!(!hidden.swap_screens);
 
+        // Overworld on Fold (5:3 top without vertical full-screen aspect) -> stays centered TopOnly
+        let overworld_fold = effective_display(&base, 2160, 1848, &cfg, false, None, false);
+        assert_eq!(overworld_fold.layout, Layout::TopOnly);
+
+        // Battle on Fold unfolded -> top-aligned Custom with bottom hidden, clearing bottom bar for UI
+        let battle_fold = effective_display(&base, 2160, 1848, &cfg, false, None, true);
+        assert_eq!(battle_fold.layout, Layout::Custom);
+        assert_eq!((battle_fold.top_x, battle_fold.top_y, battle_fold.top_size), (0, 0, 100));
+        assert_eq!(battle_fold.bottom_size, 0);
+        let battle_places = crate::geometry::places(&battle_fold, 2160, 1848, false);
+        assert_eq!(battle_places.len(), 1);
+        assert_eq!(battle_places[0].1, zakuro_gpu::Shown::Top);
+        assert!((battle_places[0].0.y - 0.0).abs() < 0.01);
+        assert_eq!(crate::geometry::touch(&battle_fold, 2160, 1848, 1080.0, 1600.0), None);
+
+        // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
+        let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, true);
+        assert_eq!(battle_wide.layout, Layout::TopOnly);
+
         // Floating Sheet on Z Fold unfolded: clears bottom pill bar and side buttons
-        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0));
+        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0), false);
         assert_eq!(fold.layout, Layout::Custom);
         assert_eq!((fold.top_x, fold.top_y, fold.top_size), (0, 0, 100));
         assert_eq!((fold.bottom_x, fold.bottom_size), (31, 38));
         assert!(fold.bottom_y <= 52);
 
         // Floating Sheet on 20:9 wide phone without aspect override centers top
-        let wide = effective_display(&base, 2400, 1080, &cfg, true, None);
+        let wide = effective_display(&base, 2400, 1080, &cfg, true, None, false);
         assert_eq!(wide.layout, Layout::Custom);
         assert!(wide.top_x > 0 && wide.bottom_size == 34 && wide.bottom_x == 33);
 
         // With aspect override on wide phone, top stretches edge-to-edge
-        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0));
+        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0), false);
         assert_eq!(wide_fs.top_x, 0);
 
         // Floating Sheet on Portrait
-        let port = effective_display(&base, 1080, 2400, &cfg, true, None);
+        let port = effective_display(&base, 1080, 2400, &cfg, true, None, false);
         assert_eq!(port.layout, Layout::Custom);
         assert_eq!((port.bottom_x, port.bottom_y, port.bottom_size), (9, 36, 82));
 
         // Large Top Split & Full Swap
         cfg.one_screen_sub_style = 1;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None).layout, Layout::LargeTop);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, false).layout, Layout::LargeTop);
         cfg.one_screen_sub_style = 2;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None).layout, Layout::BottomOnly);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, false).layout, Layout::BottomOnly);
     }
 }

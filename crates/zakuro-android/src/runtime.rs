@@ -843,6 +843,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         let sub_visible = one_screen.bottom_visible(&pz_cfg);
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
+                            let in_battle = one_screen.scene() == one_screen::SceneKind::Battle
+                                || pokexy_live::live_in_battle();
                             let desired = one_screen::effective_display(
                                 &geometry::display(&settings, false, false),
                                 ww as u32,
@@ -850,6 +852,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 &pz_cfg,
                                 sub_visible,
                                 active_aspect,
+                                in_battle,
                             );
                             let key = display_key(&desired);
                             if last_display_key != Some(key) {
@@ -1623,6 +1626,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     &pz_cfg,
                     sub_visible,
                     active_aspect,
+                    in_battle,
                 );
                 let key = display_key(&desired);
                 if last_display_key != Some(key) {

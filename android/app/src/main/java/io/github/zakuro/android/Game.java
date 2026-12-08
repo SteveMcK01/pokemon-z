@@ -130,7 +130,7 @@ public final class Game extends NativeActivity {
         android.view.View dock = pokezHud.battleDockView();
         if (!(dock.getLayoutParams() instanceof WindowManager.LayoutParams) || !dock.isAttachedToWindow()) return;
         WindowManager.LayoutParams lp = (WindowManager.LayoutParams) dock.getLayoutParams();
-        int targetY = touchShown ? dp(60) : dp(8);
+        int targetY = touchShown ? dp(60) : dp(4);
         if (lp.y != targetY) {
             lp.y = targetY;
             try {
@@ -261,7 +261,7 @@ public final class Game extends NativeActivity {
         panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.END, true, -2, -2, dp(10), dp(10));
         panel(pokezHud.battleTopView(), android.view.Gravity.TOP | android.view.Gravity.FILL_HORIZONTAL, false, -1, -2, 0, dp(8));
         panel(pokezHud.repelBannerView(), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(8));
-        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, settings.flag("touch_controls") ? dp(60) : dp(8));
+        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, settings.flag("touch_controls") ? dp(60) : dp(4));
         panel(pokezHud.xMenuView(), android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL, false, -2, -2, dp(10), 0);
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);

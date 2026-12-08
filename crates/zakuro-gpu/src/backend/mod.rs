@@ -409,7 +409,7 @@ fn layout_copied(window_width: u32, window_height: u32, arrangement: ScreenLayou
             })
         }
         ScreenLayout::Hybrid => Some(column(320.0, 240.0)),
-        ScreenLayout::Custom => Some(custom(spacing.custom[1], 320.0)),
+        ScreenLayout::Custom => (spacing.custom[1][2] > 0.0).then(|| custom(spacing.custom[1], 320.0)),
         ScreenLayout::TopOnly => None,
         ScreenLayout::BottomOnly => Some(Viewport {
             x: 0.0,
@@ -985,5 +985,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_hides_bottom_screen_when_bottom_size_is_zero() {
+        let spacing = ScreenSpacing {
+            custom: [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+            ..ScreenSpacing::default()
+        };
+        let places = place_configured(
+            2160,
+            1848,
+            ScreenLayout::Custom,
+            ScreenOrientation::North,
+            TOP_WIDTH,
+            false,
+            Stereo::default(),
+            false,
+            false,
+            false,
+            spacing,
+        );
+        assert_eq!(places.len(), 1);
+        let (v, shown) = places[0];
+        assert_eq!(shown, Shown::Top);
+        assert!((v.x - 0.0).abs() < 0.01);
+        assert!((v.y - 0.0).abs() < 0.01);
+        assert!((v.width - 2160.0).abs() < 0.01);
+        assert!((v.height - 1296.0).abs() < 0.01);
     }
 }
