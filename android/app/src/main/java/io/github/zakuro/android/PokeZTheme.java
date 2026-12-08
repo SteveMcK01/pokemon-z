@@ -1046,12 +1046,19 @@ final class PokeZTheme {
 
             // Habitat pins & pulsing aura halos
             if (zoneNames.isEmpty()) {
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xff94a3b8);
-                paint.setTextSize(10f * d);
+                String label = "NO WILD HABITAT";
+                paint.setTextSize(9.5f * d);
                 paint.setTypeface(Typeface.DEFAULT_BOLD);
                 paint.setTextAlign(Paint.Align.RIGHT);
-                canvas.drawText("NO WILD HABITAT", w - 10f * d, h - 8f * d, paint);
+                float tw = paint.measureText(label);
+                float padX = 6f * d;
+                float pillH = 15f * d;
+                rf.set(w - 8f * d - tw - padX * 2f, h - 6f * d - pillH, w - 6f * d, h - 5f * d);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xb8081326);
+                canvas.drawRoundRect(rf, 5f * d, 5f * d, paint);
+                paint.setColor(0xffcbd5e1);
+                canvas.drawText(label, w - 12f * d, h - 9f * d, paint);
             } else {
                 for (String loc : zoneNames) {
                     float[] xy = kalosCoordsForZone(loc);
@@ -1069,15 +1076,27 @@ final class PokeZTheme {
                     paint.setColor(0xff0f172a);
                     canvas.drawCircle(px, py, 4.2f * d, paint);
                 }
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xffe0f2fe);
+                String label = zoneNames.size() + (zoneNames.size() == 1 ? " HABITAT PIN" : " HABITAT PINS");
                 paint.setTextSize(9f * d);
                 paint.setTypeface(Typeface.DEFAULT_BOLD);
                 paint.setTextAlign(Paint.Align.RIGHT);
-                canvas.drawText(zoneNames.size() + (zoneNames.size() == 1 ? " HABITAT PIN" : " HABITAT PINS"),
-                        w - 8f * d, 14f * d, paint);
+                float tw = paint.measureText(label);
+                float padX = 6f * d;
+                rf.set(w - 6f * d - tw - padX * 2f, 5f * d, w - 5f * d, 19f * d);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xb8081326);
+                canvas.drawRoundRect(rf, 5f * d, 5f * d, paint);
+                paint.setColor(0xffe0f2fe);
+                canvas.drawText(label, w - 10f * d, 15f * d, paint);
             }
             canvas.restore();
+
+            rf.set(0.6f * d, 0.6f * d, w - 0.6f * d, h - 0.6f * d);
+            paint.setShader(null);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.2f * d);
+            paint.setColor(0x8838bdf8);
+            canvas.drawRoundRect(rf, 10f * d, 10f * d, paint);
         }
     }
 }

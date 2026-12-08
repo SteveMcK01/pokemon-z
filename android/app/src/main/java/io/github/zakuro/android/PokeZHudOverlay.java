@@ -1250,7 +1250,7 @@ final class PokeZHudOverlay {
                     megaArmed ? 0xffa855f7 : 0xff273d68,
                     megaArmed ? 0xff4c1d95 : 0xff13223e,
                     megaArmed ? KALOS_GOLD : 0xff7c3aed, 9));
-            View megaIc = PokeZTheme.megaOrbView(activity, 20, megaArmed);
+            View megaIc = PokeZTheme.megaOrbView(activity, 24, megaArmed);
             LinearLayout.LayoutParams milp = (LinearLayout.LayoutParams) megaIc.getLayoutParams();
             milp.setMarginEnd(dp(6));
             megaBtn.addView(megaIc, milp);

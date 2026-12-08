@@ -2,6 +2,7 @@ package io.github.zakuro.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -14,6 +15,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.AdapterView;
@@ -2074,7 +2076,7 @@ final class PokeZMenuHub {
             emblem.setPadding(dp(8), dp(12), dp(8), dp(10));
             emblem.setBackground(PokeZTheme.glassPanel(activity,
                     0xff10223e, 0xff091426, PokeZTheme.STROKE_SUBTLE, 1, 10));
-            emblem.addView(PokeZTheme.bagSatchelView(activity, 72));
+            emblem.addView(PokeZTheme.bagSatchelView(activity, 88));
             TextView pocketCount = txt(shownItems.size() + " items", 10, 0xffcbd5e1, true);
             pocketCount.setGravity(Gravity.CENTER);
             pocketCount.setPadding(0, dp(4), 0, 0);
@@ -2570,6 +2572,13 @@ final class PokeZMenuHub {
         ImageView portraitIv = new ImageView(activity);
         portraitIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(activity));
+        portraitIv.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(8));
+            }
+        });
+        portraitIv.setClipToOutline(true);
         portraitFrame.addView(portraitIv, new LinearLayout.LayoutParams(dp(76), dp(96)));
         profileRow.addView(portraitFrame);
 
