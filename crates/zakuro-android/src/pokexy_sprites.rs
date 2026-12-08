@@ -100,19 +100,19 @@ fn scan_pokemon_cum_table_pass(
     }
     let max_off = blob.len() - span;
     for off in (0..=max_off).step_by(step) {
-        let r98 = extract(read_u16_at(blob, off + 97 * stride)) as i32;
-        let r99 = extract(read_u16_at(blob, off + 98 * stride)) as i32;
-        let scale = r99 - r98;
+        let r100 = extract(read_u16_at(blob, off + 99 * stride)) as i32;
+        let r101 = extract(read_u16_at(blob, off + 100 * stride)) as i32;
+        let scale = r101 - r100;
         if !(1..=8).contains(&scale) {
             continue;
         }
         let at = |s: usize| -> Option<i32> {
             let raw = extract(read_u16_at(blob, off + (s - 1) * stride)) as i32;
-            let diff = raw - r98;
+            let diff = raw - r100;
             if diff % scale != 0 {
                 None
             } else {
-                Some(111 + diff / scale)
+                Some(113 + diff / scale)
             }
         };
         if at(524) != Some(653) {
@@ -130,14 +130,33 @@ fn scan_pokemon_cum_table_pass(
         let Some(v6) = at(6) else {
             continue;
         };
-        if !(7..=9).contains(&v6) || at(7) != Some(10) {
+        if !(7..=9).contains(&v6) || at(7) != Some(10) || at(8) != Some(11) {
+            continue;
+        }
+        let Some(v9) = at(9) else {
+            continue;
+        };
+        if !(12..=13).contains(&v9) || at(10) != Some(14) {
+            continue;
+        }
+        let (Some(v35), Some(v36), Some(v61), Some(v62)) = (at(35), at(36), at(61), at(62)) else {
+            continue;
+        };
+        if !(39..=40).contains(&v35)
+            || !(41..=42).contains(&v36)
+            || !(69..=70).contains(&v61)
+            || !(71..=72).contains(&v62)
+        {
+            continue;
+        }
+        if at(98) != Some(110) || !at(99).is_some_and(|v| (111..=112).contains(&v)) {
             continue;
         }
         if at(525) != Some(654) {
             continue;
         }
         let mut valid = true;
-        for s in 98..=107 {
+        for s in 100..=107 {
             if at(s) != Some((s as i32) + 13) {
                 valid = false;
                 break;
@@ -288,21 +307,33 @@ fn scan_pokemon_extra_offset_pass(
                     read_u16_at(blob, p) as usize
                 }
             };
-            if raw(98) != 13 || raw(524) != 129 || raw(1) != 0 || raw(2) != 0 {
+            if raw(100) != 13 || raw(524) != 129 || raw(1) != 0 || raw(2) != 0 {
                 continue;
             }
-            let direct_base =
-                raw(3) == 1 && raw(4) == 1 && raw(5) == 1 && raw(6) == 3 && raw(7) == 3;
-            let first_entry =
-                raw(3) == 0 && raw(4) == 1 && raw(5) == 1 && raw(6) == 1 && raw(7) == 3;
+            let direct_base = raw(3) == 1
+                && raw(4) == 1
+                && raw(5) == 1
+                && raw(6) == 3
+                && raw(7) == 3
+                && raw(8) == 3
+                && raw(9) == 4
+                && raw(10) == 4;
+            let first_entry = raw(3) == 0
+                && raw(4) == 1
+                && raw(5) == 1
+                && raw(6) == 1
+                && raw(7) == 3
+                && raw(8) == 3
+                && raw(9) == 3
+                && raw(10) == 4;
             if !direct_base && !first_entry {
                 continue;
             }
-            if raw(525) != 129 {
+            if raw(98) != 12 || !(12..=13).contains(&raw(99)) || raw(525) != 129 {
                 continue;
             }
             let mut valid = true;
-            for s in 98..=107 {
+            for s in 100..=107 {
                 if raw(s) != 13 {
                     valid = false;
                     break;
@@ -402,7 +433,7 @@ fn scan_pokemon_reverse_table_pass(
     for off in (0..=max_off).step_by(2) {
         let raw_at = |e: usize| -> u16 { read_u16_at(blob, off + e * stride) };
         let spec = |e: usize| -> u16 { extract(raw_at(e)) };
-        if spec(111) != 98 || spec(653) != 524 {
+        if spec(113) != 100 || spec(653) != 524 {
             continue;
         }
         if spec(1) != 1
@@ -415,14 +446,29 @@ fn scan_pokemon_reverse_table_pass(
             || spec(8) != 6
             || spec(9) != 6
             || spec(10) != 7
+            || spec(11) != 8
+            || spec(12) != 9
+            || spec(13) != 9
+            || spec(14) != 10
         {
             continue;
         }
-        if spec(113) != 100 || spec(654) != 525 {
+        if spec(39) != 35
+            || spec(40) != 35
+            || spec(41) != 36
+            || spec(42) != 36
+            || spec(69) != 61
+            || spec(70) != 61
+            || spec(71) != 62
+            || spec(72) != 62
+        {
+            continue;
+        }
+        if spec(110) != 98 || spec(111) != 99 || spec(112) != 99 || spec(654) != 525 {
             continue;
         }
         let mut valid = true;
-        for e in 111..=120 {
+        for e in 113..=120 {
             if spec(e) as usize != e - 13 {
                 valid = false;
                 break;
@@ -580,12 +626,27 @@ fn scan_pokemon_count_pass(
             } else {
                 continue;
             };
+            let read_c = |s: usize| -> usize { read_raw(s).saturating_add(bias) };
             let target_single = 1usize - bias;
-            if read_raw(524) != target_single || read_raw(525) != target_single {
+            if read_raw(524) != target_single
+                || read_raw(525) != target_single
+                || read_c(7) != 1
+                || read_c(8) != 1
+                || read_c(9) != 2
+                || read_c(10) != 1
+                || read_c(35) != 2
+                || read_c(36) != 2
+                || read_c(39) != 2
+                || read_c(40) != 2
+                || read_c(61) != 2
+                || read_c(62) != 2
+                || read_c(98) != 1
+                || read_c(99) != 2
+            {
                 continue;
             }
             let mut valid = true;
-            for s in 98..=107 {
+            for s in 100..=107 {
                 if read_raw(s) != target_single {
                     valid = false;
                     break;
@@ -594,7 +655,6 @@ fn scan_pokemon_count_pass(
             if !valid {
                 continue;
             }
-            let read_c = |s: usize| -> usize { read_raw(s).saturating_add(bias) };
             let mut prefix_98 = 0usize;
             for s in 1..98 {
                 let c = read_c(s);
@@ -620,7 +680,7 @@ fn scan_pokemon_count_pass(
                 continue;
             }
             let base = 653i32 - prefix_524 as i32;
-            if !(0..=8).contains(&base) || (base as usize + prefix_98 != 111) {
+            if !(0..=8).contains(&base) || (base as usize + prefix_98 != 110) {
                 continue;
             }
             let mut sum = base as usize;
@@ -681,7 +741,8 @@ fn build_map_from_sparse_extras(extra: &[usize], archive_len: usize) -> Option<V
         && map[5] == 6
         && map[6] == 9
         && map[7] == 10
-        && map[98] == 111
+        && map[98] == 110
+        && (111..=112).contains(&map[99])
         && map[100] == 113
         && map[524] == 653
         && map[525] == 654
@@ -718,6 +779,7 @@ fn check_sparse_field(
         if v0 == 1 + bias && v1 == 2 + bias && v2 == 1 + bias {
             let mut extra = vec![0usize; MAX_XY_SPECIES + 1];
             let mut ex_lt_98 = 0usize;
+            let mut ex_lt_100 = 0usize;
             let mut ex_lt_524 = 0usize;
             let mut ex_total = 0usize;
             let mut ok = true;
@@ -728,7 +790,7 @@ fn check_sparse_field(
                     break;
                 };
                 if !(1..=64).contains(&ex)
-                    || (98..=107).contains(&sp)
+                    || (100..=107).contains(&sp)
                     || (524..=525).contains(&sp)
                 {
                     ok = false;
@@ -738,12 +800,16 @@ fn check_sparse_field(
                 if sp < 98 {
                     ex_lt_98 += ex;
                 }
+                if sp < 100 {
+                    ex_lt_100 += ex;
+                }
                 if sp < 524 {
                     ex_lt_524 += ex;
                 }
                 ex_total += ex;
             }
-            if ok && ex_lt_98 == 13 && ex_lt_524 == 129 && ex_total <= max_extra {
+            if ok && ex_lt_98 == 12 && ex_lt_100 == 13 && ex_lt_524 == 129 && ex_total <= max_extra
+            {
                 if let Some(map) = build_map_from_sparse_extras(&extra, archive_len) {
                     return Some(map);
                 }
@@ -756,6 +822,7 @@ fn check_sparse_field(
         let mut extra = vec![0usize; MAX_XY_SPECIES + 1];
         let mut prev_cum = 0usize;
         let mut ex_lt_98 = 0usize;
+        let mut ex_lt_100 = 0usize;
         let mut ex_lt_524 = 0usize;
         let mut ok = true;
         for i in 0..rows.len() {
@@ -765,7 +832,8 @@ fn check_sparse_field(
                 ok = false;
                 break;
             };
-            if !(1..=64).contains(&ex) || (98..=107).contains(&sp) || (524..=525).contains(&sp) {
+            if !(1..=64).contains(&ex) || (100..=107).contains(&sp) || (524..=525).contains(&sp)
+            {
                 ok = false;
                 break;
             }
@@ -774,11 +842,14 @@ fn check_sparse_field(
             if sp < 98 {
                 ex_lt_98 = v;
             }
+            if sp < 100 {
+                ex_lt_100 = v;
+            }
             if sp < 524 {
                 ex_lt_524 = v;
             }
         }
-        if ok && ex_lt_98 == 13 && ex_lt_524 == 129 && prev_cum <= max_extra {
+        if ok && ex_lt_98 == 12 && ex_lt_100 == 13 && ex_lt_524 == 129 && prev_cum <= max_extra {
             if let Some(map) = build_map_from_sparse_extras(&extra, archive_len) {
                 return Some(map);
             }
@@ -789,6 +860,7 @@ fn check_sparse_field(
     if v0 == 0 && v1 == 1 && v2 == 3 {
         let mut extra = vec![0usize; MAX_XY_SPECIES + 1];
         let mut seen_98 = None;
+        let mut seen_100 = None;
         let mut seen_524 = None;
         let mut ok = true;
         for i in 0..rows.len() - 1 {
@@ -799,7 +871,8 @@ fn check_sparse_field(
                 ok = false;
                 break;
             };
-            if !(1..=64).contains(&ex) || (98..=107).contains(&sp) || (524..=525).contains(&sp) {
+            if !(1..=64).contains(&ex) || (100..=107).contains(&sp) || (524..=525).contains(&sp)
+            {
                 ok = false;
                 break;
             }
@@ -807,22 +880,33 @@ fn check_sparse_field(
             if sp >= 98 && seen_98.is_none() {
                 seen_98 = Some(cur);
             }
+            if sp >= 100 && seen_100.is_none() {
+                seen_100 = Some(cur);
+            }
             if sp >= 524 && seen_524.is_none() {
                 seen_524 = Some(cur);
             }
         }
         let last_sp = sp_of(rows.len() - 1);
-        if (98..=107).contains(&last_sp) || (524..=525).contains(&last_sp) {
+        if (100..=107).contains(&last_sp) || (524..=525).contains(&last_sp) {
             ok = false;
         }
         if seen_98.is_none() && last_sp >= 98 {
             seen_98 = Some(val_of(rows.len() - 1));
         }
+        if seen_100.is_none() && last_sp >= 100 {
+            seen_100 = Some(val_of(rows.len() - 1));
+        }
         if seen_524.is_none() && last_sp >= 524 {
             seen_524 = Some(val_of(rows.len() - 1));
         }
         let last_val = val_of(rows.len() - 1);
-        if ok && seen_98 == Some(13) && seen_524 == Some(129) && last_val < max_extra {
+        if ok
+            && seen_98 == Some(12)
+            && seen_100 == Some(13)
+            && seen_524 == Some(129)
+            && last_val < max_extra
+        {
             extra[last_sp] = 1.min(max_extra - last_val);
             if let Some(map) = build_map_from_sparse_extras(&extra, archive_len) {
                 return Some(map);
@@ -847,6 +931,7 @@ fn check_sparse_field(
             let mut extra = vec![0usize; MAX_XY_SPECIES + 1];
             let mut ok = true;
             let mut seen_98 = None;
+            let mut seen_100 = None;
             let mut seen_524 = None;
             for i in 0..rows.len() - 1 {
                 let sp = sp_of(i);
@@ -869,7 +954,7 @@ fn check_sparse_field(
                     break;
                 };
                 if !(1..=64).contains(&ex)
-                    || (98..=107).contains(&sp)
+                    || (100..=107).contains(&sp)
                     || (524..=525).contains(&sp)
                 {
                     ok = false;
@@ -879,23 +964,34 @@ fn check_sparse_field(
                 if sp >= 98 && seen_98.is_none() {
                     seen_98 = f0.checked_sub(sp);
                 }
+                if sp >= 100 && seen_100.is_none() {
+                    seen_100 = f0.checked_sub(sp);
+                }
                 if sp >= 524 && seen_524.is_none() {
                     seen_524 = f0.checked_sub(sp);
                 }
             }
             let last_sp = sp_of(rows.len() - 1);
-            if (98..=107).contains(&last_sp) || (524..=525).contains(&last_sp) {
+            if (100..=107).contains(&last_sp) || (524..=525).contains(&last_sp) {
                 ok = false;
             }
             if let Some(f_last) = first_idx_of(rows.len() - 1) {
                 if seen_98.is_none() && last_sp >= 98 {
                     seen_98 = f_last.checked_sub(last_sp);
                 }
+                if seen_100.is_none() && last_sp >= 100 {
+                    seen_100 = f_last.checked_sub(last_sp);
+                }
                 if seen_524.is_none() && last_sp >= 524 {
                     seen_524 = f_last.checked_sub(last_sp);
                 }
                 let last_cum = f_last.saturating_sub(last_sp);
-                if ok && seen_98 == Some(13) && seen_524 == Some(129) && last_cum < max_extra {
+                if ok
+                    && seen_98 == Some(12)
+                    && seen_100 == Some(13)
+                    && seen_524 == Some(129)
+                    && last_cum < max_extra
+                {
                     extra[last_sp] = 1.min(max_extra - last_cum);
                     if let Some(map) = build_map_from_sparse_extras(&extra, archive_len) {
                         return Some(map);
@@ -1032,7 +1128,8 @@ fn try_a007_tail_filtered_map(
             && map[5] == 6
             && map[6] == 9
             && map[7] == 10
-            && map[98] == 111
+            && map[98] == 110
+            && (111..=112).contains(&map[99])
             && map[100] == 113
             && map[524] == 653
             && map[525] == 654
@@ -1585,11 +1682,13 @@ fn probe_fallback_diag(
     let p218 = probe_personal_218(title);
     let a142 = probe_garc_sizes(title, "a/1/4/2");
 
-    let mut sp369_cnt = 0usize;
-    let mut sp369_first = String::from("-");
+    let mut sp36935_cnt = 0usize;
+    let mut sp36935_first = String::from("-");
+    let mut p113_cnt = 0usize;
+    let mut p113_first = String::from("-");
     if let Some(code) = code_bin {
         for stride in [4usize, 6, 8, 12] {
-            let span = 2 * stride + 4;
+            let span = 3 * stride + 4;
             if code.len() < span {
                 continue;
             }
@@ -1597,36 +1696,61 @@ fn probe_fallback_diag(
                 if read_u16_at(code, off) == 3
                     && read_u16_at(code, off + stride) == 6
                     && read_u16_at(code, off + 2 * stride) == 9
+                    && read_u16_at(code, off + 3 * stride) == 35
                 {
-                    sp369_cnt += 1;
-                    if sp369_cnt == 1 {
+                    sp36935_cnt += 1;
+                    if sp36935_cnt == 1 {
                         let v3 = read_u16_at(code, off + 2);
                         let v6 = read_u16_at(code, off + stride + 2);
                         let v9 = read_u16_at(code, off + 2 * stride + 2);
-                        sp369_first = format!("{off:X}:{stride}:{v3},{v6},{v9}");
+                        sp36935_first = format!("{off:X}:{stride}:{v3},{v6},{v9}");
+                    }
+                }
+            }
+        }
+        for stride in [2usize, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64] {
+            let span = (524 - 100) * stride + 2;
+            if code.len() < span {
+                continue;
+            }
+            for off in (0..=(code.len() - span)).step_by(2) {
+                let r0 = read_u16_at(code, off);
+                if r0 > 1024 {
+                    continue;
+                }
+                let mut ok = true;
+                for k in 1..8usize {
+                    if read_u16_at(code, off + k * stride) != r0 + k as u16 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let v524 = read_u16_at(code, off + (524 - 100) * stride);
+                if v524 == r0 + 540 {
+                    p113_cnt += 1;
+                    if p113_cnt == 1 {
+                        let fmt_opt = |delta_back: usize| -> String {
+                            off.checked_sub(delta_back * stride)
+                                .map(|o| read_u16_at(code, o).to_string())
+                                .unwrap_or_else(|| "-".to_owned())
+                        };
+                        p113_first = format!(
+                            "{off:X}:{stride}:{},{},{},{r0},{v524}",
+                            fmt_opt(99),
+                            fmt_opt(97),
+                            fmt_opt(2)
+                        );
                     }
                 }
             }
         }
     }
 
-    let dup93 = if let Some(idx) = pokemon_icons.index.as_ref() {
-        let end = archive_len.saturating_sub(1).min(110);
-        let mut uniq = std::collections::BTreeSet::<Vec<u8>>::new();
-        let mut total = 0usize;
-        for e in 1..=end {
-            if let Some(raw) = idx.entry_slice(&pokemon_icons.raw, e) {
-                total += 1;
-                uniq.insert(decompress_entry_if_lz11(raw).into_owned());
-            }
-        }
-        total.saturating_sub(uniq.len())
-    } else {
-        0
-    };
-
     format!(
-        "item={item_str},p218={p218},a142={a142},gents={inner_gents},sp369={sp369_cnt}@{sp369_first},dup93={dup93},a093={archive_len}(e0={e0_len},bclim={e0_bclim})"
+        "item={item_str},p218={p218},a142={a142},gents={inner_gents},sp36935={sp36935_cnt}@{sp36935_first},p113={p113_cnt}@{p113_first},a093={archive_len}(e0={e0_len},bclim={e0_bclim})"
     )
 }
 
@@ -1719,6 +1843,8 @@ pub fn attach_title(title: &zakuro_fs::Title) {
     let m6 = pokemon_map.get(6).copied().unwrap_or(UNMAPPED_ENTRY);
     let m7 = pokemon_map.get(7).copied().unwrap_or(UNMAPPED_ENTRY);
     let m98 = pokemon_map.get(98).copied().unwrap_or(UNMAPPED_ENTRY);
+    let m99 = pokemon_map.get(99).copied().unwrap_or(UNMAPPED_ENTRY);
+    let m100 = pokemon_map.get(100).copied().unwrap_or(UNMAPPED_ENTRY);
     let m524 = pokemon_map.get(524).copied().unwrap_or(UNMAPPED_ENTRY);
     let m653 = pokemon_map.get(653).copied().unwrap_or(UNMAPPED_ENTRY);
     let i4 = item_map.get(4).copied().unwrap_or(UNMAPPED_ENTRY);
@@ -1727,7 +1853,7 @@ pub fn attach_title(title: &zakuro_fs::Title) {
     let i637 = item_map.get(637).copied().unwrap_or(UNMAPPED_ENTRY);
 
     let status = format!(
-        "mon={mon_src} (#1->{m1},#3->{m3},#4->{m4},#6->{m6},#7->{m7},#98->{m98},#524->{m524},#653->{m653},a007={a007_524},cros={cro_count}{fallback_diag}) · item={item_src} (#4->{i4},#17->{i17},#442->{i442},#637->{i637})"
+        "mon={mon_src} (#1->{m1},#3->{m3},#4->{m4},#6->{m6},#7->{m7},#98->{m98},#99->{m99},#100->{m100},#524->{m524},#653->{m653},a007={a007_524},cros={cro_count}{fallback_diag}) · item={item_src} (#4->{i4},#17->{i17},#442->{i442},#637->{i637})"
     );
     log::info!("PokéZ Sprites: {status}");
 
@@ -2187,29 +2313,11 @@ mod tests {
 
     #[test]
     fn finds_pokemon_cum_reverse_and_count_tables_in_binary_blob() {
-        // Synthetic XY per-species form counts (base-first: form 0 is first entry of each species):
-        // #1..#97 sums to 110 (+13 extra), #98..#107 all 1 (111..=120),
+        // Synthetic XY per-species icon counts matching real a/0/9/3 anchors:
+        // #1..#97 sums to 109 (+12 extra: 6 Megas + 6 right-facing asymmetric icons), #98 = 110,
+        // #99 Kingler = 2 (111..=112), #100..#107 all 1 (113..=120),
         // #1..#523 sums to 652 (+129 extra), #524..#549 all 1 (653..=678).
-        let mut counts = vec![1u8; MAX_XY_SPECIES + 1];
-        counts[3] = 2; // +1 (Venusaur + Mega)
-        counts[6] = 3; // +2 (Charizard + Mega X + Mega Y)
-        counts[9] = 2; // +1 (Blastoise + Mega)
-        counts[65] = 2; // +1 (Alakazam + Mega)
-        counts[94] = 2; // +1 (Gengar + Mega)
-        counts[95] = 8; // +7 -> extra before #98 = 13 -> prefix_98 = 110 (+base 1 = 111)
-        for &m in &[
-            115, 127, 130, 142, 181, 212, 214, 229, 248, 257, 282, 303, 306, 308, 310, 354, 359,
-            380, 381, 445, 448, 460,
-        ] {
-            counts[m] = 2; // 22 species × +1 = +22
-        }
-        counts[150] = 3; // +2 (Mewtwo Mega X/Y)
-        counts[201] = 28; // +27
-        counts[493] = 1; // +0 (Arceus shares 1 box icon in X/Y)
-        counts[500] = 33; // +32
-        counts[501] = 34; // +33 -> extra before #524 = 13+22+2+27+32+33 = 129 -> prefix_524 = 652 (+base 1 = 653)
-        counts[666] = 20;
-        counts[676] = 10;
+        let counts = build_synthetic_counts();
 
         // 1a) Count table with bias=0 (total icon counts per species)
         let mut blob_cnt0 = vec![0x55u8; 32];
@@ -2223,7 +2331,8 @@ mod tests {
         assert_eq!(cnt0_map[5], 6);
         assert_eq!(cnt0_map[6], 9);
         assert_eq!(cnt0_map[7], 10);
-        assert_eq!(cnt0_map[98], 111);
+        assert_eq!(cnt0_map[98], 110);
+        assert!((111..=112).contains(&cnt0_map[99]));
         assert_eq!(cnt0_map[100], 113);
         assert_eq!(cnt0_map[524], 653);
 
@@ -2238,7 +2347,9 @@ mod tests {
         assert_eq!(cnt1_map[4], 5);
         assert_eq!(cnt1_map[6], 9);
         assert_eq!(cnt1_map[7], 10);
-        assert_eq!(cnt1_map[98], 111);
+        assert_eq!(cnt1_map[98], 110);
+        assert!((111..=112).contains(&cnt1_map[99]));
+        assert_eq!(cnt1_map[100], 113);
         assert_eq!(cnt1_map[524], 653);
 
         // Compute first-entry cumulative table from counts (base=1, Megas before base)
@@ -2261,7 +2372,8 @@ mod tests {
         assert_eq!(first_map[4], 5);
         assert_eq!(first_map[6], 9);
         assert_eq!(first_map[7], 10);
-        assert_eq!(first_map[98], 111);
+        assert_eq!(first_map[98], 110);
+        assert!((111..=112).contains(&first_map[99]));
         assert_eq!(first_map[100], 113);
         assert_eq!(first_map[524], 653);
 
@@ -2278,7 +2390,8 @@ mod tests {
         assert_eq!(base_map[4], 5);
         assert_eq!(base_map[6], 9);
         assert_eq!(base_map[7], 10);
-        assert_eq!(base_map[98], 111);
+        assert_eq!(base_map[98], 110);
+        assert!((111..=112).contains(&base_map[99]));
         assert_eq!(base_map[100], 113);
         assert_eq!(base_map[524], 653);
 
@@ -2299,7 +2412,9 @@ mod tests {
             assert_eq!(map[4], 5);
             assert_eq!(map[6], 9);
             assert_eq!(map[7], 10);
-            assert_eq!(map[98], 111);
+            assert_eq!(map[98], 110);
+            assert!((111..=112).contains(&map[99]));
+            assert_eq!(map[100], 113);
             assert_eq!(map[524], 653);
         }
 
@@ -2325,7 +2440,8 @@ mod tests {
         assert_eq!(rev_map[4], 5);
         assert_eq!(rev_map[6], 9);
         assert_eq!(rev_map[7], 10);
-        assert_eq!(rev_map[98], 111);
+        assert_eq!(rev_map[98], 110);
+        assert!((111..=112).contains(&rev_map[99]));
         assert_eq!(rev_map[100], 113);
         assert_eq!(rev_map[524], 653);
 
@@ -2346,7 +2462,9 @@ mod tests {
         assert_eq!(masked_map[4], 5);
         assert_eq!(masked_map[6], 9);
         assert_eq!(masked_map[7], 10);
-        assert_eq!(masked_map[98], 111);
+        assert_eq!(masked_map[98], 110);
+        assert!((111..=112).contains(&masked_map[99]));
+        assert_eq!(masked_map[100], 113);
         assert_eq!(masked_map[524], 653);
 
         // Decoy noise must return None
@@ -2360,12 +2478,18 @@ mod tests {
 
     fn build_synthetic_counts() -> Vec<u8> {
         let mut counts = vec![1u8; MAX_XY_SPECIES + 1];
-        counts[3] = 2; // +1 (Venusaur)
-        counts[6] = 3; // +2 (Charizard)
-        counts[9] = 2; // +1 (Blastoise)
-        counts[65] = 2; // +1 (Alakazam)
-        counts[94] = 2; // +1 (Gengar)
-        counts[95] = 8; // +7 -> extra before #98 = 13
+        counts[3] = 2; // +1 (Venusaur Mega)
+        counts[6] = 3; // +2 (Charizard Mega X/Y)
+        counts[9] = 2; // +1 (Blastoise Mega)
+        counts[35] = 2; // +1 (Clefairy right)
+        counts[36] = 2; // +1 (Clefable right)
+        counts[39] = 2; // +1 (Jigglypuff right)
+        counts[40] = 2; // +1 (Wigglytuff right)
+        counts[61] = 2; // +1 (Poliwhirl right)
+        counts[62] = 2; // +1 (Poliwrath right)
+        counts[65] = 2; // +1 (Alakazam Mega)
+        counts[94] = 2; // +1 (Gengar Mega) -> extra before #98 = 12 (#98 -> 110)
+        counts[99] = 2; // +1 (Kingler right) -> #99 = 111..=112, extra before #100 = 13 (#100 -> 113)
         for &m in &[
             115, 127, 130, 142, 181, 212, 214, 229, 248, 257, 282, 303, 306, 308, 310, 354, 359,
             380, 381, 445, 448, 460,
@@ -2375,7 +2499,7 @@ mod tests {
         counts[150] = 3; // +2
         counts[201] = 28; // +27
         counts[500] = 33; // +32
-        counts[501] = 34; // +33 -> extra before #524 = 129
+        counts[501] = 34; // +33 -> extra before #524 = 13+22+2+27+32+33 = 129 (#524 -> 653)
         counts[666] = 20;
         counts[676] = 10;
         counts
@@ -2406,7 +2530,9 @@ mod tests {
         assert_eq!(ex_map[4], 5);
         assert_eq!(ex_map[6], 9);
         assert_eq!(ex_map[7], 10);
-        assert_eq!(ex_map[98], 111);
+        assert_eq!(ex_map[98], 110);
+        assert!((111..=112).contains(&ex_map[99]));
+        assert_eq!(ex_map[100], 113);
         assert_eq!(ex_map[524], 653);
 
         // 8-byte struct array where u8 icon count sits at byte offset 3 surrounded by non-zero noise
@@ -2423,7 +2549,9 @@ mod tests {
         assert_eq!(cnt_map[4], 5);
         assert_eq!(cnt_map[6], 9);
         assert_eq!(cnt_map[7], 10);
-        assert_eq!(cnt_map[98], 111);
+        assert_eq!(cnt_map[98], 110);
+        assert!((111..=112).contains(&cnt_map[99]));
+        assert_eq!(cnt_map[100], 113);
         assert_eq!(cnt_map[524], 653);
     }
 
@@ -2471,7 +2599,9 @@ mod tests {
         assert_eq!(map[4], 5);
         assert_eq!(map[6], 9);
         assert_eq!(map[7], 10);
-        assert_eq!(map[98], 111);
+        assert_eq!(map[98], 110);
+        assert!((111..=112).contains(&map[99]));
+        assert_eq!(map[100], 113);
         assert_eq!(map[524], 653);
     }
 
@@ -2494,7 +2624,9 @@ mod tests {
         assert_eq!(map[4], 5);
         assert_eq!(map[6], 9);
         assert_eq!(map[7], 10);
-        assert_eq!(map[98], 111);
+        assert_eq!(map[98], 110);
+        assert!((111..=112).contains(&map[99]));
+        assert_eq!(map[100], 113);
         assert_eq!(map[524], 653);
     }
 
@@ -2505,38 +2637,27 @@ mod tests {
         // - #003 Venusaur (m=2 Mega, m=3 Female [tail=1 skipped], m=4 Normal -> icon #4)
         // - #004 Charmander (m=5 -> icon #5), #005 Charmeleon (m=6 -> icon #6)
         // - #006 Charizard (m=7..9 -> Normal=icon #9), #007 Squirtle (m=10 -> icon #10)
-        // - #098 Krabby starts at m=119 with 8 models flagged=1 before #98 -> kept before 98 = 110 -> icon #111
-        // - #524 Roggenrola starts at m=712 with 59 models flagged=1 before #524 -> kept before 524 = 652 -> icon #653
+        // - #098 Krabby starts at m=118 (8 skipped before #98, 12 kept extras -> icon #110)
+        // - #099 Kingler = 2 kept icons (#99 -> 111..=112), #100 Voltorb -> icon #113
+        // - #524 Roggenrola starts at m=712 (59 skipped before #524, 129 kept extras -> icon #653)
         let mut e0 = vec![0u8; 2888 + 981 * 2];
         let mut first_m = vec![0u16; 723];
-        let mut counts = vec![1u8; 723];
-        counts[3] = 3; // Mega + Female(tail=1) + Normal
-        counts[6] = 3; // Mega X + Mega Y + Normal
-        counts[50] = 8; // 7 dummy extra female models -> total before 98 = 7+1 = 8 flagged before 98
-        counts[300] = 52; // 51 more dummy female models -> total flagged before 524 = 59
-        counts[201] = 28; // Unown 27 extra forms (kept)
-        counts[500] = 103; // 102 more kept extras so kept_before_524 = 110 + (524-98) + (129-13) = 652
-        // Wait: adjust counts[500] cleanly below so cumulative kept matches exactly 110 and 652!
-        counts[500] = 1;
-
-        let mut kept_extra_before_98 = vec![false; 981];
         let mut cur_m = 0usize;
-        // Let's assign exact model spans per species:
-        // m_counts[s] = total 3D models; skip_female[s] = how many female-only models (tail=1) in s
         let mut m_counts = vec![1usize; 723];
         let mut skip_female = vec![0usize; 723];
         m_counts[3] = 3;
         skip_female[3] = 1; // m=3 is Female Venusaur (tail=1)
         m_counts[6] = 3; // 2 Megas + Normal
         m_counts[9] = 2; // 1 Mega + Normal
-        m_counts[65] = 2;
-        m_counts[94] = 2;
-        m_counts[95] = 15; // 8 kept (1+2+1+1+1+7=13 extra before 98) + 7 skipped female (1+7=8 skipped -> m[98]=118? Let's put 8 skipped -> m[98]=118)
+        for &r in &[35usize, 36, 39, 40, 61, 62, 65, 94] {
+            m_counts[r] = 2; // 8 × +1 kept (+4 earlier = +12 kept before #98)
+        }
+        m_counts[95] = 8; // 1 kept + 7 skipped (total 8 skipped before #98)
         skip_female[95] = 7;
-        m_counts[201] = 28;
-        m_counts[500] = 141; // 89 kept extras -> 13+89+27+... wait: extra_kept_before_524 needs +116 after 98!
-        skip_female[500] = 51; // 7+1+51 = 59 skipped before 524!
-        // Compute kept extras from 98..524 with m_counts[201]=28 (+27 kept): need 116 - 27 = 89 kept extras at s=500 -> kept=90 + skipped=51 = 141 models!
+        m_counts[99] = 2; // Kingler +1 kept (+13 kept before #100)
+        m_counts[201] = 28; // +27 kept
+        m_counts[500] = 141; // 90 kept (+89 extra -> 13+27+89=129 before #524) + 51 skipped (59 skipped before #524)
+        skip_female[500] = 51;
         for s in 1..=722 {
             first_m[s] = cur_m as u16;
             let mc = m_counts[s];
@@ -2553,7 +2674,6 @@ mod tests {
             }
             cur_m += mc;
         }
-        let _ = (counts, &mut kept_extra_before_98);
 
         let (res, diag) = try_a007_tail_filtered_map(&e0, 945);
         let (map, tag) = res.unwrap_or_else(|| panic!("expected tail match, diag={diag}"));
@@ -2565,7 +2685,8 @@ mod tests {
         assert_eq!(map[5], 6);
         assert_eq!(map[6], 9);
         assert_eq!(map[7], 10);
-        assert_eq!(map[98], 111);
+        assert_eq!(map[98], 110);
+        assert!((111..=112).contains(&map[99]));
         assert_eq!(map[100], 113);
         assert_eq!(map[524], 653);
         assert_eq!(map[525], 654);
