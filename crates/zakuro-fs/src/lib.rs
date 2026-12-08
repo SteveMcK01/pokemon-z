@@ -423,6 +423,58 @@ impl Title {
         (end <= self.image.data().len()).then(|| (self.image.clone(), abs_off, len))
     }
 
+    /// Lists file relative paths inside `dir_path` (empty string for RomFS root),
+    /// combining any attached update RomFS with the base title RomFS.
+    pub fn list_romfs_dir(&self, dir_path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(update) = &self.update {
+            for p in update.title.list_romfs_dir(dir_path) {
+                if seen.insert(p.to_ascii_lowercase()) {
+                    out.push(p);
+                }
+            }
+        }
+        if let Some(fs) = self.romfs.as_ref() {
+            if let Ok(mut dir) = fs.root() {
+                if let Some((_, nameless)) = fs
+                    .subdirs(&dir)
+                    .into_iter()
+                    .find(|(_, d)| d.name.is_empty())
+                {
+                    dir = nameless;
+                }
+                let mut ok = true;
+                let trimmed = dir_path.trim_matches('/');
+                for part in trimmed.split('/').filter(|p| !p.is_empty()) {
+                    if let Some((_, next)) = fs
+                        .subdirs(&dir)
+                        .into_iter()
+                        .find(|(_, d)| d.name.eq_ignore_ascii_case(part))
+                    {
+                        dir = next;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    for (_, f) in fs.files(&dir) {
+                        let rel = if trimmed.is_empty() {
+                            f.name
+                        } else {
+                            format!("{trimmed}/{}", f.name)
+                        };
+                        if seen.insert(rel.to_ascii_lowercase()) {
+                            out.push(rel);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn image(&self) -> &RomImage {
         &self.image
     }
@@ -540,6 +592,7 @@ mod addon_tests {
         let update_romfs = title.update().unwrap().title.romfs.as_ref().unwrap();
         assert!(update_romfs.lookup("a.bin").is_ok());
         assert!(title.romfs.as_ref().unwrap().lookup("a.bin").is_ok());
+        assert_eq!(title.list_romfs_dir(""), vec!["a.bin".to_owned()]);
         assert!(Update::load(&game).is_err(), "a game is not an update");
         std::fs::remove_file(game).unwrap();
         std::fs::remove_file(update).unwrap();
