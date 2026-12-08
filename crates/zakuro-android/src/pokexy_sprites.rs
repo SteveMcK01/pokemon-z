@@ -95,7 +95,8 @@ fn scan_pokemon_cum_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>> {
     }
     let mut first_entry_fallback: Option<Vec<u16>> = None;
     let raw_strides: &[usize] = &[
-        2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64,
+        2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 76,
+        80, 84, 88, 96, 104, 112, 120, 128,
     ];
     let masked_strides: &[usize] = &[2, 4, 6, 8, 12, 16];
     let passes: &[(u16, &[usize])] = &[
@@ -670,15 +671,20 @@ fn resolve_pokemon_icon_map(
         return (map, "a007".to_owned(), a007_diag, cro_count);
     }
 
+    let mut nb093 = 0usize;
     if let Some(idx) = pokemon_icons.index.as_ref() {
-        for (ent, tag) in [(0usize, "a093_e0"), (archive_len.saturating_sub(1), "a093_last")] {
-            if ent == 0 || ent > 0 && ent < archive_len {
-                if let Some(raw) = idx.entry_slice(&pokemon_icons.raw, ent) {
-                    let dec = decompress_entry_if_lz11(raw);
-                    if find_bclim_footer(&dec).is_none() {
-                        if let Some((map, src)) = scan_blob_for_pokemon_map(&dec, archive_len, tag) {
-                            return (map, src, a007_diag, cro_count);
-                        }
+        for ent in 0..archive_len {
+            if let Some(raw) = idx.entry_slice(&pokemon_icons.raw, ent) {
+                if raw.len() > 128 * 1024 {
+                    continue;
+                }
+                let dec = decompress_entry_if_lz11(raw);
+                if dec.len() <= 512 * 1024 && find_bclim_footer(&dec).is_none() {
+                    nb093 += 1;
+                    if let Some((map, src)) =
+                        scan_blob_for_pokemon_map(&dec, archive_len, &format!("a093_e{ent}"))
+                    {
+                        return (map, src, a007_diag, cro_count);
                     }
                 }
             }
@@ -723,31 +729,62 @@ fn resolve_pokemon_icon_map(
         }
     }
 
-    for rel_path in title.list_romfs_files_recursive("a", 4) {
+    let mut romfs_files = 0usize;
+    let mut garc_count = 0usize;
+    for rel_path in title.list_romfs_files_recursive("", 5) {
+        romfs_files += 1;
         let lower = rel_path.to_ascii_lowercase();
-        if lower == "a/0/9/3" || lower == "a/0/9/4" || lower == "a/0/0/7" {
+        if lower == "a/0/9/3"
+            || lower == "a/0/9/4"
+            || lower == "a/0/0/7"
+            || (!lower.contains('/') && lower.ends_with(".cro"))
+        {
             continue;
         }
-        let Some(data) = title.romfs_file_slice(&rel_path) else {
+        let mut owned_scratch = None;
+        let loc = title.romfs_file_location(&rel_path);
+        let data: &[u8] = if let Some((ref img, off, len)) = loc {
+            let Some(s) = img.data().get(off..off + len) else {
+                continue;
+            };
+            s
+        } else if lower.ends_with(".crs") {
+            let Some(s) = read_romfs_owned_or_slice(title, &rel_path, &mut owned_scratch) else {
+                continue;
+            };
+            s
+        } else {
             continue;
         };
-        if data.len() > 1_048_576 {
-            continue;
-        }
+
         let tag = rel_path.replace('/', "");
-        if find_bclim_footer(data).is_none() {
+        if data.len() <= 2 * 1024 * 1024 && find_bclim_footer(data).is_none() {
             if let Some((map, src)) = scan_blob_for_pokemon_map(data, archive_len, &tag) {
                 return (map, src, a007_diag, cro_count);
             }
         }
-        if let Ok(idx) = GarcIndex::parse(data) {
-            if let Some(raw0) = idx.entry_slice(data, 0) {
-                let dec0 = decompress_entry_if_lz11(raw0);
-                if dec0.len() <= 512 * 1024 && find_bclim_footer(&dec0).is_none() {
-                    if let Some((map, src)) =
-                        scan_blob_for_pokemon_map(&dec0, archive_len, &format!("{tag}_e0"))
-                    {
-                        return (map, src, a007_diag, cro_count);
+        if data.len() >= 16 && &data[..4] == b"CRAG" {
+            if let Ok(idx) = GarcIndex::parse(data) {
+                garc_count += 1;
+                let n = idx.entries().len();
+                if n > 0 {
+                    let endpoints = if n == 1 { vec![0usize] } else { vec![0usize, n - 1] };
+                    for ent in endpoints {
+                        if let Some(raw_e) = idx.entry_slice(data, ent) {
+                            if raw_e.len() > 128 * 1024 {
+                                continue;
+                            }
+                            let dec = decompress_entry_if_lz11(raw_e);
+                            if dec.len() <= 512 * 1024 && find_bclim_footer(&dec).is_none() {
+                                if let Some((map, src)) = scan_blob_for_pokemon_map(
+                                    &dec,
+                                    archive_len,
+                                    &format!("{tag}_e{ent}"),
+                                ) {
+                                    return (map, src, a007_diag, cro_count);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -760,7 +797,8 @@ fn resolve_pokemon_icon_map(
             fallback[s] = s as u16;
         }
     }
-    (fallback, "fallback".to_owned(), a007_diag, cro_count)
+    let ext_diag = format!("{a007_diag},romfs={romfs_files}/{garc_count},nb093={nb093}");
+    (fallback, "fallback".to_owned(), ext_diag, cro_count)
 }
 
 fn probe_fallback_diag(
@@ -800,7 +838,8 @@ fn probe_fallback_diag(
     }
 
     let mut p111_cnt = 0usize;
-    let mut p111_info = String::from("-");
+    let mut p111m_cnt = 0usize;
+    let mut p111m_info = String::from("-");
     if let Some(code) = code_bin {
         for stride in [2usize, 4, 6, 8, 12, 16, 20, 24, 32] {
             let span = 9 * stride + 2;
@@ -821,19 +860,35 @@ fn probe_fallback_diag(
                 }
                 if ok {
                     p111_cnt += 1;
-                    if p111_cnt == 1 {
-                        let v524 = code
-                            .get(off + (524 - 98) * stride..off + (524 - 98) * stride + 2)
-                            .map(|s| u16::from_le_bytes([s[0], s[1]]).to_string())
-                            .unwrap_or_else(|| "-".to_owned());
-                        p111_info = format!("{off:X}:{stride}:{v524}");
+                    let v1 = off.checked_sub(97 * stride).map(|o| read_u16_at(code, o));
+                    let v3 = off.checked_sub(95 * stride).map(|o| read_u16_at(code, o));
+                    let v4 = off.checked_sub(94 * stride).map(|o| read_u16_at(code, o));
+                    let v524 = code
+                        .get(off + (524 - 98) * stride..off + (524 - 98) * stride + 2)
+                        .map(|s| u16::from_le_bytes([s[0], s[1]]));
+                    let near = v524.is_some_and(|v| (640..=670).contains(&v))
+                        || v1.is_some_and(|v| v <= 8);
+                    if near {
+                        p111m_cnt += 1;
+                        if p111m_cnt == 1 {
+                            let fmt_opt = |opt: Option<u16>| {
+                                opt.map(|v| v.to_string()).unwrap_or_else(|| "-".to_owned())
+                            };
+                            p111m_info = format!(
+                                "{off:X}:{stride}:{},{},{},{}",
+                                fmt_opt(v1),
+                                fmt_opt(v3),
+                                fmt_opt(v4),
+                                fmt_opt(v524)
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    format!("a093={archive_len}(e0={e0_len},bclim={e0_bclim}),a007t={a007t},p111={p111_cnt}@{p111_info}")
+    format!("a093={archive_len}(e0={e0_len},bclim={e0_bclim}),a007t={a007t},p111={p111_cnt},p111m={p111m_cnt}@{p111m_info}")
 }
 
 fn resolve_item_icon_map(
