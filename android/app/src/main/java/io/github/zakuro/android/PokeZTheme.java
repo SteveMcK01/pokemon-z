@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
@@ -18,8 +19,10 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import java.util.ArrayList;
@@ -162,6 +165,107 @@ final class PokeZTheme {
         return d;
     }
 
+    static int minExpForLevel(int growthRate, int level) {
+        long l = Math.max(1, Math.min(100, level));
+        if (l <= 1) return 0;
+        long n3 = l * l * l;
+        long exp;
+        switch (growthRate) {
+            case 1: // Erratic
+                if (l < 50) exp = (n3 * (100 - l)) / 50;
+                else if (l < 68) exp = (n3 * (150 - l)) / 100;
+                else if (l < 98) exp = (n3 * ((1911 - 10 * l) / 3)) / 500;
+                else exp = (n3 * (160 - l)) / 100;
+                break;
+            case 2: // Fluctuating
+                if (l < 15) exp = (n3 * (((l + 1) / 3) + 24)) / 50;
+                else if (l < 36) exp = (n3 * (l + 14)) / 50;
+                else exp = (n3 * ((l / 2) + 32)) / 50;
+                break;
+            case 3: // Medium Slow
+                exp = (6 * n3) / 5 - 15 * l * l + 100 * l - 140;
+                break;
+            case 4: // Fast
+                exp = (4 * n3) / 5;
+                break;
+            case 5: // Slow
+                exp = (5 * n3) / 4;
+                break;
+            default: // 0: Medium Fast
+                exp = n3;
+                break;
+        }
+        return (int) Math.max(0L, exp);
+    }
+
+    static float computeExpFraction(int level, int exp, int growthRate) {
+        if (level >= 100) return 1f;
+        int lv = Math.max(1, level);
+        int curMin = minExpForLevel(growthRate, lv);
+        int nextMin = minExpForLevel(growthRate, lv + 1);
+        int span = Math.max(1, nextMin - curMin);
+        return Math.max(0f, Math.min(1f, (exp - curMin) / (float) span));
+    }
+
+    static int mixColor(int c1, int c2, float t) {
+        float inv = 1f - t;
+        int r = Math.round(Color.red(c1) * inv + Color.red(c2) * t);
+        int g = Math.round(Color.green(c1) * inv + Color.green(c2) * t);
+        int b = Math.round(Color.blue(c1) * inv + Color.blue(c2) * t);
+        return Color.argb(Color.alpha(c1), r, g, b);
+    }
+
+    static Drawable battleMoveCard(Context ctx, int typeColor) {
+        int topC = (mixColor(typeColor, 0xffffffff, 0.28f) & 0x00FFFFFF) | 0xf2000000;
+        int midC = (typeColor & 0x00FFFFFF) | 0xf0000000;
+        int botC = (mixColor(typeColor, 0xff08101e, 0.44f) & 0x00FFFFFF) | 0xf5000000;
+        int strokeC = (mixColor(typeColor, 0xffffffff, 0.48f) & 0x00FFFFFF) | 0xdd000000;
+
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topC, midC, botC});
+        base.setCornerRadius(dp(ctx, 10));
+        base.setStroke(Math.max(1, dp(ctx, 1.2f)), strokeC);
+
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x38ffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, 9));
+
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{base, sheen});
+        int ins = Math.max(1, dp(ctx, 1));
+        ld.setLayerInset(1, ins, ins, ins, dp(ctx, 14));
+        return ld;
+    }
+
+    static Drawable battleGlossCmd(Context ctx, int topColor, int midColor, int botColor, int strokeColor, int radiusDp) {
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topColor, midColor, botColor});
+        base.setCornerRadius(dp(ctx, radiusDp));
+        base.setStroke(Math.max(1, dp(ctx, 1.2f)), strokeColor);
+
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x36ffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, Math.max(1, radiusDp - 1)));
+
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{base, sheen});
+        int ins = Math.max(1, dp(ctx, 1));
+        ld.setLayerInset(1, ins, ins, ins, dp(ctx, 12));
+        return ld;
+    }
+
+    static GradientDrawable battleStatusPlate(Context ctx, int accentColor) {
+        int strokeC = (mixColor(0xff4b73a8, accentColor, 0.35f) & 0x00FFFFFF) | 0xbb000000;
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xde132647, 0xde081224});
+        d.setCornerRadius(dp(ctx, 10));
+        d.setStroke(Math.max(1, dp(ctx, 1.2f)), strokeC);
+        return d;
+    }
+
     static GradientDrawable typePedestal(Context ctx, int typeColor) {
         int glow = (typeColor & 0x00FFFFFF) | 0x66000000;
         GradientDrawable d = new GradientDrawable(
@@ -298,6 +402,46 @@ final class PokeZTheme {
             int pad = Math.max(1, dp(ctx, 2));
             iv.setPadding(pad, pad, pad, pad);
         }
+        return iv;
+    }
+
+    static FrameLayout megaOrbFloatButton(Context ctx, int sizeDp, boolean armed, Runnable onTap) {
+        int px = dp(ctx, sizeDp);
+        FrameLayout frame = new FrameLayout(ctx);
+        frame.setClickable(true);
+        frame.setFocusable(true);
+        frame.setElevation(dp(ctx, 6));
+
+        GradientDrawable ring = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                armed ? new int[]{0xff9333ea, 0xff3b0764} : new int[]{0xf2182847, 0xf2091122});
+        ring.setShape(GradientDrawable.OVAL);
+        ring.setStroke(Math.max(2, dp(ctx, armed ? 2.5f : 2.0f)), armed ? KALOS_GOLD : 0xff60a5fa);
+        frame.setBackground(ring);
+
+        Drawable orb = optionalResDrawable(ctx, "mega_orb_icon");
+        if (orb == null) {
+            orb = new VectorIconDrawable(ICON_MEGA, 0);
+        }
+        int iconPx = dp(ctx, Math.max(16, sizeDp - 8));
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageDrawable(orb);
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(iconPx, iconPx, Gravity.CENTER);
+        frame.addView(iv, ilp);
+        frame.setLayoutParams(new FrameLayout.LayoutParams(px, px));
+        if (onTap != null) {
+            frame.setOnClickListener(v -> onTap.run());
+        }
+        return frame;
+    }
+
+    static ImageView typeEmblemView(Context ctx, int typeId, int sizeDp) {
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageDrawable(new TypeEmblemDrawable(typeId));
+        int px = dp(ctx, sizeDp);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
         return iv;
     }
 
@@ -1098,5 +1242,248 @@ final class PokeZTheme {
             paint.setColor(0x8838bdf8);
             canvas.drawRoundRect(rf, 10f * d, 10f * d, paint);
         }
+    }
+
+    /** Crisp translucent-white 18-type vector emblem icons for Battle Move Cards. */
+    private static final class TypeEmblemDrawable extends Drawable {
+        private final int typeId;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rf = new RectF();
+
+        TypeEmblemDrawable(int typeId) {
+            this.typeId = typeId;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            canvas.save();
+            float s = Math.min(b.width(), b.height()) / 24f;
+            canvas.translate(b.left + (b.width() - 24f * s) * 0.5f, b.top + (b.height() - 24f * s) * 0.5f);
+            canvas.scale(s, s);
+            drawEmblem(canvas);
+            canvas.restore();
+        }
+
+        private void drawEmblem(Canvas c) {
+            int col = 0xeaffffff;
+            p.setColor(col);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            path.reset();
+
+            switch (typeId) {
+                case 0: { // Normal: concentric ring
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.4f);
+                    c.drawCircle(12f, 12f, 7.5f, p);
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(12f, 12f, 3.2f, p);
+                    break;
+                }
+                case 1: { // Fighting: impact burst
+                    p.setStyle(Paint.Style.FILL);
+                    for (int i = 0; i < 8; i++) {
+                        double a = i * (Math.PI / 4.0);
+                        float r = (i % 2 == 0) ? 9.5f : 5.2f;
+                        float x = 12f + (float) Math.cos(a) * r;
+                        float y = 12f + (float) Math.sin(a) * r;
+                        if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+                    }
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 2: { // Flying: swept wing
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(4f, 17f);
+                    path.quadTo(6f, 6f, 20f, 5f);
+                    path.quadTo(17f, 11f, 13f, 12f);
+                    path.quadTo(16f, 13.5f, 17f, 16f);
+                    path.quadTo(10f, 18f, 4f, 17f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 3: { // Poison: 3 toxic bubbles
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(10f, 14f, 5f, p);
+                    c.drawCircle(16.5f, 9f, 3.5f, p);
+                    c.drawCircle(16f, 16.5f, 2.3f, p);
+                    break;
+                }
+                case 4: { // Ground: layered ridges
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(3f, 18.5f);
+                    path.lineTo(8.5f, 8.5f);
+                    path.lineTo(13f, 14f);
+                    path.lineTo(16f, 10f);
+                    path.lineTo(21f, 18.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 5: { // Rock: faceted boulder
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(7f, 5f);
+                    path.lineTo(17f, 6f);
+                    path.lineTo(20.5f, 13f);
+                    path.lineTo(15f, 19.5f);
+                    path.lineTo(6.5f, 18.5f);
+                    path.lineTo(3.5f, 11.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 6: { // Bug: beetle wings
+                    p.setStyle(Paint.Style.FILL);
+                    rf.set(5f, 7f, 11.4f, 19.5f);
+                    c.drawOval(rf, p);
+                    rf.set(12.6f, 7f, 19f, 19.5f);
+                    c.drawOval(rf, p);
+                    c.drawCircle(12f, 6f, 2.5f, p);
+                    break;
+                }
+                case 7: { // Ghost: floating wisp
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(12f, 3.5f);
+                    path.cubicTo(18f, 4f, 19.5f, 10f, 18f, 18.5f);
+                    path.lineTo(14.8f, 16.2f);
+                    path.lineTo(12f, 19.2f);
+                    path.lineTo(9.2f, 16.2f);
+                    path.lineTo(6f, 18.5f);
+                    path.cubicTo(4.5f, 10f, 6f, 4f, 12f, 3.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 8: { // Steel: hex bolt / nut
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.6f);
+                    for (int i = 0; i < 6; i++) {
+                        double a = -Math.PI * 0.5 + i * (Math.PI / 3.0);
+                        float x = 12f + (float) Math.cos(a) * 8f;
+                        float y = 12f + (float) Math.sin(a) * 8f;
+                        if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+                    }
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(12f, 12f, 2.8f, p);
+                    break;
+                }
+                case 9: { // Fire: flame silhouette
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(12.5f, 3f);
+                    path.cubicTo(17.5f, 7.5f, 19.5f, 12.5f, 17f, 17.5f);
+                    path.cubicTo(15f, 20.5f, 9f, 20.5f, 7f, 17.5f);
+                    path.cubicTo(4.5f, 13.5f, 7f, 9f, 9.5f, 6.8f);
+                    path.cubicTo(9.5f, 9.5f, 11.2f, 10.5f, 12.2f, 9f);
+                    path.cubicTo(13f, 7.2f, 12.5f, 5f, 12.5f, 3f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 10: { // Water: droplet
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(12f, 3.2f);
+                    path.cubicTo(17.8f, 10.4f, 19f, 15.8f, 12f, 20.5f);
+                    path.cubicTo(5f, 15.8f, 6.2f, 10.4f, 12f, 3.2f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 11: { // Grass: leaf
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(18.5f, 4.5f);
+                    path.cubicTo(10f, 4.5f, 5f, 9.5f, 5.5f, 17.8f);
+                    path.cubicTo(13.8f, 18.2f, 18.8f, 13.2f, 18.5f, 4.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.6f);
+                    c.drawLine(4.5f, 19.2f, 15f, 8.5f, p);
+                    break;
+                }
+                case 12: { // Electric: lightning bolt
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(13.8f, 2.8f);
+                    path.lineTo(6.2f, 13.2f);
+                    path.lineTo(11.4f, 13.2f);
+                    path.lineTo(9.6f, 21.2f);
+                    path.lineTo(17.8f, 10.5f);
+                    path.lineTo(12.6f, 10.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 13: { // Psychic: mystic eye
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.1f);
+                    path.moveTo(3.2f, 12f);
+                    path.quadTo(12f, 4.8f, 20.8f, 12f);
+                    path.quadTo(12f, 19.2f, 3.2f, 12f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(12f, 12f, 3.2f, p);
+                    break;
+                }
+                case 14: { // Ice: 6-point snowflake
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.0f);
+                    for (int i = 0; i < 3; i++) {
+                        double a = i * (Math.PI / 3.0);
+                        float dx = (float) Math.cos(a) * 8.5f;
+                        float dy = (float) Math.sin(a) * 8.5f;
+                        c.drawLine(12f - dx, 12f - dy, 12f + dx, 12f + dy, p);
+                    }
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(12f, 12f, 2.4f, p);
+                    break;
+                }
+                case 15: { // Dragon: horned crest
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(6f, 4.5f);
+                    path.lineTo(9.5f, 9f);
+                    path.lineTo(14.5f, 9f);
+                    path.lineTo(18f, 4.5f);
+                    path.lineTo(19f, 13.5f);
+                    path.lineTo(12f, 20.2f);
+                    path.lineTo(5f, 13.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case 16: { // Dark: crescent moon
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(16f, 4.5f);
+                    path.cubicTo(9.5f, 5.5f, 6.2f, 11.5f, 9.2f, 16.5f);
+                    path.cubicTo(11f, 19.2f, 14.5f, 20f, 17.8f, 18.8f);
+                    path.cubicTo(12.2f, 18.5f, 10.5f, 13.5f, 12.2f, 8.8f);
+                    path.cubicTo(13.1f, 6.6f, 14.5f, 5.3f, 16f, 4.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                default: { // Fairy: 4-point sparkle star
+                    p.setStyle(Paint.Style.FILL);
+                    path.moveTo(12f, 3f);
+                    path.quadTo(13.2f, 10.8f, 21f, 12f);
+                    path.quadTo(13.2f, 13.2f, 12f, 21f);
+                    path.quadTo(10.8f, 13.2f, 3f, 12f);
+                    path.quadTo(10.8f, 10.8f, 12f, 3f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+            }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 }

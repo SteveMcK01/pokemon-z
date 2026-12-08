@@ -125,8 +125,25 @@ public final class Game extends NativeActivity {
         public void onInputDeviceRemoved(int id) { updateTouchVisibility(); }
         public void onInputDeviceChanged(int id) { updateTouchVisibility(); }
     };
+    private void updateBattleDockMargin() {
+        if (pokezHud == null) return;
+        android.view.View dock = pokezHud.battleDockView();
+        if (!(dock.getLayoutParams() instanceof WindowManager.LayoutParams) || !dock.isAttachedToWindow()) return;
+        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) dock.getLayoutParams();
+        int targetY = touchShown ? dp(60) : dp(8);
+        if (lp.y != targetY) {
+            lp.y = targetY;
+            try {
+                getWindowManager().updateViewLayout(dock, lp);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
     private void updateTouchVisibility() {
-        if(touchViews.isEmpty() || settings==null) return;
+        if(touchViews.isEmpty() || settings==null) {
+            updateBattleDockMargin();
+            return;
+        }
         boolean gamepad=false;
         if(inputManager!=null) for(int id:inputManager.getInputDeviceIds()) {
             android.view.InputDevice device=inputManager.getInputDevice(id);
@@ -146,6 +163,7 @@ public final class Game extends NativeActivity {
             params.flags=visible ? params.flags & ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE : params.flags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             if(params.flags!=before) getWindowManager().updateViewLayout(view,params);
         }
+        updateBattleDockMargin();
     }
     private AlertDialog pauseDialog;
     private android.view.View heldA;
@@ -241,8 +259,9 @@ public final class Game extends NativeActivity {
         });
         panel(pokezHud.locationView(), android.view.Gravity.TOP | android.view.Gravity.START, false, -2, -2, dp(10), dp(10));
         panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.END, true, -2, -2, dp(10), dp(10));
+        panel(pokezHud.battleTopView(), android.view.Gravity.TOP | android.view.Gravity.FILL_HORIZONTAL, false, -1, -2, 0, dp(8));
         panel(pokezHud.repelBannerView(), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(8));
-        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(52));
+        panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, settings.flag("touch_controls") ? dp(60) : dp(8));
         panel(pokezHud.xMenuView(), android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL, false, -2, -2, dp(10), 0);
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);

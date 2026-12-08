@@ -714,45 +714,11 @@ final class PokeZMenuHub {
     }
 
     private static int minExpForLevel(int growthRate, int level) {
-        long l = Math.max(1, Math.min(100, level));
-        if (l <= 1) return 0;
-        long n3 = l * l * l;
-        long exp;
-        switch (growthRate) {
-            case 1: // Erratic
-                if (l < 50) exp = (n3 * (100 - l)) / 50;
-                else if (l < 68) exp = (n3 * (150 - l)) / 100;
-                else if (l < 98) exp = (n3 * ((1911 - 10 * l) / 3)) / 500;
-                else exp = (n3 * (160 - l)) / 100;
-                break;
-            case 2: // Fluctuating
-                if (l < 15) exp = (n3 * (((l + 1) / 3) + 24)) / 50;
-                else if (l < 36) exp = (n3 * (l + 14)) / 50;
-                else exp = (n3 * ((l / 2) + 32)) / 50;
-                break;
-            case 3: // Medium Slow
-                exp = (6 * n3) / 5 - 15 * l * l + 100 * l - 140;
-                break;
-            case 4: // Fast
-                exp = (4 * n3) / 5;
-                break;
-            case 5: // Slow
-                exp = (5 * n3) / 4;
-                break;
-            default: // 0: Medium Fast
-                exp = n3;
-                break;
-        }
-        return (int) Math.max(0L, exp);
+        return PokeZTheme.minExpForLevel(growthRate, level);
     }
 
     private static float computeExpFraction(int level, int exp, int growthRate) {
-        if (level >= 100) return 1f;
-        int lv = Math.max(1, level);
-        int curMin = minExpForLevel(growthRate, lv);
-        int nextMin = minExpForLevel(growthRate, lv + 1);
-        int span = Math.max(1, nextMin - curMin);
-        return Math.max(0f, Math.min(1f, (exp - curMin) / (float) span));
+        return PokeZTheme.computeExpFraction(level, exp, growthRate);
     }
 
     private void renderTab() {
