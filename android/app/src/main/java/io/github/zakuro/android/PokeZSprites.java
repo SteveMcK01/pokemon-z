@@ -5,6 +5,8 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -181,10 +183,13 @@ final class PokeZSprites {
      */
     static final class StatRadarView extends View {
         private static final String[] AXES = {"HP", "Atk", "Def", "SpA", "SpD", "Spe"};
+        private final Paint outerRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ringBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint spokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dotGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint valuePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -197,8 +202,15 @@ final class PokeZSprites {
         StatRadarView(Context ctx) {
             super(ctx);
             float d = ctx.getResources().getDisplayMetrics().density;
+            ringBgPaint.setStyle(Paint.Style.FILL);
+            ringBgPaint.setColor(0x280f172a);
+
+            outerRingPaint.setStyle(Paint.Style.STROKE);
+            outerRingPaint.setColor(0x6660a5fa);
+            outerRingPaint.setStrokeWidth(Math.max(1.2f, 1.4f * d));
+
             ringPaint.setStyle(Paint.Style.STROKE);
-            ringPaint.setColor(0x3894a3b8);
+            ringPaint.setColor(0x2e94a3b8);
             ringPaint.setStrokeWidth(Math.max(1f, d));
 
             spokePaint.setStyle(Paint.Style.STROKE);
@@ -207,11 +219,14 @@ final class PokeZSprites {
 
             fillPaint.setStyle(Paint.Style.FILL);
             strokePaint.setStyle(Paint.Style.STROKE);
-            strokePaint.setStrokeWidth(Math.max(2f, d * 1.8f));
+            strokePaint.setStrokeWidth(Math.max(2f, d * 2.0f));
+
+            dotGlowPaint.setStyle(Paint.Style.FILL);
+            dotGlowPaint.setColor(0x5538bdf8);
 
             dotPaint.setStyle(Paint.Style.FILL);
 
-            labelPaint.setColor(0xff94a3b8);
+            labelPaint.setColor(0xff93c5fd);
             labelPaint.setTextSize(10f * d);
             labelPaint.setTypeface(Typeface.DEFAULT_BOLD);
             labelPaint.setTextAlign(Paint.Align.CENTER);
@@ -224,10 +239,7 @@ final class PokeZSprites {
 
         void setStats(int[] stats6, int maxScaleValue, int accentArgb) {
             if (stats6 != null && stats6.length >= 6) {
-                this.values = new int[]{
-                    stats6[0], stats6[1], stats6[2], stats6[4], stats6[5], stats6[3]
-                };
-                // Input order can be standard Pokédex/PK6 [HP,Atk,Def,Spe,SpA,SpD] -> display clockwise:
+                // Input order is Pokédex/PK6 [HP(0),Atk(1),Def(2),Spe(3),SpA(4),SpD(5)] -> display clockwise:
                 // Top=HP, TopR=Atk, BotR=Def, Bot=Spe, BotL=SpD, TopL=SpA
                 this.values = new int[]{
                     stats6[0], stats6[1], stats6[2], stats6[3], stats6[5], stats6[4]
@@ -238,6 +250,7 @@ final class PokeZSprites {
             fillPaint.setColor((accentArgb & 0x00FFFFFF) | 0x55000000);
             strokePaint.setColor(accentArgb | 0xFF000000);
             dotPaint.setColor(0xffffffff);
+            dotGlowPaint.setColor((accentArgb & 0x00FFFFFF) | 0x66000000);
             invalidate();
         }
 
@@ -251,11 +264,11 @@ final class PokeZSprites {
             float d = getResources().getDisplayMetrics().density;
             float cx = w * 0.5f;
             float cy = h * 0.5f;
-            float radius = Math.min(w, h) * 0.30f;
+            float radius = Math.min(w, h) * 0.31f;
 
-            // 3 concentric hexagonal rings
-            for (int ring = 1; ring <= 3; ring++) {
-                float r = radius * (ring / 3f);
+            // Translucent dark backdrop hex inside outer ring + 4 concentric hexagonal rings
+            for (int ring = 4; ring >= 1; ring--) {
+                float r = radius * (ring / 4f);
                 path.reset();
                 for (int i = 0; i < 6; i++) {
                     double ang = -Math.PI * 0.5 + i * (Math.PI / 3.0);
@@ -265,7 +278,12 @@ final class PokeZSprites {
                     else path.lineTo(x, y);
                 }
                 path.close();
-                canvas.drawPath(path, ringPaint);
+                if (ring == 4) {
+                    canvas.drawPath(path, ringBgPaint);
+                    canvas.drawPath(path, outerRingPaint);
+                } else {
+                    canvas.drawPath(path, ringPaint);
+                }
             }
 
             // Spokes + Labels
@@ -276,8 +294,9 @@ final class PokeZSprites {
                 float sin = (float) Math.sin(ang);
                 canvas.drawLine(cx, cy, cx + cos * radius, cy + sin * radius, spokePaint);
 
-                float lx = cx + cos * (radius + 20f * d);
-                float ly = cy + sin * (radius + 17f * d);
+                float dist = radius + (i == 0 || i == 3 ? 19f : 23f) * d;
+                float lx = cx + cos * dist;
+                float ly = cy + sin * dist;
                 canvas.drawText(labels[i], lx, ly - 2f * d, labelPaint);
                 canvas.drawText(String.format(Locale.ROOT, "%d", values[i]), lx, ly + 10f * d, valuePaint);
             }
@@ -295,10 +314,14 @@ final class PokeZSprites {
                 else path.lineTo(px[i], py[i]);
             }
             path.close();
+            fillPaint.setShader(new RadialGradient(cx, cy, Math.max(1f, radius),
+                    0x8838bdf8, 0x440284c7, Shader.TileMode.CLAMP));
             canvas.drawPath(path, fillPaint);
+            fillPaint.setShader(null);
             canvas.drawPath(path, strokePaint);
 
             for (int i = 0; i < 6; i++) {
+                canvas.drawCircle(px[i], py[i], 5.6f * d, dotGlowPaint);
                 canvas.drawCircle(px[i], py[i], 3.2f * d, dotPaint);
             }
         }

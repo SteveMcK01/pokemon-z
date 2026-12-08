@@ -1,8 +1,12 @@
 package io.github.zakuro.android;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -14,12 +18,17 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Pure-Android Canvas/GradientDrawable visual theme & crisp vector icon kit for Pokémon Z.
@@ -64,7 +73,43 @@ final class PokeZTheme {
     static final int ICON_RUN = 20;
     static final int ICON_MAP_PIN = 21;
 
+    private static final Map<String, Bitmap> RES_BMP_CACHE = new HashMap<>();
+    private static final Set<String> RES_BMP_MISSING = new HashSet<>();
+
     private PokeZTheme() {}
+
+    static Drawable optionalResDrawable(Context ctx, String name) {
+        if (ctx == null || name == null || name.isEmpty()) return null;
+        int id = ctx.getResources().getIdentifier(name, "drawable", ctx.getPackageName());
+        if (id == 0) return null;
+        try {
+            return ctx.getDrawable(id);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    static Bitmap optionalResBitmap(Context ctx, String name) {
+        if (ctx == null || name == null || name.isEmpty()) return null;
+        Bitmap cached = RES_BMP_CACHE.get(name);
+        if (cached != null) return cached;
+        if (RES_BMP_MISSING.contains(name)) return null;
+        int id = ctx.getResources().getIdentifier(name, "drawable", ctx.getPackageName());
+        if (id == 0) {
+            RES_BMP_MISSING.add(name);
+            return null;
+        }
+        try {
+            Bitmap bmp = BitmapFactory.decodeResource(ctx.getResources(), id);
+            if (bmp != null) {
+                RES_BMP_CACHE.put(name, bmp);
+                return bmp;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        RES_BMP_MISSING.add(name);
+        return null;
+    }
 
     static int dp(Context ctx, float v) {
         return Math.round(v * ctx.getResources().getDisplayMetrics().density);
@@ -93,9 +138,27 @@ final class PokeZTheme {
     static GradientDrawable classicMenuCard(Context ctx, int accentColor) {
         GradientDrawable d = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xffffffff, 0xffe2e8f0});
+                new int[]{0xffffffff, 0xffe8eef6});
         d.setCornerRadius(dp(ctx, 10));
-        d.setStroke(dp(ctx, 1.5f), accentColor);
+        d.setStroke(dp(ctx, 1.5f), 0xffcbd5e1);
+        return d;
+    }
+
+    static GradientDrawable frostedLightCard(Context ctx, int radiusDp) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xf5f8fafc, 0xf5e2e8f0});
+        d.setCornerRadius(dp(ctx, radiusDp));
+        d.setStroke(dp(ctx, 1), 0xffcbd5e1);
+        return d;
+    }
+
+    static GradientDrawable recessedSlot(Context ctx, int radiusDp) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x880b1528, 0x88070f1e});
+        d.setCornerRadius(dp(ctx, radiusDp));
+        d.setStroke(dp(ctx, 1), 0xff223659);
         return d;
     }
 
@@ -184,7 +247,66 @@ final class PokeZTheme {
     }
 
     static Drawable gymBadgeDrawable(Context ctx, int badgeIdx, boolean earned) {
+        Drawable custom = optionalResDrawable(ctx, "badge_kalos_" + Math.max(0, Math.min(7, badgeIdx)));
+        if (custom != null) {
+            Drawable d = custom.mutate();
+            if (!earned) {
+                ColorMatrix cm = new ColorMatrix();
+                cm.setSaturation(0.05f);
+                ColorMatrix scale = new ColorMatrix(new float[]{
+                    0.28f, 0f, 0f, 0f, 0f,
+                    0f, 0.28f, 0f, 0f, 0f,
+                    0f, 0f, 0.28f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                });
+                cm.postConcat(scale);
+                d.setColorFilter(new ColorMatrixColorFilter(cm));
+                d.setAlpha(165);
+            } else {
+                d.clearColorFilter();
+                d.setAlpha(255);
+            }
+            return d;
+        }
         return new KalosGymBadgeDrawable(badgeIdx, earned);
+    }
+
+    static ImageView bagSatchelView(Context ctx, int sizeDp) {
+        Drawable custom = optionalResDrawable(ctx, "bag_satchel_kalos");
+        if (custom != null) {
+            return iconView(ctx, custom, sizeDp);
+        }
+        return iconView(ctx, ICON_BAG_LARGE, sizeDp, KALOS_GOLD);
+    }
+
+    static ImageView megaOrbView(Context ctx, int sizeDp, boolean armed) {
+        Drawable orb = optionalResDrawable(ctx, "mega_orb_icon");
+        if (orb == null) {
+            orb = new VectorIconDrawable(ICON_MEGA, 0);
+        }
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageDrawable(orb);
+        int px = dp(ctx, sizeDp);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        if (armed) {
+            GradientDrawable ring = new GradientDrawable();
+            ring.setShape(GradientDrawable.OVAL);
+            ring.setColor(0x55a855f7);
+            ring.setStroke(dp(ctx, 1.5f), KALOS_GOLD);
+            iv.setBackground(ring);
+            int pad = Math.max(1, dp(ctx, 2));
+            iv.setPadding(pad, pad, pad, pad);
+        }
+        return iv;
+    }
+
+    static Drawable trainerPortraitDrawable(Context ctx) {
+        Drawable custom = optionalResDrawable(ctx, "trainer_card_portrait");
+        if (custom != null) {
+            return custom;
+        }
+        return new TrainerPortraitPlaceholderDrawable();
     }
 
     /** Crisp 24x24 unit-space Canvas vector icons covering HUD, X-Menu, Battle, and Bag art. */
@@ -587,6 +709,88 @@ final class PokeZTheme {
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
+    /** Stylized Trainer Portrait placeholder matching Kalos custom boy theme when asset is absent. */
+    private static final class TrainerPortraitPlaceholderDrawable extends Drawable {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rf = new RectF();
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            canvas.save();
+            canvas.clipRect(b);
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(new LinearGradient(b.left, b.top, b.left, b.bottom,
+                    0xff1e3a6e, 0xff0b1730, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, p);
+            p.setShader(null);
+
+            float sx = b.width() / 76f;
+            float sy = b.height() / 96f;
+            float s = Math.min(sx, sy);
+            canvas.translate(b.left + (b.width() - 76f * s) * 0.5f, b.top + (b.height() - 96f * s) * 0.5f);
+            canvas.scale(s, s);
+
+            // Subtle bokeh stars in Lumiose backdrop
+            p.setColor(0x4438bdf8);
+            canvas.drawCircle(16f, 20f, 8f, p);
+            canvas.drawCircle(62f, 26f, 6f, p);
+            p.setColor(0x55eab308);
+            canvas.drawCircle(56f, 16f, 3.2f, p);
+
+            // Dark charcoal hoodie torso
+            p.setColor(0xff272b36);
+            path.reset();
+            path.moveTo(12f, 96f);
+            path.quadTo(15f, 64f, 38f, 62f);
+            path.quadTo(61f, 64f, 64f, 96f);
+            path.close();
+            canvas.drawPath(path, p);
+
+            // Hoodie collar + white drawstrings
+            p.setColor(0xff374151);
+            rf.set(25f, 58f, 51f, 70f);
+            canvas.drawRoundRect(rf, 6f, 6f, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(2.2f);
+            p.setColor(0xfff8fafc);
+            canvas.drawLine(32f, 66f, 31f, 84f, p);
+            canvas.drawLine(44f, 66f, 45f, 84f, p);
+
+            // Face / neck
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xfff1c9a5);
+            canvas.drawRect(33f, 52f, 43f, 64f, p);
+            canvas.drawCircle(38f, 41f, 15f, p);
+
+            // Hair tufts
+            p.setColor(0xff1f2937);
+            canvas.drawCircle(25f, 38f, 4.5f, p);
+            canvas.drawCircle(51f, 38f, 4.5f, p);
+
+            // Forest-green knit beanie
+            p.setColor(0xff166534);
+            rf.set(21f, 14f, 55f, 40f);
+            canvas.drawArc(rf, 180f, 180f, true, p);
+            p.setColor(0xff14532d);
+            rf.set(20f, 25f, 56f, 33f);
+            canvas.drawRoundRect(rf, 3.5f, 3.5f, p);
+
+            // Eyes
+            p.setColor(0xff0f172a);
+            canvas.drawCircle(32.5f, 41f, 1.8f, p);
+            canvas.drawCircle(43.5f, 41f, 1.8f, p);
+
+            canvas.restore();
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
     /** 8 distinct Kalos Gym Badge Canvas emblems (vivid metallic when earned, dark etched when locked). */
     private static final class KalosGymBadgeDrawable extends Drawable {
         private static final int[] FILL_COLORS = {
@@ -620,6 +824,15 @@ final class PokeZTheme {
 
             int fill = earned ? FILL_COLORS[idx] : 0xff162136;
             int rim = earned ? RIM_COLORS[idx] : 0xff3b4c6b;
+
+            // Recessed circular socket ring behind badge
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xaa091224);
+            c_drawSocket(canvas);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(1.0f);
+            p.setColor(earned ? 0x88facc15 : 0x55334155);
+            c_drawSocket(canvas);
 
             path.reset();
             switch (idx) {
@@ -674,10 +887,14 @@ final class PokeZTheme {
             canvas.drawPath(path, p);
             if (earned) {
                 p.setStyle(Paint.Style.FILL);
-                p.setColor(0x55ffffff);
-                canvas.drawCircle(10f, 9f, 2.2f, p);
+                p.setColor(0x66ffffff);
+                canvas.drawCircle(10f, 8.8f, 2.5f, p);
             }
             canvas.restore();
+        }
+
+        private void c_drawSocket(Canvas canvas) {
+            canvas.drawCircle(12f, 12f, 11.2f, p);
         }
 
         @Override public void setAlpha(int alpha) {}
@@ -747,58 +964,89 @@ final class PokeZTheme {
             float d = getResources().getDisplayMetrics().density;
             rf.set(0f, 0f, w, h);
 
-            // Ocean background
-            paint.setStyle(Paint.Style.FILL);
-            paint.setShader(new LinearGradient(0f, 0f, 0f, h, 0xff0c274d, 0xff081833, Shader.TileMode.CLAMP));
-            canvas.drawRoundRect(rf, 10f * d, 10f * d, paint);
-            paint.setShader(null);
-
-            // Subtle radar grid lines
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, 0.8f * d));
-            paint.setColor(0x2238bdf8);
-            for (int i = 1; i <= 4; i++) {
-                canvas.drawLine(0f, h * (i / 5f), w, h * (i / 5f), paint);
-                canvas.drawLine(w * (i / 5f), 0f, w * (i / 5f), h, paint);
-            }
-
-            // Stylized 5-point Kalos Star Region Polygon
             starPath.reset();
-            float[][] starPts = {
-                {0.48f, 0.14f}, {0.62f, 0.22f}, {0.84f, 0.34f}, {0.80f, 0.56f},
-                {0.78f, 0.78f}, {0.58f, 0.88f}, {0.48f, 0.90f}, {0.34f, 0.82f},
-                {0.18f, 0.68f}, {0.16f, 0.42f}, {0.30f, 0.24f}
-            };
-            for (int i = 0; i < starPts.length; i++) {
-                float px = starPts[i][0] * w;
-                float py = starPts[i][1] * h;
-                if (i == 0) starPath.moveTo(px, py); else starPath.lineTo(px, py);
+            starPath.addRoundRect(rf, 10f * d, 10f * d, Path.Direction.CW);
+            canvas.save();
+            canvas.clipPath(starPath);
+
+            Bitmap customMap = optionalResBitmap(getContext(), "kalos_region_map");
+            if (customMap != null) {
+                paint.reset();
+                paint.setAntiAlias(true);
+                paint.setFilterBitmap(true);
+                canvas.drawBitmap(customMap, null, rf, paint);
+            } else {
+                // Ocean background
+                paint.setStyle(Paint.Style.FILL);
+                paint.setShader(new LinearGradient(0f, 0f, 0f, h, 0xff0d3363, 0xff081d3d, Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(rf, 10f * d, 10f * d, paint);
+                paint.setShader(null);
+
+                // Subtle radar grid lines
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, 0.8f * d));
+                paint.setColor(0x2238bdf8);
+                for (int i = 1; i <= 4; i++) {
+                    canvas.drawLine(0f, h * (i / 5f), w, h * (i / 5f), paint);
+                    canvas.drawLine(w * (i / 5f), 0f, w * (i / 5f), h, paint);
+                }
+
+                // Stylized 5-point Kalos Star Region Polygon
+                starPath.reset();
+                float[][] starPts = {
+                    {0.48f, 0.14f}, {0.62f, 0.22f}, {0.84f, 0.34f}, {0.80f, 0.56f},
+                    {0.78f, 0.78f}, {0.58f, 0.88f}, {0.48f, 0.90f}, {0.34f, 0.82f},
+                    {0.18f, 0.68f}, {0.16f, 0.42f}, {0.30f, 0.24f}
+                };
+                for (int i = 0; i < starPts.length; i++) {
+                    float px = starPts[i][0] * w;
+                    float py = starPts[i][1] * h;
+                    if (i == 0) starPath.moveTo(px, py); else starPath.lineTo(px, py);
+                }
+                starPath.close();
+
+                // Turquoise coastal glow
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(5f * d);
+                paint.setColor(0x4438bdf8);
+                canvas.drawPath(starPath, paint);
+
+                // Multi-biome Kalos landmass fill
+                paint.setStyle(Paint.Style.FILL);
+                paint.setShader(new RadialGradient(w * 0.50f, h * 0.50f, Math.max(w, h) * 0.48f,
+                        0xff2d8659, 0xff1e5c45, Shader.TileMode.CLAMP));
+                canvas.drawPath(starPath, paint);
+                paint.setShader(null);
+
+                // Biome accents (forested central, warm western coast, icy NE peaks)
+                paint.setColor(0x3822c55e);
+                canvas.drawCircle(w * 0.52f, h * 0.65f, Math.min(w, h) * 0.18f, paint);
+                paint.setColor(0x35e0f2fe);
+                canvas.drawCircle(w * 0.70f, h * 0.28f, Math.min(w, h) * 0.16f, paint);
+                paint.setColor(0x30f59e0b);
+                canvas.drawCircle(w * 0.26f, h * 0.55f, Math.min(w, h) * 0.14f, paint);
+
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1.5f * d);
+                paint.setColor(0xff4ade80);
+                canvas.drawPath(starPath, paint);
+
+                // Golden route lines radiating from Lumiose Prism Tower
+                paint.setColor(0x66fde047);
+                paint.setStrokeWidth(1.2f * d);
+                canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.24f, h * 0.38f, paint);
+                canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.76f, h * 0.38f, paint);
+                canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.50f, h * 0.84f, paint);
+                canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.26f, h * 0.64f, paint);
+                canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.73f, h * 0.67f, paint);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xcce2e8f0);
+                canvas.drawCircle(w * 0.50f, h * 0.50f, 4.2f * d, paint);
             }
-            starPath.close();
 
-            paint.setStyle(Paint.Style.FILL);
-            paint.setShader(new RadialGradient(w * 0.50f, h * 0.50f, Math.max(w, h) * 0.48f,
-                    0xff2a6f4e, 0xff19423a, Shader.TileMode.CLAMP));
-            canvas.drawPath(starPath, paint);
-            paint.setShader(null);
-
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(1.5f * d);
-            paint.setColor(0xff4ade80);
-            canvas.drawPath(starPath, paint);
-
-            // Lumiose Star Hub + Sub-region dividers
-            paint.setColor(0x55f8fafc);
-            paint.setStrokeWidth(1f * d);
-            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.24f, h * 0.38f, paint);
-            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.76f, h * 0.38f, paint);
-            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.50f, h * 0.84f, paint);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0x99cbd5e1);
-            canvas.drawCircle(w * 0.50f, h * 0.50f, 4f * d, paint);
-
-            // Habitat pins
+            // Habitat pins & pulsing aura halos
             if (zoneNames.isEmpty()) {
+                paint.setStyle(Paint.Style.FILL);
                 paint.setColor(0xff94a3b8);
                 paint.setTextSize(10f * d);
                 paint.setTypeface(Typeface.DEFAULT_BOLD);
@@ -810,12 +1058,14 @@ final class PokeZTheme {
                     float px = xy[0] * w;
                     float py = xy[1] * h;
                     paint.setStyle(Paint.Style.FILL);
-                    paint.setColor(0x5538bdf8);
-                    canvas.drawCircle(px, py, 8f * d, paint);
+                    paint.setColor(0x554ade80);
+                    canvas.drawCircle(px, py, 10f * d, paint);
+                    paint.setColor(0x7738bdf8);
+                    canvas.drawCircle(px, py, 6.8f * d, paint);
                     paint.setColor(0xfffacc15);
                     canvas.drawCircle(px, py, 4.2f * d, paint);
                     paint.setStyle(Paint.Style.STROKE);
-                    paint.setStrokeWidth(1.2f * d);
+                    paint.setStrokeWidth(1.3f * d);
                     paint.setColor(0xff0f172a);
                     canvas.drawCircle(px, py, 4.2f * d, paint);
                 }
@@ -827,6 +1077,7 @@ final class PokeZTheme {
                 canvas.drawText(zoneNames.size() + (zoneNames.size() == 1 ? " HABITAT PIN" : " HABITAT PINS"),
                         w - 8f * d, 14f * d, paint);
             }
+            canvas.restore();
         }
     }
 }
