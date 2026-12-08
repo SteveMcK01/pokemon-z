@@ -216,21 +216,21 @@ final class PokeZTheme {
     }
 
     static Drawable battleMoveCard(Context ctx, int typeColor) {
-        int topC = (mixColor(typeColor, 0xffffffff, 0.28f) & 0x00FFFFFF) | 0xf2000000;
-        int midC = (typeColor & 0x00FFFFFF) | 0xf0000000;
-        int botC = (mixColor(typeColor, 0xff08101e, 0.44f) & 0x00FFFFFF) | 0xf5000000;
-        int strokeC = (mixColor(typeColor, 0xffffffff, 0.48f) & 0x00FFFFFF) | 0xdd000000;
+        int topC = (mixColor(typeColor, 0xffffffff, 0.28f) & 0x00FFFFFF) | 0xe6000000;
+        int midC = (typeColor & 0x00FFFFFF) | 0xe4000000;
+        int botC = (mixColor(typeColor, 0xff08101e, 0.42f) & 0x00FFFFFF) | 0xec000000;
+        int strokeC = (mixColor(typeColor, 0xffffffff, 0.56f) & 0x00FFFFFF) | 0xdd000000;
 
         GradientDrawable base = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{topC, midC, botC});
-        base.setCornerRadius(dp(ctx, 10));
+        base.setCornerRadius(dp(ctx, 11));
         base.setStroke(Math.max(1, dp(ctx, 1.2f)), strokeC);
 
         GradientDrawable sheen = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x38ffffff, 0x00ffffff});
-        sheen.setCornerRadius(dp(ctx, 9));
+                new int[]{0x3cffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, 10));
 
         LayerDrawable ld = new LayerDrawable(new Drawable[]{base, sheen});
         int ins = Math.max(1, dp(ctx, 1));
@@ -254,6 +254,53 @@ final class PokeZTheme {
         int ins = Math.max(1, dp(ctx, 1));
         ld.setLayerInset(1, ins, ins, ins, dp(ctx, 12));
         return ld;
+    }
+
+    static Drawable battlePillCmd(Context ctx, int topColor, int midColor, int botColor, int strokeColor) {
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topColor, midColor, botColor});
+        base.setCornerRadius(dp(ctx, 20));
+        base.setStroke(Math.max(1, dp(ctx, 1.5f)), strokeColor);
+
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x44ffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, 19));
+
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{base, sheen});
+        int ins = Math.max(1, dp(ctx, 1));
+        ld.setLayerInset(1, ins, ins, ins, dp(ctx, 14));
+        return ld;
+    }
+
+    static GradientDrawable battleLightStatusPlate(Context ctx, int accentColor) {
+        int strokeC = (mixColor(0xff334155, accentColor, 0.22f) & 0x00FFFFFF) | 0xcc000000;
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xeef8fafc, 0xeedce6f2});
+        d.setCornerRadius(dp(ctx, 9));
+        d.setStroke(Math.max(1, dp(ctx, 1.5f)), strokeC);
+        return d;
+    }
+
+    static GradientDrawable battleCarouselPod(Context ctx) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xc812223d, 0xd4091426});
+        d.setCornerRadius(dp(ctx, 13));
+        d.setStroke(Math.max(1, dp(ctx, 1.2f)), 0xaa7dd3fc);
+        return d;
+    }
+
+    static Drawable ballSpotlightBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        d.setColors(new int[]{0xaa38bdf8, 0x551d4ed8, 0x110b1629});
+        d.setGradientRadius(dp(ctx, 24));
+        d.setStroke(Math.max(1, dp(ctx, 1.2f)), 0xbbbae6fd);
+        return d;
     }
 
     static GradientDrawable battleStatusPlate(Context ctx, int accentColor) {
