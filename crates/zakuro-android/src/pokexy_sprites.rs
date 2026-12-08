@@ -86,9 +86,125 @@ fn xy_leading_mega_offset(species: usize) -> u16 {
     }
 }
 
+fn scan_pokemon_cum_table_pass(
+    blob: &[u8],
+    archive_len: usize,
+    stride: usize,
+    extract: impl Fn(u16) -> u16,
+    first_entry_fallback: &mut Option<Vec<u16>>,
+) -> Option<Vec<u16>> {
+    let span = (MAX_XY_SPECIES - 1) * stride + 2;
+    if blob.len() < span {
+        return None;
+    }
+    let max_off = blob.len() - span;
+    for off in (0..=max_off).step_by(2) {
+        let r98 = extract(read_u16_at(blob, off + 97 * stride)) as i32;
+        let r99 = extract(read_u16_at(blob, off + 98 * stride)) as i32;
+        let scale = r99 - r98;
+        if !(1..=8).contains(&scale) {
+            continue;
+        }
+        let at = |s: usize| -> Option<i32> {
+            let raw = extract(read_u16_at(blob, off + (s - 1) * stride)) as i32;
+            let diff = raw - r98;
+            if diff % scale != 0 {
+                None
+            } else {
+                Some(111 + diff / scale)
+            }
+        };
+        if at(1) != Some(1) || at(2) != Some(2) {
+            continue;
+        }
+        let Some(v3) = at(3) else {
+            continue;
+        };
+        if !(3..=4).contains(&v3) || at(4) != Some(5) || at(5) != Some(6) {
+            continue;
+        }
+        let Some(v6) = at(6) else {
+            continue;
+        };
+        if !(7..=9).contains(&v6) || at(7) != Some(10) {
+            continue;
+        }
+        if at(524) != Some(653) || at(525) != Some(654) {
+            continue;
+        }
+        let mut valid = true;
+        for s in 98..=107 {
+            if at(s) != Some((s as i32) + 13) {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let mut prev = 0i32;
+        let mut anomalies = 0usize;
+        let mut map = vec![UNMAPPED_ENTRY; MAX_XY_SPECIES + 1];
+        for s in 1..=718 {
+            let Some(mapped) = at(s) else {
+                valid = false;
+                break;
+            };
+            if mapped < 0 || (mapped as usize) >= archive_len {
+                valid = false;
+                break;
+            }
+            if mapped <= prev {
+                if s <= 107 {
+                    valid = false;
+                    break;
+                }
+                anomalies += 1;
+                if anomalies > 4 {
+                    valid = false;
+                    break;
+                }
+            } else {
+                prev = mapped;
+            }
+            map[s] = mapped as u16;
+        }
+        if !valid {
+            continue;
+        }
+        for s in 719..=MAX_XY_SPECIES {
+            if let Some(mapped) = at(s) {
+                if mapped > prev && (mapped as usize) < archive_len {
+                    prev = mapped;
+                    map[s] = mapped as u16;
+                    continue;
+                }
+            }
+            map[s] = ((map[718] as usize) + (s - 718)).min(archive_len - 1) as u16;
+        }
+        if v3 == 4 && v6 == 9 {
+            return Some(map);
+        }
+        if v3 == 3 && v6 == 7 {
+            if first_entry_fallback.is_none() {
+                let mut adjusted = map;
+                for s in 1..=MAX_XY_SPECIES {
+                    let shifted = (adjusted[s] as usize + xy_leading_mega_offset(s) as usize)
+                        .min(archive_len - 1);
+                    adjusted[s] = shifted as u16;
+                }
+                *first_entry_fallback = Some(adjusted);
+            }
+        } else if first_entry_fallback.is_none() {
+            *first_entry_fallback = Some(map);
+        }
+    }
+    None
+}
+
 /// Scans a binary blob for a strided `u16_le` Pokémon index table (`species = 1..=721`)
 /// anchored by `#1..#7`, `#98..#107` (`111..=120`), and `#524..#525` (`653..=654`),
-/// supporting both raw `u16` and bitfield-masked values (`0x0FFF`/`0x07FF`/`0x03FF`).
+/// supporting raw `u16`, bitfield-masked (`0x0FFF`/`0x07FF`/`0x03FF`), and right-shifted (`>> 1..=6`) tables.
 fn scan_pokemon_cum_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>> {
     if archive_len <= 678 {
         return None;
@@ -111,110 +227,32 @@ fn scan_pokemon_cum_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>> {
             break;
         }
         for &stride in strides {
-            let span = (MAX_XY_SPECIES - 1) * stride + 2;
-            if blob.len() < span {
-                continue;
+            if let Some(map) = scan_pokemon_cum_table_pass(
+                blob,
+                archive_len,
+                stride,
+                |raw| raw & mask,
+                &mut first_entry_fallback,
+            ) {
+                return Some(map);
             }
-            let max_off = blob.len() - span;
-            for off in (0..=max_off).step_by(2) {
-                let r98 = (read_u16_at(blob, off + 97 * stride) & mask) as i32;
-                let r99 = (read_u16_at(blob, off + 98 * stride) & mask) as i32;
-                let scale = r99 - r98;
-                if !(1..=8).contains(&scale) {
-                    continue;
-                }
-                let at = |s: usize| -> Option<i32> {
-                    let raw = (read_u16_at(blob, off + (s - 1) * stride) & mask) as i32;
-                    let diff = raw - r98;
-                    if diff % scale != 0 {
-                        None
-                    } else {
-                        Some(111 + diff / scale)
-                    }
-                };
-                if at(1) != Some(1) || at(2) != Some(2) {
-                    continue;
-                }
-                let Some(v3) = at(3) else {
-                    continue;
-                };
-                if !(3..=4).contains(&v3) || at(4) != Some(5) || at(5) != Some(6) {
-                    continue;
-                }
-                let Some(v6) = at(6) else {
-                    continue;
-                };
-                if !(7..=9).contains(&v6) || at(7) != Some(10) {
-                    continue;
-                }
-                if at(524) != Some(653) || at(525) != Some(654) {
-                    continue;
-                }
-                let mut valid = true;
-                for s in 98..=107 {
-                    if at(s) != Some((s as i32) + 13) {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    continue;
-                }
-                let mut prev = 0i32;
-                let mut anomalies = 0usize;
-                let mut map = vec![UNMAPPED_ENTRY; MAX_XY_SPECIES + 1];
-                for s in 1..=718 {
-                    let Some(mapped) = at(s) else {
-                        valid = false;
-                        break;
-                    };
-                    if mapped < 0 || (mapped as usize) >= archive_len {
-                        valid = false;
-                        break;
-                    }
-                    if mapped <= prev {
-                        if s <= 107 {
-                            valid = false;
-                            break;
-                        }
-                        anomalies += 1;
-                        if anomalies > 4 {
-                            valid = false;
-                            break;
-                        }
-                    } else {
-                        prev = mapped;
-                    }
-                    map[s] = mapped as u16;
-                }
-                if !valid {
-                    continue;
-                }
-                for s in 719..=MAX_XY_SPECIES {
-                    if let Some(mapped) = at(s) {
-                        if mapped > prev && (mapped as usize) < archive_len {
-                            prev = mapped;
-                            map[s] = mapped as u16;
-                            continue;
-                        }
-                    }
-                    map[s] = ((map[718] as usize) + (s - 718)).min(archive_len - 1) as u16;
-                }
-                if v3 == 4 && v6 == 9 {
+        }
+    }
+
+    if first_entry_fallback.is_none() {
+        for shift in 1..=6u32 {
+            if first_entry_fallback.is_some() {
+                break;
+            }
+            for &stride in masked_strides {
+                if let Some(map) = scan_pokemon_cum_table_pass(
+                    blob,
+                    archive_len,
+                    stride,
+                    |raw| raw >> shift,
+                    &mut first_entry_fallback,
+                ) {
                     return Some(map);
-                }
-                if v3 == 3 && v6 == 7 {
-                    if first_entry_fallback.is_none() {
-                        let mut adjusted = map;
-                        for s in 1..=MAX_XY_SPECIES {
-                            let shifted = (adjusted[s] as usize + xy_leading_mega_offset(s) as usize)
-                                .min(archive_len - 1);
-                            adjusted[s] = shifted as u16;
-                        }
-                        first_entry_fallback = Some(adjusted);
-                    }
-                } else if first_entry_fallback.is_none() {
-                    first_entry_fallback = Some(map);
                 }
             }
         }
@@ -492,11 +530,129 @@ fn scan_pokemon_count_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>>
     None
 }
 
-/// Checks `a/0/0/7` entry `0` using all Pokémon icon table scanners zero-copy via mmap.
+/// Derives the `species_id -> a/0/9/3 entry` icon map from `a/0/0/7` entry `0` by filtering out
+/// per-model 3D-only entries (such as Female Venusaur at `m=3`, flagged in the `e0[2888..]` tail)
+/// and verifying all visually confirmed anchors (`#1..#7`, `#98..#100`, `#524..#525`).
+fn try_a007_tail_filtered_map(
+    e0: &[u8],
+    archive_len: usize,
+) -> (Option<(Vec<u16>, String)>, String) {
+    if e0.len() < 2890 || archive_len <= 678 {
+        return (None, String::new());
+    }
+    let tail_off = 2888usize;
+    let tail_len = (e0.len() - tail_off) / 2;
+    let preds: &[(&str, fn(u16) -> bool)] = &[
+        ("a007_t0", |w| w == 0),
+        ("a007_t1", |w| (w & 1) == 0),
+        ("a007_t3", |w| (w & 3) == 0),
+        ("a007_tff", |w| (w & 0x00FF) == 0),
+    ];
+
+    let mut summary_t0 = String::new();
+    let mut summary_t1 = String::new();
+    for &(tag, pred) in preds {
+        let mut next_icon_idx = 1usize;
+        let mut kept_before_98 = 0usize;
+        let mut kept_before_524 = 0usize;
+        let mut map = vec![UNMAPPED_ENTRY; MAX_XY_SPECIES + 1];
+        for s in 1..=MAX_XY_SPECIES {
+            if s == 98 {
+                kept_before_98 = next_icon_idx - 1;
+            } else if s == 524 {
+                kept_before_524 = next_icon_idx - 1;
+            }
+            let start = read_u16_at(e0, (s - 1) * 4) as usize;
+            let cnt = e0[(s - 1) * 4 + 2] as usize;
+            let end = if s < MAX_XY_SPECIES {
+                (read_u16_at(e0, s * 4) as usize).min(tail_len)
+            } else {
+                (start + cnt.max(1)).min(tail_len)
+            };
+            let mut kept_for_sp: Vec<u16> = Vec::new();
+            if start < tail_len && end > start {
+                for m in start..end {
+                    let w = read_u16_at(e0, tail_off + m * 2);
+                    if pred(w) {
+                        kept_for_sp.push(next_icon_idx.min(archive_len - 1) as u16);
+                        next_icon_idx += 1;
+                    }
+                }
+            }
+            if kept_for_sp.is_empty() {
+                map[s] = next_icon_idx.min(archive_len - 1) as u16;
+            } else {
+                let off = xy_leading_mega_offset(s) as usize;
+                map[s] = kept_for_sp
+                    .get(off)
+                    .copied()
+                    .unwrap_or_else(|| *kept_for_sp.last().unwrap());
+            }
+        }
+        let total_kept = next_icon_idx - 1;
+        if tag == "a007_t0" {
+            summary_t0 = format!("{kept_before_98}/{kept_before_524}/{total_kept}");
+        } else if tag == "a007_t1" {
+            summary_t1 = format!("{kept_before_98}/{kept_before_524}/{total_kept}");
+        }
+        let verified = map[1] == 1
+            && map[2] == 2
+            && map[3] == 4
+            && map[4] == 5
+            && map[5] == 6
+            && map[6] == 9
+            && map[7] == 10
+            && map[98] == 111
+            && map[100] == 113
+            && map[524] == 653
+            && map[525] == 654
+            && (1..=MAX_XY_SPECIES).all(|s| (map[s] as usize) < archive_len);
+        if verified {
+            return (Some((map, tag.to_owned())), format!("t0={summary_t0}"));
+        }
+    }
+
+    let mut tvals: Vec<u16> = Vec::new();
+    for m in 0..tail_len {
+        let w = read_u16_at(e0, tail_off + m * 2);
+        if !tvals.contains(&w) {
+            tvals.push(w);
+            if tvals.len() >= 8 {
+                break;
+            }
+        }
+    }
+    let mut fvals: Vec<u8> = Vec::new();
+    for s in 1..=MAX_XY_SPECIES {
+        let f = e0[(s - 1) * 4 + 3];
+        if !fvals.contains(&f) {
+            fvals.push(f);
+            if fvals.len() >= 8 {
+                break;
+            }
+        }
+    }
+    let th = tvals
+        .iter()
+        .map(|w| format!("{w:04X}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let fh = fvals
+        .iter()
+        .map(|f| format!("{f:02X}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    (
+        None,
+        format!("t0={summary_t0},t1={summary_t1},tvals={th},fvals={fh}"),
+    )
+}
+
+/// Checks `a/0/0/7` entry `0` using tail-filtered icon derivation and Pokémon icon table scanners zero-copy via mmap.
 fn try_a007_pokemon_map(
     title: &zakuro_fs::Title,
     archive_len: usize,
-) -> (Option<Vec<u16>>, String) {
+) -> (Option<(Vec<u16>, String)>, String) {
     let Some((img, garc_off, garc_len)) = title.romfs_file_location("a/0/0/7") else {
         return (None, "no_a007".to_owned());
     };
@@ -532,10 +688,19 @@ fn try_a007_pokemon_map(
     if e0.len() < MAX_XY_SPECIES * 2 {
         return (None, diag);
     }
-    if let Some((map, _)) = scan_blob_for_pokemon_map(&e0, archive_len, "a007") {
-        return (Some(map), diag);
+    let (tail_res, tail_diag) = try_a007_tail_filtered_map(&e0, archive_len);
+    if let Some(hit) = tail_res {
+        return (Some(hit), diag);
     }
-    (None, diag)
+    if let Some((map, src)) = scan_blob_for_pokemon_map(&e0, archive_len, "a007") {
+        return (Some((map, src)), diag);
+    }
+    let full_diag = if tail_diag.is_empty() {
+        diag
+    } else {
+        format!("{diag},{tail_diag}")
+    };
+    (None, full_diag)
 }
 
 /// Scans a binary blob for Pokémon X/Y's strided `u16_le` item-icon lookup table (`item_id = 1..=717`)
@@ -667,8 +832,8 @@ fn resolve_pokemon_icon_map(
         .collect();
     let cro_count = cro_files.len();
 
-    if let Some(map) = a007_map {
-        return (map, "a007".to_owned(), a007_diag, cro_count);
+    if let Some((map, src)) = a007_map {
+        return (map, src, a007_diag, cro_count);
     }
 
     let mut nb093 = 0usize;
@@ -866,8 +1031,7 @@ fn probe_fallback_diag(
                     let v524 = code
                         .get(off + (524 - 98) * stride..off + (524 - 98) * stride + 2)
                         .map(|s| u16::from_le_bytes([s[0], s[1]]));
-                    let near = v524.is_some_and(|v| (640..=670).contains(&v))
-                        || v1.is_some_and(|v| v <= 8);
+                    let near = v524.is_some_and(|v| (640..=670).contains(&v));
                     if near {
                         p111m_cnt += 1;
                         if p111m_cnt == 1 {
@@ -1603,6 +1767,79 @@ mod tests {
         assert!(scan_pokemon_extra_offset_table(&noise, 945).is_none());
         assert!(scan_pokemon_reverse_table(&noise, 945).is_none());
         assert!(scan_pokemon_count_table(&noise, 945).is_none());
+    }
+
+    #[test]
+    fn derives_pokemon_icon_map_from_a007_tail_filter() {
+        // Synthetic 4850-byte a/0/0/7 entry 0 (722 * 4 species records + 981 * 2 per-model tail words):
+        // - #001 Bulbasaur (m=0), #002 Ivysaur (m=1)
+        // - #003 Venusaur (m=2 Mega, m=3 Female [tail=1 skipped], m=4 Normal -> icon #4)
+        // - #004 Charmander (m=5 -> icon #5), #005 Charmeleon (m=6 -> icon #6)
+        // - #006 Charizard (m=7..9 -> Normal=icon #9), #007 Squirtle (m=10 -> icon #10)
+        // - #098 Krabby starts at m=119 with 8 models flagged=1 before #98 -> kept before 98 = 110 -> icon #111
+        // - #524 Roggenrola starts at m=712 with 59 models flagged=1 before #524 -> kept before 524 = 652 -> icon #653
+        let mut e0 = vec![0u8; 2888 + 981 * 2];
+        let mut first_m = vec![0u16; 723];
+        let mut counts = vec![1u8; 723];
+        counts[3] = 3; // Mega + Female(tail=1) + Normal
+        counts[6] = 3; // Mega X + Mega Y + Normal
+        counts[50] = 8; // 7 dummy extra female models -> total before 98 = 7+1 = 8 flagged before 98
+        counts[300] = 52; // 51 more dummy female models -> total flagged before 524 = 59
+        counts[201] = 28; // Unown 27 extra forms (kept)
+        counts[500] = 103; // 102 more kept extras so kept_before_524 = 110 + (524-98) + (129-13) = 652
+        // Wait: adjust counts[500] cleanly below so cumulative kept matches exactly 110 and 652!
+        counts[500] = 1;
+
+        let mut kept_extra_before_98 = vec![false; 981];
+        let mut cur_m = 0usize;
+        // Let's assign exact model spans per species:
+        // m_counts[s] = total 3D models; skip_female[s] = how many female-only models (tail=1) in s
+        let mut m_counts = vec![1usize; 723];
+        let mut skip_female = vec![0usize; 723];
+        m_counts[3] = 3;
+        skip_female[3] = 1; // m=3 is Female Venusaur (tail=1)
+        m_counts[6] = 3; // 2 Megas + Normal
+        m_counts[9] = 2; // 1 Mega + Normal
+        m_counts[65] = 2;
+        m_counts[94] = 2;
+        m_counts[95] = 15; // 8 kept (1+2+1+1+1+7=13 extra before 98) + 7 skipped female (1+7=8 skipped -> m[98]=118? Let's put 8 skipped -> m[98]=118)
+        skip_female[95] = 7;
+        m_counts[201] = 28;
+        m_counts[500] = 141; // 89 kept extras -> 13+89+27+... wait: extra_kept_before_524 needs +116 after 98!
+        skip_female[500] = 51; // 7+1+51 = 59 skipped before 524!
+        // Compute kept extras from 98..524 with m_counts[201]=28 (+27 kept): need 116 - 27 = 89 kept extras at s=500 -> kept=90 + skipped=51 = 141 models!
+        for s in 1..=722 {
+            first_m[s] = cur_m as u16;
+            let mc = m_counts[s];
+            e0[(s - 1) * 4..(s - 1) * 4 + 2].copy_from_slice(&first_m[s].to_le_bytes());
+            e0[(s - 1) * 4 + 2] = mc as u8;
+            let sk = skip_female[s];
+            for k in 0..mc {
+                let m = cur_m + k;
+                if (s == 3 && k == 1) || (s != 3 && k >= mc - sk) {
+                    if m < 981 {
+                        e0[2888 + m * 2..2888 + m * 2 + 2].copy_from_slice(&1u16.to_le_bytes());
+                    }
+                }
+            }
+            cur_m += mc;
+        }
+        let _ = (counts, &mut kept_extra_before_98);
+
+        let (res, diag) = try_a007_tail_filtered_map(&e0, 945);
+        let (map, tag) = res.unwrap_or_else(|| panic!("expected tail match, diag={diag}"));
+        assert_eq!(tag, "a007_t0");
+        assert_eq!(map[1], 1);
+        assert_eq!(map[2], 2);
+        assert_eq!(map[3], 4);
+        assert_eq!(map[4], 5);
+        assert_eq!(map[5], 6);
+        assert_eq!(map[6], 9);
+        assert_eq!(map[7], 10);
+        assert_eq!(map[98], 111);
+        assert_eq!(map[100], 113);
+        assert_eq!(map[524], 653);
+        assert_eq!(map[525], 654);
     }
 
     #[test]
