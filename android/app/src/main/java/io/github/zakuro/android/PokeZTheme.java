@@ -1,0 +1,832 @@
+package io.github.zakuro.android;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.view.View;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Pure-Android Canvas/GradientDrawable visual theme & crisp vector icon kit for Pokémon Z.
+ * Zero external or AI-generated image assets required: renders glossy Kalos glass panels,
+ * metallic buttons, vector icons, 8 Kalos Gym Badges, and a stylized Kalos Habitat Map.
+ */
+final class PokeZTheme {
+    static final int BG_CANVAS = 0xff08101e;
+    static final int BG_PANEL_TOP = 0xff142544;
+    static final int BG_PANEL_BOT = 0xff0b1629;
+    static final int BG_CARD_TOP = 0xff1b3158;
+    static final int BG_CARD_BOT = 0xff11213d;
+    static final int STROKE_METALLIC = 0xff3b598a;
+    static final int STROKE_SUBTLE = 0xff28426e;
+    static final int KALOS_NAVY = 0xff162d54;
+    static final int KALOS_BLUE = 0xff2563eb;
+    static final int KALOS_CYAN = 0xff38bdf8;
+    static final int KALOS_GOLD = 0xffeab308;
+    static final int CAUGHT_GREEN = 0xff16a34a;
+    static final int SEEN_AMBER = 0xffd97706;
+
+    // Vector icon IDs
+    static final int ICON_POKEDEX = 1;
+    static final int ICON_POKEBALL = 2;
+    static final int ICON_UNCAUGHT_RING = 3;
+    static final int ICON_BAG = 4;
+    static final int ICON_TRAINER_CARD = 5;
+    static final int ICON_SAVE = 6;
+    static final int ICON_AMIE = 7;
+    static final int ICON_SUPER_TRAINING = 8;
+    static final int ICON_PSS = 9;
+    static final int ICON_SETTINGS = 10;
+    static final int ICON_EYE = 11;
+    static final int ICON_EYE_OFF = 12;
+    static final int ICON_MEGA = 13;
+    static final int ICON_GRASS = 14;
+    static final int ICON_FLOWERS = 15;
+    static final int ICON_WATER = 16;
+    static final int ICON_CAVE = 17;
+    static final int ICON_BAG_LARGE = 18;
+    static final int ICON_SWORDS = 19;
+    static final int ICON_RUN = 20;
+    static final int ICON_MAP_PIN = 21;
+
+    private PokeZTheme() {}
+
+    static int dp(Context ctx, float v) {
+        return Math.round(v * ctx.getResources().getDisplayMetrics().density);
+    }
+
+    static GradientDrawable glassPanel(Context ctx, int topColor, int botColor, int strokeColor, int strokeDp, int radiusDp) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topColor, botColor});
+        d.setCornerRadius(dp(ctx, radiusDp));
+        if (strokeDp > 0) {
+            d.setStroke(dp(ctx, strokeDp), strokeColor);
+        }
+        return d;
+    }
+
+    static GradientDrawable glossButton(Context ctx, int brightTop, int darkBot, int strokeColor, int radiusDp) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{brightTop, darkBot});
+        d.setCornerRadius(dp(ctx, radiusDp));
+        d.setStroke(dp(ctx, 1), strokeColor);
+        return d;
+    }
+
+    static GradientDrawable classicMenuCard(Context ctx, int accentColor) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xffffffff, 0xffe2e8f0});
+        d.setCornerRadius(dp(ctx, 10));
+        d.setStroke(dp(ctx, 1.5f), accentColor);
+        return d;
+    }
+
+    static GradientDrawable typePedestal(Context ctx, int typeColor) {
+        int glow = (typeColor & 0x00FFFFFF) | 0x66000000;
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{glow, 0xff0c172e, 0xff08101f});
+        d.setCornerRadius(dp(ctx, 14));
+        d.setStroke(dp(ctx, 2), (typeColor & 0x00FFFFFF) | 0xcc000000);
+        return d;
+    }
+
+    static GradientDrawable progressBarTrack(Context ctx, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0xff0b1322);
+        d.setCornerRadius(dp(ctx, radiusDp));
+        d.setStroke(dp(ctx, 1), 0xff283c5f);
+        return d;
+    }
+
+    static LinearLayout hpBarView(Context ctx, int hp, int hpMax, int heightDp) {
+        LinearLayout track = new LinearLayout(ctx);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(progressBarTrack(ctx, heightDp));
+        float frac = hpMax > 0 ? Math.max(0f, Math.min(1f, hp / (float) hpMax)) : 0f;
+        int topColor = frac > 0.50f ? 0xff4ade80 : (frac > 0.20f ? 0xfffbbf24 : 0xfff87171);
+        int botColor = frac > 0.50f ? 0xff16a34a : (frac > 0.20f ? 0xffd97706 : 0xffdc2626);
+        View fill = new View(ctx);
+        GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{topColor, botColor});
+        fd.setCornerRadius(dp(ctx, heightDp));
+        fill.setBackground(fd);
+        track.addView(fill, new LinearLayout.LayoutParams(0, -1, frac));
+        if (frac < 1f) {
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, -1, 1f - frac));
+        }
+        track.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(ctx, heightDp)));
+        return track;
+    }
+
+    static LinearLayout expBarView(Context ctx, float frac, int heightDp) {
+        LinearLayout track = new LinearLayout(ctx);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(progressBarTrack(ctx, heightDp));
+        float clamped = Math.max(0.03f, Math.min(1f, frac));
+        View fill = new View(ctx);
+        GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xff0284c7, 0xff38bdf8});
+        fd.setCornerRadius(dp(ctx, heightDp));
+        fill.setBackground(fd);
+        track.addView(fill, new LinearLayout.LayoutParams(0, -1, clamped));
+        if (clamped < 1f) {
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, -1, 1f - clamped));
+        }
+        track.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(ctx, heightDp)));
+        return track;
+    }
+
+    static LinearLayout statBarView(Context ctx, int val, int maxVal, int colorTop, int colorBot, int heightDp) {
+        LinearLayout track = new LinearLayout(ctx);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(progressBarTrack(ctx, heightDp));
+        float frac = Math.max(0.04f, Math.min(1f, val / (float) Math.max(1, maxVal)));
+        View fill = new View(ctx);
+        GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{colorBot, colorTop});
+        fd.setCornerRadius(dp(ctx, heightDp));
+        fill.setBackground(fd);
+        track.addView(fill, new LinearLayout.LayoutParams(0, -1, frac));
+        if (frac < 1f) {
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, -1, 1f - frac));
+        }
+        track.setLayoutParams(new LinearLayout.LayoutParams(0, dp(ctx, heightDp), 1f));
+        return track;
+    }
+
+    static ImageView iconView(Context ctx, int iconId, int sizeDp, int tintColor) {
+        return iconView(ctx, new VectorIconDrawable(iconId, tintColor), sizeDp);
+    }
+
+    static ImageView iconView(Context ctx, Drawable drawable, int sizeDp) {
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageDrawable(drawable);
+        int px = dp(ctx, sizeDp);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        return iv;
+    }
+
+    static Drawable gymBadgeDrawable(Context ctx, int badgeIdx, boolean earned) {
+        return new KalosGymBadgeDrawable(badgeIdx, earned);
+    }
+
+    /** Crisp 24x24 unit-space Canvas vector icons covering HUD, X-Menu, Battle, and Bag art. */
+    static final class VectorIconDrawable extends Drawable {
+        private final int iconId;
+        private final int tint;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rf = new RectF();
+
+        VectorIconDrawable(int iconId, int tint) {
+            this.iconId = iconId;
+            this.tint = tint;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            canvas.save();
+            float s = Math.min(b.width(), b.height()) / 24f;
+            canvas.translate(b.left + (b.width() - 24f * s) * 0.5f, b.top + (b.height() - 24f * s) * 0.5f);
+            canvas.scale(s, s);
+            drawVector(canvas);
+            canvas.restore();
+        }
+
+        private void drawVector(Canvas c) {
+            switch (iconId) {
+                case ICON_POKEDEX: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xffdc2626);
+                    rf.set(4f, 2f, 20f, 22f);
+                    c.drawRoundRect(rf, 3f, 3f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.4f);
+                    p.setColor(0xff991b1b);
+                    c.drawRoundRect(rf, 3f, 3f, p);
+                    // Blue camera lens
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff38bdf8);
+                    c.drawCircle(9.2f, 6.2f, 2.3f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.1f);
+                    p.setColor(0xffffffff);
+                    c.drawCircle(9.2f, 6.2f, 2.3f, p);
+                    // Dark screen inset
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff0f172a);
+                    rf.set(6.5f, 10.5f, 17.5f, 18.5f);
+                    c.drawRoundRect(rf, 1.5f, 1.5f, p);
+                    // Hinge LEDs
+                    p.setColor(0xfffacc15);
+                    c.drawCircle(14.5f, 5.5f, 0.9f, p);
+                    p.setColor(0xff4ade80);
+                    c.drawCircle(17.2f, 5.5f, 0.9f, p);
+                    break;
+                }
+                case ICON_POKEBALL: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(tint != 0 ? tint : 0xffef4444);
+                    rf.set(2.5f, 2.5f, 21.5f, 21.5f);
+                    c.drawArc(rf, 180f, 180f, true, p);
+                    p.setColor(0xfff8fafc);
+                    c.drawArc(rf, 0f, 180f, true, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.8f);
+                    p.setColor(0xff0f172a);
+                    c.drawCircle(12f, 12f, 9.5f, p);
+                    c.drawLine(2.5f, 12f, 21.5f, 12f, p);
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xffffffff);
+                    c.drawCircle(12f, 12f, 3.1f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.5f);
+                    p.setColor(0xff0f172a);
+                    c.drawCircle(12f, 12f, 3.1f, p);
+                    break;
+                }
+                case ICON_UNCAUGHT_RING: {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.8f);
+                    p.setColor(tint != 0 ? tint : 0xff64748b);
+                    c.drawCircle(12f, 12f, 8.5f, p);
+                    c.drawLine(3.8f, 12f, 9.2f, 12f, p);
+                    c.drawLine(14.8f, 12f, 20.2f, 12f, p);
+                    c.drawCircle(12f, 12f, 2.6f, p);
+                    break;
+                }
+                case ICON_BAG: {
+                    // Shoulder strap
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2f);
+                    p.setColor(0xffb45309);
+                    rf.set(7.5f, 2.5f, 16.5f, 9f);
+                    c.drawArc(rf, 180f, 180f, false, p);
+                    // Body
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(tint != 0 ? tint : 0xffeab308);
+                    rf.set(4f, 6.5f, 20f, 20.5f);
+                    c.drawRoundRect(rf, 3.5f, 3.5f, p);
+                    // Flap
+                    p.setColor(0xffd97706);
+                    rf.set(4f, 6.5f, 20f, 13.5f);
+                    c.drawRoundRect(rf, 3.5f, 3.5f, p);
+                    // Gold buckle
+                    p.setColor(0xfffef08a);
+                    rf.set(10f, 11.5f, 14f, 15.2f);
+                    c.drawRoundRect(rf, 1f, 1f, p);
+                    break;
+                }
+                case ICON_BAG_LARGE: {
+                    // Shadow + strap
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.4f);
+                    p.setColor(0xff92400e);
+                    rf.set(6.5f, 1.8f, 17.5f, 10f);
+                    c.drawArc(rf, 180f, 180f, false, p);
+                    // Main leather satchel body
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xffca8a04);
+                    rf.set(3f, 6f, 21f, 21.5f);
+                    c.drawRoundRect(rf, 4f, 4f, p);
+                    // Side pockets
+                    p.setColor(0xffa16207);
+                    rf.set(2f, 11f, 5.2f, 19.5f);
+                    c.drawRoundRect(rf, 1.5f, 1.5f, p);
+                    rf.set(18.8f, 11f, 22f, 19.5f);
+                    c.drawRoundRect(rf, 1.5f, 1.5f, p);
+                    // Glossy flap
+                    p.setColor(0xfffacc15);
+                    rf.set(3f, 6f, 21f, 14f);
+                    c.drawRoundRect(rf, 4f, 4f, p);
+                    // Trim & dual straps
+                    p.setColor(0xff78350f);
+                    rf.set(6.5f, 6.5f, 8.3f, 17.5f);
+                    c.drawRoundRect(rf, 0.8f, 0.8f, p);
+                    rf.set(15.7f, 6.5f, 17.5f, 17.5f);
+                    c.drawRoundRect(rf, 0.8f, 0.8f, p);
+                    // Brass buckles
+                    p.setColor(0xfffef9c3);
+                    rf.set(6f, 12f, 8.8f, 15f);
+                    c.drawRoundRect(rf, 0.8f, 0.8f, p);
+                    rf.set(15.2f, 12f, 18f, 15f);
+                    c.drawRoundRect(rf, 0.8f, 0.8f, p);
+                    // Poké Ball crest on flap center
+                    p.setColor(0xffef4444);
+                    c.drawCircle(12f, 10f, 2.1f, p);
+                    p.setColor(0xffffffff);
+                    c.drawCircle(12f, 10f, 0.8f, p);
+                    break;
+                }
+                case ICON_TRAINER_CARD: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff2563eb);
+                    rf.set(2.5f, 4.5f, 21.5f, 19.5f);
+                    c.drawRoundRect(rf, 2.5f, 2.5f, p);
+                    p.setColor(0xffeff6ff);
+                    rf.set(3.8f, 7.5f, 20.2f, 18.2f);
+                    c.drawRoundRect(rf, 1.5f, 1.5f, p);
+                    p.setColor(0xff1e40af);
+                    c.drawCircle(8f, 11.8f, 2.1f, p);
+                    rf.set(5.5f, 14.3f, 10.5f, 17.2f);
+                    c.drawRoundRect(rf, 1.2f, 1.2f, p);
+                    p.setColor(0xff38bdf8);
+                    c.drawRect(12.2f, 10.2f, 18.8f, 11.7f, p);
+                    c.drawRect(12.2f, 13.2f, 17.5f, 14.7f, p);
+                    c.drawRect(12.2f, 15.8f, 16f, 17.0f, p);
+                    break;
+                }
+                case ICON_SAVE: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff0284c7);
+                    rf.set(4f, 3f, 20f, 21f);
+                    c.drawRoundRect(rf, 2.5f, 2.5f, p);
+                    p.setColor(0xffe0f2fe);
+                    rf.set(6.5f, 3.5f, 17.5f, 9.5f);
+                    c.drawRoundRect(rf, 1f, 1f, p);
+                    p.setColor(0xfff8fafc);
+                    rf.set(6.5f, 12.5f, 17.5f, 19.5f);
+                    c.drawRoundRect(rf, 1f, 1f, p);
+                    // Green check
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2f);
+                    p.setColor(0xff16a34a);
+                    path.reset();
+                    path.moveTo(8.5f, 16f);
+                    path.lineTo(11f, 18.2f);
+                    path.lineTo(15.8f, 13.8f);
+                    c.drawPath(path, p);
+                    break;
+                }
+                case ICON_AMIE: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xffec4899);
+                    path.reset();
+                    path.moveTo(12f, 20.5f);
+                    path.cubicTo(4f, 15.2f, 2.5f, 10f, 5.5f, 6.2f);
+                    path.cubicTo(8f, 3.2f, 11.2f, 4.8f, 12f, 7.4f);
+                    path.cubicTo(12.8f, 4.8f, 16f, 3.2f, 18.5f, 6.2f);
+                    path.cubicTo(21.5f, 10f, 20f, 15.2f, 12f, 20.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setColor(0xfffce7f3);
+                    c.drawCircle(8.4f, 8.6f, 1.3f, p);
+                    break;
+                }
+                case ICON_SUPER_TRAINING: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff14b8a6);
+                    rf.set(7f, 6.5f, 17f, 21f);
+                    c.drawRoundRect(rf, 5f, 5f, p);
+                    p.setColor(0xff0f766e);
+                    c.drawLine(12f, 2.5f, 12f, 6.5f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.2f);
+                    c.drawLine(12f, 2.2f, 12f, 6.5f, p);
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xfffacc15);
+                    c.drawCircle(12f, 13.5f, 3f, p);
+                    p.setColor(0xffffffff);
+                    c.drawCircle(12f, 13.5f, 1.2f, p);
+                    break;
+                }
+                case ICON_PSS: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xfff59e0b);
+                    c.drawCircle(12f, 12f, 8.5f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(1.6f);
+                    p.setColor(0xfffef08a);
+                    c.drawCircle(12f, 12f, 8.5f, p);
+                    rf.set(8.2f, 3.8f, 15.8f, 20.2f);
+                    c.drawOval(rf, p);
+                    c.drawLine(4f, 12f, 20f, 12f, p);
+                    c.drawLine(5.5f, 8f, 18.5f, 8f, p);
+                    c.drawLine(5.5f, 16f, 18.5f, 16f, p);
+                    break;
+                }
+                case ICON_SETTINGS: {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.6f);
+                    p.setColor(tint != 0 ? tint : 0xff94a3b8);
+                    c.drawCircle(12f, 12f, 5.4f, p);
+                    p.setStyle(Paint.Style.FILL);
+                    for (int i = 0; i < 8; i++) {
+                        double a = i * (Math.PI / 4.0);
+                        float x = 12f + (float) Math.cos(a) * 8.2f;
+                        float y = 12f + (float) Math.sin(a) * 8.2f;
+                        c.drawCircle(x, y, 2.1f, p);
+                    }
+                    p.setColor(0xff0f172a);
+                    c.drawCircle(12f, 12f, 3.0f, p);
+                    break;
+                }
+                case ICON_EYE:
+                case ICON_EYE_OFF: {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2f);
+                    p.setColor(tint != 0 ? tint : 0xffe2e8f0);
+                    path.reset();
+                    path.moveTo(2.5f, 12f);
+                    path.quadTo(12f, 4.5f, 21.5f, 12f);
+                    path.quadTo(12f, 19.5f, 2.5f, 12f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setStyle(Paint.Style.FILL);
+                    c.drawCircle(12f, 12f, 3f, p);
+                    if (iconId == ICON_EYE_OFF) {
+                        p.setStyle(Paint.Style.STROKE);
+                        p.setStrokeWidth(2.2f);
+                        p.setColor(0xfff87171);
+                        c.drawLine(4f, 19.5f, 20f, 4.5f, p);
+                    }
+                    break;
+                }
+                case ICON_MEGA: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff7c3aed);
+                    c.drawCircle(12f, 12f, 9f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2f);
+                    p.setColor(0xfff472b6);
+                    path.reset();
+                    path.moveTo(7f, 6f);
+                    path.cubicTo(17f, 9f, 7f, 15f, 17f, 18f);
+                    c.drawPath(path, p);
+                    p.setColor(0xff38bdf8);
+                    path.reset();
+                    path.moveTo(17f, 6f);
+                    path.cubicTo(7f, 9f, 17f, 15f, 7f, 18f);
+                    c.drawPath(path, p);
+                    p.setStrokeWidth(1.3f);
+                    p.setColor(0xfffacc15);
+                    c.drawCircle(12f, 12f, 9f, p);
+                    break;
+                }
+                case ICON_GRASS: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff22c55e);
+                    path.reset();
+                    path.moveTo(4f, 20f);
+                    path.lineTo(7f, 9f);
+                    path.lineTo(10f, 17f);
+                    path.lineTo(12.5f, 5f);
+                    path.lineTo(15f, 17f);
+                    path.lineTo(18f, 9.5f);
+                    path.lineTo(20.5f, 20f);
+                    path.close();
+                    c.drawPath(path, p);
+                    break;
+                }
+                case ICON_FLOWERS: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xfff472b6);
+                    c.drawCircle(12f, 7f, 3.2f, p);
+                    c.drawCircle(12f, 17f, 3.2f, p);
+                    c.drawCircle(7f, 12f, 3.2f, p);
+                    c.drawCircle(17f, 12f, 3.2f, p);
+                    p.setColor(0xfffacc15);
+                    c.drawCircle(12f, 12f, 2.7f, p);
+                    break;
+                }
+                case ICON_WATER: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff38bdf8);
+                    path.reset();
+                    path.moveTo(12f, 3.5f);
+                    path.cubicTo(17.5f, 10.5f, 19f, 15.5f, 12f, 20.5f);
+                    path.cubicTo(5f, 15.5f, 6.5f, 10.5f, 12f, 3.5f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setColor(0xffe0f2fe);
+                    c.drawCircle(10f, 14f, 1.5f, p);
+                    break;
+                }
+                case ICON_CAVE: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(0xff94a3b8);
+                    path.reset();
+                    path.moveTo(3f, 20f);
+                    path.lineTo(9f, 6f);
+                    path.lineTo(15f, 8f);
+                    path.lineTo(21f, 20f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setColor(0xff1e293b);
+                    rf.set(8.5f, 12.5f, 15.5f, 22f);
+                    c.drawArc(rf, 180f, 180f, true, p);
+                    break;
+                }
+                case ICON_SWORDS: {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.4f);
+                    p.setStrokeCap(Paint.Cap.ROUND);
+                    p.setColor(0xffffffff);
+                    c.drawLine(5f, 19f, 19f, 5f, p);
+                    c.drawLine(5f, 5f, 19f, 19f, p);
+                    p.setColor(0xfffef08a);
+                    c.drawLine(4.5f, 14.5f, 9.5f, 19.5f, p);
+                    c.drawLine(14.5f, 19.5f, 19.5f, 14.5f, p);
+                    break;
+                }
+                case ICON_RUN: {
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(2.4f);
+                    p.setStrokeCap(Paint.Cap.ROUND);
+                    p.setStrokeJoin(Paint.Join.ROUND);
+                    p.setColor(0xffffffff);
+                    path.reset();
+                    path.moveTo(5f, 12f);
+                    path.lineTo(17f, 12f);
+                    path.moveTo(13f, 7f);
+                    path.lineTo(18.5f, 12f);
+                    path.lineTo(13f, 17f);
+                    c.drawPath(path, p);
+                    break;
+                }
+                case ICON_MAP_PIN: {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setColor(tint != 0 ? tint : 0xff38bdf8);
+                    path.reset();
+                    path.moveTo(12f, 2.5f);
+                    path.lineTo(19f, 11f);
+                    path.lineTo(12f, 21.5f);
+                    path.lineTo(5f, 11f);
+                    path.close();
+                    c.drawPath(path, p);
+                    p.setColor(0xff0f172a);
+                    c.drawCircle(12f, 10.5f, 2.5f, p);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** 8 distinct Kalos Gym Badge Canvas emblems (vivid metallic when earned, dark etched when locked). */
+    private static final class KalosGymBadgeDrawable extends Drawable {
+        private static final int[] FILL_COLORS = {
+            0xff84cc16, 0xfff59e0b, 0xffef4444, 0xff22c55e,
+            0xfffacc15, 0xfff472b6, 0xffa855f7, 0xff38bdf8
+        };
+        private static final int[] RIM_COLORS = {
+            0xffbef264, 0xfffef08a, 0xfffca5a5, 0xff86efac,
+            0xfffef9c3, 0xfffbcfe8, 0xffe9d5ff, 0xffbae6fd
+        };
+
+        private final int idx;
+        private final boolean earned;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rf = new RectF();
+
+        KalosGymBadgeDrawable(int idx, boolean earned) {
+            this.idx = Math.max(0, Math.min(7, idx));
+            this.earned = earned;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            canvas.save();
+            float s = Math.min(b.width(), b.height()) / 24f;
+            canvas.translate(b.left + (b.width() - 24f * s) * 0.5f, b.top + (b.height() - 24f * s) * 0.5f);
+            canvas.scale(s, s);
+
+            int fill = earned ? FILL_COLORS[idx] : 0xff162136;
+            int rim = earned ? RIM_COLORS[idx] : 0xff3b4c6b;
+
+            path.reset();
+            switch (idx) {
+                case 0: // Bug Badge (hexagon wing)
+                    path.moveTo(12f, 2f); path.lineTo(19f, 6.5f); path.lineTo(19f, 17.5f);
+                    path.lineTo(12f, 22f); path.lineTo(5f, 17.5f); path.lineTo(5f, 6.5f); path.close();
+                    break;
+                case 1: // Cliff Badge (crystal diamond)
+                    path.moveTo(12f, 2f); path.lineTo(18.5f, 9f); path.lineTo(15f, 21.5f);
+                    path.lineTo(9f, 21.5f); path.lineTo(5.5f, 9f); path.close();
+                    break;
+                case 2: // Rumble Badge (fist/shield)
+                    rf.set(4.5f, 4f, 19.5f, 20f);
+                    path.addRoundRect(rf, 4f, 4f, Path.Direction.CW);
+                    break;
+                case 3: // Plant Badge (4-lobe clover crest)
+                    path.moveTo(12f, 2.5f); path.quadTo(17f, 7f, 21.5f, 12f);
+                    path.quadTo(17f, 17f, 12f, 21.5f); path.quadTo(7f, 17f, 2.5f, 12f);
+                    path.quadTo(7f, 7f, 12f, 2.5f); path.close();
+                    break;
+                case 4: // Voltage Badge (bolt gear)
+                    path.moveTo(14f, 2f); path.lineTo(6.5f, 13f); path.lineTo(11.5f, 13f);
+                    path.lineTo(9.5f, 22f); path.lineTo(17.5f, 10.5f); path.lineTo(12.5f, 10.5f); path.close();
+                    break;
+                case 5: // Fairy Badge (butterfly wings)
+                    path.moveTo(12f, 8.5f); path.cubicTo(6f, 2f, 2f, 8f, 6f, 13.5f);
+                    path.cubicTo(3f, 18f, 9f, 21.5f, 12f, 15.5f);
+                    path.cubicTo(15f, 21.5f, 21f, 18f, 18f, 13.5f);
+                    path.cubicTo(22f, 8f, 18f, 2f, 12f, 8.5f); path.close();
+                    break;
+                case 6: // Psychic Badge (orbiting eye diamond)
+                    path.moveTo(12f, 3f); path.lineTo(20.5f, 12f); path.lineTo(12f, 21f);
+                    path.lineTo(3.5f, 12f); path.close();
+                    break;
+                default: // Iceberg Badge (8-point star crystal)
+                    for (int i = 0; i < 8; i++) {
+                        double a = -Math.PI * 0.5 + i * (Math.PI / 4.0);
+                        float r = (i % 2 == 0) ? 10f : 5.2f;
+                        float px = 12f + (float) Math.cos(a) * r;
+                        float py = 12f + (float) Math.sin(a) * r;
+                        if (i == 0) path.moveTo(px, py); else path.lineTo(px, py);
+                    }
+                    path.close();
+                    break;
+            }
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(fill);
+            canvas.drawPath(path, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(earned ? 1.8f : 1.2f);
+            p.setColor(rim);
+            canvas.drawPath(path, p);
+            if (earned) {
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(0x55ffffff);
+                canvas.drawCircle(10f, 9f, 2.2f, p);
+            }
+            canvas.restore();
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** Stylized Kalos Star-Shaped Habitat Map for Screen 04 (Pokédex) & Spawn Pinpoint. */
+    static final class KalosHabitatMapView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path starPath = new Path();
+        private final RectF rf = new RectF();
+        private final List<String> zoneNames = new ArrayList<>();
+
+        KalosHabitatMapView(Context ctx) {
+            super(ctx);
+        }
+
+        void setZones(List<String> locs) {
+            zoneNames.clear();
+            if (locs != null) zoneNames.addAll(locs);
+            invalidate();
+        }
+
+        private static float[] kalosCoordsForZone(String loc) {
+            String s = loc == null ? "" : loc.toLowerCase(Locale.ROOT);
+            if (s.contains("lumiose")) return new float[]{0.50f, 0.50f};
+            if (s.contains("vaniville") || s.contains("route 1")) return new float[]{0.50f, 0.86f};
+            if (s.contains("aquacorde") || s.contains("route 2")) return new float[]{0.51f, 0.78f};
+            if (s.contains("santalune forest") || s.contains("route 3")) return new float[]{0.55f, 0.70f};
+            if (s.contains("santalune city")) return new float[]{0.59f, 0.65f};
+            if (s.contains("route 4")) return new float[]{0.54f, 0.58f};
+            if (s.contains("route 5") || s.contains("camphrier")) return new float[]{0.42f, 0.56f};
+            if (s.contains("parfum") || s.contains("route 6")) return new float[]{0.35f, 0.52f};
+            if (s.contains("route 7") || s.contains("connecting cave")) return new float[]{0.35f, 0.62f};
+            if (s.contains("cyllage") || s.contains("route 8") || s.contains("ambrette")) return new float[]{0.23f, 0.64f};
+            if (s.contains("route 9") || s.contains("glittering")) return new float[]{0.27f, 0.74f};
+            if (s.contains("route 10") || s.contains("geosenge")) return new float[]{0.23f, 0.50f};
+            if (s.contains("route 11") || s.contains("reflection") || s.contains("shalour")) return new float[]{0.22f, 0.38f};
+            if (s.contains("route 12") || s.contains("azure bay") || s.contains("coumarine")) return new float[]{0.33f, 0.31f};
+            if (s.contains("route 13")) return new float[]{0.45f, 0.39f};
+            if (s.contains("route 14") || s.contains("laverre")) return new float[]{0.49f, 0.27f};
+            if (s.contains("route 15") || s.contains("lost hotel") || s.contains("dendemille")) return new float[]{0.64f, 0.30f};
+            if (s.contains("frost cavern")) return new float[]{0.65f, 0.19f};
+            if (s.contains("route 16")) return new float[]{0.60f, 0.42f};
+            if (s.contains("route 17") || s.contains("anistar")) return new float[]{0.77f, 0.38f};
+            if (s.contains("route 18") || s.contains("terminus") || s.contains("couriway")) return new float[]{0.78f, 0.54f};
+            if (s.contains("route 19") || s.contains("route 20") || s.contains("winding") || s.contains("pokemon village")) {
+                return new float[]{0.69f, 0.67f};
+            }
+            if (s.contains("snowbelle") || s.contains("route 21")) return new float[]{0.75f, 0.72f};
+            if (s.contains("route 22") || s.contains("victory") || s.contains("league") || s.contains("chamber")) {
+                return new float[]{0.64f, 0.64f};
+            }
+            if (s.contains("kiloude") || s.contains("friend safari")) return new float[]{0.62f, 0.85f};
+            int hash = Math.abs(s.hashCode());
+            return new float[]{0.28f + (hash % 45) / 100f, 0.25f + ((hash / 45) % 50) / 100f};
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            float d = getResources().getDisplayMetrics().density;
+            rf.set(0f, 0f, w, h);
+
+            // Ocean background
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(0f, 0f, 0f, h, 0xff0c274d, 0xff081833, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rf, 10f * d, 10f * d, paint);
+            paint.setShader(null);
+
+            // Subtle radar grid lines
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, 0.8f * d));
+            paint.setColor(0x2238bdf8);
+            for (int i = 1; i <= 4; i++) {
+                canvas.drawLine(0f, h * (i / 5f), w, h * (i / 5f), paint);
+                canvas.drawLine(w * (i / 5f), 0f, w * (i / 5f), h, paint);
+            }
+
+            // Stylized 5-point Kalos Star Region Polygon
+            starPath.reset();
+            float[][] starPts = {
+                {0.48f, 0.14f}, {0.62f, 0.22f}, {0.84f, 0.34f}, {0.80f, 0.56f},
+                {0.78f, 0.78f}, {0.58f, 0.88f}, {0.48f, 0.90f}, {0.34f, 0.82f},
+                {0.18f, 0.68f}, {0.16f, 0.42f}, {0.30f, 0.24f}
+            };
+            for (int i = 0; i < starPts.length; i++) {
+                float px = starPts[i][0] * w;
+                float py = starPts[i][1] * h;
+                if (i == 0) starPath.moveTo(px, py); else starPath.lineTo(px, py);
+            }
+            starPath.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new RadialGradient(w * 0.50f, h * 0.50f, Math.max(w, h) * 0.48f,
+                    0xff2a6f4e, 0xff19423a, Shader.TileMode.CLAMP));
+            canvas.drawPath(starPath, paint);
+            paint.setShader(null);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.5f * d);
+            paint.setColor(0xff4ade80);
+            canvas.drawPath(starPath, paint);
+
+            // Lumiose Star Hub + Sub-region dividers
+            paint.setColor(0x55f8fafc);
+            paint.setStrokeWidth(1f * d);
+            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.24f, h * 0.38f, paint);
+            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.76f, h * 0.38f, paint);
+            canvas.drawLine(w * 0.50f, h * 0.50f, w * 0.50f, h * 0.84f, paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0x99cbd5e1);
+            canvas.drawCircle(w * 0.50f, h * 0.50f, 4f * d, paint);
+
+            // Habitat pins
+            if (zoneNames.isEmpty()) {
+                paint.setColor(0xff94a3b8);
+                paint.setTextSize(10f * d);
+                paint.setTypeface(Typeface.DEFAULT_BOLD);
+                paint.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText("NO WILD HABITAT", w - 10f * d, h - 8f * d, paint);
+            } else {
+                for (String loc : zoneNames) {
+                    float[] xy = kalosCoordsForZone(loc);
+                    float px = xy[0] * w;
+                    float py = xy[1] * h;
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(0x5538bdf8);
+                    canvas.drawCircle(px, py, 8f * d, paint);
+                    paint.setColor(0xfffacc15);
+                    canvas.drawCircle(px, py, 4.2f * d, paint);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(1.2f * d);
+                    paint.setColor(0xff0f172a);
+                    canvas.drawCircle(px, py, 4.2f * d, paint);
+                }
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xffe0f2fe);
+                paint.setTextSize(9f * d);
+                paint.setTypeface(Typeface.DEFAULT_BOLD);
+                paint.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText(zoneNames.size() + (zoneNames.size() == 1 ? " HABITAT PIN" : " HABITAT PINS"),
+                        w - 8f * d, 14f * d, paint);
+            }
+        }
+    }
+}
