@@ -304,6 +304,7 @@ public final class Game extends NativeActivity {
         return super.dispatchKeyEvent(event);
     }
     public void showPauseMenu() { runOnUiThread(this::pauseMenu); }
+    public void showCompanionScreen() { runOnUiThread(() -> openCompanionDirect(0)); }
     private void pauseMenu() {
         if(menuOpen || errorDialog!=null || isFinishing()) return;
         menuOpen=true; nativeCommand(PAUSE);

@@ -284,6 +284,12 @@ pub fn report_frame(app: &AndroidApp, nanos: i64) {
             .map(|_| ())
     });
 }
+pub fn companion_screen(app: &AndroidApp) {
+    let _ = with_activity(app, |env, activity| {
+        env.call_method(activity, "showCompanionScreen", "()V", &[])
+            .map(|_| ())
+    });
+}
 pub fn pause_menu(app: &AndroidApp) {
     let _ = with_activity(app, |env, activity| {
         env.call_method(activity, "showPauseMenu", "()V", &[])

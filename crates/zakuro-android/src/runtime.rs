@@ -566,7 +566,27 @@ fn apply_touch_actions(
         platform::message(app, if *ff_active { label } else { "Fast-forward: 1x" });
     }
     if actions.open_menu {
-        platform::pause_menu(app);
+        platform::companion_screen(app);
+    }
+    if let Some(skates_on) = actions.toggled_skates {
+        platform::message(
+            app,
+            if skates_on {
+                "Roller Skates ON (Circle Pad)"
+            } else {
+                "Walk Mode (Default D-Pad)"
+            },
+        );
+    }
+    if let Some(dpad_on) = actions.toggled_dpad_mode {
+        platform::message(
+            app,
+            if dpad_on {
+                "4-Way D-Pad Controls"
+            } else {
+                "Poké Ball Joystick Controls"
+            },
+        );
     }
 }
 
