@@ -87,115 +87,134 @@ fn xy_leading_mega_offset(species: usize) -> u16 {
 }
 
 /// Scans a binary blob for a strided `u16_le` Pokémon index table (`species = 1..=721`)
-/// anchored by `#1..#7` (base-first or Mega-adjusted), `#98..#107` (`111..=120`), and `#524..#549` (`653..=678`).
+/// anchored by `#1..#7`, `#98..#107` (`111..=120`), and `#524..#525` (`653..=654`),
+/// supporting both raw `u16` and bitfield-masked values (`0x0FFF`/`0x07FF`/`0x03FF`).
 fn scan_pokemon_cum_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>> {
     if archive_len <= 678 {
         return None;
     }
     let mut first_entry_fallback: Option<Vec<u16>> = None;
-    for stride in [
-        2usize, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64,
-    ] {
-        let span = (MAX_XY_SPECIES - 1) * stride + 2;
-        if blob.len() < span {
-            continue;
+    let raw_strides: &[usize] = &[
+        2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64,
+    ];
+    let masked_strides: &[usize] = &[2, 4, 6, 8, 12, 16];
+    let passes: &[(u16, &[usize])] = &[
+        (0xFFFF, raw_strides),
+        (0x0FFF, masked_strides),
+        (0x07FF, masked_strides),
+        (0x03FF, masked_strides),
+    ];
+
+    for &(mask, strides) in passes {
+        if mask != 0xFFFF && first_entry_fallback.is_some() {
+            break;
         }
-        let max_off = blob.len() - span;
-        for off in (0..=max_off).step_by(2) {
-            let v1 = read_u16_at(blob, off);
-            if v1 > 4096 {
+        for &stride in strides {
+            let span = (MAX_XY_SPECIES - 1) * stride + 2;
+            if blob.len() < span {
                 continue;
             }
-            let v2 = read_u16_at(blob, off + stride);
-            let scale = (v2 as i32) - (v1 as i32);
-            if !(1..=8).contains(&scale) {
-                continue;
-            }
-            let at = |s: usize| -> Option<i32> {
-                let raw = read_u16_at(blob, off + (s - 1) * stride) as i32;
-                let diff = raw - (v1 as i32);
-                if diff < 0 || diff % scale != 0 {
-                    None
-                } else {
-                    Some(diff / scale + 1)
+            let max_off = blob.len() - span;
+            for off in (0..=max_off).step_by(2) {
+                let r98 = (read_u16_at(blob, off + 97 * stride) & mask) as i32;
+                let r99 = (read_u16_at(blob, off + 98 * stride) & mask) as i32;
+                let scale = r99 - r98;
+                if !(1..=8).contains(&scale) {
+                    continue;
                 }
-            };
-            let Some(v3) = at(3) else {
-                continue;
-            };
-            if !(3..=4).contains(&v3) || at(4) != Some(5) || at(5) != Some(6) {
-                continue;
-            }
-            let Some(v6) = at(6) else {
-                continue;
-            };
-            if !(7..=9).contains(&v6) || at(7) != Some(10) {
-                continue;
-            }
-            if at(98) != Some(111) || at(100) != Some(113) || at(524) != Some(653) {
-                continue;
-            }
-            let mut valid = true;
-            for s in 98..=107 {
-                if at(s) != Some((s as i32) + 13) {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid {
-                continue;
-            }
-            for s in 524..=549 {
-                if at(s) != Some((s as i32) + 129) {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid {
-                continue;
-            }
-            let mut prev = 0i32;
-            let mut map = vec![UNMAPPED_ENTRY; MAX_XY_SPECIES + 1];
-            for s in 1..=718 {
-                let Some(mapped) = at(s) else {
-                    valid = false;
-                    break;
+                let at = |s: usize| -> Option<i32> {
+                    let raw = (read_u16_at(blob, off + (s - 1) * stride) & mask) as i32;
+                    let diff = raw - r98;
+                    if diff % scale != 0 {
+                        None
+                    } else {
+                        Some(111 + diff / scale)
+                    }
                 };
-                if mapped <= prev || mapped < 0 || (mapped as usize) >= archive_len {
-                    valid = false;
-                    break;
+                if at(1) != Some(1) || at(2) != Some(2) {
+                    continue;
                 }
-                prev = mapped;
-                map[s] = mapped as u16;
-            }
-            if !valid {
-                continue;
-            }
-            for s in 719..=MAX_XY_SPECIES {
-                if let Some(mapped) = at(s) {
-                    if mapped > prev && (mapped as usize) < archive_len {
+                let Some(v3) = at(3) else {
+                    continue;
+                };
+                if !(3..=4).contains(&v3) || at(4) != Some(5) || at(5) != Some(6) {
+                    continue;
+                }
+                let Some(v6) = at(6) else {
+                    continue;
+                };
+                if !(7..=9).contains(&v6) || at(7) != Some(10) {
+                    continue;
+                }
+                if at(524) != Some(653) || at(525) != Some(654) {
+                    continue;
+                }
+                let mut valid = true;
+                for s in 98..=107 {
+                    if at(s) != Some((s as i32) + 13) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                let mut prev = 0i32;
+                let mut anomalies = 0usize;
+                let mut map = vec![UNMAPPED_ENTRY; MAX_XY_SPECIES + 1];
+                for s in 1..=718 {
+                    let Some(mapped) = at(s) else {
+                        valid = false;
+                        break;
+                    };
+                    if mapped < 0 || (mapped as usize) >= archive_len {
+                        valid = false;
+                        break;
+                    }
+                    if mapped <= prev {
+                        if s <= 107 {
+                            valid = false;
+                            break;
+                        }
+                        anomalies += 1;
+                        if anomalies > 4 {
+                            valid = false;
+                            break;
+                        }
+                    } else {
                         prev = mapped;
-                        map[s] = mapped as u16;
-                        continue;
                     }
+                    map[s] = mapped as u16;
                 }
-                map[s] = ((map[718] as usize) + (s - 718)).min(archive_len - 1) as u16;
-            }
-            if v3 == 4 && v6 == 9 {
-                return Some(map);
-            }
-            if v3 == 3 && v6 == 7 {
-                if first_entry_fallback.is_none() {
-                    let mut adjusted = map;
-                    for s in 1..=MAX_XY_SPECIES {
-                        let shifted = (adjusted[s] as usize + xy_leading_mega_offset(s) as usize)
-                            .min(archive_len - 1);
-                        adjusted[s] = shifted as u16;
+                if !valid {
+                    continue;
+                }
+                for s in 719..=MAX_XY_SPECIES {
+                    if let Some(mapped) = at(s) {
+                        if mapped > prev && (mapped as usize) < archive_len {
+                            prev = mapped;
+                            map[s] = mapped as u16;
+                            continue;
+                        }
                     }
-                    first_entry_fallback = Some(adjusted);
+                    map[s] = ((map[718] as usize) + (s - 718)).min(archive_len - 1) as u16;
                 }
-            } else if first_entry_fallback.is_none() {
-                first_entry_fallback = Some(map);
+                if v3 == 4 && v6 == 9 {
+                    return Some(map);
+                }
+                if v3 == 3 && v6 == 7 {
+                    if first_entry_fallback.is_none() {
+                        let mut adjusted = map;
+                        for s in 1..=MAX_XY_SPECIES {
+                            let shifted = (adjusted[s] as usize + xy_leading_mega_offset(s) as usize)
+                                .min(archive_len - 1);
+                            adjusted[s] = shifted as u16;
+                        }
+                        first_entry_fallback = Some(adjusted);
+                    }
+                } else if first_entry_fallback.is_none() {
+                    first_entry_fallback = Some(map);
+                }
             }
         }
     }
@@ -234,21 +253,12 @@ fn scan_pokemon_extra_offset_table(blob: &[u8], archive_len: usize) -> Option<Ve
             if !direct_base && !first_entry {
                 continue;
             }
-            if raw(98) != 13 || raw(100) != 13 || raw(524) != 129 {
+            if raw(98) != 13 || raw(100) != 13 || raw(524) != 129 || raw(525) != 129 {
                 continue;
             }
             let mut valid = true;
             for s in 98..=107 {
                 if raw(s) != 13 {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid {
-                continue;
-            }
-            for s in 524..=549 {
-                if raw(s) != 129 {
                     valid = false;
                     break;
                 }
@@ -302,7 +312,7 @@ fn scan_pokemon_extra_offset_table(blob: &[u8], archive_len: usize) -> Option<Ve
 }
 
 /// Scans a binary blob for an `archive_len`-entry reverse table (`a/0/9/3 entry -> species_id`)
-/// verified by `#1..#7` at entries `1..=10`, `#98..#107` at `111..=120`, and `#524..#549` at `653..=678`.
+/// verified by `#1..#7` at entries `1..=10`, `#98..#107` at `111..=120`, and `#524..#525` at `653..=654`.
 fn scan_pokemon_reverse_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>> {
     if archive_len <= 678 {
         return None;
@@ -328,21 +338,12 @@ fn scan_pokemon_reverse_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16
             {
                 continue;
             }
-            if spec(111) != 98 || spec(113) != 100 || spec(653) != 524 {
+            if spec(111) != 98 || spec(113) != 100 || spec(653) != 524 || spec(654) != 525 {
                 continue;
             }
             let mut valid = true;
             for e in 111..=120 {
                 if spec(e) as usize != e - 13 {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid {
-                continue;
-            }
-            for e in 653..=678 {
-                if spec(e) as usize != e - 129 {
                     valid = false;
                     break;
                 }
@@ -392,7 +393,7 @@ fn scan_pokemon_reverse_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16
 
 /// Scans a binary blob for a strided per-species icon count table (`u8` or `u16_le`, `1..=721`)
 /// supporting both `bias = 0` (`raw = total icons`: `1,1,2,1,1,3`) and `bias = 1`
-/// (`raw = extra icons`: `0,0,1,0,0,2`), anchored at `#98 -> 111` and `#524 -> 653`.
+/// (`raw = extra icons`: `0,0,1,0,0,2`), anchored at `#98 -> 111` and `#524..#525 -> 653..654`.
 fn scan_pokemon_count_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>> {
     if archive_len <= 678 {
         return None;
@@ -427,20 +428,13 @@ fn scan_pokemon_count_table(blob: &[u8], archive_len: usize) -> Option<Vec<u16>>
                 || read_c(4) != 1
                 || read_c(5) != 1
                 || read_c(6) != 3
+                || read_c(524) != 1
+                || read_c(525) != 1
             {
                 continue;
             }
             let mut valid = true;
             for s in 98..=107 {
-                if read_c(s) != 1 {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid {
-                continue;
-            }
-            for s in 524..=549 {
                 if read_c(s) != 1 {
                     valid = false;
                     break;
@@ -729,16 +723,15 @@ fn resolve_pokemon_icon_map(
         }
     }
 
-    for rel_path in title.list_romfs_dir("a/0/9") {
+    for rel_path in title.list_romfs_files_recursive("a", 4) {
         let lower = rel_path.to_ascii_lowercase();
-        if lower == "a/0/9/3" || lower == "a/0/9/4" {
+        if lower == "a/0/9/3" || lower == "a/0/9/4" || lower == "a/0/0/7" {
             continue;
         }
-        let mut scratch = None;
-        let Some(data) = read_romfs_owned_or_slice(title, &rel_path, &mut scratch) else {
+        let Some(data) = title.romfs_file_slice(&rel_path) else {
             continue;
         };
-        if data.len() > 2 * 1024 * 1024 {
+        if data.len() > 1_048_576 {
             continue;
         }
         let tag = rel_path.replace('/', "");
@@ -750,7 +743,7 @@ fn resolve_pokemon_icon_map(
         if let Ok(idx) = GarcIndex::parse(data) {
             if let Some(raw0) = idx.entry_slice(data, 0) {
                 let dec0 = decompress_entry_if_lz11(raw0);
-                if find_bclim_footer(&dec0).is_none() {
+                if dec0.len() <= 512 * 1024 && find_bclim_footer(&dec0).is_none() {
                     if let Some((map, src)) =
                         scan_blob_for_pokemon_map(&dec0, archive_len, &format!("{tag}_e0"))
                     {
@@ -768,6 +761,79 @@ fn resolve_pokemon_icon_map(
         }
     }
     (fallback, "fallback".to_owned(), a007_diag, cro_count)
+}
+
+fn probe_fallback_diag(
+    title: &zakuro_fs::Title,
+    pokemon_icons: &SpriteArchive,
+    code_bin: Option<&[u8]>,
+) -> String {
+    let archive_len = pokemon_icons
+        .index
+        .as_ref()
+        .map_or(0, |i| i.entries().len());
+    let (e0_len, e0_bclim) = pokemon_icons
+        .index
+        .as_ref()
+        .and_then(|idx| idx.entry_slice(&pokemon_icons.raw, 0))
+        .map(|raw0| {
+            let dec = decompress_entry_if_lz11(raw0);
+            (dec.len(), usize::from(find_bclim_footer(&dec).is_some()))
+        })
+        .unwrap_or((0, 0));
+
+    let mut a007t = String::from("-");
+    if let Some((img, garc_off, garc_len)) = title.romfs_file_location("a/0/0/7") {
+        if let Some(garc_slice) = img.data().get(garc_off..garc_off + garc_len) {
+            if let Ok(idx) = GarcIndex::parse(garc_slice) {
+                if let Some(raw0) = idx.entry_slice(garc_slice, 0) {
+                    let e0 = decompress_entry_if_lz11(raw0);
+                    if e0.len() >= 2900 {
+                        a007t = (0..6)
+                            .map(|k| format!("{:04X}", read_u16_at(&e0, 2888 + k * 2)))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                    }
+                }
+            }
+        }
+    }
+
+    let mut p111_cnt = 0usize;
+    let mut p111_info = String::from("-");
+    if let Some(code) = code_bin {
+        for stride in [2usize, 4, 6, 8, 12, 16, 20, 24, 32] {
+            let span = 9 * stride + 2;
+            if code.len() < span {
+                continue;
+            }
+            for off in (0..=(code.len() - span)).step_by(2) {
+                let b = read_u16_at(code, off);
+                if b != 110 && b != 111 {
+                    continue;
+                }
+                let mut ok = true;
+                for k in 1..10 {
+                    if read_u16_at(code, off + k * stride) != b + k as u16 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    p111_cnt += 1;
+                    if p111_cnt == 1 {
+                        let v524 = code
+                            .get(off + (524 - 98) * stride..off + (524 - 98) * stride + 2)
+                            .map(|s| u16::from_le_bytes([s[0], s[1]]).to_string())
+                            .unwrap_or_else(|| "-".to_owned());
+                        p111_info = format!("{off:X}:{stride}:{v524}");
+                    }
+                }
+            }
+        }
+    }
+
+    format!("a093={archive_len}(e0={e0_len},bclim={e0_bclim}),a007t={a007t},p111={p111_cnt}@{p111_info}")
 }
 
 fn resolve_item_icon_map(
@@ -831,6 +897,11 @@ pub fn attach_title(title: &zakuro_fs::Title) {
     let code_bin = title.code().ok();
     let (pokemon_map, mon_src, a007_524, cro_count) =
         resolve_pokemon_icon_map(title, &pokemon_icons, code_bin.as_deref());
+    let fallback_diag = if mon_src == "fallback" {
+        format!(",{}", probe_fallback_diag(title, &pokemon_icons, code_bin.as_deref()))
+    } else {
+        String::new()
+    };
     let (item_map, item_src) =
         resolve_item_icon_map(title, &item_icons, code_bin.as_deref());
     drop(code_bin);
@@ -849,7 +920,7 @@ pub fn attach_title(title: &zakuro_fs::Title) {
     let i637 = item_map.get(637).copied().unwrap_or(UNMAPPED_ENTRY);
 
     let status = format!(
-        "mon={mon_src} (#1->{m1},#3->{m3},#4->{m4},#6->{m6},#7->{m7},#98->{m98},#524->{m524},#653->{m653},a007={a007_524},cros={cro_count}) · item={item_src} (#4->{i4},#17->{i17},#442->{i442},#637->{i637})"
+        "mon={mon_src} (#1->{m1},#3->{m3},#4->{m4},#6->{m6},#7->{m7},#98->{m98},#524->{m524},#653->{m653},a007={a007_524},cros={cro_count}{fallback_diag}) · item={item_src} (#4->{i4},#17->{i17},#442->{i442},#637->{i637})"
     );
     log::info!("PokéZ Sprites: {status}");
 
@@ -1450,6 +1521,26 @@ mod tests {
         assert_eq!(rev_map[98], 111);
         assert_eq!(rev_map[100], 113);
         assert_eq!(rev_map[524], 653);
+
+        // 5) Bitfield-masked cumulative table (high bits 0x4000..0xC000 on form species) -> masked out cleanly
+        let mut blob_masked = vec![0x99u8; 32];
+        for s in 1..=MAX_XY_SPECIES {
+            let entry = first_cum[s] + xy_leading_mega_offset(s);
+            let flags = if xy_leading_mega_offset(s) > 0 || s == 201 {
+                0x4000u16
+            } else {
+                0x0000u16
+            };
+            blob_masked.extend_from_slice(&(entry | flags).to_le_bytes());
+        }
+        let masked_map = scan_pokemon_cum_table(&blob_masked, 945).expect("masked cum table");
+        assert_eq!(masked_map[1], 1);
+        assert_eq!(masked_map[3], 4);
+        assert_eq!(masked_map[4], 5);
+        assert_eq!(masked_map[6], 9);
+        assert_eq!(masked_map[7], 10);
+        assert_eq!(masked_map[98], 111);
+        assert_eq!(masked_map[524], 653);
 
         // Decoy noise must return None
         let noise = vec![0x12u8; 4096];

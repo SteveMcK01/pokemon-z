@@ -1344,9 +1344,7 @@ final class PokeZMenuHub {
             JSONObject st = new JSONObject(PokeZFashionDialog.nativeCustomAssetsStatusJson());
             String ss = st.optString("sprite_status", "");
             if (ss.contains("mon=fallback")) {
-                int split = ss.indexOf(" · item=");
-                String monDiag = split > 0 ? ss.substring(0, split) : ss;
-                TextView diagTv = txt("Sprite map: " + monDiag, 9, 0xfff59e0b, false);
+                TextView diagTv = txt("Sprite map: " + ss, 8, 0xfff59e0b, false);
                 diagTv.setPadding(dp(2), 0, dp(2), dp(4));
                 listWrap.addView(diagTv);
             }

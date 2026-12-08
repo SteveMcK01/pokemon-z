@@ -475,6 +475,80 @@ impl Title {
         out
     }
 
+    /// Recursively lists file relative paths under `dir_path` up to `max_depth` subdirectory levels,
+    /// combining any attached update RomFS with the base title RomFS.
+    pub fn list_romfs_files_recursive(&self, dir_path: &str, max_depth: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        fn walk_fs(
+            fs: &romfs::RomFs,
+            dir: &romfs::DirEntry,
+            rel_dir: &str,
+            depth: usize,
+            max_depth: usize,
+            seen: &mut std::collections::HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            for (_, f) in fs.files(dir) {
+                let rel = if rel_dir.is_empty() {
+                    f.name
+                } else {
+                    format!("{rel_dir}/{}", f.name)
+                };
+                if seen.insert(rel.to_ascii_lowercase()) {
+                    out.push(rel);
+                }
+            }
+            if depth >= max_depth {
+                return;
+            }
+            for (_, sub) in fs.subdirs(dir) {
+                let next_rel = if rel_dir.is_empty() {
+                    sub.name.clone()
+                } else {
+                    format!("{rel_dir}/{}", sub.name)
+                };
+                walk_fs(fs, &sub, &next_rel, depth + 1, max_depth, seen, out);
+            }
+        }
+        if let Some(update) = &self.update {
+            for p in update.title.list_romfs_files_recursive(dir_path, max_depth) {
+                if seen.insert(p.to_ascii_lowercase()) {
+                    out.push(p);
+                }
+            }
+        }
+        if let Some(fs) = self.romfs.as_ref() {
+            if let Ok(mut dir) = fs.root() {
+                if let Some((_, nameless)) = fs
+                    .subdirs(&dir)
+                    .into_iter()
+                    .find(|(_, d)| d.name.is_empty())
+                {
+                    dir = nameless;
+                }
+                let mut ok = true;
+                let trimmed = dir_path.trim_matches('/');
+                for part in trimmed.split('/').filter(|p| !p.is_empty()) {
+                    if let Some((_, next)) = fs
+                        .subdirs(&dir)
+                        .into_iter()
+                        .find(|(_, d)| d.name.eq_ignore_ascii_case(part))
+                    {
+                        dir = next;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    walk_fs(fs, &dir, trimmed, 0, max_depth, &mut seen, &mut out);
+                }
+            }
+        }
+        out
+    }
+
     pub fn image(&self) -> &RomImage {
         &self.image
     }
@@ -593,6 +667,7 @@ mod addon_tests {
         assert!(update_romfs.lookup("a.bin").is_ok());
         assert!(title.romfs.as_ref().unwrap().lookup("a.bin").is_ok());
         assert_eq!(title.list_romfs_dir(""), vec!["a.bin".to_owned()]);
+        assert_eq!(title.list_romfs_files_recursive("", 2), vec!["a.bin".to_owned()]);
         assert!(Update::load(&game).is_err(), "a game is not an update");
         std::fs::remove_file(game).unwrap();
         std::fs::remove_file(update).unwrap();
