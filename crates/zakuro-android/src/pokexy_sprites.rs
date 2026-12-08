@@ -166,7 +166,8 @@ fn scan_pokemon_cum_table_pass(
             continue;
         }
         let mut prev = 0i32;
-        let mut anomalies = 0usize;
+        let mut seen = vec![false; archive_len];
+        let mut distinct_count = 0usize;
         let mut map = vec![UNMAPPED_ENTRY; MAX_XY_SPECIES + 1];
         for s in 1..=718 {
             let Some(mapped) = at(s) else {
@@ -177,33 +178,30 @@ fn scan_pokemon_cum_table_pass(
                 valid = false;
                 break;
             }
-            if mapped <= prev {
-                if s <= 107 {
+            if s <= 107 {
+                if mapped <= prev {
                     valid = false;
                     break;
                 }
-                anomalies += 1;
-                if anomalies > 12 {
-                    valid = false;
-                    break;
-                }
-            } else {
                 prev = mapped;
+            }
+            if !seen[mapped as usize] {
+                seen[mapped as usize] = true;
+                distinct_count += 1;
             }
             map[s] = mapped as u16;
         }
-        if !valid {
+        if !valid || distinct_count < 600 {
             continue;
         }
         for s in 719..=MAX_XY_SPECIES {
             if let Some(mapped) = at(s) {
-                if mapped > prev && (mapped as usize) < archive_len {
-                    prev = mapped;
+                if mapped > 0 && (mapped as usize) < archive_len {
                     map[s] = mapped as u16;
                     continue;
                 }
             }
-            map[s] = ((map[718] as usize) + (s - 718)).min(archive_len - 1) as u16;
+            map[s] = UNMAPPED_ENTRY;
         }
         if v3 == 4 && v6 == 9 {
             return Some(map);
@@ -1686,6 +1684,7 @@ fn probe_fallback_diag(
     let mut sp36935_first = String::from("-");
     let mut p113_cnt = 0usize;
     let mut p113_first = String::from("-");
+    let mut p113_rej = String::from("-");
     if let Some(code) = code_bin {
         for stride in [4usize, 6, 8, 12] {
             let span = 3 * stride + 4;
@@ -1743,6 +1742,45 @@ fn probe_fallback_diag(
                             fmt_opt(97),
                             fmt_opt(2)
                         );
+                        if let Some(base_off) = off.checked_sub(99 * stride) {
+                            let val = |s: usize| -> Option<i32> {
+                                code.get(base_off + (s - 1) * stride..base_off + (s - 1) * stride + 2)
+                                    .map(|b| (u16::from_le_bytes([b[0], b[1]]) as i32) - (r0 as i32) + 113)
+                            };
+                            p113_rej = if val(1) != Some(1) || val(2) != Some(2) {
+                                format!("1_2={:?},{:?}", val(1), val(2))
+                            } else if !val(3).is_some_and(|v| (3..=4).contains(&v)) || val(4) != Some(5) || val(5) != Some(6) {
+                                format!("3_5={:?},{:?},{:?}", val(3), val(4), val(5))
+                            } else if !val(6).is_some_and(|v| (7..=9).contains(&v)) || val(7) != Some(10) || val(8) != Some(11) {
+                                format!("6_8={:?},{:?},{:?}", val(6), val(7), val(8))
+                            } else if !val(9).is_some_and(|v| (12..=13).contains(&v)) || val(10) != Some(14) {
+                                format!("9_10={:?},{:?}", val(9), val(10))
+                            } else if !val(35).is_some_and(|v| (39..=40).contains(&v)) || !val(36).is_some_and(|v| (41..=42).contains(&v)) || !val(61).is_some_and(|v| (69..=70).contains(&v)) || !val(62).is_some_and(|v| (71..=72).contains(&v)) {
+                                format!("asym={:?},{:?},{:?},{:?}", val(35), val(36), val(61), val(62))
+                            } else if val(98) != Some(110) || !val(99).is_some_and(|v| (111..=112).contains(&v)) || val(525) != Some(654) {
+                                format!("98_525={:?},{:?},{:?}", val(98), val(99), val(525))
+                            } else {
+                                let mut prev = 0i32;
+                                let mut rej = String::from("ok");
+                                for s in 1..=718 {
+                                    let v = val(s).unwrap_or(-1);
+                                    if v < 0 || (v as usize) >= archive_len {
+                                        rej = format!("oob_s{s}={v}");
+                                        break;
+                                    }
+                                    if s <= 107 && v <= prev {
+                                        rej = format!("mono_s{s}={v}<={prev}");
+                                        break;
+                                    }
+                                    if s <= 107 {
+                                        prev = v;
+                                    }
+                                }
+                                rej
+                            };
+                        } else {
+                            p113_rej = "no_base".to_owned();
+                        }
                     }
                 }
             }
@@ -1750,7 +1788,7 @@ fn probe_fallback_diag(
     }
 
     format!(
-        "item={item_str},p218={p218},a142={a142},gents={inner_gents},sp36935={sp36935_cnt}@{sp36935_first},p113={p113_cnt}@{p113_first},a093={archive_len}(e0={e0_len},bclim={e0_bclim})"
+        "item={item_str},p218={p218},a142={a142},gents={inner_gents},sp36935={sp36935_cnt}@{sp36935_first},p113={p113_cnt}@{p113_first},p113r={p113_rej},a093={archive_len}(e0={e0_len},bclim={e0_bclim})"
     )
 }
 
@@ -2740,5 +2778,39 @@ mod tests {
         assert_eq!(map2[17], 16);
         assert_eq!(map2[442], 333);
         assert_eq!(map2[637], 470);
+    }
+
+    #[test]
+    fn scans_cum_table_with_non_monotonic_gen6_dev_id_order() {
+        let counts = build_synthetic_counts();
+        let mut base_entries = vec![0u16; MAX_XY_SPECIES + 1];
+        let mut acc = 1u16;
+        for s in 1..=MAX_XY_SPECIES {
+            base_entries[s] = acc + xy_leading_mega_offset(s);
+            acc += counts[s] as u16;
+        }
+        // Scramble Gen 6 species #650..=#721 into non-monotonic dev-ID order (> 30 reversals),
+        // including #719..=#721 below #718.
+        let mut gen6_vals: Vec<u16> = (650..=MAX_XY_SPECIES).map(|s| base_entries[s]).collect();
+        gen6_vals.reverse();
+        for (i, s) in (650..=MAX_XY_SPECIES).enumerate() {
+            base_entries[s] = if i % 2 == 0 {
+                gen6_vals[i]
+            } else {
+                gen6_vals[gen6_vals.len() - 1 - i]
+            };
+        }
+
+        let mut blob = vec![0x77u8; 64];
+        for s in 1..=MAX_XY_SPECIES {
+            blob.extend_from_slice(&base_entries[s].to_le_bytes());
+            blob.extend_from_slice(&[0x11u8; 14]); // stride = 16
+        }
+
+        let map = scan_pokemon_cum_table(&blob, 945)
+            .expect("cum scanner accepts >30 Gen 6 dev-ID reversals");
+        for &s in &[1usize, 3, 6, 98, 99, 100, 524, 650, 653, 718, 719, 720, 721] {
+            assert_eq!(map[s], base_entries[s], "mismatch for species #{s}");
+        }
     }
 }
