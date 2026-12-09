@@ -170,6 +170,8 @@ pub struct LiveHudSnapshot {
     pub config_raw: u32,
     pub play_hours: Option<u16>,
     pub play_minutes: Option<u8>,
+    pub caught_ids: Vec<u16>,
+    pub seen_ids: Vec<u16>,
 }
 
 pub fn request_grant_skateboard() {
@@ -1731,6 +1733,76 @@ pub struct LiveZoneTracker {
     dismissed_repel_cycle: bool,
 }
 
+fn parse_zukan_sets_slice(buf: &[u8]) -> (Vec<u16>, Vec<u16>) {
+    if buf.len() < 0x1EC {
+        return (Vec::new(), Vec::new());
+    }
+    let mut caught_ids = Vec::new();
+    let mut seen_ids = Vec::new();
+    for sp in 1..=721usize {
+        let idx = sp - 1;
+        let byte_i = idx >> 3;
+        let mask = 1u8 << (idx & 7);
+        let caught = (buf[0x0C + byte_i] & mask) != 0;
+        if caught {
+            caught_ids.push(sp as u16);
+        }
+        let mut seen = caught;
+        if !seen {
+            for region in 0..4usize {
+                if (buf[0x6C + region * 0x60 + byte_i] & mask) != 0 {
+                    seen = true;
+                    break;
+                }
+            }
+        }
+        if seen {
+            seen_ids.push(sp as u16);
+        }
+    }
+    (caught_ids, seen_ids)
+}
+
+fn read_zukan_sets_live(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    party: &[PartyMonSummary],
+) -> (Vec<u16>, Vec<u16>) {
+    let mut caught = [false; 722];
+    let mut seen = [false; 722];
+
+    if let Some(ptr) = read_u32(mem, addr_with_delta(ZUKAN_PTR_ADDR, delta))
+        .filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
+        .or_else(|| {
+            read_u32(mem, ZUKAN_PTR_ADDR).filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
+        })
+    {
+        if mem.is_readable(ptr, 0x1EC) {
+            let mut buf = [0u8; 0x1EC];
+            mem.read_bytes(ptr, &mut buf);
+            let (c_list, s_list) = parse_zukan_sets_slice(&buf);
+            for sp in c_list {
+                caught[sp as usize] = true;
+                seen[sp as usize] = true;
+            }
+            for sp in s_list {
+                seen[sp as usize] = true;
+            }
+        }
+    }
+
+    for mon in party {
+        if !mon.is_egg && (1..=721).contains(&mon.species) {
+            caught[mon.species as usize] = true;
+            seen[mon.species as usize] = true;
+        }
+    }
+
+    let caught_ids = (1..=721u16).filter(|&sp| caught[sp as usize]).collect();
+    let seen_ids = (1..=721u16).filter(|&sp| seen[sp as usize]).collect();
+    (caught_ids, seen_ids)
+}
+
 fn read_zukan_caught_live(
     mem: &mut zakuro_core::memory::Memory,
     delta: i32,
@@ -2087,6 +2159,8 @@ impl LiveZoneTracker {
             .as_ref()
             .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
 
+        let (caught_ids, seen_ids) = read_zukan_sets_live(mem, delta, &party);
+
         let follower_mon = party
             .iter()
             .find(|m| !m.is_egg && m.hp > 0 && (1..=721).contains(&m.species))
@@ -2233,6 +2307,8 @@ impl LiveZoneTracker {
             config_raw: config_raw_opt.unwrap_or(2),
             play_hours,
             play_minutes,
+            caught_ids,
+            seen_ids,
         };
         publish_live_hud_json(&snapshot);
         *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
@@ -3271,5 +3347,20 @@ mod tests {
         assert_eq!((merged >> 13) & 0x3, 2);
         assert_eq!((merged >> 15) & 0x1, 1);
         assert_eq!(merged >> 16, 5);
+    }
+
+    #[test]
+    fn zukan_sets_parse_caught_and_multiregion_seen() {
+        let mut zukan = vec![0u8; 0x1EC];
+        // Caught: #1 (byte 0 bit 0) and #653 Fennekin (idx=652 => byte 81 bit 4)
+        zukan[0x0C] |= 1 << 0;
+        zukan[0x0C + (652 >> 3)] |= 1 << (652 & 7);
+        // Seen only in region 2 (Female / Shiny): #16 Pidgey (idx=15 => byte 1 bit 7)
+        let r2 = 0x6C + 2 * 0x60;
+        zukan[r2 + (15 >> 3)] |= 1 << (15 & 7);
+
+        let (caught, seen) = parse_zukan_sets_slice(&zukan);
+        assert_eq!(caught, vec![1, 653]);
+        assert_eq!(seen, vec![1, 16, 653]);
     }
 }

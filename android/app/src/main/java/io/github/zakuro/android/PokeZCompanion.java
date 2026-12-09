@@ -5,23 +5,22 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.SparseArray;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -29,16 +28,20 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Gen 6-styled Kalos Companion suite for Pokémon X & Y:
- * Interactive Location Map, Kalos Route Radar, ROM Pokédex Lookup,
- * and Live Gameplay Options / QOL Toggles.
+ * Gen 1 Kanto Pokédex Chassis + Modernized Gen 6 Dark-Glass Kalos Companion:
+ * - Tab 0 (Map): Live overhead Cartography Map + POI Waypoint tracking
+ * - Tab 1 (Radar): Expanded 2-column Route Radar with Caught progress & method filters
+ * - Tab 2 (Pokédex): Full 721 National Pokédex (3-column browser + 40/60 Deep-Dive Summary)
+ * - Tab 3 (Gameplay / QoL): 2-column Fold-adaptive Gameplay & Quality-of-Life Toggles
  */
 final class PokeZCompanion {
     static final int TAB_MAP = 0;
@@ -89,16 +92,14 @@ final class PokeZCompanion {
     static native void nativeSetLiveGameConfig(int rawBits);
     static native void nativeSetLiveAudioMute(boolean muted);
 
-    private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;
+    private static final int KALOS_CYAN = 0xff38bdf8;
     private static final int KALOS_GOLD = 0xffeab308;
-    private static final int CAUGHT_GREEN = 0xff16a34a;
-    private static final int SEEN_AMBER = 0xffd97706;
-    private static final int NEW_BLUE = 0xff2563eb;
+    private static final int CAUGHT_GREEN = 0xff22c55e;
 
-    private static final String[] TYPE_NAMES = {
-        "Normal", "Fighting", "Flying", "Poison", "Ground", "Rock", "Bug", "Ghost", "Steel",
-        "Fire", "Water", "Grass", "Electric", "Psychic", "Ice", "Dragon", "Dark", "Fairy"
+    private static final String[] TYPE_SHORT = {
+        "NORMAL", "FIGHTING", "FLYING", "POISON", "GROUND", "ROCK", "BUG", "GHOST", "STEEL",
+        "FIRE", "WATER", "GRASS", "ELECTRIC", "PSYCHIC", "ICE", "DRAGON", "DARK", "FAIRY"
     };
 
     private static final int[] TYPE_COLORS = {
@@ -106,6 +107,22 @@ final class PokeZCompanion {
         0xffa6b91a, 0xff735797, 0xffb7b7ce, 0xffee8130, 0xff6390f0, 0xff7ac74c,
         0xfff7d02c, 0xfff95587, 0xff96d9d6, 0xff6f35fc, 0xff705746, 0xffd685ad
     };
+
+    private static final class RadarCardData {
+        final int speciesId;
+        final String method;
+        int minLv;
+        int maxLv;
+        int chancePct;
+
+        RadarCardData(int speciesId, String method, int minLv, int maxLv, int chancePct) {
+            this.speciesId = speciesId;
+            this.method = method;
+            this.minLv = minLv;
+            this.maxLv = maxLv;
+            this.chancePct = chancePct;
+        }
+    }
 
     private final Activity activity;
     private final Palette p;
@@ -117,23 +134,21 @@ final class PokeZCompanion {
     private boolean dexLoading;
     private String dexError;
     private final SparseArray<JSONObject> speciesById = new SparseArray<>();
-    private final SparseArray<JSONObject> moveById = new SparseArray<>();
     private final SparseArray<JSONObject> zoneById = new SparseArray<>();
+    private final SparseArray<List<PokeZDexPanel.PreEvoEdge>> preEvosById = new SparseArray<>();
+    private final List<String> abilityNames = new ArrayList<>();
+    private final List<String> itemNames = new ArrayList<>();
     private final List<String> allZoneNames = new ArrayList<>();
     private final List<JSONObject> allSpecies = new ArrayList<>();
     private final List<JSONObject> allZones = new ArrayList<>();
 
     private JSONObject saveSummary;
-    private boolean saveLoading;
     private final Set<Integer> caughtSet = new HashSet<>();
     private final Set<Integer> seenSet = new HashSet<>();
 
-    private int activeTab; // 0=Map, 1=Radar, 2=Pokédex, 3=Gameplay / QoL
-    private int selectedSpeciesId = -1;
-    private String dexQuery = "";
-    private int dexTypeFilter = -1;
-    private String radarQuery = "";
-    private boolean browseAllZones = false;
+    private int activeTab;
+    private int radarBrowseZoneId = -1;
+    private int radarMethodFilter = 0; // 0=All, 1=Grass, 2=Flowers, 3=Surf/Rod, 4=Other/Cave
 
     private JSONObject liveHudObj;
     private JSONObject zoneMapObj;
@@ -142,9 +157,12 @@ final class PokeZCompanion {
     private String mapWpLabel = "";
 
     private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final PokeZDexPanel dexPanel;
 
     private final Button[] tabButtons = new Button[4];
+    private LinearLayout lcdViewport;
     private LinearLayout bodyHost;
+    private ScrollView bodyScroll;
     private TextView headerSub;
 
     private PokeZCompanion(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab, Runnable onConfigChanged) {
@@ -154,6 +172,7 @@ final class PokeZCompanion {
         this.gameRunning = gameRunning;
         this.onConfigChanged = onConfigChanged;
         this.activeTab = Math.max(0, Math.min(3, initialTab));
+        this.dexPanel = new PokeZDexPanel(activity, false, this::renderTab);
     }
 
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, Runnable onDismiss) {
@@ -172,22 +191,27 @@ final class PokeZCompanion {
         return p.dp(v);
     }
 
+    private boolean isWideFold() {
+        return activity.getResources().getDisplayMetrics().widthPixels >= dp(600);
+    }
+
     private void open(Runnable onDismiss) {
+        // Outer Gen 1 Kanto Crimson Metallic Pokédex Shell
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(PokeZTheme.BG_CANVAS);
-        root.setPadding(dp(12), dp(10), dp(12), dp(10));
+        root.setBackground(PokeZTheme.kantoPokedexChassisDrawable(activity));
+        root.setPadding(dp(12), dp(8), dp(12), dp(16));
 
-        // Gen 6 Kalos Navy Header Bar with Close button
+        // Top Hardware Bar: Cyan Lens + LEDs | Title & Status | Close Button
         LinearLayout header = new LinearLayout(activity);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(16), dp(12), dp(14), dp(12));
-        GradientDrawable hdrBg = new GradientDrawable();
-        hdrBg.setColor(KALOS_NAVY);
-        hdrBg.setCornerRadius(dp(14));
-        hdrBg.setStroke(dp(1), KALOS_BLUE);
-        header.setBackground(hdrBg);
+        header.setPadding(dp(4), dp(2), dp(4), dp(8));
+
+        View sensorCluster = PokeZTheme.kantoPokedexSensorCluster(activity);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+        slp.setMarginEnd(dp(10));
+        header.addView(sensorCluster, slp);
 
         LinearLayout hdrTextCol = new LinearLayout(activity);
         hdrTextCol.setOrientation(LinearLayout.VERTICAL);
@@ -195,15 +219,20 @@ final class PokeZCompanion {
         TextView titleTv = new TextView(activity);
         titleTv.setText("Kalos Companion · Pokémon X / Y");
         titleTv.setTextColor(0xffffffff);
-        titleTv.setTextSize(18);
+        titleTv.setTextSize(17.5f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setShadowLayer(2f, 0f, dp(1), 0x77000000);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
         hdrTextCol.addView(titleTv);
 
         headerSub = new TextView(activity);
         headerSub.setText("Loading ROM Pokédex & SAV6XY...");
-        headerSub.setTextColor(0xffcbd5e1);
-        headerSub.setTextSize(12);
-        headerSub.setPadding(0, dp(3), 0, 0);
+        headerSub.setTextColor(0xfffff5d6);
+        headerSub.setTextSize(11.5f);
+        headerSub.setSingleLine(true);
+        headerSub.setEllipsize(TextUtils.TruncateAt.END);
+        headerSub.setPadding(0, dp(2), 0, 0);
         hdrTextCol.addView(headerSub);
         header.addView(hdrTextCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
@@ -213,71 +242,99 @@ final class PokeZCompanion {
         closeBtn.setTextColor(0xffffffff);
         closeBtn.setTextSize(12);
         closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        closeBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xffdc2626, 0xff991b1b, 0xfff87171, 9));
+        closeBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xffef4444, 0xffb91c1c, 0xfffca5a5, 9));
         closeBtn.setOnClickListener(v -> {
             if (dlgHolder[0] != null) dlgHolder[0].dismiss();
         });
-        header.addView(closeBtn);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+        clp.setMarginStart(dp(8));
+        header.addView(closeBtn, clp);
         root.addView(header);
 
-        // 4-Tab Bar (Map, Radar, Pokédex, Gameplay / QoL)
+        // Hardware 4-Tab Bar (Map | Radar | Pokédex | Gameplay / QoL)
         LinearLayout tabs = new LinearLayout(activity);
-        tabs.setPadding(0, dp(10), 0, dp(8));
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+        GradientDrawable tabTrack = new GradientDrawable();
+        tabTrack.setColor(0x55000000);
+        tabTrack.setCornerRadius(dp(11));
+        tabTrack.setStroke(dp(1), 0x44000000);
+        tabs.setBackground(tabTrack);
+
         String[] names = {"Map", "Radar", "Pokédex", "Gameplay / QoL"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             Button btn = new Button(activity);
             btn.setText(names[i]);
             btn.setAllCaps(false);
-            btn.setTextSize(12);
-            btn.setPadding(dp(4), dp(6), dp(4), dp(6));
-            btn.setMinimumHeight(dp(40));
+            btn.setTextSize(12.5f);
+            btn.setPadding(dp(6), dp(6), dp(6), dp(6));
+            btn.setMinimumHeight(dp(38));
+            btn.setStateListAnimator(null);
             btn.setOnClickListener(v -> selectTab(idx));
             tabButtons[i] = btn;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
-            if (i > 0) lp.setMarginStart(dp(3));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+            if (i > 0) lp.setMarginStart(dp(5));
             tabs.addView(btn, lp);
         }
-        root.addView(tabs);
+        LinearLayout.LayoutParams tabsLp = new LinearLayout.LayoutParams(-1, -2);
+        tabsLp.bottomMargin = dp(8);
+        root.addView(tabs, tabsLp);
 
-        ScrollView scroll = new ScrollView(activity);
+        // Silver Chamfered LCD Bezel + Dark Glass Viewport
+        FrameLayout lcdBezel = new FrameLayout(activity);
+        lcdBezel.setBackground(PokeZTheme.kantoPokedexLcdBezelDrawable(activity));
+        lcdBezel.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        lcdViewport = new LinearLayout(activity);
+        lcdViewport.setOrientation(LinearLayout.VERTICAL);
+        lcdBezel.addView(lcdViewport, new FrameLayout.LayoutParams(-1, -1));
+
+        bodyScroll = new ScrollView(activity);
+        bodyScroll.setVerticalScrollBarEnabled(false);
+        bodyScroll.setFillViewport(true);
+
         bodyHost = new LinearLayout(activity);
         bodyHost.setOrientation(LinearLayout.VERTICAL);
-        bodyHost.setPadding(dp(2), dp(4), dp(2), dp(12));
-        scroll.addView(bodyHost);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, 0, 1f);
-        root.addView(scroll, scrollLp);
+        bodyHost.setPadding(dp(4), dp(4), dp(4), dp(6));
 
-        android.app.Dialog dialog = PokeZTheme.createFullscreenDialog(activity, root, PokeZTheme.BG_CANVAS);
+        root.addView(lcdBezel, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        android.app.Dialog dialog = PokeZTheme.createFullscreenDialog(activity, root, 0xff181c24);
         dlgHolder[0] = dialog;
         PokeZFashionDialog.setOnSmImportCompleted(() -> {
             if (activeTab == TAB_GAMEPLAY && bodyHost != null) renderTab();
         });
         dialog.setOnDismissListener(d -> {
+            dexPanel.stopAnimations();
             PokeZFashionDialog.setOnSmImportCompleted(null);
             if (onDismiss != null) onDismiss.run();
         });
         dialog.setOnKeyListener((d, code, event) -> {
             if (code == KeyEvent.KEYCODE_BUTTON_B && event.getAction() == KeyEvent.ACTION_UP) {
-                if (activeTab == 2 && selectedSpeciesId >= 0) {
-                    selectedSpeciesId = -1;
-                    renderTab();
-                } else {
-                    d.cancel();
+                if (activeTab == TAB_POKEDEX && dexPanel.handleBack()) {
+                    return true;
                 }
+                d.cancel();
+                return true;
+            }
+            if ((code == KeyEvent.KEYCODE_BUTTON_L1 || code == KeyEvent.KEYCODE_BUTTON_R1)
+                    && event.getAction() == KeyEvent.ACTION_UP) {
+                int step = code == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1;
+                selectTab((activeTab + step + 4) % 4);
                 return true;
             }
             return false;
         });
         dialog.show();
-        PokeZTheme.applyFullscreenWindow(dialog.getWindow(), PokeZTheme.BG_CANVAS);
+        PokeZTheme.applyFullscreenWindow(dialog.getWindow(), 0xff181c24);
         if (dialog.getWindow() != null) {
             dialog.getWindow().clearFlags(
                     android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
             dialog.getWindow().setSoftInputMode(
-                    android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
                             | android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         }
 
@@ -287,8 +344,13 @@ final class PokeZCompanion {
     }
 
     private void selectTab(int idx) {
+        if (activeTab == idx && idx == TAB_POKEDEX && dexPanel.isEntrySummaryMode()) {
+            dexPanel.clearEntrySummaryMode();
+        }
         activeTab = idx;
-        if (idx != 2) selectedSpeciesId = -1;
+        if (idx != TAB_POKEDEX) {
+            dexPanel.clearEntrySummaryMode();
+        }
         styleTabs();
         renderTab();
     }
@@ -298,21 +360,19 @@ final class PokeZCompanion {
             Button b = tabButtons[i];
             if (b == null) continue;
             boolean sel = i == activeTab;
-            b.setBackground(p.shape(sel ? KALOS_BLUE : p.surface, sel ? KALOS_BLUE : p.border, 1, 10));
-            b.setTextColor(sel ? 0xffffffff : p.ink);
+            b.setBackground(PokeZTheme.kantoPokedexTabDrawable(activity, sel));
+            b.setTextColor(sel ? 0xffffffff : 0xffcbd5e1);
             b.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
     }
 
     private void loadDataAsync() {
         dexLoading = true;
-        saveLoading = true;
         new Thread(() -> {
             loadDexCacheSync();
             loadSaveSummarySync();
             activity.runOnUiThread(() -> {
                 dexLoading = false;
-                saveLoading = false;
                 updateHeaderSubtitle();
                 renderTab();
             });
@@ -321,8 +381,10 @@ final class PokeZCompanion {
 
     private void loadDexCacheSync() {
         speciesById.clear();
-        moveById.clear();
         zoneById.clear();
+        preEvosById.clear();
+        abilityNames.clear();
+        itemNames.clear();
         allZoneNames.clear();
         allSpecies.clear();
         allZones.clear();
@@ -331,25 +393,38 @@ final class PokeZCompanion {
 
         File cacheFile = new File(activity.getFilesDir(), "companion/" + titleId + "/dex_cache.json");
         if (!cacheFile.isFile()) {
-            dexError = "ROM Pokédex cache not extracted yet. Launch Pokémon X/Y once to auto-extract Pokédex, Moves, Evolutions & Encounters directly from your ROM.";
+            dexError = "ROM Pokédex cache not extracted yet. Launch Pokémon X/Y once to auto-extract Pokédex, Evolutions & Encounters directly from your ROM.";
             return;
         }
         try {
             byte[] raw = SaveManager.readFileBytes(cacheFile);
             JSONObject obj = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            JSONArray ablArr = obj.optJSONArray("abilities");
+            if (ablArr != null) for (int i = 0; i < ablArr.length(); i++) abilityNames.add(ablArr.optString(i, ""));
+            JSONArray itemArr = obj.optJSONArray("items");
+            if (itemArr != null) for (int i = 0; i < itemArr.length(); i++) itemNames.add(itemArr.optString(i, ""));
+
             JSONArray spArr = obj.optJSONArray("species");
             if (spArr != null) {
                 for (int i = 0; i < spArr.length(); i++) {
                     JSONObject s = spArr.getJSONObject(i);
-                    speciesById.put(s.optInt("id"), s);
+                    int sid = s.optInt("id");
+                    speciesById.put(sid, s);
                     allSpecies.add(s);
-                }
-            }
-            JSONArray mvArr = obj.optJSONArray("moves");
-            if (mvArr != null) {
-                for (int i = 0; i < mvArr.length(); i++) {
-                    JSONObject m = mvArr.getJSONObject(i);
-                    moveById.put(m.optInt("id"), m);
+                    JSONArray evos = s.optJSONArray("evos");
+                    if (evos != null) {
+                        for (int j = 0; j < evos.length(); j++) {
+                            JSONObject e = evos.optJSONObject(j);
+                            if (e == null) continue;
+                            int target = e.optInt("sp");
+                            List<PokeZDexPanel.PreEvoEdge> list = preEvosById.get(target);
+                            if (list == null) {
+                                list = new ArrayList<>();
+                                preEvosById.put(target, list);
+                            }
+                            list.add(new PokeZDexPanel.PreEvoEdge(sid, e.optInt("m"), e.optInt("a")));
+                        }
+                    }
                 }
             }
             JSONArray znNames = obj.optJSONArray("zone_names");
@@ -402,8 +477,35 @@ final class PokeZCompanion {
                 if (liveRaw != null && !liveRaw.isEmpty()) {
                     JSONObject live = new JSONObject(liveRaw);
                     liveHudObj = live;
+                    JSONArray lca = live.optJSONArray("caught_ids");
+                    if (lca != null) {
+                        for (int i = 0; i < lca.length(); i++) {
+                            int id = lca.optInt(i);
+                            if (id > 0) {
+                                caughtSet.add(id);
+                                seenSet.add(id);
+                            }
+                        }
+                    }
+                    JSONArray lsa = live.optJSONArray("seen_ids");
+                    if (lsa != null) {
+                        for (int i = 0; i < lsa.length(); i++) {
+                            int id = lsa.optInt(i);
+                            if (id > 0) seenSet.add(id);
+                        }
+                    }
                     JSONArray liveParty = live.optJSONArray("party");
                     if (liveParty != null && liveParty.length() > 0) {
+                        for (int i = 0; i < liveParty.length(); i++) {
+                            JSONObject pm = liveParty.optJSONObject(i);
+                            if (pm != null && !pm.optBoolean("is_egg")) {
+                                int sp = pm.optInt("species");
+                                if (sp > 0) {
+                                    caughtSet.add(sp);
+                                    seenSet.add(sp);
+                                }
+                            }
+                        }
                         if (saveSummary == null) saveSummary = new JSONObject();
                         saveSummary.put("party", liveParty);
                         JSONArray liveDc = live.optJSONArray("daycare");
@@ -418,6 +520,8 @@ final class PokeZCompanion {
             } catch (Exception ignored) {
             }
         }
+        dexPanel.setData(dexRoot, allSpecies, speciesById, zoneById, preEvosById,
+                abilityNames, itemNames, caughtSet, seenSet);
     }
 
     private void updateHeaderSubtitle() {
@@ -432,18 +536,41 @@ final class PokeZCompanion {
         }
         if (saveSummary != null && saveSummary.has("ot_name")) {
             sb.append(" | OT: ").append(saveSummary.optString("ot_name", ""));
+        } else if (liveHudObj != null && !liveHudObj.optString("trainer_name", "").isEmpty()) {
+            sb.append(" | OT: ").append(liveHudObj.optString("trainer_name"));
         }
         headerSub.setText(sb.toString());
     }
 
     private void renderTab() {
-        if (bodyHost == null) return;
+        if (lcdViewport == null || bodyHost == null) return;
+        dexPanel.stopAnimations();
+
+        lcdViewport.removeAllViews();
         bodyHost.removeAllViews();
+        if (bodyHost.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) bodyHost.getParent()).removeView(bodyHost);
+        }
+
+        if (activeTab == TAB_POKEDEX && isWideFold()) {
+            lcdViewport.addView(bodyHost, new LinearLayout.LayoutParams(-1, -1));
+            renderDexTab();
+            return;
+        }
+
+        bodyScroll.addView(bodyHost, new ScrollView.LayoutParams(-1, -2));
+        lcdViewport.addView(bodyScroll, new LinearLayout.LayoutParams(-1, -1));
+
         switch (activeTab) {
-            case TAB_MAP: renderMapTab(); break;
-            case TAB_RADAR: renderRadarTab(); break;
-            case TAB_POKEDEX: renderDexTab(); break;
-            default: renderGameplayOptionsTab(); break;
+            case TAB_MAP:
+                renderMapTab();
+                break;
+            case TAB_RADAR:
+                renderRadarTab();
+                break;
+            default:
+                renderGameplayOptionsTab();
+                break;
         }
     }
 
@@ -464,11 +591,17 @@ final class PokeZCompanion {
         }, 180);
     }
 
+    // =========================================================================
+    // TAB 0: LIVE MAP (01 | COMPANION — LIVE MAP)
+    // =========================================================================
     private void renderMapTab() {
         if (!gameRunning) {
-            LinearLayout c = card();
-            c.addView(label("Kalos Overhead Cartography Map", 15, p.ink, true));
-            c.addView(label("Open Kalos Companion from the in-game Pause Menu while exploring Kalos to view live terrain contours, tall grass, ledges, trainers, warps, and hidden items.", 13, p.muted, false));
+            LinearLayout c = darkGlassCard();
+            c.addView(label("Kalos Overhead Cartography Map", 15.5f, 0xffffffff, true));
+            TextView msg = label("Open Kalos Companion in-game while exploring Kalos to view live terrain contours, tall grass, ledges, trainers, warps, and hidden items.",
+                    12.5f, 0xffcbd5e1, false);
+            msg.setPadding(0, dp(4), 0, 0);
+            c.addView(msg);
             bodyHost.addView(c);
             return;
         }
@@ -486,14 +619,24 @@ final class PokeZCompanion {
             pollZoneMapAsync(6);
         }
 
-        LinearLayout cardBox = card();
-        String zName = (zoneMapObj != null && zoneMapObj.optInt("zone_id", -1) >= 0)
+        LinearLayout cardBox = darkGlassCard();
+        boolean mapReady = zoneMapObj != null && zoneMapObj.optInt("zone_id", -1) >= 0;
+        String zName = mapReady
                 ? zoneMapObj.optString("name", "Zone #" + liveZone)
                 : (liveZone >= 0 ? ("Zone #" + liveZone + " (loading map...)") : "Waiting for Kalos zone...");
-        cardBox.addView(label("Kalos Cartography · " + zName, 14, p.ink, true));
+        cardBox.addView(label("Kalos Cartography · " + zName, 15.5f, 0xffffffff, true));
+
+        String metaLine = mapReady && liveHudObj != null
+                ? String.format(Locale.ROOT, "Player: (%.0f, %.0f) · %d×%d tiles · Tap marker to track",
+                        liveHudObj.optDouble("player_tx"), liveHudObj.optDouble("player_ty"),
+                        zoneMapObj.optInt("width", 0), zoneMapObj.optInt("height", 0))
+                : "Synchronizing live Kalos tile grid...";
+        TextView metaTv = label(metaLine, 11.5f, 0xff93c5fd, false);
+        metaTv.setPadding(0, dp(2), 0, dp(8));
+        cardBox.addView(metaTv);
 
         PokeZMapView mapView = new PokeZMapView(activity);
-        mapView.setBackgroundColor(0xff0b1324);
+        mapView.setBackgroundColor(0xff081224);
         mapView.setFilters(mapFilterExits, mapFilterTrainers, mapFilterItems, mapFilterNpcs);
         mapView.setMapData(zoneMapObj);
         if (liveHudObj != null) {
@@ -508,28 +651,37 @@ final class PokeZCompanion {
         }
         TextView wpStatus = label(mapWpX >= 0f
                 ? ("Tracking: " + mapWpLabel + String.format(Locale.ROOT, " @ (%.0f, %.0f)", mapWpX, mapWpY))
-                : "Tap an exit, trainer, or item on the map (or list below) to track", 11, KALOS_GOLD, false);
+                : "Tap an exit, trainer, or item on the map (or list below) to track",
+                11.5f, KALOS_GOLD, false);
+        wpStatus.setPadding(0, dp(6), 0, dp(4));
         mapView.setOnPoiSelectedListener((kind, lbl, tx, ty) -> {
             mapWpX = tx;
             mapWpY = ty;
             mapWpLabel = lbl;
             wpStatus.setText("Tracking: " + lbl + String.format(Locale.ROOT, " @ (%.0f, %.0f)", tx, ty));
         });
-        cardBox.addView(mapView, new LinearLayout.LayoutParams(-1, dp(250)));
+        cardBox.addView(mapView, new LinearLayout.LayoutParams(-1, isWideFold() ? dp(285) : dp(235)));
         cardBox.addView(wpStatus);
 
         LinearLayout tools = new LinearLayout(activity);
-        tools.setPadding(0, dp(6), 0, 0);
-        String[] act = {"+", "−", "Center", mapFilterExits ? "Exits✓" : "Exits",
-                mapFilterTrainers ? "Foes✓" : "Foes", mapFilterItems ? "Items✓" : "Items"};
+        tools.setPadding(0, dp(4), 0, 0);
+        String[] act = {"+", "−", "Center", mapFilterExits ? "Exits ✓" : "Exits",
+                mapFilterTrainers ? "Foes ✓" : "Foes", mapFilterItems ? "Items ✓" : "Items"};
+        boolean[] toggles = {false, false, false, mapFilterExits, mapFilterTrainers, mapFilterItems};
         for (int i = 0; i < act.length; i++) {
             final int idx = i;
+            boolean activePill = toggles[i];
             Button b = new Button(activity);
             b.setText(act[i]);
             b.setAllCaps(false);
-            b.setTextSize(10);
+            b.setTextSize(11.5f);
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setStateListAnimator(null);
             b.setPadding(dp(4), dp(2), dp(4), dp(2));
-            b.setBackground(p.shape(KALOS_NAVY, KALOS_BLUE, 1, 6));
+            b.setBackground(PokeZTheme.glassPanel(activity,
+                    activePill ? 0xff2563eb : 0xff16294a,
+                    activePill ? 0xff1d4ed8 : 0xff0f1e38,
+                    activePill ? 0xff93c5fd : 0xff3b598a, 1, 8));
             b.setTextColor(0xffffffff);
             b.setOnClickListener(v -> {
                 switch (idx) {
@@ -541,14 +693,14 @@ final class PokeZCompanion {
                     case 5: mapFilterItems = !mapFilterItems; renderTab(); break;
                 }
             });
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(32), 1f);
-            if (i > 0) blp.setMarginStart(dp(3));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            if (i > 0) blp.setMarginStart(dp(5));
             tools.addView(b, blp);
         }
         cardBox.addView(tools);
         bodyHost.addView(cardBox);
 
-        if (zoneMapObj != null && zoneMapObj.optInt("zone_id", -1) >= 0) {
+        if (mapReady) {
             addMapPoiListCard("Exits & Warps", zoneMapObj.optJSONArray("warps"), true, mapView, wpStatus);
             addMapPoiListCard("Items & Hidden Spots", zoneMapObj.optJSONArray("items"), false, mapView, wpStatus);
         }
@@ -556,8 +708,8 @@ final class PokeZCompanion {
 
     private void addMapPoiListCard(String title, JSONArray arr, boolean isWarp, PokeZMapView mapView, TextView wpStatus) {
         if (arr == null || arr.length() == 0) return;
-        LinearLayout c = card();
-        c.addView(label(title + " (" + arr.length() + ")", 13, p.ink, true));
+        LinearLayout c = darkGlassCard();
+        c.addView(label(title + " (" + arr.length() + ")", 13.5f, 0xffffffff, true));
         int limit = Math.min(arr.length(), 16);
         for (int i = 0; i < limit; i++) {
             JSONObject o = arr.optJSONObject(i);
@@ -567,8 +719,8 @@ final class PokeZCompanion {
             String lbl = isWarp
                     ? ("[" + o.optString("kind") + "] " + o.optString("dest_name"))
                     : ("[" + o.optString("kind") + "] #" + o.optInt("script"));
-            TextView row = label(String.format(Locale.ROOT, "• %s  (%.0f, %.0f)", lbl, tx, ty), 12, KALOS_BLUE, false);
-            row.setPadding(0, dp(3), 0, dp(3));
+            TextView row = label(String.format(Locale.ROOT, "• %s  (%.0f, %.0f)", lbl, tx, ty), 12f, 0xff93c5fd, false);
+            row.setPadding(0, dp(4), 0, dp(4));
             row.setOnClickListener(v -> {
                 mapWpX = tx;
                 mapWpY = ty;
@@ -581,142 +733,392 @@ final class PokeZCompanion {
         bodyHost.addView(c);
     }
 
-    private LinearLayout card() {
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(p.shape(p.surface, p.border, 1, 12));
-        box.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(6), 0, 0);
-        box.setLayoutParams(lp);
-        return box;
-    }
-
-    private TextView label(String text, float sizeSp, int color, boolean bold) {
-        TextView tv = new TextView(activity);
-        tv.setText(text);
-        tv.setTextSize(sizeSp);
-        tv.setTextColor(color);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
-        return tv;
-    }
-
-    private TextView pillBadge(String text, int color) {
-        TextView b = new TextView(activity);
-        b.setText(text);
-        b.setTextSize(10);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextColor(0xffffffff);
-        b.setPadding(dp(7), dp(2), dp(7), dp(2));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(color);
-        bg.setCornerRadius(dp(6));
-        b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMarginEnd(dp(4));
-        b.setLayoutParams(lp);
-        return b;
-    }
-
-    private TextView typeBadge(int typeId) {
-        String name = (typeId >= 0 && typeId < TYPE_NAMES.length) ? TYPE_NAMES[typeId] : "?";
-        int color = (typeId >= 0 && typeId < TYPE_COLORS.length) ? TYPE_COLORS[typeId] : 0xff64748b;
-        return pillBadge(name.toUpperCase(Locale.ROOT), color);
-    }
-
-    private TextView dexStatusBadge(int speciesId) {
-        if (caughtSet.contains(speciesId)) return pillBadge("[C]", CAUGHT_GREEN);
-        if (seenSet.contains(speciesId)) return pillBadge("[S]", SEEN_AMBER);
-        return pillBadge("[NEW]", NEW_BLUE);
-    }
-
-    private String resolveZoneName(int zoneId) {
-        if (zoneId >= 0 && zoneId < allZoneNames.size()) {
-            String n = allZoneNames.get(zoneId);
-            if (n != null && !n.isEmpty()) return n;
-        }
-        JSONObject z = zoneById.get(zoneId);
-        if (z != null) {
-            String n = z.optString("loc", "");
-            if (!n.isEmpty()) return n;
-        }
-        return "Kalos Zone #" + zoneId;
-    }
-
+    // =========================================================================
+    // TAB 1: EXPANDED ROUTE RADAR (02 | COMPANION — ROUTE RADAR)
+    // =========================================================================
     private void renderRadarTab() {
         if (dexLoading) {
-            bodyHost.addView(label("Reading ROM Kalos encounter data...", 14, p.muted, false));
+            bodyHost.addView(label("Reading ROM Kalos encounter data...", 14, 0xffcbd5e1, false));
             return;
         }
         if (dexRoot == null) {
-            LinearLayout c = card();
-            c.addView(label("Kalos Route Radar", 15, p.ink, true));
-            c.addView(label(dexError != null ? dexError : "Boot Pokémon X/Y once to populate Kalos encounter tables.", 13, p.muted, false));
+            LinearLayout c = darkGlassCard();
+            c.addView(label("Kalos Route Radar", 15, 0xffffffff, true));
+            c.addView(label(dexError != null ? dexError : "Boot Pokémon X/Y once to populate Kalos encounter tables.",
+                    13, 0xffcbd5e1, false));
             bodyHost.addView(c);
             return;
         }
 
         int liveZone = gameRunning ? nativeLiveZoneId() : -1;
         int savedZone = saveSummary != null ? saveSummary.optInt("current_zone", -1) : -1;
-        int activeZone = liveZone >= 0 ? liveZone : savedZone;
-        boolean isLive = liveZone >= 0;
+        int playerZone = liveZone >= 0 ? liveZone : savedZone;
+        int activeZone = radarBrowseZoneId >= 0 ? radarBrowseZoneId : playerZone;
+        boolean isBrowsing = radarBrowseZoneId >= 0 && radarBrowseZoneId != playerZone;
+        boolean isLive = !isBrowsing && liveZone >= 0;
 
-        LinearLayout currentCard = card();
-        if (activeZone >= 0) {
-            String locName = resolveZoneName(activeZone);
-            String badge = isLive ? "CURRENT LOCATION (LIVE)" : "LAST SAVED LOCATION";
-            currentCard.addView(label(badge + " · Zone #" + activeZone, 11, isLive ? CAUGHT_GREEN : KALOS_GOLD, true));
-            currentCard.addView(label(locName, 17, p.ink, true));
+        // Aggregate encounters by (speciesId, methodKey) using exact XY encounter slot weights
+        List<RadarCardData> allCards = new ArrayList<>();
+        Set<Integer> uniqueSpecies = new HashSet<>();
+        Set<Integer> uniqueCaught = new HashSet<>();
+        int countGrass = 0, countFlowers = 0, countSurf = 0, countOther = 0;
 
-            JSONObject zoneObj = zoneById.get(activeZone);
-            JSONArray slots = zoneObj != null ? zoneObj.optJSONArray("slots") : null;
-            if (slots == null || slots.length() == 0) {
-                currentCard.addView(label("No wild Pokémon spawn in this area (town / interior).", 13, p.muted, false));
-            } else {
-                currentCard.addView(label("Wild Pokémon Here (" + slots.length() + " entries) · [C] Caught · [S] Seen · [NEW] Unseen", 11, p.muted, false));
-                renderZoneSlots(currentCard, slots);
+        JSONObject zoneObj = activeZone >= 0 ? zoneById.get(activeZone) : null;
+        JSONArray rawSlots = zoneObj != null ? zoneObj.optJSONArray("slots") : null;
+        if (rawSlots != null && rawSlots.length() > 0) {
+            Map<String, RadarCardData> grouped = new LinkedHashMap<>();
+            Map<String, Integer> methodSlotPos = new LinkedHashMap<>();
+            for (int i = 0; i < rawSlots.length(); i++) {
+                JSONObject sl = rawSlots.optJSONObject(i);
+                if (sl == null) continue;
+                int spId = sl.optInt("sp");
+                if (spId <= 0) continue;
+                String method = sl.optString("method", "Grass");
+                int pos = methodSlotPos.containsKey(method) ? methodSlotPos.get(method) : 0;
+                methodSlotPos.put(method, pos + 1);
+                int w = PokeZDexPanel.xySlotWeight(method, pos);
+
+                String key = spId + "|" + method;
+                RadarCardData card = grouped.get(key);
+                if (card == null) {
+                    card = new RadarCardData(spId, method, sl.optInt("min"), sl.optInt("max"), w);
+                    grouped.put(key, card);
+                } else {
+                    card.minLv = Math.min(card.minLv, sl.optInt("min"));
+                    card.maxLv = Math.max(card.maxLv, sl.optInt("max"));
+                    card.chancePct = Math.min(100, card.chancePct + w);
+                }
             }
-        } else {
-            currentCard.addView(label("CURRENT LOCATION NOT DETECTED YET", 12, KALOS_GOLD, true));
-            currentCard.addView(label("Move into any Kalos route/town in-game (or save once) so Radar locks onto your current zone.", 13, p.muted, false));
+            for (RadarCardData c : grouped.values()) {
+                allCards.add(c);
+                uniqueSpecies.add(c.speciesId);
+                if (caughtSet.contains(c.speciesId)) uniqueCaught.add(c.speciesId);
+                int cat = methodCategory(c.method);
+                if (cat == 1) countGrass++;
+                else if (cat == 2) countFlowers++;
+                else if (cat == 3) countSurf++;
+                else countOther++;
+            }
         }
-        bodyHost.addView(currentCard);
 
-        Button toggleBrowse = new Button(activity);
-        toggleBrowse.setText((browseAllZones ? "Hide All Kalos Wild Routes ▴" : "Browse All Kalos Wild Routes (" + allZones.size() + ") ▾"));
-        toggleBrowse.setAllCaps(false);
-        toggleBrowse.setBackground(p.button(Palette.SECONDARY));
-        toggleBrowse.setTextColor(p.label(p.ink));
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
-        tlp.setMargins(0, dp(8), 0, 0);
-        toggleBrowse.setLayoutParams(tlp);
-        toggleBrowse.setOnClickListener(v -> {
-            browseAllZones = !browseAllZones;
-            renderTab();
+        // Top Header Card: Live badge + Route Title + Caught X/Y pill + Browse Routes button
+        LinearLayout hdrCard = darkGlassCard();
+        LinearLayout topRow = new LinearLayout(activity);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout locCol = new LinearLayout(activity);
+        locCol.setOrientation(LinearLayout.VERTICAL);
+        if (activeZone >= 0) {
+            String statusText = isLive
+                    ? ("● CURRENT LOCATION (LIVE) · Zone #" + activeZone)
+                    : (isBrowsing ? ("● BROWSING ROUTE · Zone #" + activeZone)
+                    : ("● LAST SAVED LOCATION · Zone #" + activeZone));
+            int statusColor = isLive ? CAUGHT_GREEN : (isBrowsing ? KALOS_CYAN : KALOS_GOLD);
+            locCol.addView(label(statusText, 11f, statusColor, true));
+            locCol.addView(label(resolveZoneName(activeZone), 19f, 0xffffffff, true));
+        } else {
+            locCol.addView(label("● LOCATION NOT DETECTED YET", 11f, KALOS_GOLD, true));
+            locCol.addView(label("Explore Kalos or Browse Routes", 17f, 0xffffffff, true));
+        }
+        topRow.addView(locCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        if (!uniqueSpecies.isEmpty()) {
+            TextView caughtPill = label(
+                    "Caught: " + uniqueCaught.size() + "/" + uniqueSpecies.size(),
+                    11.5f, 0xffffffff, true);
+            caughtPill.setPadding(dp(11), dp(6), dp(11), dp(6));
+            caughtPill.setBackground(PokeZTheme.glassPanel(activity,
+                    0xff166534, 0xff14532d, 0xff4ade80, 1, 9));
+            LinearLayout.LayoutParams cplp = new LinearLayout.LayoutParams(-2, -2);
+            cplp.setMarginEnd(dp(7));
+            topRow.addView(caughtPill, cplp);
+        }
+
+        if (isBrowsing && playerZone >= 0) {
+            TextView liveBtn = label("↩ Live Zone", 11.5f, 0xffffffff, true);
+            liveBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+            liveBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0ea5e9, 0xff0369a1, 0xff7dd3fc, 9));
+            liveBtn.setOnClickListener(v -> {
+                radarBrowseZoneId = -1;
+                radarMethodFilter = 0;
+                renderTab();
+            });
+            LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(-2, -2);
+            lbp.setMarginEnd(dp(7));
+            topRow.addView(liveBtn, lbp);
+        }
+
+        TextView browseBtn = label("Browse " + allZones.size() + " Routes ▾", 11.5f, 0xffffffff, true);
+        browseBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        browseBtn.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff60a5fa, 9));
+        browseBtn.setOnClickListener(v -> showRouteBrowserDialog());
+        topRow.addView(browseBtn);
+        hdrCard.addView(topRow);
+
+        // Method Filter Chips Row + Caught/Uncaught Legend
+        LinearLayout filterRow = new LinearLayout(activity);
+        filterRow.setGravity(Gravity.CENTER_VERTICAL);
+        filterRow.setPadding(0, dp(10), 0, 0);
+
+        List<String> fNames = new ArrayList<>();
+        List<Integer> fCodes = new ArrayList<>();
+        fNames.add("All (" + allCards.size() + ")"); fCodes.add(0);
+        fNames.add("Tall Grass (" + countGrass + ")"); fCodes.add(1);
+        fNames.add("Flowers (" + countFlowers + ")"); fCodes.add(2);
+        fNames.add("Surf / Rod (" + countSurf + ")"); fCodes.add(3);
+        if (countOther > 0) {
+            fNames.add("Cave / Rock (" + countOther + ")"); fCodes.add(4);
+        }
+
+        for (int i = 0; i < fNames.size(); i++) {
+            final int fc = fCodes.get(i);
+            boolean sel = radarMethodFilter == fc;
+            TextView pill = label(fNames.get(i), 11f, sel ? 0xffffffff : 0xffcbd5e1, true);
+            pill.setPadding(dp(10), dp(5), dp(10), dp(5));
+            pill.setBackground(PokeZTheme.glassPanel(activity,
+                    sel ? 0xff2563eb : 0xff16294a,
+                    sel ? 0xff1d4ed8 : 0xff0f1e38,
+                    sel ? 0xff93c5fd : 0xff3b598a, 1, 8));
+            pill.setOnClickListener(v -> {
+                radarMethodFilter = fc;
+                renderTab();
+            });
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-2, -2);
+            plp.setMarginEnd(dp(6));
+            filterRow.addView(pill, plp);
+        }
+
+        filterRow.addView(new View(activity), new LinearLayout.LayoutParams(dp(4), 1, 1f));
+
+        View caughtIc = PokeZTheme.iconView(activity, PokeZTheme.ICON_POKEBALL, 13, 0xffef4444);
+        filterRow.addView(caughtIc);
+        TextView cLeg = label(" Caught   ", 10.5f, 0xffcbd5e1, false);
+        filterRow.addView(cLeg);
+        View uncaughtIc = PokeZTheme.iconView(activity, PokeZTheme.ICON_UNCAUGHT_RING, 13, 0xff94a3b8);
+        filterRow.addView(uncaughtIc);
+        filterRow.addView(label(" Uncaught", 10.5f, 0xff94a3b8, false));
+
+        hdrCard.addView(filterRow);
+        bodyHost.addView(hdrCard);
+
+        // Filtered encounter list
+        List<RadarCardData> shown = new ArrayList<>();
+        for (RadarCardData c : allCards) {
+            if (radarMethodFilter != 0 && methodCategory(c.method) != radarMethodFilter) continue;
+            shown.add(c);
+        }
+
+        if (shown.isEmpty()) {
+            LinearLayout empty = darkGlassCard();
+            String emptyMsg = activeZone < 0
+                    ? "Step onto any wild Kalos route or tap Browse Routes above."
+                    : (allCards.isEmpty()
+                    ? "No wild Pokémon spawn in this area (town or interior). Tap Browse Routes to inspect any wild route."
+                    : "No encounters match the selected habitat filter.");
+            empty.addView(label(emptyMsg, 13f, 0xffcbd5e1, false));
+            bodyHost.addView(empty);
+            return;
+        }
+
+        // 2-Column Responsive Encounter Grid
+        boolean twoCol = isWideFold();
+        LinearLayout grid = new LinearLayout(activity);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        int step = twoCol ? 2 : 1;
+        for (int i = 0; i < shown.size(); i += step) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.topMargin = dp(7);
+
+            row.addView(buildRadarEncounterCard(shown.get(i)), new LinearLayout.LayoutParams(0, -1, 1f));
+            if (twoCol) {
+                LinearLayout.LayoutParams secondLp = new LinearLayout.LayoutParams(0, -1, 1f);
+                secondLp.setMarginStart(dp(8));
+                if (i + 1 < shown.size()) {
+                    row.addView(buildRadarEncounterCard(shown.get(i + 1)), secondLp);
+                } else {
+                    row.addView(new View(activity), secondLp);
+                }
+            }
+            grid.addView(row, rlp);
+        }
+        bodyHost.addView(grid);
+
+        TextView footer = label("Tap any Pokémon card for Pokédex Summary · Synced live with Top-Right PiP Radar",
+                11f, 0xff94a3b8, false);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(10), 0, dp(4));
+        bodyHost.addView(footer);
+    }
+
+    private LinearLayout buildRadarEncounterCard(RadarCardData data) {
+        JSONObject spObj = speciesById.get(data.speciesId);
+        String name = spObj != null ? spObj.optString("name", "#" + data.speciesId) : ("#" + data.speciesId);
+        int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
+        int t2 = spObj != null ? spObj.optInt("t2", 255) : 255;
+        int tint = (t1 >= 0 && t1 < TYPE_COLORS.length) ? TYPE_COLORS[t1] : KALOS_BLUE;
+        boolean caught = caughtSet.contains(data.speciesId);
+
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(11), dp(9), dp(11), dp(9));
+        card.setBackground(PokeZTheme.glassPanel(activity,
+                caught ? 0xff162e52 : 0xff12233f,
+                caught ? 0xff0f203b : 0xff0c182d,
+                caught ? 0xff3b6bb0 : 0xff2b4776, 1, 11));
+
+        // Left: Crisp 2D Pokémon Sprite
+        ImageView spriteIv = PokeZSprites.pokemonIconView(activity, data.speciesId, 48, tint);
+        LinearLayout.LayoutParams silp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        silp.setMarginEnd(dp(10));
+        card.addView(spriteIv, silp);
+
+        // Center: Name, Levels, Type Pills
+        LinearLayout midCol = new LinearLayout(activity);
+        midCol.setOrientation(LinearLayout.VERTICAL);
+        TextView nameTv = label(name, 14.5f, 0xffffffff, true);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        midCol.addView(nameTv);
+
+        String lvText = data.minLv == data.maxLv
+                ? ("Lv " + data.minLv)
+                : ("Lv " + data.minLv + "–" + data.maxLv);
+        midCol.addView(label(lvText, 11.5f, 0xffcbd5e1, false));
+
+        LinearLayout typeRow = new LinearLayout(activity);
+        typeRow.setPadding(0, dp(4), 0, 0);
+        typeRow.addView(compactTypePill(t1));
+        if (t2 != 255 && t2 != t1) {
+            LinearLayout p2 = compactTypePill(t2);
+            LinearLayout.LayoutParams p2lp = new LinearLayout.LayoutParams(-2, -2);
+            p2lp.setMarginStart(dp(5));
+            typeRow.addView(p2, p2lp);
+        }
+        midCol.addView(typeRow);
+        card.addView(midCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        // Right Column: Caught/Uncaught icon (top-end) + Method & Spawn % Pill (bottom-end)
+        LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+
+        ImageView statusIv = new ImageView(activity);
+        if (caught) {
+            Drawable ballD = PokeZTheme.optionalResDrawable(activity, "pokeball_hd_4");
+            statusIv.setImageDrawable(ballD != null ? ballD
+                    : new PokeZTheme.VectorIconDrawable(PokeZTheme.ICON_POKEBALL, 0xffef4444));
+        } else {
+            statusIv.setImageDrawable(new PokeZTheme.VectorIconDrawable(PokeZTheme.ICON_UNCAUGHT_RING, 0xff94a3b8));
+        }
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        stlp.bottomMargin = dp(8);
+        rightCol.addView(statusIv, stlp);
+
+        LinearLayout ratePill = new LinearLayout(activity);
+        ratePill.setGravity(Gravity.CENTER_VERTICAL);
+        ratePill.setPadding(dp(7), dp(3), dp(8), dp(3));
+        String ml = data.method.toLowerCase(Locale.ROOT);
+        int habIcon = PokeZTheme.ICON_GRASS;
+        int topC = 0xff166534, botC = 0xff14532d, strokeC = 0xff4ade80;
+        if (ml.contains("flower")) {
+            habIcon = PokeZTheme.ICON_FLOWERS;
+            topC = 0xff854d0e; botC = 0xff713f12; strokeC = 0xfffacc15;
+        } else if (ml.contains("surf") || ml.contains("rod")) {
+            habIcon = PokeZTheme.ICON_WATER;
+            topC = 0xff0369a1; botC = 0xff075985; strokeC = 0xff38bdf8;
+        } else if (ml.contains("rock") || ml.contains("cave")) {
+            habIcon = PokeZTheme.ICON_CAVE;
+            topC = 0xff78350f; botC = 0xff451a03; strokeC = 0xfff59e0b;
+        }
+        ratePill.setBackground(PokeZTheme.glassPanel(activity, topC, botC, strokeC, 1, 7));
+        View hi = PokeZTheme.iconView(activity, habIcon, 12, 0);
+        LinearLayout.LayoutParams hilp = (LinearLayout.LayoutParams) hi.getLayoutParams();
+        hilp.setMarginEnd(dp(4));
+        ratePill.addView(hi, hilp);
+        String shortMethod = data.method.contains("Flowers") ? "Flowers"
+                : data.method.contains("Rock") ? "Rock" : data.method;
+        ratePill.addView(label(shortMethod + " " + data.chancePct + "%", 10.5f, 0xffffffff, true));
+        rightCol.addView(ratePill);
+
+        card.addView(rightCol);
+        card.setOnClickListener(v -> {
+            if (speciesById.get(data.speciesId) != null) {
+                dexPanel.selectSpecies(data.speciesId, true);
+                selectTab(TAB_POKEDEX);
+            }
         });
-        bodyHost.addView(toggleBrowse);
+        return card;
+    }
 
-        if (!browseAllZones) return;
+    private LinearLayout compactTypePill(int typeId) {
+        String name = (typeId >= 0 && typeId < TYPE_SHORT.length) ? TYPE_SHORT[typeId] : "?";
+        int color = (typeId >= 0 && typeId < TYPE_COLORS.length) ? TYPE_COLORS[typeId] : 0xff64748b;
+        LinearLayout pill = new LinearLayout(activity);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(7), dp(2), dp(7), dp(2));
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(5));
+        pill.setBackground(g);
+        pill.addView(label(name, 9.5f, 0xffffffff, true));
+        return pill;
+    }
+
+    private static int methodCategory(String method) {
+        String m = method.toLowerCase(Locale.ROOT);
+        if (m.contains("grass") || m.contains("terrain")) return 1;
+        if (m.contains("flower")) return 2;
+        if (m.contains("surf") || m.contains("rod")) return 3;
+        return 4;
+    }
+
+    private void showRouteBrowserDialog() {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(10), dp(16), dp(8));
 
         EditText qBox = new EditText(activity);
         qBox.setHint("Filter Kalos route or Pokémon name...");
-        qBox.setText(radarQuery);
         qBox.setTextColor(p.ink);
         qBox.setHintTextColor(p.muted);
         qBox.setSingleLine(true);
-        enableKeyboardInput(qBox);
-        bodyHost.addView(qBox);
+        qBox.setFocusable(true);
+        qBox.setFocusableInTouchMode(true);
+        box.addView(qBox);
 
-        LinearLayout list = new LinearLayout(activity);
-        list.setOrientation(LinearLayout.VERTICAL);
-        bodyHost.addView(list);
+        ScrollView listScroll = new ScrollView(activity);
+        LinearLayout listCol = new LinearLayout(activity);
+        listCol.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(listCol);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(320));
+        slp.topMargin = dp(8);
+        box.addView(listScroll, slp);
 
-        Runnable refresh = () -> {
-            list.removeAllViews();
-            String q = radarQuery.trim().toLowerCase(Locale.ROOT);
-            int count = 0;
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        Runnable rebuild = () -> {
+            listCol.removeAllViews();
+            String q = qBox.getText().toString().trim().toLowerCase(Locale.ROOT);
+            int liveZ = gameRunning ? nativeLiveZoneId() : -1;
+            if (liveZ >= 0 && q.isEmpty()) {
+                Button liveBtn = new Button(activity);
+                liveBtn.setText("● Current Live Location: " + resolveZoneName(liveZ));
+                liveBtn.setAllCaps(false);
+                liveBtn.setBackground(p.button(Palette.PRIMARY));
+                liveBtn.setTextColor(p.label(p.accent));
+                liveBtn.setOnClickListener(v -> {
+                    radarBrowseZoneId = -1;
+                    radarMethodFilter = 0;
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    renderTab();
+                });
+                listCol.addView(liveBtn);
+            }
             for (JSONObject z : allZones) {
-                String loc = z.optString("loc", "");
+                int zid = z.optInt("id");
+                String loc = z.optString("loc", "Zone #" + zid);
                 JSONArray slots = z.optJSONArray("slots");
                 boolean matchLoc = q.isEmpty() || loc.toLowerCase(Locale.ROOT).contains(q);
                 boolean matchMon = false;
@@ -733,420 +1135,82 @@ final class PokeZCompanion {
                 }
                 if (!matchLoc && !matchMon) continue;
 
-                LinearLayout zc = card();
-                zc.addView(label(loc + " (Zone #" + z.optInt("id") + ")", 14, p.ink, true));
-                if (slots != null) renderZoneSlots(zc, slots);
-                list.addView(zc);
-                count++;
-                if (count >= 25) {
-                    list.addView(label("Showing first 25 matching zones — narrow search for more.", 12, p.muted, false));
-                    break;
-                }
-            }
-            if (count == 0) {
-                list.addView(label("No Kalos encounter zones match \"" + radarQuery + "\".", 13, p.muted, false));
+                int nEntries = slots != null ? slots.length() : 0;
+                Button b = new Button(activity);
+                b.setText(loc + "  ·  " + nEntries + " encounters");
+                b.setAllCaps(false);
+                b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                b.setBackground(p.button(Palette.SECONDARY));
+                b.setTextColor(p.label(p.ink));
+                b.setOnClickListener(v -> {
+                    radarBrowseZoneId = zid;
+                    radarMethodFilter = 0;
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    renderTab();
+                });
+                listCol.addView(b);
             }
         };
         qBox.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-                radarQuery = s.toString();
-                refresh.run();
-            }
+            public void onTextChanged(CharSequence s, int start, int before, int count) { rebuild.run(); }
             public void afterTextChanged(Editable s) {}
         });
-        refresh.run();
+        rebuild.run();
+
+        AlertDialog d = new AlertDialog.Builder(activity, p.dialogTheme())
+                .setTitle("Browse Kalos Wild Routes (" + allZones.size() + ")")
+                .setView(box)
+                .setNegativeButton("Close", null)
+                .create();
+        dlgRef[0] = d;
+        d.show();
+        p.dialog(d, false);
     }
 
-    private void enableKeyboardInput(EditText edit) {
-        edit.setFocusable(true);
-        edit.setFocusableInTouchMode(true);
-        edit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-        View.OnClickListener showIme = v -> edit.post(() -> {
-            edit.requestFocus();
-            android.view.inputmethod.InputMethodManager imm =
-                    (android.view.inputmethod.InputMethodManager) activity.getSystemService(Activity.INPUT_METHOD_SERVICE);
-            if (imm != null) {
-                imm.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
-            }
-        });
-        edit.setOnClickListener(showIme);
-        edit.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus) showIme.onClick(v);
-        });
-    }
-
-    private void renderZoneSlots(LinearLayout container, JSONArray slots) {
-        for (int i = 0; i < slots.length(); i++) {
-            JSONObject sl = slots.optJSONObject(i);
-            if (sl == null) continue;
-            final int spId = sl.optInt("sp");
-            JSONObject spObj = speciesById.get(spId);
-            String sName = spObj != null ? spObj.optString("name", "#" + spId) : "#" + spId;
-
-            LinearLayout row = new LinearLayout(activity);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(4), 0, dp(4));
-            if (saveSummary != null && !saveSummary.has("error")) {
-                row.addView(dexStatusBadge(spId));
-            }
-            String text = String.format(Locale.ROOT, "[%s] %s  Lv %d–%d",
-                    sl.optString("method"), sName, sl.optInt("min"), sl.optInt("max"));
-            row.addView(label(text, 13, p.ink, false), new LinearLayout.LayoutParams(0, -2, 1f));
-            if (spObj != null) {
-                row.addView(typeBadge(spObj.optInt("t1", 0)));
-                int t2 = spObj.optInt("t2", 255);
-                if (t2 != 255 && t2 != spObj.optInt("t1", 0)) row.addView(typeBadge(t2));
-            }
-            row.setOnClickListener(v -> {
-                if (speciesById.get(spId) != null) {
-                    activeTab = 2;
-                    selectedSpeciesId = spId;
-                    styleTabs();
-                    renderTab();
-                }
-            });
-            container.addView(row);
+    private String resolveZoneName(int zoneId) {
+        if (zoneId >= 0 && zoneId < allZoneNames.size()) {
+            String n = allZoneNames.get(zoneId);
+            if (n != null && !n.isEmpty()) return n;
         }
-    }
-
-    private void renderDexTab() {
-        if (dexLoading) {
-            bodyHost.addView(label("Reading ROM Pokédex cache...", 14, p.muted, false));
-            return;
+        JSONObject z = zoneById.get(zoneId);
+        if (z != null) {
+            String n = z.optString("loc", "");
+            if (!n.isEmpty()) return n;
         }
-        if (dexRoot == null) {
-            LinearLayout c = card();
-            c.addView(label("ROM Pokédex Not Extracted Yet", 15, p.ink, true));
-            c.addView(label(dexError != null ? dexError : "Boot Pokémon X/Y once.", 13, p.muted, false));
-            bodyHost.addView(c);
-            return;
-        }
-        if (selectedSpeciesId > 0) {
-            JSONObject sp = speciesById.get(selectedSpeciesId);
-            if (sp != null) {
-                renderSpeciesDetail(sp);
-                return;
-            }
-        }
-
-        LinearLayout searchRow = new LinearLayout(activity);
-        searchRow.setGravity(Gravity.CENTER_VERTICAL);
-        EditText search = new EditText(activity);
-        search.setHint("Search name or #...");
-        search.setText(dexQuery);
-        search.setTextColor(p.ink);
-        search.setHintTextColor(p.muted);
-        search.setSingleLine(true);
-        enableKeyboardInput(search);
-        searchRow.addView(search, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        Spinner typeSpin = new Spinner(activity);
-        List<String> filterOpts = new ArrayList<>();
-        filterOpts.add("All Types");
-        for (String t : TYPE_NAMES) filterOpts.add(t);
-        ArrayAdapter<String> ad = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item, filterOpts);
-        typeSpin.setAdapter(ad);
-        typeSpin.setSelection(dexTypeFilter + 1, false);
-        searchRow.addView(typeSpin, new LinearLayout.LayoutParams(-2, -2));
-        bodyHost.addView(searchRow);
-
-        LinearLayout listBox = new LinearLayout(activity);
-        listBox.setOrientation(LinearLayout.VERTICAL);
-        bodyHost.addView(listBox);
-
-        Runnable refreshList = () -> {
-            listBox.removeAllViews();
-            String q = dexQuery.trim().toLowerCase(Locale.ROOT);
-            int shown = 0;
-            for (JSONObject s : allSpecies) {
-                int id = s.optInt("id");
-                String name = s.optString("name", "");
-                int t1 = s.optInt("t1", 0);
-                int t2 = s.optInt("t2", 255);
-                if (dexTypeFilter >= 0 && t1 != dexTypeFilter && t2 != dexTypeFilter) continue;
-                if (!q.isEmpty() && !name.toLowerCase(Locale.ROOT).contains(q) && !String.valueOf(id).equals(q)) {
-                    continue;
-                }
-                LinearLayout row = new LinearLayout(activity);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setBackground(p.row());
-                row.setPadding(dp(10), dp(8), dp(10), dp(8));
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-                rlp.setMargins(0, dp(4), 0, 0);
-                row.setLayoutParams(rlp);
-
-                TextView title = label(String.format(Locale.ROOT, "#%03d  %s", id, name), 14, p.ink, true);
-                row.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
-                row.addView(typeBadge(t1));
-                if (t2 != 255 && t2 != t1) row.addView(typeBadge(t2));
-                row.setOnClickListener(v -> {
-                    selectedSpeciesId = id;
-                    renderTab();
-                });
-                listBox.addView(row);
-                shown++;
-                if (shown >= 60) {
-                    listBox.addView(label("Showing first 60 matches — refine search to narrow.", 12, p.muted, false));
-                    break;
-                }
-            }
-            if (shown == 0) {
-                listBox.addView(label("No Pokémon match \"" + dexQuery + "\".", 13, p.muted, false));
-            }
-        };
-
-        search.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-                dexQuery = s.toString();
-                refreshList.run();
-            }
-            public void afterTextChanged(Editable s) {}
-        });
-        typeSpin.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                dexTypeFilter = pos - 1;
-                refreshList.run();
-            }
-            public void onNothingSelected(AdapterView<?> parent) {}
-        });
-        refreshList.run();
-    }
-
-    private void renderSpeciesDetail(JSONObject sp) {
-        Button back = new Button(activity);
-        back.setText("← Back to Pokédex");
-        back.setAllCaps(false);
-        back.setBackground(p.button(Palette.SECONDARY));
-        back.setTextColor(p.label(p.ink));
-        back.setOnClickListener(v -> {
-            selectedSpeciesId = -1;
-            renderTab();
-        });
-        bodyHost.addView(back);
-
-        LinearLayout c = card();
-        int id = sp.optInt("id");
-        String name = sp.optString("name", "");
-        c.addView(label(String.format(Locale.ROOT, "#%03d  %s", id, name), 18, p.ink, true));
-
-        LinearLayout typeRow = new LinearLayout(activity);
-        typeRow.setPadding(0, dp(4), 0, dp(6));
-        int t1 = sp.optInt("t1", 0);
-        int t2 = sp.optInt("t2", 255);
-        typeRow.addView(typeBadge(t1));
-        if (t2 != 255 && t2 != t1) typeRow.addView(typeBadge(t2));
-        if (saveSummary != null && !saveSummary.has("error")) typeRow.addView(dexStatusBadge(id));
-        c.addView(typeRow);
-
-        // Abilities + Meta
-        JSONArray ablNames = dexRoot != null ? dexRoot.optJSONArray("abilities") : null;
-        JSONArray abl = sp.optJSONArray("abl");
-        StringBuilder abText = new StringBuilder("Abilities: ");
-        if (abl != null) {
-            for (int i = 0; i < abl.length(); i++) {
-                int aid = abl.optInt(i);
-                String aName = (ablNames != null && aid < ablNames.length()) ? ablNames.optString(aid, "#" + aid) : "#" + aid;
-                if (i > 0) abText.append(" / ");
-                abText.append(aName);
-                if (i == 2) abText.append(" (HA)");
-            }
-        }
-        c.addView(label(abText.toString(), 12, p.muted, false));
-        int hatch = sp.optInt("hatch", 20);
-        int cr = sp.optInt("catch_rate", 45);
-        c.addView(label(String.format(Locale.ROOT, "Catch Rate: %d  ·  Hatch: %d cycles (~%d steps)", cr, hatch, hatch * 256), 12, p.muted, false));
-
-        // Base stats bars
-        JSONArray stats = sp.optJSONArray("stats");
-        if (stats != null && stats.length() == 6) {
-            String[] sNames = {"HP", "ATK", "DEF", "SPE", "SPA", "SPD"};
-            int[] order = {0, 1, 2, 4, 5, 3};
-            int bst = 0;
-            for (int i = 0; i < 6; i++) bst += stats.optInt(i);
-            c.addView(label("Base Stats (BST " + bst + ")", 14, p.ink, true));
-            for (int idx : order) {
-                int val = stats.optInt(idx);
-                LinearLayout sr = new LinearLayout(activity);
-                sr.setGravity(Gravity.CENTER_VERTICAL);
-                TextView sl = label(String.format(Locale.ROOT, "%-3s %3d", sNames[idx], val), 12, p.ink, false);
-                sl.setTypeface(Typeface.MONOSPACE);
-                sr.addView(sl, new LinearLayout.LayoutParams(dp(72), -2));
-                ProgressBar bar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
-                bar.setMax(180);
-                bar.setProgress(Math.min(180, val));
-                sr.addView(bar, new LinearLayout.LayoutParams(0, dp(10), 1f));
-                c.addView(sr);
-            }
-        }
-        bodyHost.addView(c);
-
-        // Automatic Gen 6 Type Matchups Card for this Pokémon
-        try {
-            JSONObject mu = new JSONObject(nativeTypeMatchupJson(t1, t2 == 255 ? -1 : t2, 0, false));
-            LinearLayout tc = card();
-            tc.addView(label("Gen 6 Defensive Type Matchups", 14, p.ink, true));
-            addMatchupRow(tc, "4× Weak", mu.optJSONArray("quad_weak"), 0xffef4444);
-            addMatchupRow(tc, "2× Weak", mu.optJSONArray("weak"), 0xfff97316);
-            addMatchupRow(tc, "½× Resist", mu.optJSONArray("resist"), CAUGHT_GREEN);
-            addMatchupRow(tc, "¼× Resist", mu.optJSONArray("quad_resist"), 0xff10b981);
-            addMatchupRow(tc, "0× Immune", mu.optJSONArray("immune"), 0xff64748b);
-            bodyHost.addView(tc);
-        } catch (Exception ignored) {
-        }
-
-        // Evolutions (reflecting live Trade Evo Fixes)
-        JSONArray evos = sp.optJSONArray("evos");
-        if (evos != null && evos.length() > 0) {
-            LinearLayout ec = card();
-            ec.addView(label("Evolutions (Active ROM Table)", 14, p.ink, true));
-            for (int i = 0; i < evos.length(); i++) {
-                JSONObject e = evos.optJSONObject(i);
-                if (e == null) continue;
-                int targetId = e.optInt("sp");
-                JSONObject targetObj = speciesById.get(targetId);
-                String tName = targetObj != null ? targetObj.optString("name", "#" + targetId) : "#" + targetId;
-                String desc = describeEvolution(e.optInt("m"), e.optInt("a"));
-                TextView evoRow = label("→ #" + targetId + " " + tName + "  (" + desc + ")", 13, KALOS_BLUE, true);
-                evoRow.setPadding(0, dp(4), 0, dp(4));
-                evoRow.setOnClickListener(v -> {
-                    if (speciesById.get(targetId) != null) {
-                        selectedSpeciesId = targetId;
-                        renderTab();
-                    }
-                });
-                ec.addView(evoRow);
-            }
-            bodyHost.addView(ec);
-        }
-
-        // Wild Habitats (reflecting live Catch 'Em All)
-        JSONArray zIds = sp.optJSONArray("zones");
-        if (zIds != null && zIds.length() > 0) {
-            LinearLayout zc = card();
-            zc.addView(label("Kalos Wild Locations (" + zIds.length() + ")", 14, p.ink, true));
-            for (int i = 0; i < zIds.length(); i++) {
-                JSONObject z = zoneById.get(zIds.optInt(i));
-                if (z == null) continue;
-                String loc = z.optString("loc", "Zone #" + z.optInt("id"));
-                StringBuilder methods = new StringBuilder();
-                JSONArray slots = z.optJSONArray("slots");
-                if (slots != null) {
-                    for (int s = 0; s < slots.length(); s++) {
-                        JSONObject sl = slots.optJSONObject(s);
-                        if (sl != null && sl.optInt("sp") == id) {
-                            if (methods.length() > 0) methods.append(", ");
-                            methods.append(sl.optString("method")).append(" Lv")
-                                    .append(sl.optInt("min")).append("-").append(sl.optInt("max"));
-                        }
-                    }
-                }
-                zc.addView(label("• " + loc + ": " + methods, 12, p.muted, false));
-            }
-            bodyHost.addView(zc);
-        }
-
-        // Level-up Learnset
-        JSONArray ls = sp.optJSONArray("learnset");
-        if (ls != null && ls.length() > 0) {
-            LinearLayout lc = card();
-            lc.addView(label("Level-Up Learnset", 14, p.ink, true));
-            for (int i = 0; i < ls.length(); i++) {
-                JSONArray pair = ls.optJSONArray(i);
-                if (pair == null || pair.length() < 2) continue;
-                int lv = pair.optInt(0);
-                int mvId = pair.optInt(1);
-                JSONObject mv = moveById.get(mvId);
-                LinearLayout mr = new LinearLayout(activity);
-                mr.setGravity(Gravity.CENTER_VERTICAL);
-                mr.setPadding(0, dp(3), 0, dp(3));
-                String mvName = mv != null ? mv.optString("name", "Move #" + mvId) : "Move #" + mvId;
-                mr.addView(label(String.format(Locale.ROOT, "Lv %2d  %s", lv, mvName), 13, p.ink, false),
-                        new LinearLayout.LayoutParams(0, -2, 1f));
-                if (mv != null) {
-                    mr.addView(typeBadge(mv.optInt("t", 0)));
-                    int cat = mv.optInt("cat", 0);
-                    String catStr = cat == 1 ? "Phys" : cat == 2 ? "Spec" : "Stat";
-                    mr.addView(label(String.format(Locale.ROOT, " %s %d/%d", catStr, mv.optInt("pwr"), mv.optInt("acc")), 11, p.muted, false));
-                }
-                lc.addView(mr);
-            }
-            bodyHost.addView(lc);
-        }
-    }
-
-    private void addMatchupRow(LinearLayout parent, String title, JSONArray arr, int titleColor) {
-        if (arr == null || arr.length() == 0) return;
-        parent.addView(label(title + ":", 11, titleColor, true));
-        LinearLayout row = new LinearLayout(activity);
-        row.setPadding(0, dp(2), 0, dp(4));
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject entry = arr.optJSONObject(i);
-            if (entry == null) continue;
-            if (row.getChildCount() >= 5) {
-                parent.addView(row);
-                row = new LinearLayout(activity);
-                row.setPadding(0, dp(2), 0, dp(4));
-            }
-            row.addView(typeBadge(entry.optInt("type_id")));
-        }
-        if (row.getChildCount() > 0) parent.addView(row);
-    }
-
-    private String describeEvolution(int method, int arg) {
-        JSONArray items = dexRoot != null ? dexRoot.optJSONArray("items") : null;
-        String itemName = (items != null && arg < items.length()) ? items.optString(arg, "Item #" + arg) : "Item #" + arg;
-        switch (method) {
-            case 1: return "Level Up (High Friendship)";
-            case 2: return "Level Up Day (High Friendship)";
-            case 3: return "Level Up Night (High Friendship)";
-            case 4: return "Level " + arg;
-            case 5: return "Trade";
-            case 6: return "Trade holding " + itemName;
-            case 7: return "Trade for counterpart";
-            case 8: return "Use " + itemName;
-            case 9: return "Lv " + arg + " (Atk > Def)";
-            case 10: return "Lv " + arg + " (Atk = Def)";
-            case 11: return "Lv " + arg + " (Atk < Def)";
-            case 17: return "Use " + itemName + " (Male)";
-            case 18: return "Use " + itemName + " (Female)";
-            case 19: return "Level Up holding " + itemName + " (Day)";
-            case 20: return "Level Up holding " + itemName + " (Night)";
-            case 21: return "Level Up knowing Move #" + arg;
-            case 22: return "Level Up w/ Pokémon #" + arg + " in party";
-            case 23: return "Level " + arg + " (Male)";
-            case 24: return "Level " + arg + " (Female)";
-            case 25: return "Level Up in Magnetic Field";
-            case 26: return "Level Up near Moss Rock";
-            case 27: return "Level Up near Ice Rock";
-            case 28: return "Level " + arg + " (3DS Upside-Down)";
-            case 29: return "Level Up w/ Amie Affection + Fairy move";
-            case 30: return "Lv " + arg + " w/ Dark-type in Party";
-            case 31: return "Lv " + arg + " in Overworld Rain";
-            case 32: return "Lv " + arg + " (Day)";
-            case 33: return "Lv " + arg + " (Night)";
-            case 34: return "Lv " + arg + " (Female)";
-            default: return "Method " + method + " (arg " + arg + ")";
-        }
+        return "Kalos Zone #" + zoneId;
     }
 
     // =========================================================================
-    // TAB 4: GAMEPLAY OPTIONS / QOL TOGGLES
+    // TAB 2: NATIONAL POKÉDEX (03 | COMPANION — NATIONAL POKÉDEX)
+    // =========================================================================
+    private void renderDexTab() {
+        if (dexLoading) {
+            bodyHost.addView(label("Reading ROM Pokédex cache...", 14, 0xffcbd5e1, false));
+            return;
+        }
+        dexPanel.renderInto(bodyHost, isWideFold());
+    }
+
+    // =========================================================================
+    // TAB 3: GAMEPLAY OPTIONS / QOL TOGGLES (04 | COMPANION — 2-COL FOLD)
     // =========================================================================
     private void renderGameplayOptionsTab() {
         final PokeZConfig cfg = PokeZConfig.load(activity);
+        boolean wide = isWideFold();
 
-        // Banner Summary Card
+        // Top Banner Summary Card
         LinearLayout topBanner = qolSectionCard(
-                "Gameplay Options / QOL Toggles",
-                "Touch controls, movement, progression, and Sun/Moon 3D enhancements. Changes save immediately.");
+                "Gameplay Options / QoL Toggles",
+                "Touch controls, movement, progression, and Sun/Moon 3D enhancements. Changes save immediately.",
+                0);
         bodyHost.addView(topBanner);
 
-        // 1. Virtual Controller & Speed
+        // 1. Virtual Controller & Speed Card
         LinearLayout ctrlCard = qolSectionCard(
                 "Virtual Controller & Speed",
-                "On-screen controls and emulation fast-forward.");
+                "On-screen controls and emulation fast-forward.",
+                8);
         qolSwitchRow(ctrlCard, "Show Virtual Controller", "Display touch buttons & sticks over the screen",
                 cfg.touchVisible, true, v -> { cfg.touchVisible = v; saveQolConfig(cfg); });
         qolSliderRow(ctrlCard, "Controller Scale", 70, 140, cfg.touchScale, "%",
@@ -1159,12 +1223,12 @@ final class PokeZCompanion {
         });
         qolSwitchRow(ctrlCard, "Auto-Hide Touch Controls in Battles", "Hide virtual controller while in Pokémon battles",
                 cfg.battleAutoHide, true, v -> { cfg.battleAutoHide = v; saveQolConfig(cfg); });
-        bodyHost.addView(ctrlCard);
 
-        // 2. Core Gameplay & Exploration QoL
+        // 2. Core Gameplay & Exploration QoL Card
         LinearLayout qolCard = qolSectionCard(
                 "Gameplay & Exploration QoL",
-                "RomFS patches (Trade Evo Fixes, Catch 'Em All, 3D Skateboard) apply after restarting the game.");
+                "RomFS patches (Trade Evo Fixes, Catch 'Em All, 3D Skateboard) apply after restarting the game.",
+                8);
         qolSwitchRow(qolCard, "Trade Evolution Fixes", "Evolve trade Pokémon offline (Restart game to apply)",
                 cfg.tradeEvoFixes, true, v -> { cfg.tradeEvoFixes = v; saveQolConfig(cfg); });
         qolSwitchRow(qolCard, "Gotta Catch 'Em All", "Unlock both X/Y exclusives, starters & mythicals (Restart to apply)",
@@ -1179,12 +1243,12 @@ final class PokeZCompanion {
                 cfg.fastMovement, true, v -> { cfg.fastMovement = v; saveQolConfig(cfg); });
         qolSwitchRow(qolCard, "3D Skateboard", "Replaces Bicycle & cycling text with a Skateboard (Restart to apply)",
                 cfg.skateboardMode, true, v -> { cfg.skateboardMode = v; saveQolConfig(cfg); });
-        bodyHost.addView(qolCard);
 
-        // 3. Trainer & Wardrobe Customization
+        // 3. Trainer & Wardrobe Customization Card
         LinearLayout trainerCard = qolSectionCard(
                 "Trainer & Wardrobe",
-                "Customize appearance presets and Trainer Card display.");
+                "Customize appearance presets and Trainer Card display.",
+                8);
         qolSwitchRow(trainerCard, "Grayscale Custom Boy (3D Beanie & Hoodie)",
                 "Apply custom forest-green beanie & charcoal hoodie textures (Restart to apply)",
                 cfg.grayscaleCustomBoy, true, v -> { cfg.grayscaleCustomBoy = v; saveQolConfig(cfg); });
@@ -1202,7 +1266,6 @@ final class PokeZCompanion {
         qolSwitchRow(trainerCard, "Custom Trainer Card Portrait",
                 "On: Custom artwork · Off: Standard portrait matching your character",
                 cfg.customTrainerPortrait, true, v -> { cfg.customTrainerPortrait = v; saveQolConfig(cfg); });
-        bodyHost.addView(trainerCard);
 
         // 4. 3D Following & Overworld Pokémon (Requires Sun/Moon or USUM ROM)
         boolean smImported = false;
@@ -1219,7 +1282,8 @@ final class PokeZCompanion {
                 "3D Following & Overworld Pokémon",
                 smImported
                         ? "Sun/Moon Walk/Run models active — toggles apply live."
-                        : "Import a decrypted Sun, Moon, Ultra Sun, or Ultra Moon ROM (or a/0/9/4) below to unlock these options.");
+                        : "Import a decrypted Sun, Moon, Ultra Sun, or Ultra Moon ROM (or a/0/9/4) below to unlock these options.",
+                8);
         qolSwitchRow(smCard, "3D Following Pokémon",
                 smImported ? "Render your lead party Pokémon following behind you (Live)" : "Requires imported Sun/Moon ROM",
                 smImported && cfg.followingPokemon, smImported,
@@ -1259,12 +1323,12 @@ final class PokeZCompanion {
         LinearLayout.LayoutParams smBtnLp = new LinearLayout.LayoutParams(-1, -2);
         smBtnLp.topMargin = dp(4);
         smCard.addView(smImportBtn, smBtnLp);
-        bodyHost.addView(smCard);
 
-        // 5. Challenge, Encounters & World
+        // 5. Challenge, Encounters & World Card
         LinearLayout challengeCard = qolSectionCard(
                 "Challenge, Encounters & World",
-                "Level caps, encounters, shiny odds, Repel automation, and live Kalos clock.");
+                "Level caps, encounters, shiny odds, Repel automation, and live Kalos clock.",
+                8);
         qolSwitchRow(challengeCard, "Hard Badge Level Caps", "Enforce Kalos Gym Ace level caps (Live)",
                 cfg.hardLevelCap, true, v -> { cfg.hardLevelCap = v; saveQolConfig(cfg); });
         qolSwitchRow(challengeCard, "No Random Encounters", "Disable grass, cave, and surf random battles (Live)",
@@ -1307,7 +1371,34 @@ final class PokeZCompanion {
             list.show();
             p.dialog(list, false);
         });
-        bodyHost.addView(challengeCard);
+
+        if (wide) {
+            LinearLayout twoCol = new LinearLayout(activity);
+            twoCol.setOrientation(LinearLayout.HORIZONTAL);
+
+            LinearLayout leftCol = new LinearLayout(activity);
+            leftCol.setOrientation(LinearLayout.VERTICAL);
+            leftCol.addView(ctrlCard);
+            leftCol.addView(qolCard);
+            leftCol.addView(trainerCard);
+            twoCol.addView(leftCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            LinearLayout rightCol = new LinearLayout(activity);
+            rightCol.setOrientation(LinearLayout.VERTICAL);
+            rightCol.addView(smCard);
+            rightCol.addView(challengeCard);
+            LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -2, 1f);
+            rclp.setMarginStart(dp(10));
+            twoCol.addView(rightCol, rclp);
+
+            bodyHost.addView(twoCol);
+        } else {
+            bodyHost.addView(ctrlCard);
+            bodyHost.addView(smCard);
+            bodyHost.addView(qolCard);
+            bodyHost.addView(trainerCard);
+            bodyHost.addView(challengeCard);
+        }
     }
 
     private void saveQolConfig(PokeZConfig cfg) {
@@ -1344,20 +1435,30 @@ final class PokeZCompanion {
         }, "pokez-qol-unlock-clothes").start();
     }
 
-    private LinearLayout qolSectionCard(String title, String subtitle) {
+    private LinearLayout darkGlassCard() {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(PokeZTheme.glassPanel(activity, 0xff112240, 0xff0c182d, 0xff2b4776, 1, 12));
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, dp(6), 0, 0);
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    private LinearLayout qolSectionCard(String title, String subtitle, int topMarginDp) {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(PokeZTheme.glassPanel(activity, 0xff132544, 0xff0d1a33, 0xff2b4776, 1, 12));
-        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.setPadding(dp(13), dp(11), dp(13), dp(11));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(8), 0, 0);
+        lp.setMargins(0, dp(topMarginDp), 0, 0);
         box.setLayoutParams(lp);
 
-        TextView titleTv = label(title, 15, 0xffffffff, true);
-        box.addView(titleTv);
+        box.addView(label(title, 15, 0xffffffff, true));
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView subTv = label(subtitle, 11.5f, 0xffcbd5e1, false);
-            subTv.setPadding(0, dp(2), 0, dp(6));
+            subTv.setPadding(0, dp(2), 0, dp(4));
             box.addView(subTv);
         }
         return box;
@@ -1520,5 +1621,14 @@ final class PokeZCompanion {
         row.addView(valTv);
         row.setOnClickListener(v -> onClick.accept(valTv));
         parent.addView(row, rlp);
+    }
+
+    private TextView label(String text, float sizeSp, int color, boolean bold) {
+        TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextSize(sizeSp);
+        tv.setTextColor(color);
+        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        return tv;
     }
 }

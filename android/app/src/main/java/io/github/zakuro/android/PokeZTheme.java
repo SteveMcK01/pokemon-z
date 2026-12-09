@@ -693,6 +693,26 @@ final class PokeZTheme {
         return new TrainerProfileHeaderDrawable(ctx.getResources().getDisplayMetrics().density);
     }
 
+    static Drawable kantoPokedexChassisDrawable(Context ctx) {
+        return new KantoPokedexChassisDrawable(ctx.getResources().getDisplayMetrics().density);
+    }
+
+    static View kantoPokedexSensorCluster(Context ctx) {
+        return new KantoPokedexSensorView(ctx);
+    }
+
+    static Drawable kantoPokedexLcdBezelDrawable(Context ctx) {
+        return new KantoPokedexLcdBezelDrawable(ctx.getResources().getDisplayMetrics().density);
+    }
+
+    static Drawable kantoPokedexTabDrawable(Context ctx, boolean selected) {
+        return glossButton(ctx,
+                selected ? 0xff3b82f6 : 0xff263449,
+                selected ? 0xff1d4ed8 : 0xff151e2e,
+                selected ? 0xff7dd3fc : 0xff475569,
+                9);
+    }
+
     /** Crisp 24x24 unit-space Canvas vector icons covering HUD, X-Menu, Battle, and Bag art. */
     static final class VectorIconDrawable extends Drawable {
         private final int iconId;
@@ -2120,5 +2140,202 @@ final class PokeZTheme {
         @Override public void setAlpha(int alpha) {}
         @Override public void setColorFilter(ColorFilter colorFilter) {}
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** Gen 1 Kanto crimson-red metallic Pokédex hardware frame with speaker vent strip. */
+    private static final class KantoPokedexChassisDrawable extends Drawable {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+        private final Path ventPlate = new Path();
+
+        KantoPokedexChassisDrawable(float density) {
+            this.density = density;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+
+            float l = b.left;
+            float t = b.top;
+            float r = b.right;
+            float bot = b.bottom;
+            float rad = 14f * density;
+
+            // Main metallic crimson body
+            rf.set(l, t, r, bot);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(l, t, l, bot,
+                    new int[]{0xffd62d2d, 0xffb31d1d, 0xff7e1414}, null, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rf, rad, rad, paint);
+            paint.setShader(null);
+
+            // Top alloy specular lip
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, 1.5f * density));
+            paint.setColor(0x55fca5a5);
+            canvas.drawLine(l + rad, t + 1.5f * density, r - rad, t + 1.5f * density, paint);
+
+            // Outer dark protective rim
+            rf.set(l + 0.5f * density, t + 0.5f * density, r - 0.5f * density, bot - 0.5f * density);
+            paint.setStrokeWidth(Math.max(1.5f, 1.5f * density));
+            paint.setColor(0xff181c24);
+            canvas.drawRoundRect(rf, rad, rad, paint);
+
+            // Bottom-right machined silver plate with 6 diagonal speaker vents
+            float plateW = Math.min(82f * density, (r - l) * 0.16f);
+            float plateH = 12f * density;
+            float pxR = r - 18f * density;
+            float pxL = pxR - plateW;
+            float pyB = bot - 1.5f * density;
+            float pyT = pyB - plateH;
+
+            ventPlate.reset();
+            ventPlate.moveTo(pxL + 7f * density, pyT);
+            ventPlate.lineTo(pxR, pyT);
+            ventPlate.lineTo(pxR - 5f * density, pyB);
+            ventPlate.lineTo(pxL, pyB);
+            ventPlate.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(pxL, pyT, pxL, pyB, 0xffcbd5e1, 0xff64748b, Shader.TileMode.CLAMP));
+            canvas.drawPath(ventPlate, paint);
+            paint.setShader(null);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.3f, 1.6f * density));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setColor(0xff1e293b);
+            for (int i = 0; i < 6; i++) {
+                float vx = pxL + 14f * density + i * 9.5f * density;
+                if (vx + 4f * density < pxR - 4f * density) {
+                    canvas.drawLine(vx + 3.5f * density, pyT + 2.8f * density, vx, pyB - 2.8f * density, paint);
+                }
+            }
+            paint.setStrokeCap(Paint.Cap.BUTT);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    /** Gen 1 Kanto cyan optical lens + Red / Yellow / Green indicator LED cluster. */
+    private static final class KantoPokedexSensorView extends View {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        KantoPokedexSensorView(Context ctx) {
+            super(ctx);
+            this.density = ctx.getResources().getDisplayMetrics().density;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int w = Math.round(92f * density);
+            int h = Math.round(44f * density);
+            setMeasuredDimension(w, h);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float lensCx = 22f * density;
+            float lensCy = 22f * density;
+            float outerR = 20f * density;
+
+            // Outer brushed-steel bezel rings
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(lensCx - outerR, lensCy - outerR, lensCx + outerR, lensCy + outerR,
+                    0xfff1f5f9, 0xff64748b, Shader.TileMode.CLAMP));
+            canvas.drawCircle(lensCx, lensCy, outerR, paint);
+            paint.setShader(null);
+
+            paint.setColor(0xff0f172a);
+            canvas.drawCircle(lensCx, lensCy, outerR - 2.5f * density, paint);
+
+            float glassR = outerR - 4f * density;
+            paint.setShader(new RadialGradient(
+                    lensCx - glassR * 0.28f, lensCy - glassR * 0.28f, glassR * 1.15f,
+                    new int[]{0xffa5f3fc, 0xff06b6d4, 0xff0369a1, 0xff082f49},
+                    new float[]{0f, 0.35f, 0.72f, 1f}, Shader.TileMode.CLAMP));
+            canvas.drawCircle(lensCx, lensCy, glassR, paint);
+            paint.setShader(null);
+
+            // Crisp specular gleam inside lens
+            paint.setColor(0xccffffff);
+            canvas.drawCircle(lensCx - glassR * 0.34f, lensCy - glassR * 0.34f, glassR * 0.22f, paint);
+
+            // Three glowing LEDs: Red, Yellow, Green
+            int[] ledTops = {0xfff87171, 0xfffef08a, 0xff86efac};
+            int[] ledBots = {0xffb91c1c, 0xffca8a04, 0xff15803d};
+            float ledR = 4.6f * density;
+            float ledY = 10f * density;
+            for (int i = 0; i < 3; i++) {
+                float lx = (49f + i * 14f) * density;
+                paint.setColor(0xff1e293b);
+                canvas.drawCircle(lx, ledY, ledR + 1.2f * density, paint);
+                paint.setShader(new RadialGradient(lx - 1.5f * density, ledY - 1.5f * density, ledR * 1.2f,
+                        ledTops[i], ledBots[i], Shader.TileMode.CLAMP));
+                canvas.drawCircle(lx, ledY, ledR, paint);
+                paint.setShader(null);
+                paint.setColor(0xbbffffff);
+                canvas.drawCircle(lx - 1.4f * density, ledY - 1.4f * density, 1.3f * density, paint);
+            }
+        }
+    }
+
+    /** Brushed silver chamfered LCD bezel surrounding the Companion dark-glass display cavity. */
+    private static final class KantoPokedexLcdBezelDrawable extends Drawable {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+
+        KantoPokedexLcdBezelDrawable(float density) {
+            this.density = density;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+
+            float l = b.left;
+            float t = b.top;
+            float r = b.right;
+            float bot = b.bottom;
+            float rad = 12f * density;
+
+            // Brushed metallic silver outer frame
+            rf.set(l, t, r, bot);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(l, t, l, bot,
+                    new int[]{0xffcbd5e1, 0xff94a3b8, 0xff64748b}, null, Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rf, rad, rad, paint);
+            paint.setShader(null);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.2f, 1.2f * density));
+            paint.setColor(0xff1e293b);
+            canvas.drawRoundRect(rf, rad, rad, paint);
+
+            // Inner chamfered dark LCD cavity
+            float pad = 7f * density;
+            float inRad = 8f * density;
+            rf.set(l + pad, t + pad, r - pad, bot - pad);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff0b172c);
+            canvas.drawRoundRect(rf, inRad, inRad, paint);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.2f, 1.2f * density));
+            paint.setColor(0xff0f172a);
+            canvas.drawRoundRect(rf, inRad, inRad, paint);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
     }
 }
