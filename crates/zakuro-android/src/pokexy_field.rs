@@ -914,6 +914,11 @@ impl FieldAndBattleController {
                     self.macro_queue.extend(build_touch_tap_macro((288, 178)));
                     toast = Some("Returning to Super Training…".to_owned());
                 }
+                60 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro((160, 14)));
+                    toast = Some("Opening PSS Menu…".to_owned());
+                }
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);

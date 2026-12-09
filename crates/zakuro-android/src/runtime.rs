@@ -1606,6 +1606,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
+        configured.touch = one_screen::filter_sheet3_overworld_touch(
+            configured.touch,
+            one_screen.scene() == one_screen::SceneKind::Overworld,
+            one_screen.effective_scene(),
+        );
         field_ctrl.apply_macro_input(&mut configured, user_active);
         if one_screen.scene() == one_screen::SceneKind::TownMap {
             if let Some((tx, ty)) = configured.touch {

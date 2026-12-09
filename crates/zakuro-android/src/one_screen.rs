@@ -624,7 +624,7 @@ pub fn effective_display(
     sub_visible: bool,
     aspect_override: Option<f32>,
     scene: SceneKind,
-    raw_overworld: bool,
+    _raw_overworld: bool,
 ) -> Advanced {
     if !cfg.one_screen_mode {
         return base.clone();
@@ -640,11 +640,7 @@ pub fn effective_display(
             .clamp(32.0, 64.0)
             .round() as i32;
         out.bottom_x = 0;
-        out.bottom_y = if scene == SceneKind::TownMap || !raw_overworld {
-            8
-        } else {
-            2
-        };
+        out.bottom_y = 8;
         out.bottom_size = size_pct;
         return out;
     }
@@ -744,6 +740,28 @@ pub fn effective_display(
         }
     }
     out
+}
+
+/// Drops accidental user touches inside the hidden top `◀ ▶` strip (`y < 30`) or
+/// hidden bottom 6-icon X-Menu bar (`y >= 198`) when on an Overworld Sheet 3 tab
+/// (Super Training Hub, Pokémon-Amie preview, or Offline PSS).
+pub fn filter_sheet3_overworld_touch(
+    touch: Option<(u16, u16)>,
+    raw_overworld: bool,
+    eff_scene: SceneKind,
+) -> Option<(u16, u16)> {
+    let (tx, ty) = touch?;
+    if raw_overworld
+        && matches!(
+            eff_scene,
+            SceneKind::SuperTrainingHub | SceneKind::Amie | SceneKind::PssOffline
+        )
+        && (ty < 30 || ty >= 198)
+    {
+        None
+    } else {
+        Some((tx, ty))
+    }
 }
 
 /// Vanilla Pokémon X/Y 3DS top-screen camera aspect ratio (`5.0 / 3.0 = 400.0 / 240.0`).
@@ -944,7 +962,7 @@ mod tests {
             let d = effective_display(&base, 2208, 1768, &cfg, true, None, scene, true);
             assert_eq!(d.layout, Layout::Custom);
             assert_eq!(d.top_size, 0);
-            assert_eq!((d.bottom_x, d.bottom_y, d.bottom_size), (0, 2, 64));
+            assert_eq!((d.bottom_x, d.bottom_y, d.bottom_size), (0, 8, 64));
 
             let sub = effective_display(&base, 2208, 1768, &cfg, true, None, scene, false);
             assert_eq!((sub.bottom_x, sub.bottom_y, sub.bottom_size), (0, 8, 64));
@@ -1018,6 +1036,32 @@ mod tests {
         assert_eq!(choose_subscreen_tab_arrow(3, 1), Some(true));
         assert_eq!(choose_subscreen_tab_arrow(1, 3), Some(false));
         assert_eq!(choose_subscreen_tab_arrow(2, 1), Some(false));
+    }
+
+    #[test]
+    fn filters_hidden_sheet3_overworld_top_and_bottom_strip_touches() {
+        for scene in [
+            SceneKind::SuperTrainingHub,
+            SceneKind::Amie,
+            SceneKind::PssOffline,
+        ] {
+            assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, scene), None);
+            assert_eq!(filter_sheet3_overworld_touch(Some((160, 29)), true, scene), None);
+            assert_eq!(filter_sheet3_overworld_touch(Some((160, 198)), true, scene), None);
+            assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, scene), None);
+            assert_eq!(
+                filter_sheet3_overworld_touch(Some((28, 174)), true, scene),
+                Some((28, 174))
+            );
+            assert_eq!(
+                filter_sheet3_overworld_touch(Some((300, 220)), false, scene),
+                Some((300, 220))
+            );
+        }
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Overworld),
+            Some((160, 220))
+        );
     }
 
     #[test]
