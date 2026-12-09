@@ -301,7 +301,7 @@ final class PokeZFashionDialog {
     private final Runnable onConfigReload;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    private AlertDialog dialog;
+    private android.app.Dialog dialog;
     private LinearLayout bodyHost;
     private TextView headerSub;
     private JSONObject snap;
@@ -405,20 +405,36 @@ final class PokeZFashionDialog {
     private void open(Runnable onDismiss) {
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(PokeZTheme.BG_CANVAS);
         root.setPadding(dp(14), dp(12), dp(14), dp(10));
 
         LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(LinearLayout.VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(14), dp(10), dp(14), dp(10));
         GradientDrawable hbg = new GradientDrawable();
         hbg.setColor(KALOS_NAVY);
         hbg.setCornerRadius(dp(12));
         hbg.setStroke(dp(1), KALOS_BLUE);
         header.setBackground(hbg);
-        header.addView(label("Kalos Wardrobe Studio · X / Y", 17, 0xffffffff, true));
+        LinearLayout hdrCol = new LinearLayout(activity);
+        hdrCol.setOrientation(LinearLayout.VERTICAL);
+        hdrCol.addView(label("Kalos Wardrobe Studio · X / Y", 17, 0xffffffff, true));
         headerSub = label(gameRunning ? "Reading live trainer wardrobe…" : "Reading saved main file…",
                 12, 0xffbfdbfe, false);
-        header.addView(headerSub);
+        hdrCol.addView(headerSub);
+        header.addView(hdrCol, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("✕ Close");
+        closeBtn.setTextColor(0xffffffff);
+        closeBtn.setTextSize(12);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xffdc2626, 0xff991b1b, 0xfff87171, 9));
+        closeBtn.setOnClickListener(v -> {
+            if (dialog != null) dialog.dismiss();
+        });
+        header.addView(closeBtn);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
         hlp.bottomMargin = dp(8);
         root.addView(header, hlp);
@@ -427,17 +443,14 @@ final class PokeZFashionDialog {
         bodyHost.setOrientation(LinearLayout.VERTICAL);
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(bodyHost);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, dp(420), 1f));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        dialog = new AlertDialog.Builder(activity, p.dialogTheme())
-                .setView(root)
-                .setNegativeButton("Close", null)
-                .create();
+        dialog = PokeZTheme.createFullscreenDialog(activity, root, PokeZTheme.BG_CANVAS);
         dialog.setOnDismissListener(d -> {
             if (onDismiss != null) onDismiss.run();
         });
         dialog.show();
-        p.dialog(dialog, false);
+        PokeZTheme.applyFullscreenWindow(dialog.getWindow(), PokeZTheme.BG_CANVAS);
 
         renderVisualsCardOnly();
         refreshSnapshot();

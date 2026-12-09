@@ -1,5 +1,7 @@
 package io.github.zakuro.android;
 
+import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -17,11 +19,17 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -388,6 +396,33 @@ final class PokeZTheme {
         return d;
     }
 
+    static Dialog createFullscreenDialog(Activity activity, View content, int bgColor) {
+        Dialog d = new Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        d.setContentView(content, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        applyFullscreenWindow(d.getWindow(), bgColor);
+        return d;
+    }
+
+    static void applyFullscreenWindow(Window w, int bgColor) {
+        if (w == null) return;
+        w.setBackgroundDrawable(new ColorDrawable(bgColor));
+        w.getDecorView().setPadding(0, 0, 0, 0);
+        w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+        w.setDecorFitsSystemWindows(false);
+        WindowManager.LayoutParams lp = w.getAttributes();
+        lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+        lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        w.setAttributes(lp);
+        WindowInsetsController ctrl = w.getInsetsController();
+        if (ctrl != null) {
+            ctrl.hide(WindowInsets.Type.systemBars());
+            ctrl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
     static GradientDrawable progressBarTrack(Context ctx, int radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(0xff0b1322);
@@ -397,8 +432,10 @@ final class PokeZTheme {
     }
 
     static LinearLayout hpBarView(Context ctx, int hp, int hpMax, int heightDp) {
+        int hPx = Math.max(2, dp(ctx, heightDp));
         LinearLayout track = new LinearLayout(ctx);
         track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setMinimumHeight(hPx);
         track.setBackground(progressBarTrack(ctx, heightDp));
         float frac = hpMax > 0 ? Math.max(0f, Math.min(1f, hp / (float) hpMax)) : 0f;
         int topColor = frac > 0.50f ? 0xff4ade80 : (frac > 0.20f ? 0xfffbbf24 : 0xfff87171);
@@ -407,29 +444,68 @@ final class PokeZTheme {
         GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{topColor, botColor});
         fd.setCornerRadius(dp(ctx, heightDp));
         fill.setBackground(fd);
-        track.addView(fill, new LinearLayout.LayoutParams(0, -1, frac));
+        track.addView(fill, new LinearLayout.LayoutParams(0, hPx, frac));
         if (frac < 1f) {
-            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, -1, 1f - frac));
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - frac));
         }
-        track.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(ctx, heightDp)));
+        track.setLayoutParams(new LinearLayout.LayoutParams(-1, hPx));
         return track;
     }
 
     static LinearLayout expBarView(Context ctx, float frac, int heightDp) {
+        int hPx = Math.max(2, dp(ctx, heightDp));
         LinearLayout track = new LinearLayout(ctx);
         track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setMinimumHeight(hPx);
         track.setBackground(progressBarTrack(ctx, heightDp));
         float clamped = Math.max(0.03f, Math.min(1f, frac));
         View fill = new View(ctx);
         GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xff0284c7, 0xff38bdf8});
         fd.setCornerRadius(dp(ctx, heightDp));
         fill.setBackground(fd);
-        track.addView(fill, new LinearLayout.LayoutParams(0, -1, clamped));
+        track.addView(fill, new LinearLayout.LayoutParams(0, hPx, clamped));
         if (clamped < 1f) {
-            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, -1, 1f - clamped));
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - clamped));
         }
-        track.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(ctx, heightDp)));
+        track.setLayoutParams(new LinearLayout.LayoutParams(-1, hPx));
         return track;
+    }
+
+    static LinearLayout friendshipBarView(Context ctx, int friendship, int heightDp) {
+        int hPx = Math.max(2, dp(ctx, heightDp));
+        LinearLayout track = new LinearLayout(ctx);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setMinimumHeight(hPx);
+        track.setBackground(progressBarTrack(ctx, heightDp));
+        float clamped = Math.max(0.03f, Math.min(1f, Math.max(0, friendship) / 255f));
+        View fill = new View(ctx);
+        GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xffdb2777, 0xfff472b6});
+        fd.setCornerRadius(dp(ctx, heightDp));
+        fill.setBackground(fd);
+        track.addView(fill, new LinearLayout.LayoutParams(0, hPx, clamped));
+        if (clamped < 1f) {
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - clamped));
+        }
+        track.setLayoutParams(new LinearLayout.LayoutParams(-1, hPx));
+        return track;
+    }
+
+    static ImageView typeIconView(Context ctx, int typeId, int sizeDp, int fallbackColor) {
+        int px = dp(ctx, sizeDp);
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        Drawable d = optionalResDrawable(ctx, "type_icon_" + typeId);
+        if (d != null) {
+            iv.setImageDrawable(d);
+        } else {
+            GradientDrawable gd = new GradientDrawable();
+            gd.setShape(GradientDrawable.OVAL);
+            gd.setColor(fallbackColor);
+            gd.setStroke(dp(ctx, 1), 0xffffffff);
+            iv.setImageDrawable(gd);
+        }
+        return iv;
     }
 
     static LinearLayout statBarView(Context ctx, int val, int maxVal, int colorTop, int colorBot, int heightDp) {

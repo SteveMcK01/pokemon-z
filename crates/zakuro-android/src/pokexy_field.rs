@@ -825,6 +825,7 @@ mod tests {
             species,
             form: 0,
             gender: 0,
+            friendship: 70,
             nickname: format!("Mon{slot}"),
             level: 20,
             exp: 8000,

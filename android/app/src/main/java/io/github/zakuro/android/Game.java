@@ -98,6 +98,7 @@ public final class Game extends NativeActivity {
                     | (touchable ? WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL : WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
                 android.graphics.PixelFormat.TRANSLUCENT);
             params.gravity = gravity; params.x = x; params.y = y;
+            params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             params.token = getWindow().getDecorView().getWindowToken();
             try { getWindowManager().addView(view, params); panels.add(view); }
             catch (RuntimeException e) {
@@ -908,6 +909,9 @@ public final class Game extends NativeActivity {
     }
     private void fullscreen() {
         getWindow().setDecorFitsSystemWindows(false);
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        getWindow().setAttributes(lp);
         WindowInsetsController controller = getWindow().getInsetsController();
         if (controller != null) {
             controller.hide(WindowInsets.Type.systemBars());

@@ -163,30 +163,50 @@ final class PokeZCompanion {
     private void open(Runnable onDismiss) {
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(PokeZTheme.BG_CANVAS);
+        root.setPadding(dp(12), dp(10), dp(12), dp(10));
 
-        // Gen 6 Kalos Navy Header Bar
+        // Gen 6 Kalos Navy Header Bar with Close button
         LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(dp(18), dp(14), dp(18), dp(12));
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(16), dp(12), dp(14), dp(12));
         GradientDrawable hdrBg = new GradientDrawable();
         hdrBg.setColor(KALOS_NAVY);
         hdrBg.setCornerRadius(dp(14));
         hdrBg.setStroke(dp(1), KALOS_BLUE);
         header.setBackground(hdrBg);
 
+        LinearLayout hdrTextCol = new LinearLayout(activity);
+        hdrTextCol.setOrientation(LinearLayout.VERTICAL);
+
         TextView titleTv = new TextView(activity);
         titleTv.setText("Kalos Companion · Pokémon X / Y");
         titleTv.setTextColor(0xffffffff);
         titleTv.setTextSize(18);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        header.addView(titleTv);
+        hdrTextCol.addView(titleTv);
 
         headerSub = new TextView(activity);
         headerSub.setText("Loading ROM Pokédex & SAV6XY...");
         headerSub.setTextColor(0xffcbd5e1);
         headerSub.setTextSize(12);
         headerSub.setPadding(0, dp(3), 0, 0);
-        header.addView(headerSub);
+        hdrTextCol.addView(headerSub);
+        header.addView(hdrTextCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        final android.app.Dialog[] dlgHolder = new android.app.Dialog[1];
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("✕ Close");
+        closeBtn.setTextColor(0xffffffff);
+        closeBtn.setTextSize(12);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xffdc2626, 0xff991b1b, 0xfff87171, 9));
+        closeBtn.setOnClickListener(v -> {
+            if (dlgHolder[0] != null) dlgHolder[0].dismiss();
+        });
+        header.addView(closeBtn);
         root.addView(header);
 
         // 5-Tab Bar (Map, Radar, Pokédex, Party, PC/Bag)
@@ -214,13 +234,11 @@ final class PokeZCompanion {
         bodyHost.setOrientation(LinearLayout.VERTICAL);
         bodyHost.setPadding(dp(2), dp(4), dp(2), dp(12));
         scroll.addView(bodyHost);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, dp(420));
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, 0, 1f);
         root.addView(scroll, scrollLp);
 
-        AlertDialog dialog = new AlertDialog.Builder(activity, p.dialogTheme())
-                .setView(root)
-                .setNegativeButton("Close", null)
-                .create();
+        android.app.Dialog dialog = PokeZTheme.createFullscreenDialog(activity, root, PokeZTheme.BG_CANVAS);
+        dlgHolder[0] = dialog;
         dialog.setOnDismissListener(d -> {
             if (onDismiss != null) onDismiss.run();
         });
@@ -237,10 +255,8 @@ final class PokeZCompanion {
             return false;
         });
         dialog.show();
-        p.dialog(dialog, false);
-        int width = Math.min(dp(680), activity.getResources().getDisplayMetrics().widthPixels - dp(24));
+        PokeZTheme.applyFullscreenWindow(dialog.getWindow(), PokeZTheme.BG_CANVAS);
         if (dialog.getWindow() != null) {
-            dialog.getWindow().setLayout(width, -2);
             dialog.getWindow().clearFlags(
                     android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);

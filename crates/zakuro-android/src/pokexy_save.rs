@@ -342,6 +342,7 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
     let handler = buf[0x93];
     let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
     let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
+    let friendship = if is_egg { 0 } else { friendship_or_cycles };
     let egg_steps = (egg_cycles as u32) * 256;
     let egg_steps_flame = (egg_cycles as u32) * 128;
 
@@ -356,6 +357,7 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
         species,
         form,
         gender,
+        friendship,
         nickname,
         level: computed_level,
         exp,
@@ -804,6 +806,7 @@ pub struct PartyMonSummary {
     pub species: u16,
     pub form: u8,
     pub gender: u8,
+    pub friendship: u8,
     pub nickname: String,
     pub level: u8,
     pub exp: u32,
@@ -926,6 +929,7 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
     let handler = buf[0x93];
     let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
     let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
+    let friendship = if is_egg { 0 } else { friendship_or_cycles };
     let egg_steps = (egg_cycles as u32) * 256;
     let egg_steps_flame = (egg_cycles as u32) * 128;
 
@@ -944,6 +948,7 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
         species,
         form,
         gender,
+        friendship,
         nickname,
         level,
         exp,
