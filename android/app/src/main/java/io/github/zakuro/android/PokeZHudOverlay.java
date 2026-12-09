@@ -2043,7 +2043,7 @@ final class PokeZHudOverlay {
             () -> { if (hostActions != null) hostActions.openMenuHub(0, true); },
             () -> { if (hostActions != null) hostActions.openMenuHub(2, true); },
             () -> { if (hostActions != null) hostActions.openMenuHub(4, true); },
-            () -> PokeZCompanion.nativeUiAction(51),
+            () -> { if (hostActions != null) hostActions.openMenuHub(4, true); },
             () -> PokeZCompanion.nativeUiAction(49),
             () -> PokeZCompanion.nativeUiAction(50),
             () -> {

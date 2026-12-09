@@ -40,8 +40,12 @@ enum PcCommand {
 pub struct PcSlotSummary {
     pub slot: usize,
     pub species: u16,
+    pub form: u8,
+    pub gender: u8,
     pub nickname: String,
     pub level: u8,
+    pub held_item: u16,
+    pub ability: u8,
     pub is_shiny: bool,
     pub is_egg: bool,
     pub nature: u8,
@@ -107,8 +111,12 @@ fn summarize_box_slot(slot: usize, raw: &[u8]) -> Option<PcSlotSummary> {
     Some(PcSlotSummary {
         slot,
         species: m.species,
+        form: m.form,
+        gender: m.gender,
         nickname: m.nickname,
         level: m.level,
+        held_item: m.held_item,
+        ability: m.ability,
         is_shiny: m.is_shiny,
         is_egg: m.is_egg,
         nature: m.nature,
@@ -312,7 +320,7 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
             mem.read_bytes(dst_addr, &mut b);
             mem.write_bytes(src_addr, &b);
             mem.write_bytes(dst_addr, &a);
-            if let Some(snap) = read_box_snapshot(mem, src_box, in_battle, zone_id) {
+            if let Some(snap) = read_box_snapshot(mem, dst_box, in_battle, zone_id) {
                 *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
             }
             Some(format!("Moved PC slot -> Box {} #{}", dst_box + 1, dst_slot + 1))
@@ -371,5 +379,16 @@ mod tests {
 
         let moved_to_box = pokexy_save::parse_live_ram_party_slot(1, &mon_box).unwrap();
         assert_eq!(moved_to_box.species, 653);
+
+        let sum = summarize_box_slot(4, &mon_box).expect("summarize box slot");
+        assert_eq!(sum.slot, 4);
+        assert_eq!(sum.species, 653);
+        assert_eq!(sum.nickname, "Fennekin");
+        assert!(!sum.is_egg);
+        assert!(sum.level > 1);
+        assert_eq!(sum.form, moved_to_box.form);
+        assert_eq!(sum.gender, moved_to_box.gender);
+        assert_eq!(sum.held_item, moved_to_box.held_item);
+        assert_eq!(sum.ability, moved_to_box.ability);
     }
 }
