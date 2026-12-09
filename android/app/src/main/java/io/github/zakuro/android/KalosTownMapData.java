@@ -49,148 +49,148 @@ final class KalosTownMapData {
     static final List<KalosNode> ALL_NODES = new ArrayList<>();
 
     static {
-        // Central Kalos Towns & Cities
-        ALL_NODES.add(new KalosNode("Vaniville Town", "Central Kalos", CAT_TOWN, 160, 212,
+        // Central Kalos Towns & Cities (exact 320x240 pixel centers from XY DllTownMap)
+        ALL_NODES.add(new KalosNode("Vaniville Town", "Central Kalos", CAT_TOWN, 212, 180,
                 "A peaceful southern Kalos village surrounded by flower beds and stone walls.",
                 new String[]{"Player's Home", "Vaniville Pathway"}, "Route 1"));
-        ALL_NODES.add(new KalosNode("Aquacorde Town", "Central Kalos", CAT_TOWN, 160, 186,
+        ALL_NODES.add(new KalosNode("Aquacorde Town", "Central Kalos", CAT_TOWN, 212, 157,
                 "A riverside town where new Trainers receive their first Pokémon and Pokédex.",
                 new String[]{"Pokémon Shop Terrace", "Starter Cafe"}, "Route 2"));
-        ALL_NODES.add(new KalosNode("Santalune City", "Central Kalos", CAT_TOWN, 190, 140,
+        ALL_NODES.add(new KalosNode("Santalune City", "Central Kalos", CAT_TOWN, 198, 119,
                 "A scenic plaza city built around a large Roselia fountain and the first Kalos Gym.",
                 new String[]{"Pokémon Center", "Santalune Gym (Bug)", "Trainer's School", "Boutique"}, "Route 3"));
-        ALL_NODES.add(new KalosNode("Lumiose City", "Central Kalos", CAT_TOWN, 160, 96,
+        ALL_NODES.add(new KalosNode("Lumiose City", "Central Kalos", CAT_TOWN, 166, 76,
                 "Kalos's vast circular metropolis centered on Prism Tower and the Electric Gym.",
                 new String[]{"Pokémon Center", "Prism Tower Gym (Elec)", "Sycamore Lab", "Café Soleil"}, "Route 4"));
-        ALL_NODES.add(new KalosNode("Camphrier Town", "Central Kalos", CAT_TOWN, 118, 128,
+        ALL_NODES.add(new KalosNode("Camphrier Town", "Central Kalos", CAT_TOWN, 130, 122,
                 "A quiet historic town perched near Shabboneau Castle.",
                 new String[]{"Pokémon Center", "Shabboneau Castle", "Cassius PC Storage"}, "Route 5"));
 
         // Coastal Kalos Towns & Cities
-        ALL_NODES.add(new KalosNode("Parfum Palace", "Coastal Kalos", CAT_TOWN, 118, 90,
+        ALL_NODES.add(new KalosNode("Parfum Palace", "Coastal Kalos", CAT_TOWN, 94, 94,
                 "An opulent estate featuring sculpted gardens, hedges, and ornate Poké Flute grounds.",
                 new String[]{"Grand Courtyard", "Maze Garden"}, "Route 6"));
-        ALL_NODES.add(new KalosNode("Cyllage City", "Coastal Kalos", CAT_TOWN, 72, 150,
+        ALL_NODES.add(new KalosNode("Cyllage City", "Coastal Kalos", CAT_TOWN, 56, 121,
                 "A coastal cycling hub anchored beneath rugged cliffside walls and a Rock-type Gym.",
                 new String[]{"Pokémon Center", "Cyllage Gym (Rock)", "Bike Shop", "Boutique"}, "Route 8"));
-        ALL_NODES.add(new KalosNode("Ambrette Town", "Coastal Kalos", CAT_TOWN, 82, 188,
+        ALL_NODES.add(new KalosNode("Ambrette Town", "Coastal Kalos", CAT_TOWN, 74, 158,
                 "A seaside research port famous for its aquarium and fossil restoration lab.",
                 new String[]{"Pokémon Center", "Fossil Lab", "Ambrette Aquarium", "Hotel"}, "Route 8"));
-        ALL_NODES.add(new KalosNode("Geosenge Town", "Coastal Kalos", CAT_TOWN, 72, 106,
+        ALL_NODES.add(new KalosNode("Geosenge Town", "Coastal Kalos", CAT_TOWN, 29, 97,
                 "A stone-ringed highland town nestled above towering ancient monoliths.",
                 new String[]{"Pokémon Center", "Ancient Stones", "Geosenge Hotel"}, "Route 10"));
-        ALL_NODES.add(new KalosNode("Shalour City", "Coastal Kalos", CAT_TOWN, 72, 66,
+        ALL_NODES.add(new KalosNode("Shalour City", "Coastal Kalos", CAT_TOWN, 50, 74,
                 "A breezy coastal bay town overlooking the Tower of Mastery and Mega Evolution.",
                 new String[]{"Pokémon Center", "Shalour Gym (Fighting)", "Tower of Mastery"}, "Route 11"));
-        ALL_NODES.add(new KalosNode("Coumarine City", "Coastal Kalos", CAT_TOWN, 122, 54,
+        ALL_NODES.add(new KalosNode("Coumarine City", "Coastal Kalos", CAT_TOWN, 110, 62,
                 "A two-tiered harbor and hillside resort linked by a scenic coastal monorail.",
                 new String[]{"Pokémon Center", "Coumarine Gym (Grass)", "Seafront Station"}, "Route 12"));
 
         // Mountain Kalos Towns & Cities
-        ALL_NODES.add(new KalosNode("Laverre City", "Mountain Kalos", CAT_TOWN, 160, 34,
+        ALL_NODES.add(new KalosNode("Laverre City", "Mountain Kalos", CAT_TOWN, 165, 24,
                 "An autumn-toned forest town home to a sprawling ancient tree and Fairy-type Gym.",
                 new String[]{"Pokémon Center", "Laverre Gym (Fairy)", "Boutique", "Poké Ball Factory"}, "Route 14"));
-        ALL_NODES.add(new KalosNode("Dendemille Town", "Mountain Kalos", CAT_TOWN, 212, 54,
+        ALL_NODES.add(new KalosNode("Dendemille Town", "Mountain Kalos", CAT_TOWN, 220, 62,
                 "A cool northern mountain village surrounded by timber windmills.",
                 new String[]{"Pokémon Center", "Move Reminder", "Windmill Terrace"}, "Route 15"));
-        ALL_NODES.add(new KalosNode("Anistar City", "Mountain Kalos", CAT_TOWN, 262, 82,
+        ALL_NODES.add(new KalosNode("Anistar City", "Mountain Kalos", CAT_TOWN, 280, 78,
                 "An eastern crystalline city housing the floating Sundial and Psychic-type Gym.",
                 new String[]{"Pokémon Center", "Anistar Gym (Psychic)", "Sundial Overlook", "Boutique"}, "Route 17"));
-        ALL_NODES.add(new KalosNode("Couriway Town", "Mountain Kalos", CAT_TOWN, 262, 132,
+        ALL_NODES.add(new KalosNode("Couriway Town", "Mountain Kalos", CAT_TOWN, 297, 97,
                 "A waterfall-fed mountain pass town connected by the Kalos Rail Station.",
                 new String[]{"Pokémon Center", "Rail Station", "Terminus Overlook"}, "Route 18"));
-        ALL_NODES.add(new KalosNode("Snowbelle City", "Mountain Kalos", CAT_TOWN, 236, 176,
+        ALL_NODES.add(new KalosNode("Snowbelle City", "Mountain Kalos", CAT_TOWN, 271, 118,
                 "A snow-blanketed alpine city known for evergreen pines and the Ice-type Gym.",
                 new String[]{"Pokémon Center", "Snowbelle Gym (Ice)", "Boutique"}, "Route 20"));
-        ALL_NODES.add(new KalosNode("Kiloude City", "Mountain Kalos", CAT_TOWN, 200, 212,
+        ALL_NODES.add(new KalosNode("Kiloude City", "Mountain Kalos", CAT_TOWN, 240, 193,
                 "A southern island resort reached by train, built for post-game battles and Safari trips.",
                 new String[]{"Pokémon Center", "Battle Maison", "Friend Safari", "Stats Judge"}, "Route 21"));
-        ALL_NODES.add(new KalosNode("Pokémon League", "Mountain Kalos", CAT_TOWN, 220, 114,
+        ALL_NODES.add(new KalosNode("Pokémon League", "Mountain Kalos", CAT_TOWN, 235, 93,
                 "The grand citadel beyond Victory Road where the Elite Four and Champion await.",
                 new String[]{"Pokémon Center", "Hall of Fame", "Victory Road Gate"}, "Route 22"));
 
         // Lumiose Plazas & Boulevards
-        ALL_NODES.add(new KalosNode("Centrico Plaza", "Central Kalos", CAT_PLAZA, 160, 96,
+        ALL_NODES.add(new KalosNode("Centrico Plaza", "Central Kalos", CAT_PLAZA, 166, 76,
                 "The illuminated central square surrounding Lumiose City's Prism Tower.",
                 new String[]{"Prism Tower Gym", "Central Fountain Circle"}, "Route 4"));
-        ALL_NODES.add(new KalosNode("North Boulevard", "Central Kalos", CAT_PLAZA, 160, 82,
+        ALL_NODES.add(new KalosNode("North Boulevard", "Central Kalos", CAT_PLAZA, 166, 64,
                 "Northern ring road leading to Lumiose Station, the Art Museum, and Hotel Richissime.",
                 new String[]{"Lumiose Station", "Kalos Museum", "Gourmet Cab"}, "Route 13"));
-        ALL_NODES.add(new KalosNode("South Boulevard", "Central Kalos", CAT_PLAZA, 160, 110,
+        ALL_NODES.add(new KalosNode("South Boulevard", "Central Kalos", CAT_PLAZA, 166, 88,
                 "Southern ring avenue home to Prof. Sycamore's Lab, Trainer PR Studio, and Cafés.",
                 new String[]{"Sycamore Lab", "Trainer PR Studio", "Pokémon Center"}, "Route 4"));
-        ALL_NODES.add(new KalosNode("Rouge Plaza", "Central Kalos", CAT_PLAZA, 144, 96,
+        ALL_NODES.add(new KalosNode("Rouge Plaza", "Central Kalos", CAT_PLAZA, 154, 76,
                 "Western inner plaza connecting Magenta and North Boulevards.",
                 new String[]{"Loto-ID Center", "Sushi High Roller"}, "Route 5"));
-        ALL_NODES.add(new KalosNode("Bleu Plaza", "Central Kalos", CAT_PLAZA, 176, 96,
+        ALL_NODES.add(new KalosNode("Bleu Plaza", "Central Kalos", CAT_PLAZA, 178, 76,
                 "Eastern inner plaza near Autumnal Avenue and Poké Ball Boutique.",
                 new String[]{"Poké Ball Boutique", "Looker Bureau"}, "Route 16"));
 
         // Routes & Landmarks
-        ALL_NODES.add(new KalosNode("Route 2", "Central Kalos", CAT_ROUTE, 160, 174,
+        ALL_NODES.add(new KalosNode("Route 2", "Central Kalos", CAT_ROUTE, 212, 147,
                 "Avance Trail linking Aquacorde Town north toward Santalune Forest.",
                 new String[]{"Short Grass", "Trainer Tips Sign"}, "Route 2"));
-        ALL_NODES.add(new KalosNode("Santalune Forest", "Central Kalos", CAT_ROUTE, 160, 160,
+        ALL_NODES.add(new KalosNode("Santalune Forest", "Central Kalos", CAT_ROUTE, 212, 137,
                 "Sun-dappled woods rich with early Kalos Bug Pokémon and hidden items.",
                 new String[]{"Woodland Trail", "Shauna Rest Spot"}, "Santalune Forest"));
-        ALL_NODES.add(new KalosNode("Route 3", "Central Kalos", CAT_ROUTE, 174, 150,
+        ALL_NODES.add(new KalosNode("Route 3", "Central Kalos", CAT_ROUTE, 204, 128,
                 "Ouvert Way winding uphill between Santalune Forest and Santalune City.",
                 new String[]{"Tall Grass", "Berry Tree"}, "Route 3"));
-        ALL_NODES.add(new KalosNode("Route 4", "Central Kalos", CAT_ROUTE, 175, 118,
+        ALL_NODES.add(new KalosNode("Route 4", "Central Kalos", CAT_ROUTE, 186, 102,
                 "Parterre Way lined with red and yellow flower beds leading to Lumiose City.",
                 new String[]{"Red Flowers", "Yellow Flowers"}, "Route 4"));
-        ALL_NODES.add(new KalosNode("Route 5", "Central Kalos", CAT_ROUTE, 132, 116,
+        ALL_NODES.add(new KalosNode("Route 5", "Central Kalos", CAT_ROUTE, 144, 104,
                 "Versant Road featuring skate rails and purple flower meadows west of Lumiose.",
                 new String[]{"Purple Flowers", "Skate Rail"}, "Route 5"));
-        ALL_NODES.add(new KalosNode("Route 6", "Coastal Kalos", CAT_ROUTE, 118, 106,
+        ALL_NODES.add(new KalosNode("Route 6", "Coastal Kalos", CAT_ROUTE, 112, 108,
                 "Palais Lane flanked by tall grass walkways leading up to Parfum Palace.",
                 new String[]{"Tall Grass", "Scenic Hedge"}, "Route 6"));
-        ALL_NODES.add(new KalosNode("Route 7", "Coastal Kalos", CAT_ROUTE, 98, 128,
+        ALL_NODES.add(new KalosNode("Route 7", "Coastal Kalos", CAT_ROUTE, 98, 122,
                 "Rivière Walk passing the Day Care Center, Berry Fields, and Battle Chateau.",
                 new String[]{"Kalos Day Care", "Berry Fields", "Battle Chateau"}, "Route 7"));
-        ALL_NODES.add(new KalosNode("Route 8", "Coastal Kalos", CAT_ROUTE, 66, 172,
+        ALL_NODES.add(new KalosNode("Route 8", "Coastal Kalos", CAT_ROUTE, 65, 140,
                 "Muraille Coast running along cliffs overlooking the shimmering western sea.",
                 new String[]{"Coastal Cliffs", "Rocky Beach"}, "Route 8"));
-        ALL_NODES.add(new KalosNode("Route 9", "Coastal Kalos", CAT_ROUTE, 102, 198,
+        ALL_NODES.add(new KalosNode("Route 9", "Coastal Kalos", CAT_ROUTE, 95, 159,
                 "Spikes Passage crossed by Rhyhorn en route to Glittering Cave.",
                 new String[]{"Rhyhorn Trail", "Glittering Cave Gate"}, "Route 9"));
-        ALL_NODES.add(new KalosNode("Route 10", "Coastal Kalos", CAT_ROUTE, 72, 122,
+        ALL_NODES.add(new KalosNode("Route 10", "Coastal Kalos", CAT_ROUTE, 42, 109,
                 "Menhir Trail dotted with standing stones leading north into Geosenge Town.",
                 new String[]{"Menhir Stones", "Flower Patches"}, "Route 10"));
-        ALL_NODES.add(new KalosNode("Route 11", "Coastal Kalos", CAT_ROUTE, 84, 90,
+        ALL_NODES.add(new KalosNode("Route 11", "Coastal Kalos", CAT_ROUTE, 40, 86,
                 "Miroir Way curving toward Reflection Cave and coastal Shalour City.",
                 new String[]{"Grass Terrace", "Reflection Cave"}, "Route 11"));
-        ALL_NODES.add(new KalosNode("Route 12", "Coastal Kalos", CAT_ROUTE, 98, 66,
+        ALL_NODES.add(new KalosNode("Route 12", "Coastal Kalos", CAT_ROUTE, 80, 68,
                 "Fourrage Road crossing green pastures, Azure Bay, and Baa de Mer Ranch.",
                 new String[]{"Baa de Mer Ranch", "Skiddo Pastures"}, "Route 12"));
-        ALL_NODES.add(new KalosNode("Route 13", "Mountain Kalos", CAT_ROUTE, 142, 74,
+        ALL_NODES.add(new KalosNode("Route 13", "Mountain Kalos", CAT_ROUTE, 132, 69,
                 "Lumiose Badlands swept by desert gusts outside Kalos Power Plant.",
                 new String[]{"Kalos Power Plant", "Sand Plains"}, "Route 13"));
-        ALL_NODES.add(new KalosNode("Route 14", "Mountain Kalos", CAT_ROUTE, 158, 56,
+        ALL_NODES.add(new KalosNode("Route 14", "Mountain Kalos", CAT_ROUTE, 165, 44,
                 "Laverre Nature Trail crossing misty swamp boardwalks and eerie woods.",
                 new String[]{"Swamp Walk", "Scary House"}, "Route 14"));
-        ALL_NODES.add(new KalosNode("Route 15", "Mountain Kalos", CAT_ROUTE, 186, 54,
+        ALL_NODES.add(new KalosNode("Route 15", "Mountain Kalos", CAT_ROUTE, 194, 44,
                 "Brun Way through crimson autumn leaves beside Lost Hotel.",
                 new String[]{"Autumn Leaves", "Lost Hotel Ruins"}, "Route 15"));
-        ALL_NODES.add(new KalosNode("Route 16", "Mountain Kalos", CAT_ROUTE, 196, 86,
+        ALL_NODES.add(new KalosNode("Route 16", "Mountain Kalos", CAT_ROUTE, 200, 68,
                 "Mélancolie Path connecting eastern Lumiose toward Dendemille and Lost Hotel.",
                 new String[]{"Fishing House", "Autumn Tall Grass"}, "Route 16"));
-        ALL_NODES.add(new KalosNode("Route 17", "Mountain Kalos", CAT_ROUTE, 240, 74,
+        ALL_NODES.add(new KalosNode("Route 17", "Mountain Kalos", CAT_ROUTE, 250, 70,
                 "Mamoswine Road climbing deep snowy drifts from Dendemille to Anistar.",
                 new String[]{"Mamoswine Trail", "Deep Snow"}, "Route 17"));
-        ALL_NODES.add(new KalosNode("Route 18", "Mountain Kalos", CAT_ROUTE, 260, 114,
+        ALL_NODES.add(new KalosNode("Route 18", "Mountain Kalos", CAT_ROUTE, 289, 88,
                 "Vallée Étroite Way curving past mountain rails and Terminus Cave.",
                 new String[]{"Terminus Cave", "Inverse Battle House"}, "Route 18"));
-        ALL_NODES.add(new KalosNode("Route 19", "Mountain Kalos", CAT_ROUTE, 242, 154,
+        ALL_NODES.add(new KalosNode("Route 19", "Mountain Kalos", CAT_ROUTE, 284, 108,
                 "Grande Vallée Way crossing wooden canyon bridges above misty marshes.",
                 new String[]{"Wooden Bridge", "Marshland"}, "Route 19"));
-        ALL_NODES.add(new KalosNode("Route 20", "Mountain Kalos", CAT_ROUTE, 214, 184,
+        ALL_NODES.add(new KalosNode("Route 20", "Mountain Kalos", CAT_ROUTE, 265, 139,
                 "The Winding Woods leading deeper south into Pokémon Village.",
                 new String[]{"Winding Woods", "Pokémon Village"}, "Route 20"));
-        ALL_NODES.add(new KalosNode("Route 21", "Mountain Kalos", CAT_ROUTE, 226, 154,
+        ALL_NODES.add(new KalosNode("Route 21", "Mountain Kalos", CAT_ROUTE, 254, 117,
                 "Dernière Way linking Snowbelle City to Victory Road through flower meadows.",
                 new String[]{"Alpine Meadow", "Victory Road"}, "Route 21"));
-        ALL_NODES.add(new KalosNode("Route 22", "Central Kalos", CAT_ROUTE, 212, 140,
+        ALL_NODES.add(new KalosNode("Route 22", "Central Kalos", CAT_ROUTE, 217, 117,
                 "Détourner Way leading east from Santalune toward the Pokémon League gate.",
                 new String[]{"Chamber of Emptiness", "Victory Road Gate"}, "Route 22"));
     }

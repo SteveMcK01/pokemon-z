@@ -2735,7 +2735,7 @@ final class PokeZHudOverlay {
                         : (filterMode == KalosTownMapData.FILTER_ROUTES ? 0xff4ade80 : 0xfffacc15);
                 ringPaint.setColor(ringColor);
                 fillPaint.setColor((ringColor & 0x00ffffff) | 0x33000000);
-                float r = dens * 11f;
+                float r = dens * 9f;
                 for (KalosTownMapData.KalosNode n : KalosTownMapData.nodesForFilter(filterMode)) {
                     float cx = (n.mapX / 320f) * w;
                     float cy = (n.mapY / 240f) * h;
@@ -2747,8 +2747,8 @@ final class PokeZHudOverlay {
             if (selectedNode != null) {
                 float sx = (selectedNode.mapX / 320f) * w;
                 float sy = (selectedNode.mapY / 240f) * h;
-                canvas.drawCircle(sx, sy, dens * 14f, selOuterPaint);
-                canvas.drawCircle(sx, sy, dens * 9f, selInnerPaint);
+                canvas.drawCircle(sx, sy, dens * 12.5f, selOuterPaint);
+                canvas.drawCircle(sx, sy, dens * 8f, selInnerPaint);
             }
         }
     }
