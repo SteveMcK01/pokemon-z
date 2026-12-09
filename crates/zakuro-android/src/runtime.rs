@@ -852,6 +852,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     audio = None;
                 }
                 MainEvent::InputAvailable => {
+                    touch_ctrl.set_rail_visible(!one_screen.x_menu_open());
                     let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                     input.read(app, surface.as_ref(), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis);
                     apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
@@ -861,6 +862,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
                         let safe = bridge::safe_rect(ww, wh);
                         let sub_visible = one_screen.bottom_visible(&pz_cfg);
+                        touch_ctrl.set_rail_visible(!one_screen.x_menu_open());
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
                             let in_battle = one_screen.scene() == one_screen::SceneKind::Battle
@@ -1654,6 +1656,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     last_display_key = Some(key);
                 }
             }
+            touch_ctrl.set_rail_visible(!one_screen.x_menu_open());
             match s.present(
                 system,
                 (settings.right_stick == RightStick::Cursor).then_some(input.cursor),

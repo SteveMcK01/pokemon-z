@@ -517,8 +517,8 @@ final class PokeZHudOverlay {
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
         pill.setPadding(dp(10), dp(6), dp(12), dp(6));
-        pill.setBackground(PokeZTheme.glassPanel(activity, 0xeb162a4d, 0xeb0b1529, 0xff4b6a9b, 1, 14));
-        View pin = PokeZTheme.iconView(activity, PokeZTheme.ICON_MAP_PIN, 13, 0xff38bdf8);
+        pill.setBackground(PokeZTheme.glassPanel(activity, 0xea0d192b, 0xea08111f, 0x887dd3fc, 1, 16));
+        View pin = PokeZTheme.iconView(activity, PokeZTheme.ICON_MAP_PIN, 13, 0xff00d4ff);
         LinearLayout.LayoutParams plp = (LinearLayout.LayoutParams) pin.getLayoutParams();
         plp.setMarginEnd(dp(6));
         pill.addView(pin, plp);
@@ -902,9 +902,10 @@ final class PokeZHudOverlay {
             nmTv.setEllipsize(TextUtils.TruncateAt.END);
             row.addView(nmTv, new LinearLayout.LayoutParams(0, -2, 1f));
 
-            int ballIcon = caughtSet.contains(sp) ? PokeZTheme.ICON_POKEBALL : PokeZTheme.ICON_UNCAUGHT_RING;
-            int ballTint = caughtSet.contains(sp) ? 0xffef4444 : (seenSet.contains(sp) ? 0xffd97706 : 0xff94a3b8);
-            View bIv = PokeZTheme.iconView(activity, ballIcon, 13, ballTint);
+            View bIv = caughtSet.contains(sp)
+                    ? PokeZSprites.pokeballIconView(activity, 4, 14)
+                    : PokeZTheme.iconView(activity, PokeZTheme.ICON_UNCAUGHT_RING, 13,
+                            seenSet.contains(sp) ? 0xffd97706 : 0xff94a3b8);
             LinearLayout.LayoutParams bilp = (LinearLayout.LayoutParams) bIv.getLayoutParams();
             bilp.setMarginEnd(dp(5));
             row.addView(bIv, bilp);
@@ -1947,46 +1948,37 @@ final class PokeZHudOverlay {
             return;
         }
 
-        // Mockup #1 & #2: Classic Right-Side Vertical Side Panel triggered by X Button
-        int outerBorder = (cfg.uiTheme == 0) ? 0xffeab308 : 0xff38bdf8;
+        // Sheet 1 #02 & Sheet 4: Full-height docked right Classic Side Menu over 40% dimmed overworld scrim
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
-        int screenH = activity.getResources().getDisplayMetrics().heightPixels;
-        int cardW = Math.max(dp(224), Math.min(dp(268), screenW / 2));
-        int maxCardH = Math.max(dp(240), screenH - dp(76));
+        int drawerW = Math.max(dp(220), Math.min(dp(286), Math.round(screenW * 0.33f)));
+
+        LinearLayout container = new LinearLayout(activity);
+        container.setOrientation(LinearLayout.HORIZONTAL);
+
+        View scrim = new View(activity);
+        scrim.setBackgroundColor(0x66060d1a);
+        scrim.setOnClickListener(v -> PokeZCompanion.nativeUiAction(46));
+        container.addView(scrim, new LinearLayout.LayoutParams(0, -1, 1f));
+
+        LinearLayout drawer = new LinearLayout(activity);
+        drawer.setOrientation(LinearLayout.VERTICAL);
+        drawer.setBackground(PokeZTheme.kalosSideDrawerBg(activity));
+        drawer.setPadding(dp(12), dp(14), dp(12), dp(12));
 
         ScrollView scrollWrap = new ScrollView(activity);
         scrollWrap.setVerticalScrollBarEnabled(false);
 
-        LinearLayout panel = new LinearLayout(activity);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackground(PokeZTheme.glassPanel(activity, 0xf5152c54, 0xf509152b, outerBorder, 2, 14));
-        panel.setPadding(dp(10), dp(8), dp(10), dp(9));
+        LinearLayout stack = new LinearLayout(activity);
+        stack.setOrientation(LinearLayout.VERTICAL);
 
-        LinearLayout hdrStrip = new LinearLayout(activity);
-        hdrStrip.setGravity(Gravity.CENTER_VERTICAL);
-        hdrStrip.setPadding(dp(2), 0, dp(2), dp(5));
-        hdrStrip.addView(txt("KALOS MENU", 10, 0xfffacc15, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        hdrStrip.addView(txt("POKÉMON Z", 9, 0xff93c5fd, true));
-        panel.addView(hdrStrip);
-
-        View goldRule = new View(activity);
-        goldRule.setBackgroundColor((outerBorder & 0x00FFFFFF) | 0x88000000);
-        LinearLayout.LayoutParams grp = new LinearLayout.LayoutParams(-1, dp(1));
-        grp.bottomMargin = dp(6);
-        panel.addView(goldRule, grp);
-
-        // Main Classic Vertical Button List (matching Mockup #1 panel order)
+        // 8 offline-first Classic Side Menu items
         String[] labels = {
             "Pokédex", "Pokémon", "Bag", "Trainer Card",
-            "Save", "Pokémon-Amie", "Super Training", "PSS", "Options"
+            "Save", "Pokémon-Amie", "Super Training", "Options"
         };
         int[] iconIds = {
             PokeZTheme.ICON_POKEDEX, PokeZTheme.ICON_POKEBALL, PokeZTheme.ICON_BAG, PokeZTheme.ICON_TRAINER_CARD,
-            PokeZTheme.ICON_SAVE, PokeZTheme.ICON_AMIE, PokeZTheme.ICON_SUPER_TRAINING, PokeZTheme.ICON_PSS, PokeZTheme.ICON_SETTINGS
-        };
-        int[] accents = {
-            0xffef4444, 0xff22c55e, 0xfff59e0b, 0xff3b82f6,
-            0xff38bdf8, 0xfff472b6, 0xff14b8a6, 0xffeab308, 0xff64748b
+            PokeZTheme.ICON_SAVE, PokeZTheme.ICON_AMIE, PokeZTheme.ICON_SUPER_TRAINING, PokeZTheme.ICON_SETTINGS
         };
         Runnable[] actions = {
             () -> { if (hostActions != null) hostActions.openMenuHub(1, true); },
@@ -1996,7 +1988,6 @@ final class PokeZHudOverlay {
             () -> PokeZCompanion.nativeUiAction(51),
             () -> PokeZCompanion.nativeUiAction(49),
             () -> PokeZCompanion.nativeUiAction(50),
-            () -> PokeZCompanion.nativeUiAction(48),
             () -> {
                 PokeZCompanion.nativeUiAction(46);
                 if (hostActions != null) hostActions.openSettings();
@@ -2008,55 +1999,52 @@ final class PokeZHudOverlay {
             LinearLayout rowBtn = new LinearLayout(activity);
             rowBtn.setOrientation(LinearLayout.HORIZONTAL);
             rowBtn.setGravity(Gravity.CENTER_VERTICAL);
-            rowBtn.setBackground(PokeZTheme.classicMenuCard(activity, accents[i]));
-            rowBtn.setPadding(dp(8), dp(6), dp(10), dp(6));
+            rowBtn.setBackground(PokeZTheme.kalosSideMenuBtn(activity));
+            rowBtn.setPadding(dp(12), dp(9), dp(12), dp(9));
             rowBtn.setOnClickListener(v -> act.run());
 
-            LinearLayout iconChip = new LinearLayout(activity);
-            iconChip.setGravity(Gravity.CENTER);
-            int chipBg = (accents[i] & 0x00FFFFFF) | 0x26000000;
-            iconChip.setBackground(boxBg(chipBg, 0, 0, 13));
-            iconChip.addView(PokeZTheme.iconView(activity, iconIds[i], 18, accents[i]));
-            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(26), dp(26));
-            ilp.setMarginEnd(dp(9));
-            rowBtn.addView(iconChip, ilp);
+            View ic = PokeZTheme.iconView(activity, iconIds[i], 18, 0xffffffff);
+            LinearLayout.LayoutParams ilp = (LinearLayout.LayoutParams) ic.getLayoutParams();
+            ilp.setMarginEnd(dp(10));
+            rowBtn.addView(ic, ilp);
 
-            rowBtn.addView(txt(labels[i], 13, 0xff0f172a, true), new LinearLayout.LayoutParams(0, -2, 1f));
-            rowBtn.addView(txt("›", 14, 0xff94a3b8, true));
+            TextView lbl = txt(labels[i], 13f, 0xffffffff, true);
+            lbl.setShadowLayer(2f, 0f, dp(1), 0x88000000);
+            rowBtn.addView(lbl, new LinearLayout.LayoutParams(0, -2, 1f));
 
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-            if (i > 0) rlp.topMargin = dp(5);
-            panel.addView(rowBtn, rlp);
+            if (i > 0) rlp.topMargin = dp(6);
+            stack.addView(rowBtn, rlp);
         }
 
         // Compact Kalos Z Utility Row: PC Box | Wardrobe | HM Moves
         LinearLayout utilRow = new LinearLayout(activity);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
-        utilRow.setPadding(0, dp(7), 0, 0);
+        utilRow.setPadding(0, dp(10), 0, 0);
         TextView pcBtn = actionPill("PC Box", KALOS_NAVY, 0xff3b82f6, () -> {
             if (hostActions != null) hostActions.openMenuHub(3, true);
         });
-        pcBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 7));
+        pcBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
         TextView wardBtn = actionPill("Wardrobe", KALOS_NAVY, 0xff3b82f6, () -> {
             PokeZCompanion.nativeUiAction(46);
             if (hostActions != null) hostActions.openWardrobe();
         });
-        wardBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 7));
+        wardBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
         TextView hmBtn = actionPill(xMenuHmOpen ? "HM ▲" : "HM ▾",
                 xMenuHmOpen ? KALOS_BLUE : 0xff1e293b, 0xff38bdf8, () -> {
                     xMenuHmOpen = !xMenuHmOpen;
                     renderXMenu();
                 });
         hmBtn.setBackground(PokeZTheme.glossButton(activity,
-                xMenuHmOpen ? 0xff2563eb : 0xff1e3a8a, 0xff162954, 0xff38bdf8, 7));
+                xMenuHmOpen ? 0xff2563eb : 0xff1e3a8a, 0xff162954, 0xff38bdf8, 8));
         utilRow.addView(pcBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
-        wlp.setMarginStart(dp(4));
+        wlp.setMarginStart(dp(5));
         utilRow.addView(wardBtn, wlp);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, -2, 1f);
-        hlp.setMarginStart(dp(4));
+        hlp.setMarginStart(dp(5));
         utilRow.addView(hmBtn, hlp);
-        panel.addView(utilRow);
+        stack.addView(utilRow);
 
         if (xMenuHmOpen) {
             LinearLayout hmDrawer = new LinearLayout(activity);
@@ -2064,7 +2052,7 @@ final class PokeZHudOverlay {
             hmDrawer.setBackground(boxBg(0xff0f172a, 0xff334155, 1, 8));
             hmDrawer.setPadding(dp(5), dp(5), dp(5), dp(5));
             LinearLayout.LayoutParams hdlp = new LinearLayout.LayoutParams(-1, -2);
-            hdlp.topMargin = dp(5);
+            hdlp.topMargin = dp(6);
 
             String[] hmNames = {"Fly", "Surf", "Cut", "Strength", "Rock Smash", "Waterfall", "Dig", "Flash", "Sweet Scent"};
             int[] hmIds = {19, 57, 15, 70, 249, 127, 91, 148, 230};
@@ -2087,25 +2075,24 @@ final class PokeZHudOverlay {
                 }
                 hmDrawer.addView(hmRow);
             }
-            panel.addView(hmDrawer, hdlp);
+            stack.addView(hmDrawer, hdlp);
         }
 
-        // Bottom Footer: Ⓑ Close Menu
-        TextView closeBtn = actionPill("Ⓑ  Close Menu", 0xff1e293b, 0xff64748b,
+        scrollWrap.addView(stack, new LinearLayout.LayoutParams(-1, -2));
+        drawer.addView(scrollWrap, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        // Pinned Footer: Ⓑ Close Menu
+        TextView closeBtn = actionPill("Ⓑ  Close Menu", 0xff1e293b, 0x887dd3fc,
                 () -> PokeZCompanion.nativeUiAction(46));
-        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xff334155, 0xff1e293b, 0xff64748b, 9));
+        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xff28426b, 0xff162742, 0x887dd3fc, 10));
+        closeBtn.setTextSize(11.5f);
         closeBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
-        clp.topMargin = dp(7);
-        panel.addView(closeBtn, clp);
+        clp.topMargin = dp(8);
+        drawer.addView(closeBtn, clp);
 
-        scrollWrap.addView(panel, new LinearLayout.LayoutParams(cardW, -2));
-        panel.measure(
-                View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int desiredH = panel.getMeasuredHeight();
-        int finalH = desiredH > maxCardH ? maxCardH : -2;
-        xMenuRoot.addView(scrollWrap, new LinearLayout.LayoutParams(cardW, finalH));
+        container.addView(drawer, new LinearLayout.LayoutParams(drawerW, -1));
+        xMenuRoot.addView(container, new LinearLayout.LayoutParams(-1, -1));
         xMenuRoot.setVisibility(View.VISIBLE);
         syncTouchable(xMenuRoot, true);
     }

@@ -236,6 +236,7 @@ pub struct TouchController {
     joy_vis_vec: [f32; 2],
     skates_mode: bool,
     dpad_mode: bool,
+    rail_visible: bool,
     stylus_xy: Option<(f32, f32)>,
     pending_actions: TouchActions,
     layout: TouchLayout,
@@ -250,6 +251,7 @@ impl Default for TouchController {
             joy_vis_vec: [0.0, 0.0],
             skates_mode: false,
             dpad_mode: false,
+            rail_visible: true,
             stylus_xy: None,
             pending_actions: TouchActions::default(),
             layout: TouchLayout::default(),
@@ -336,26 +338,32 @@ impl TouchController {
         std::mem::take(&mut self.pending_actions)
     }
 
+    pub fn set_rail_visible(&mut self, visible: bool) {
+        self.rail_visible = visible;
+    }
+
     pub fn update_layout(&mut self, ww: f32, wh: f32, safe: [f32; 4], cfg: &PokeZConfig) {
         self.layout = TouchLayout::compute(ww, wh, safe, cfg.touch_scale);
     }
 
     fn classify_down(&self, x: f32, y: f32, touch_visible: bool) -> FingerRole {
         let l = &self.layout;
-        if hit_rect(&l.menu_btn, x, y, 8.0) {
-            return FingerRole::MenuBtn;
-        }
-        if hit_rect(&l.ff_btn, x, y, 8.0) {
-            return FingerRole::FfBtn;
-        }
-        if hit_rect(&l.pip_btn, x, y, 8.0) {
-            return FingerRole::PipBtn;
-        }
-        if hit_rect(&l.skates_btn, x, y, 8.0) {
-            return FingerRole::SkatesBtn;
-        }
-        if hit_rect(&l.stick_mode_btn, x, y, 8.0) {
-            return FingerRole::StickModeBtn;
+        if self.rail_visible {
+            if hit_rect(&l.menu_btn, x, y, 8.0) {
+                return FingerRole::MenuBtn;
+            }
+            if hit_rect(&l.ff_btn, x, y, 8.0) {
+                return FingerRole::FfBtn;
+            }
+            if hit_rect(&l.pip_btn, x, y, 8.0) {
+                return FingerRole::PipBtn;
+            }
+            if hit_rect(&l.skates_btn, x, y, 8.0) {
+                return FingerRole::SkatesBtn;
+            }
+            if hit_rect(&l.stick_mode_btn, x, y, 8.0) {
+                return FingerRole::StickModeBtn;
+            }
         }
         if touch_visible {
             if hit_circle(&l.dpad, x, y, 1.28) {
@@ -589,13 +597,13 @@ impl TouchController {
         }
 
         // Thin 5-icon right utility sidebar: [Menu ≡, FF ⏩, Touchpad, Skates, Stick/D-Pad]
-        {
+        if self.rail_visible {
             b.push_pill(
                 &l.rail_bg,
                 l.rail_bg.hw * 0.72,
                 thick * 0.90,
-                [0.08, 0.14, 0.24, 0.84],
-                [0.36, 0.52, 0.78, 0.78],
+                [0.07, 0.13, 0.23, 0.86],
+                [0.38, 0.56, 0.80, 0.80],
             );
             let pip_open = if cfg.one_screen_mode {
                 sub_visible
@@ -609,8 +617,14 @@ impl TouchController {
                 (&l.skates_btn, self.skates_mode, [0.24, 0.92, 0.58], 3),
                 (&l.stick_mode_btn, self.dpad_mode, [0.46, 0.82, 1.0], 4),
             ];
-            for (rc, active, tint, kind) in rail_slots {
-                if active {
+            for (idx, (rc, active, tint, kind)) in rail_slots.iter().enumerate() {
+                if idx > 0 {
+                    let prev_y = rail_slots[idx - 1].0.cy;
+                    let div_y = (prev_y + rc.cy) * 0.5;
+                    let hw = l.rail_bg.hw * 0.62;
+                    b.push_line(l.rail_bg.cx - hw, div_y, l.rail_bg.cx + hw, div_y, thick * 0.45, [0.45, 0.62, 0.86, 0.34]);
+                }
+                if *active {
                     b.push_pill(
                         rc,
                         rc.hh * 0.45,
@@ -619,7 +633,7 @@ impl TouchController {
                         [tint[0], tint[1], tint[2], 0.92],
                     );
                 }
-                let col = if active {
+                let col = if *active {
                     [tint[0], tint[1], tint[2], 0.98]
                 } else {
                     [0.92, 0.95, 1.0, 0.88]
@@ -688,59 +702,48 @@ impl TouchController {
                     b.push_circle(cx, cy, r * 0.18, [0.06, 0.08, 0.10, 0.62 * op]);
                     b.push_ring(cx, cy, r * 0.18, thick * 0.75, [0.46, 0.52, 0.58, 0.42 * op]);
                 }
-            } else if self.skates_mode {
-                b.push_ring(l.dpad.cx, l.dpad.cy, l.dpad.r * 1.03, thick * 1.35, [0.24, 0.92, 0.64, 0.82 * op]);
+            } else {
+                // Translucent frosted travel guide ring behind the Poké Ball joystick
+                b.push_circle(l.dpad.cx, l.dpad.cy, l.dpad.r * 1.10, [0.05, 0.10, 0.18, 0.22 * op]);
+                b.push_ring(
+                    l.dpad.cx,
+                    l.dpad.cy,
+                    l.dpad.r * 1.10,
+                    if self.skates_mode { thick * 1.45 } else { thick * 0.95 },
+                    if self.skates_mode { [0.24, 0.92, 0.64, 0.85 * op] } else { [0.80, 0.90, 1.0, 0.36 * op] },
+                );
             }
 
-            // Face buttons: Poké Ball split-ring A, B, X, Y
+            // Face buttons: glossy translucent glass orbs A, B, X, Y (matches db3c56e0.jpg)
             {
                 const FACE_BITS: [u32; 4] = [bits::A, bits::B, bits::X, bits::Y];
                 const LABELS: [char; 4] = ['A', 'B', 'X', 'Y'];
                 const COLS: [[f32; 3]; 4] = [
-                    [0.24, 0.82, 0.52],
-                    [0.92, 0.32, 0.36],
-                    [0.32, 0.62, 0.96],
-                    [0.92, 0.74, 0.24],
+                    [0.20, 0.78, 0.48], // A emerald
+                    [0.88, 0.28, 0.34], // B crimson
+                    [0.26, 0.56, 0.94], // X cobalt
+                    [0.90, 0.72, 0.22], // Y amber
                 ];
                 for i in 0..4 {
                     let pressed = (m & FACE_BITS[i]) != 0;
                     let c = &l.face[i];
-                    if pokedex {
-                        let dome_a = (if pressed { 0.78 } else { 0.44 }) * op;
-                        let bot_a = (if pressed { 0.70 } else { 0.36 }) * op;
-                        b.push_half_circle(c.cx, c.cy, c.r, true, [0.80, 0.11, 0.16, dome_a]);
-                        b.push_half_circle(c.cx, c.cy, c.r, false, [0.90, 0.93, 0.96, bot_a]);
-                        b.push_line(c.cx - c.r * 0.95, c.cy, c.cx + c.r * 0.95, c.cy, thick * 1.15, [0.10, 0.12, 0.15, 0.76 * op]);
-                        b.push_circle(c.cx, c.cy, c.r * 0.34, [0.12, 0.15, 0.18, (if pressed { 0.88 } else { 0.64 }) * op]);
-                        b.push_ring(
-                            c.cx,
-                            c.cy,
-                            c.r * 0.34,
-                            thick * 0.75,
-                            if pressed { [COLS[i][0], COLS[i][1], COLS[i][2], 0.95 * op] } else { [0.88, 0.91, 0.95, 0.78 * op] },
-                        );
-                        b.push_ring(
-                            c.cx,
-                            c.cy,
-                            c.r,
-                            thick * 1.05,
-                            if pressed { [COLS[i][0], COLS[i][1], COLS[i][2], 0.98 * op] } else { [0.92, 0.94, 0.96, 0.80 * op] },
-                        );
-                        b.draw_glyph_shadowed(
-                            LABELS[i],
-                            c.cx,
-                            c.cy,
-                            c.r * 0.74,
-                            thick * 1.25,
-                            if pressed { [1.0, 1.0, 1.0, 0.98 * op] } else { [COLS[i][0], COLS[i][1], COLS[i][2], 0.96 * op] },
-                        );
+                    let fa = (if pressed { 0.78 } else { 0.42 }) * op;
+                    let rim = if pressed {
+                        [0.96, 0.99, 1.0, 0.98 * op]
                     } else {
-                        let fa = (if pressed { 0.65 } else { 0.30 }) * op;
-                        let ba = (if pressed { 0.95 } else { 0.68 }) * op;
-                        b.push_circle(c.cx, c.cy, c.r, [COLS[i][0], COLS[i][1], COLS[i][2], fa]);
-                        b.push_ring(c.cx, c.cy, c.r, thick * 1.1, [COLS[i][0], COLS[i][1], COLS[i][2], ba]);
-                        b.draw_glyph_shadowed(LABELS[i], c.cx, c.cy, c.r * 0.72, thick * 1.2, [0.96, 0.98, 1.0, (if pressed { 0.98 } else { 0.85 }) * op]);
-                    }
+                        [0.75 + COLS[i][0] * 0.25, 0.78 + COLS[i][1] * 0.22, 0.82 + COLS[i][2] * 0.18, 0.82 * op]
+                    };
+                    b.push_circle(c.cx, c.cy, c.r, [COLS[i][0], COLS[i][1], COLS[i][2], fa]);
+                    b.push_ring(c.cx, c.cy, c.r * 0.86, thick * 0.55, [1.0, 1.0, 1.0, (if pressed { 0.32 } else { 0.16 }) * op]);
+                    b.push_ring(c.cx, c.cy, c.r, thick * 1.15, rim);
+                    b.draw_glyph_shadowed(
+                        LABELS[i],
+                        c.cx,
+                        c.cy,
+                        c.r * 0.78,
+                        thick * 1.25,
+                        [0.98, 0.99, 1.0, (if pressed { 1.0 } else { 0.94 }) * op],
+                    );
                 }
             }
 
@@ -758,7 +761,7 @@ impl TouchController {
                     let (fill, rim) = if pokedex {
                         (
                             if down { [0.18, 0.68, 0.92, 0.82 * op] } else { [0.11, 0.15, 0.20, 0.66 * op] },
-                            if down { [0.46, 0.92, 1.00, 0.96 * op] } else { [0.84, 0.22, 0.28, 0.82 * op] },
+                            if down { [0.46, 0.92, 1.00, 0.96 * op] } else { [0.86, 0.28, 0.34, 0.84 * op] },
                         )
                     } else {
                         (
@@ -1432,6 +1435,15 @@ mod tests {
         ctrl.pointer_down(9, l.menu_btn.cx, l.menu_btn.cy, ww, wh, safe, &cfg, true);
         ctrl.pointer_up(9, l.menu_btn.cx, l.menu_btn.cy, true);
         assert!(ctrl.take_actions().open_menu);
+
+        // Hiding rail disables rail hit-testing (e.g. during Battle & Classic X-Menu)
+        ctrl.set_rail_visible(false);
+        ctrl.pointer_down(10, l.ff_btn.cx, l.ff_btn.cy, ww, wh, safe, &cfg, true);
+        ctrl.pointer_up(10, l.ff_btn.cx, l.ff_btn.cy, true);
+        assert!(!ctrl.take_actions().toggled_ff);
+        ctrl.pointer_down(11, l.menu_btn.cx, l.menu_btn.cy, ww, wh, safe, &cfg, true);
+        ctrl.pointer_up(11, l.menu_btn.cx, l.menu_btn.cy, true);
+        assert!(!ctrl.take_actions().open_menu);
     }
 
     #[test]

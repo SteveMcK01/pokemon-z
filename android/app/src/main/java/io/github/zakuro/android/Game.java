@@ -262,7 +262,7 @@ public final class Game extends NativeActivity {
         panel(pokezHud.battleTopView(), android.view.Gravity.TOP | android.view.Gravity.FILL_HORIZONTAL, false, -1, -2, 0, dp(8));
         panel(pokezHud.repelBannerView(), android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL, false, -2, -2, 0, dp(8));
         panel(pokezHud.battleDockView(), android.view.Gravity.BOTTOM | android.view.Gravity.FILL_HORIZONTAL, false, -1, -2, 0, settings.flag("touch_controls") ? dp(58) : 0);
-        panel(pokezHud.xMenuView(), android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL, false, -2, -2, dp(10), 0);
+        panel(pokezHud.xMenuView(), android.view.Gravity.FILL, false, -1, -1, 0, 0);
         if (settings.flag("touch_controls")) {
             android.widget.LinearLayout controls = new android.widget.LinearLayout(this);
             String[] labels={"L","↑","↓","←","→","Select","Start","Y","X","B","A","R","ZL","ZR","L3","R3"};

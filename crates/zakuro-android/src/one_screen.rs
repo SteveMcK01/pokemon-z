@@ -368,18 +368,10 @@ pub fn effective_display(
         let window_aspect = w / h;
         let top_aspect = out.top_width / 240.0;
         if in_battle && cfg.native_gen6_ui && window_aspect < top_aspect - 0.02 {
-            let height_frac = window_aspect / top_aspect;
-            let top_size = if height_frac > 0.73 {
-                ((0.73 * top_aspect / window_aspect) * 100.0)
-                    .floor()
-                    .clamp(65.0, 100.0) as i32
-            } else {
-                100
-            };
             out.layout = Layout::Custom;
-            out.top_x = ((100 - top_size) / 2).clamp(0, 50);
+            out.top_x = 0;
             out.top_y = 0;
-            out.top_size = top_size;
+            out.top_size = 100;
             out.bottom_x = 0;
             out.bottom_y = 0;
             out.bottom_size = 0;
@@ -722,15 +714,14 @@ mod tests {
         assert!((battle_places[0].0.y - 0.0).abs() < 0.01);
         assert_eq!(crate::geometry::touch(&battle_fold, 2160, 1848, 1080.0, 1600.0), None);
 
-        // Battle on wider Fold inner screen (2208x1768) caps height <= ~73% to protect Fennekin's EXP bar
+        // Battle on wider Fold inner screen (2208x1768) keeps full-width edge-to-edge (no pillarboxes) flush at top
         let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, true);
         assert_eq!(battle_wide_fold.layout, Layout::Custom);
-        assert!(battle_wide_fold.top_size < 100);
-        assert_eq!(battle_wide_fold.top_y, 0);
+        assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (0, 0, 100));
         let wide_fold_places = crate::geometry::places(&battle_wide_fold, 2208, 1768, false);
         assert_eq!(wide_fold_places.len(), 1);
         assert!((wide_fold_places[0].0.y - 0.0).abs() < 0.01);
-        assert!(wide_fold_places[0].0.height <= 1768.0 * 0.735);
+        assert!((wide_fold_places[0].0.width - 2208.0).abs() < 0.01);
 
         // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
         let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, true);

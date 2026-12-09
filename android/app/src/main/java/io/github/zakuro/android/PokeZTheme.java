@@ -285,6 +285,35 @@ final class PokeZTheme {
         return ld;
     }
 
+    static Drawable kalosSideDrawerBg(Context ctx) {
+        GradientDrawable hairline = new GradientDrawable();
+        hairline.setColor(0x667dd3fc);
+        GradientDrawable navyBody = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xf20d1a30, 0xfa07101e});
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{hairline, navyBody});
+        ld.setLayerInset(1, Math.max(1, dp(ctx, 1)), 0, 0, 0);
+        return ld;
+    }
+
+    static Drawable kalosSideMenuBtn(Context ctx) {
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xeb2b589c, 0xeb1c3e73});
+        base.setCornerRadius(dp(ctx, 10));
+        base.setStroke(Math.max(1, dp(ctx, 1.2f)), 0x997dd3fc);
+
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x28ffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, 9));
+
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{base, sheen});
+        int ins = Math.max(1, dp(ctx, 1));
+        ld.setLayerInset(1, ins, ins, ins, dp(ctx, 16));
+        return ld;
+    }
+
     static GradientDrawable battleLightStatusPlate(Context ctx, int accentColor) {
         int strokeC = (mixColor(0xff334155, accentColor, 0.22f) & 0x00FFFFFF) | 0xcc000000;
         GradientDrawable d = new GradientDrawable(
