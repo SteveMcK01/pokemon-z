@@ -502,7 +502,7 @@ fn apply_touch_actions(
 ) {
     let actions = touch_ctrl.take_actions();
     if actions.toggled_pad {
-        if pz_cfg.battle_auto_hide && one_screen.scene() == one_screen::SceneKind::Battle {
+        if pz_cfg.battle_auto_hide && one_screen.effective_scene() == one_screen::SceneKind::Battle {
             let shown = one_screen.toggle_battle_pad();
             platform::message(
                 app,
@@ -862,9 +862,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
                         let safe = bridge::safe_rect(ww, wh);
                         let sub_visible = one_screen.bottom_visible(&pz_cfg);
+                        let eff_scene = one_screen.effective_scene();
                         touch_ctrl.set_rail_visible(
                             !one_screen.x_menu_open()
-                                && one_screen.scene() != one_screen::SceneKind::TownMap,
+                                && eff_scene != one_screen::SceneKind::TownMap
+                                && !eff_scene.is_sheet3_scene(),
                         );
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
@@ -875,9 +877,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 &pz_cfg,
                                 sub_visible,
                                 active_aspect,
-                                one_screen.scene(),
+                                eff_scene,
                             );
-                            if one_screen.scene() == one_screen::SceneKind::TownMap {
+                            if eff_scene.is_split_left_43() {
                                 let (rx, ry, rw, rh) = one_screen::compute_custom_bottom_rect(
                                     &desired,
                                     ww as u32,
@@ -1524,12 +1526,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
         }
         one_screen.drain_requests();
+        let eff_scene = one_screen.effective_scene();
         one_screen::publish_ui_state(
             in_battle,
             one_screen.x_menu_open(),
             one_screen.bottom_visible(&pz_cfg),
             field_ctrl.is_macro_busy(),
-            one_screen.scene(),
+            eff_scene,
             field_ctrl.is_fly_mode_active(),
         );
         if let Some(msg) = zone_tracker.sync(
@@ -1673,6 +1676,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
             let safe = bridge::safe_rect(ww, wh);
             let sub_visible = one_screen.bottom_visible(&pz_cfg);
+            let eff_scene = one_screen.effective_scene();
             if second.is_none() {
                 let desired = one_screen::effective_display(
                     &geometry::display(&settings, false, false),
@@ -1681,9 +1685,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     &pz_cfg,
                     sub_visible,
                     active_aspect,
-                    one_screen.scene(),
+                    eff_scene,
                 );
-                if one_screen.scene() == one_screen::SceneKind::TownMap {
+                if eff_scene.is_split_left_43() {
                     let (rx, ry, rw, rh) =
                         one_screen::compute_custom_bottom_rect(&desired, ww as u32, wh as u32);
                     one_screen::publish_town_map_rect(rx, ry, rw, rh, ww as i32, wh as i32);
@@ -1696,7 +1700,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
             touch_ctrl.set_rail_visible(
                 !one_screen.x_menu_open()
-                    && one_screen.scene() != one_screen::SceneKind::TownMap,
+                    && eff_scene != one_screen::SceneKind::TownMap
+                    && !eff_scene.is_sheet3_scene(),
             );
             match s.present(
                 system,

@@ -857,19 +857,55 @@ impl FieldAndBattleController {
                     self.macro_queue.clear();
                     self.macro_queue.extend(build_button_tap_macro(PadState::B));
                 }
-                48 | 49 | 50 => {
+                48..=50 => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
+                    let mode = (ui_act - 47) as u8; // 48->1 (PSS), 49->2 (Amie), 50->3 (SuperTrainingHub)
+                    crate::one_screen::request_sheet3_mode(mode);
                     if was_x_open {
                         self.macro_queue.clear();
                         self.macro_queue.extend(build_button_tap_macro(PadState::B));
                     }
                     toast = Some(match ui_act {
-                        48 => "Opened classic 3DS PSS screen".to_owned(),
-                        49 => "Opened classic 3DS Pokémon-Amie — use top arrows if needed".to_owned(),
-                        _ => "Opened classic 3DS Super Training — use top arrows if needed".to_owned(),
+                        48 => "Opened Offline PSS · Tap L/R tabs to browse O-Powers & Holo Caster".to_owned(),
+                        49 => "Opened Pokémon-Amie · Tap top arrows if switching from PSS/ST".to_owned(),
+                        _ => "Opened Super Training Hub · Tap top arrows if switching from PSS/Amie".to_owned(),
                     });
+                }
+                53 => {
+                    crate::one_screen::request_sheet3_mode(0);
+                    crate::one_screen::request_raw_bottom(false);
+                    toast = Some("Returned to Overworld".to_owned());
+                }
+                54 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro((18, 14)));
+                }
+                55 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro((302, 14)));
+                }
+                56 => {
+                    let stitched = crate::one_screen::toggle_amie_stitched();
+                    toast = Some(if stitched {
+                        "Amie: Stitched 2-Screen Minigame Canvas".to_owned()
+                    } else {
+                        "Amie: Full-Screen 1:1 Touch View".to_owned()
+                    });
+                }
+                57 => {
+                    let hud_on = crate::one_screen::toggle_arena_top_hud();
+                    toast = Some(if hud_on {
+                        "Arena Timer/Score HUD: Shown".to_owned()
+                    } else {
+                        "Arena Timer/Score HUD: Hidden (Max Shooter View)".to_owned()
+                    });
+                }
+                58 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro((160, 220)));
+                    toast = Some("Selecting Regimen…".to_owned());
                 }
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
@@ -961,6 +997,9 @@ mod tests {
             form: 0,
             gender: 0,
             friendship: 70,
+            affection: 0,
+            fullness: 0,
+            enjoyment: 0,
             tid: 12345,
             ot_name: "Calem".to_owned(),
             ribbon_count: 0,

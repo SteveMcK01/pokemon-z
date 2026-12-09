@@ -252,6 +252,10 @@ public final class Game extends NativeActivity {
             @Override public void openWardrobe() { openWardrobeDirect(); }
             @Override public void openEmulatorSettings() { openEmulatorSettingsDirect(); }
             @Override public void openMenuHub(int initialTab, boolean openedByXButton) { openMenuHubDirect(initialTab, openedByXButton); }
+            @Override public void setShieldHeld(boolean held) {
+                if (held) touchMask |= 512; else touchMask &= ~512;
+                nativeTouch(touchMask, -1, -1);
+            }
         });
         panel(pokezHud.locationView(), android.view.Gravity.TOP | android.view.Gravity.START, false, -2, -2, dp(10), dp(10));
         panel(pokezHud.pipView(), android.view.Gravity.TOP | android.view.Gravity.END, true, -2, -2, dp(10), dp(10));

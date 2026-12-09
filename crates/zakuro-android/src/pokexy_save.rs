@@ -343,6 +343,9 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
     let ot_name = read_utf16_string(&buf[0xB0..0xCA]);
     let ribbon_count: u8 = buf[0x30..0x36].iter().map(|b| b.count_ones() as u8).sum();
     let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
+    let affection = if is_egg { 0 } else if handler == 0 { buf[0xCB] } else { buf[0xA3] };
+    let fullness = if is_egg { 0 } else { buf[0xAE] };
+    let enjoyment = if is_egg { 0 } else { buf[0xAF] };
     let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
     let friendship = if is_egg { 0 } else { friendship_or_cycles };
     let egg_steps = (egg_cycles as u32) * 256;
@@ -360,6 +363,9 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
         form,
         gender,
         friendship,
+        affection,
+        fullness,
+        enjoyment,
         tid,
         ot_name,
         ribbon_count,
@@ -812,6 +818,9 @@ pub struct PartyMonSummary {
     pub form: u8,
     pub gender: u8,
     pub friendship: u8,
+    pub affection: u8,
+    pub fullness: u8,
+    pub enjoyment: u8,
     pub tid: u16,
     pub ot_name: String,
     pub ribbon_count: u8,
@@ -938,6 +947,9 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
     let ot_name = read_utf16_string(&buf[0xB0..0xCA]);
     let ribbon_count: u8 = buf[0x30..0x36].iter().map(|b| b.count_ones() as u8).sum();
     let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
+    let affection = if is_egg { 0 } else if handler == 0 { buf[0xCB] } else { buf[0xA3] };
+    let fullness = if is_egg { 0 } else { buf[0xAE] };
+    let enjoyment = if is_egg { 0 } else { buf[0xAF] };
     let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
     let friendship = if is_egg { 0 } else { friendship_or_cycles };
     let egg_steps = (egg_cycles as u32) * 256;
@@ -959,6 +971,9 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
         form,
         gender,
         friendship,
+        affection,
+        fullness,
+        enjoyment,
         tid,
         ot_name,
         ribbon_count,
@@ -1478,6 +1493,59 @@ mod tests {
         assert_eq!(with_item.hp, after_full.hp_max);
 
         assert_eq!(patch_live_party_slot_held_item(&mut live_slot, 0), Some(155));
-        assert_eq!(parse_live_ram_party_slot(1, &live_slot).unwrap().held_item, 0);
+        assert_eq!(parse_live_party_slot_wrapper(&live_slot), 0);
+    }
+
+    fn parse_live_party_slot_wrapper(live_slot: &[u8]) -> u16 {
+        parse_live_ram_party_slot(1, live_slot).unwrap().held_item
+    }
+
+    #[test]
+    fn decodes_amie_affection_fullness_and_enjoyment_for_ot_and_ht() {
+        let mut stored_ot = make_pk6(700, 125_000, 0x1234, 0xABCD_0001, None);
+        let mut raw_ot = stored_ot.clone();
+        pk6_decrypt_if_needed(&mut raw_ot);
+        raw_ot[0x93] = 0; // OT
+        raw_ot[0xCB] = 255;
+        raw_ot[0xAE] = 180;
+        raw_ot[0xAF] = 220;
+        let chk_ot = pk6_checksum(&raw_ot);
+        raw_ot[0x06..0x08].copy_from_slice(&chk_ot.to_le_bytes());
+        let pv_ot = u32::from_le_bytes([raw_ot[0], raw_ot[1], raw_ot[2], raw_ot[3]]);
+        let sv_ot = ((pv_ot >> 13) & 31) as usize;
+        let mut enc_ot = vec![0u8; SIZE_6STORED];
+        enc_ot[..8].copy_from_slice(&raw_ot[..8]);
+        let inv_ot = BLOCK_POSITION_INVERT[sv_ot] as usize;
+        for b in 0..4 {
+            let s = BLOCK_POSITION[inv_ot * 4 + b] as usize;
+            enc_ot[8 + s * 56..8 + (s + 1) * 56].copy_from_slice(&raw_ot[8 + b * 56..8 + (b + 1) * 56]);
+        }
+        crypt_array(&mut enc_ot[8..SIZE_6STORED], pv_ot);
+        stored_ot = enc_ot;
+        let parsed_ot = parse_pk6_summary(1, &stored_ot, false).unwrap();
+        assert_eq!((parsed_ot.affection, parsed_ot.fullness, parsed_ot.enjoyment), (255, 180, 220));
+
+        let mut stored_ht = make_pk6(700, 125_000, 0x1234, 0xABCD_0002, None);
+        let mut raw_ht = stored_ht.clone();
+        pk6_decrypt_if_needed(&mut raw_ht);
+        raw_ht[0x93] = 1; // HT
+        raw_ht[0xA3] = 155;
+        raw_ht[0xAE] = 90;
+        raw_ht[0xAF] = 120;
+        let chk_ht = pk6_checksum(&raw_ht);
+        raw_ht[0x06..0x08].copy_from_slice(&chk_ht.to_le_bytes());
+        let pv_ht = u32::from_le_bytes([raw_ht[0], raw_ht[1], raw_ht[2], raw_ht[3]]);
+        let sv_ht = ((pv_ht >> 13) & 31) as usize;
+        let mut enc_ht = vec![0u8; SIZE_6STORED];
+        enc_ht[..8].copy_from_slice(&raw_ht[..8]);
+        let inv_ht = BLOCK_POSITION_INVERT[sv_ht] as usize;
+        for b in 0..4 {
+            let s = BLOCK_POSITION[inv_ht * 4 + b] as usize;
+            enc_ht[8 + s * 56..8 + (s + 1) * 56].copy_from_slice(&raw_ht[8 + b * 56..8 + (b + 1) * 56]);
+        }
+        crypt_array(&mut enc_ht[8..SIZE_6STORED], pv_ht);
+        stored_ht = enc_ht;
+        let parsed_ht = parse_pk6_summary(2, &stored_ht, false).unwrap();
+        assert_eq!((parsed_ht.affection, parsed_ht.fullness, parsed_ht.enjoyment), (155, 90, 120));
     }
 }

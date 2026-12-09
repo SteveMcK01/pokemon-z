@@ -3,11 +3,14 @@
 use crate::pokexy_config::PokeZConfig;
 use crate::settings::{Advanced, Layout};
 use crate::touch_controls::bits;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU32, AtomicU8, Ordering};
 
 static PENDING_RAW_BOTTOM: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_MENU: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_SUBMENU_LAUNCHED: AtomicBool = AtomicBool::new(false);
+static SHEET3_MODE: AtomicU8 = AtomicU8::new(0); // 0=None, 1=PssOffline, 2=Amie, 3=SuperTrainingHub
+static AMIE_STITCHED: AtomicBool = AtomicBool::new(false);
+static ARENA_TOP_HUD: AtomicBool = AtomicBool::new(true);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
 static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
@@ -37,10 +40,14 @@ pub enum SceneKind {
     Battle,
     Menu,
     TownMap,
+    SuperTrainingArena,
+    SuperTrainingHub,
+    Amie,
+    PssOffline,
 }
 
 impl SceneKind {
-    fn code(self) -> u32 {
+    pub fn code(self) -> u32 {
         match self {
             Self::BootOrTitle => 0,
             Self::Overworld => 1,
@@ -48,8 +55,51 @@ impl SceneKind {
             Self::Battle => 3,
             Self::Menu => 4,
             Self::TownMap => 5,
+            Self::SuperTrainingArena => 6,
+            Self::SuperTrainingHub => 7,
+            Self::Amie => 8,
+            Self::PssOffline => 9,
         }
     }
+
+    pub fn is_split_left_43(self) -> bool {
+        matches!(self, Self::TownMap | Self::SuperTrainingHub | Self::PssOffline)
+    }
+
+    pub fn is_sheet3_scene(self) -> bool {
+        matches!(
+            self,
+            Self::SuperTrainingArena | Self::SuperTrainingHub | Self::Amie | Self::PssOffline
+        )
+    }
+}
+
+pub fn request_sheet3_mode(mode: u8) {
+    SHEET3_MODE.store(mode.min(3), Ordering::Release);
+}
+
+pub fn sheet3_mode() -> u8 {
+    SHEET3_MODE.load(Ordering::Acquire)
+}
+
+pub fn toggle_amie_stitched() -> bool {
+    let next = !AMIE_STITCHED.load(Ordering::Acquire);
+    AMIE_STITCHED.store(next, Ordering::Release);
+    next
+}
+
+pub fn amie_stitched() -> bool {
+    AMIE_STITCHED.load(Ordering::Acquire)
+}
+
+pub fn toggle_arena_top_hud() -> bool {
+    let next = !ARENA_TOP_HUD.load(Ordering::Acquire);
+    ARENA_TOP_HUD.store(next, Ordering::Release);
+    next
+}
+
+pub fn arena_top_hud() -> bool {
+    ARENA_TOP_HUD.load(Ordering::Acquire)
 }
 
 pub fn publish_town_map_rect(x: i32, y: i32, w: i32, h: i32, ww: i32, wh: i32) {
@@ -114,7 +164,9 @@ pub fn publish_ui_state(
         | ((raw_bottom_visible as u32) << 2)
         | ((macro_busy as u32) << 3)
         | ((scene.code() & 0xF) << 4)
-        | ((fly_mode as u32) << 8);
+        | ((fly_mode as u32) << 8)
+        | ((amie_stitched() as u32) << 9)
+        | ((arena_top_hud() as u32) << 10);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -126,6 +178,10 @@ fn normalize_cro_name(name: &str) -> String {
 fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
     let mut has_battle = false;
     let mut has_town_map = false;
+    let mut has_st_arena = false;
+    let mut has_st_hub = false;
+    let mut has_amie = false;
+    let mut has_pss = false;
     let mut has_zukan = false;
     let mut has_field = false;
     let mut has_cutscene = false;
@@ -152,10 +208,24 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         {
             flags |= CRO_FLAG_OTHER_SUBMENU;
         }
-        if name == "dllbattle" || name == "dllcolosseum" || name == "dllsparring" {
+        if name == "dllbattle" || name == "dllcolosseum" {
             has_battle = true;
+        } else if name == "dllsparring" {
+            has_st_arena = true;
+        } else if name == "dllsparringmenu" {
+            has_st_hub = true;
         } else if name == "dlltownmap" {
             has_town_map = true;
+        } else if matches!(name.as_str(), "dllkawaigari" | "dllkawaigariarrange" | "dllpuzzle")
+            || name.starts_with("dllkawaigari")
+        {
+            has_amie = true;
+        } else if matches!(
+            name.as_str(),
+            "dllpssassistpower" | "dllhologrammail" | "dllpromotion"
+        ) || name.starts_with("dllpss")
+        {
+            has_pss = true;
         } else if name == "dllfield" || name.starts_with("dllfieldevent") {
             has_field = true;
             flags |= CRO_FLAG_FIELD;
@@ -196,25 +266,11 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllbattlevideoplayer"
                 | "dllbattlevideosave"
                 | "dlllivecup"
-                | "dllpssassistpower"
-                | "dllpsscharamenu"
-                | "dllpssconfig"
-                | "dllpssfavorite"
-                | "dllpssiconselect"
-                | "dllpssmessagewindow"
-                | "dllpssplayselect"
-                | "dllpssruleselect"
-                | "dllpuzzle"
                 | "dllsubscreentutorial"
-                | "dllhologrammail"
-                | "dllpromotion"
                 | "dlleshop"
                 | "dllcommendation"
                 | "dllcommwait"
                 | "dllfatalerrorproc"
-                | "dllkawaigari"
-                | "dllkawaigariarrange"
-                | "dllsparringmenu"
                 | "dlllangselect"
                 | "dllintro"
                 | "dlltitle"
@@ -230,8 +286,16 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
 
     let scene = if has_battle {
         SceneKind::Battle
+    } else if has_st_arena {
+        SceneKind::SuperTrainingArena
     } else if has_town_map && !has_zukan {
         SceneKind::TownMap
+    } else if has_st_hub {
+        SceneKind::SuperTrainingHub
+    } else if has_amie {
+        SceneKind::Amie
+    } else if has_pss {
+        SceneKind::PssOffline
     } else if has_menu {
         SceneKind::Menu
     } else if has_field {
@@ -284,12 +348,28 @@ impl OneScreenState {
         PENDING_RAW_BOTTOM.store(-1, Ordering::Release);
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
+        SHEET3_MODE.store(0, Ordering::Release);
+        AMIE_STITCHED.store(false, Ordering::Release);
+        ARENA_TOP_HUD.store(true, Ordering::Release);
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
         LIVE_CRO_FLAGS.store(0, Ordering::Release);
     }
 
     pub fn scene(&self) -> SceneKind {
         self.scene
+    }
+
+    pub fn effective_scene(&self) -> SceneKind {
+        if self.scene == SceneKind::Overworld {
+            match sheet3_mode() {
+                1 => SceneKind::PssOffline,
+                2 => SceneKind::Amie,
+                3 => SceneKind::SuperTrainingHub,
+                _ => SceneKind::Overworld,
+            }
+        } else {
+            self.scene
+        }
     }
 
     pub fn x_menu_open(&self) -> bool {
@@ -313,6 +393,7 @@ impl OneScreenState {
                     self.x_menu_open = true;
                     self.x_peek = false;
                     self.manual_override = None;
+                    SHEET3_MODE.store(0, Ordering::Release);
                 }
             }
             _ => {}
@@ -345,6 +426,9 @@ impl OneScreenState {
                 && native_gen6_ui
                 && self.x_menu_launched_submenu
                 && !self.menu_exited_to_overworld;
+            if matches!(new_scene, SceneKind::Battle | SceneKind::TownMap) {
+                SHEET3_MODE.store(0, Ordering::Release);
+            }
             self.manual_override = None;
             self.battle_pad_override = None;
             self.x_peek = false;
@@ -358,10 +442,19 @@ impl OneScreenState {
     }
 
     pub fn effective_touch_visible(&self, cfg: &PokeZConfig) -> bool {
-        if self.scene == SceneKind::TownMap && cfg.one_screen_mode && cfg.native_gen6_ui {
+        let eff = self.effective_scene();
+        if matches!(
+            eff,
+            SceneKind::TownMap | SceneKind::SuperTrainingHub | SceneKind::Amie | SceneKind::PssOffline
+        ) && cfg.one_screen_mode
+            && cfg.native_gen6_ui
+        {
             return false;
         }
-        if cfg.battle_auto_hide && self.scene == SceneKind::Battle {
+        if eff == SceneKind::SuperTrainingArena && cfg.one_screen_mode && cfg.native_gen6_ui {
+            return true;
+        }
+        if cfg.battle_auto_hide && eff == SceneKind::Battle {
             self.battle_pad_override.unwrap_or(false)
         } else {
             cfg.touch_visible
@@ -389,6 +482,7 @@ impl OneScreenState {
 
         if self.scene == SceneKind::Overworld {
             if x_pressed {
+                SHEET3_MODE.store(0, Ordering::Release);
                 if native_gen6_ui {
                     self.x_menu_open = !self.x_menu_open;
                     self.x_peek = false;
@@ -423,10 +517,20 @@ impl OneScreenState {
         if let Some(forced) = self.manual_override {
             return forced;
         }
-        match self.scene {
+        let eff = self.effective_scene();
+        if eff.is_sheet3_scene() {
+            return true;
+        }
+        match eff {
             SceneKind::Overworld | SceneKind::Cutscene => self.x_peek,
             SceneKind::Battle => !(cfg.one_screen_mode && cfg.native_gen6_ui),
-            SceneKind::BootOrTitle | SceneKind::Menu | SceneKind::TownMap => true,
+            SceneKind::BootOrTitle
+            | SceneKind::Menu
+            | SceneKind::TownMap
+            | SceneKind::SuperTrainingArena
+            | SceneKind::SuperTrainingHub
+            | SceneKind::Amie
+            | SceneKind::PssOffline => true,
         }
     }
 }
@@ -466,7 +570,7 @@ pub fn effective_display(
     }
     let mut out = base.clone();
     out.swap_screens = false;
-    if scene == SceneKind::TownMap && cfg.native_gen6_ui {
+    if scene.is_split_left_43() && cfg.native_gen6_ui {
         out.layout = Layout::Custom;
         out.top_size = 0;
         let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
@@ -477,6 +581,35 @@ pub fn effective_display(
         out.bottom_x = 0;
         out.bottom_y = 8;
         out.bottom_size = size_pct;
+        return out;
+    }
+
+    if scene == SceneKind::SuperTrainingArena && cfg.native_gen6_ui {
+        if arena_top_hud() {
+            out.layout = Layout::Custom;
+            out.swap_screens = true;
+            out.top_x = 0;
+            out.top_y = 0;
+            out.top_size = 100;
+            out.bottom_x = 30;
+            out.bottom_y = 0;
+            out.bottom_size = 40;
+        } else {
+            out.layout = Layout::BottomOnly;
+            out.swap_screens = false;
+        }
+        return out;
+    }
+
+    if scene == SceneKind::Amie && cfg.native_gen6_ui {
+        if amie_stitched() {
+            out.layout = Layout::Stacked;
+            out.screen_gap = 0;
+            out.swap_screens = false;
+        } else {
+            out.layout = Layout::BottomOnly;
+            out.swap_screens = false;
+        }
         return out;
     }
 
@@ -717,9 +850,85 @@ mod tests {
             SceneKind::TownMap
         );
         assert_eq!(
+            classify_scene(["DllSparring.cro"]),
+            SceneKind::SuperTrainingArena
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllSparringMenu.cro"]),
+            SceneKind::SuperTrainingHub
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllKawaigari.cro"]),
+            SceneKind::Amie
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllPuzzle.cro"]),
+            SceneKind::Amie
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllPssAssistPower.cro"]),
+            SceneKind::PssOffline
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllHologramMail.cro"]),
+            SceneKind::PssOffline
+        );
+        assert_eq!(
             classify_scene(["DllShinkaDemo"]),
             SceneKind::Cutscene
         );
+    }
+
+    #[test]
+    fn sheet3_layouts_and_modes_configure_top_and_bottom_screens_cleanly() {
+        let base = Advanced::default();
+        let cfg = PokeZConfig::default();
+
+        // Offline PSS & Super Training Hub use zero-overlap left-anchored 4:3 split
+        for scene in [SceneKind::PssOffline, SceneKind::SuperTrainingHub] {
+            let d = effective_display(&base, 2208, 1768, &cfg, true, None, scene);
+            assert_eq!(d.layout, Layout::Custom);
+            assert_eq!(d.top_size, 0);
+            assert_eq!((d.bottom_x, d.bottom_y, d.bottom_size), (0, 8, 64));
+        }
+
+        // Super Training Arena defaults to full-bleed swapped shooter + centered top-HUD
+        ARENA_TOP_HUD.store(true, Ordering::Release);
+        let arena = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::SuperTrainingArena);
+        assert_eq!(arena.layout, Layout::Custom);
+        assert!(arena.swap_screens);
+        assert_eq!((arena.top_size, arena.bottom_x, arena.bottom_y, arena.bottom_size), (100, 30, 0, 40));
+
+        // Toggling Arena Top HUD off gives pure BottomOnly
+        assert!(!toggle_arena_top_hud());
+        let arena_no_hud = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::SuperTrainingArena);
+        assert_eq!(arena_no_hud.layout, Layout::BottomOnly);
+        assert!(!arena_no_hud.swap_screens);
+        ARENA_TOP_HUD.store(true, Ordering::Release);
+
+        // Amie defaults to BottomOnly (1:1 Playroom), and Stitched toggles Stacked(gap=0) for minigames
+        AMIE_STITCHED.store(false, Ordering::Release);
+        let amie = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Amie);
+        assert_eq!(amie.layout, Layout::BottomOnly);
+        assert!(toggle_amie_stitched());
+        let amie_stitched = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Amie);
+        assert_eq!(amie_stitched.layout, Layout::Stacked);
+        assert_eq!(amie_stitched.screen_gap, 0);
+        AMIE_STITCHED.store(false, Ordering::Release);
+
+        // Effective scene routes Sheet 3 overworld modes cleanly & hides virtual touch pad (except Arena)
+        let mut st = OneScreenState::default();
+        st.update_cros(["DllField"], true);
+        request_sheet3_mode(2);
+        assert_eq!(st.effective_scene(), SceneKind::Amie);
+        assert!(st.bottom_visible(&cfg));
+        assert!(!st.effective_touch_visible(&cfg));
+
+        // Entering SuperTrainingArena keeps touch controls visible (stick to dodge)
+        st.update_cros(["DllSparring"], true);
+        assert_eq!(st.effective_scene(), SceneKind::SuperTrainingArena);
+        assert!(st.effective_touch_visible(&cfg));
+        st.reset();
     }
 
     #[test]
