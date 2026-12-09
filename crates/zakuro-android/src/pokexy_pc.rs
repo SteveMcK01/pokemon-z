@@ -34,6 +34,11 @@ enum PcCommand {
         dst_box: usize,
         dst_slot: usize,
     },
+    SortBoxes {
+        scope_box: Option<usize>,
+        active_box: usize,
+        mode: u8,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -104,6 +109,102 @@ pub fn request_move_slot(src_box: usize, src_slot: usize, dst_box: usize, dst_sl
         dst_box,
         dst_slot,
     });
+}
+
+pub fn request_sort_pc(scope_box: Option<usize>, active_box: usize, mode: u8) {
+    let clamped_active = active_box.min(BOX_COUNT - 1);
+    let clamped_scope = scope_box.map(|b| b.min(BOX_COUNT - 1));
+    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::SortBoxes {
+        scope_box: clamped_scope,
+        active_box: clamped_active,
+        mode,
+    });
+}
+
+/// Losslessly compacts & sorts `slot_count` consecutive 232-byte `PK6` slots in RAM.
+/// Aborts without mutating if any non-zero slot fails checksum/PK6 validation.
+pub fn sort_box_slice(raw: &mut [u8], slot_count: usize, mode: u8) -> Result<usize, String> {
+    let needed = slot_count * SIZE_6STORED;
+    if raw.len() < needed {
+        return Err("PC Box buffer truncated".to_owned());
+    }
+    #[derive(Clone)]
+    struct SortEntry {
+        raw_pk6: [u8; SIZE_6STORED],
+        species: u16,
+        form: u8,
+        level: u8,
+        exp: u32,
+        is_shiny: bool,
+        is_egg: bool,
+        orig_idx: usize,
+    }
+
+    let mut entries = Vec::new();
+    for idx in 0..slot_count {
+        let start = idx * SIZE_6STORED;
+        let slice = &raw[start..start + SIZE_6STORED];
+        if slice.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let parsed = pokexy_save::parse_live_ram_party_slot(idx + 1, slice)
+            .ok_or_else(|| format!("aborted Box sort: slot {idx} failed PK6 integrity check"))?;
+        let mut verbatim = [0u8; SIZE_6STORED];
+        verbatim.copy_from_slice(slice);
+        entries.push(SortEntry {
+            raw_pk6: verbatim,
+            species: parsed.species,
+            form: parsed.form,
+            level: parsed.level,
+            exp: parsed.exp,
+            is_shiny: parsed.is_shiny,
+            is_egg: parsed.is_egg,
+            orig_idx: idx,
+        });
+    }
+
+    match mode {
+        0 => entries.sort_by_key(|e| {
+            (
+                e.is_egg,
+                e.species,
+                e.form,
+                std::cmp::Reverse(e.level),
+                std::cmp::Reverse(e.exp),
+                e.orig_idx,
+            )
+        }),
+        1 => entries.sort_by_key(|e| {
+            (
+                e.is_egg,
+                std::cmp::Reverse(e.level),
+                std::cmp::Reverse(e.exp),
+                e.species,
+                e.orig_idx,
+            )
+        }),
+        2 => entries.sort_by_key(|e| {
+            (
+                !e.is_shiny,
+                e.is_egg,
+                e.species,
+                std::cmp::Reverse(e.level),
+                e.orig_idx,
+            )
+        }),
+        _ => {} // compact gaps only, preserve original order
+    }
+
+    let total = entries.len();
+    for i in 0..slot_count {
+        let start = i * SIZE_6STORED;
+        if let Some(entry) = entries.get(i) {
+            raw[start..start + SIZE_6STORED].copy_from_slice(&entry.raw_pk6);
+        } else {
+            raw[start..start + SIZE_6STORED].fill(0);
+        }
+    }
+    Ok(total)
 }
 
 fn summarize_box_slot(slot: usize, raw: &[u8]) -> Option<PcSlotSummary> {
@@ -325,6 +426,40 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
             }
             Some(format!("Moved PC slot -> Box {} #{}", dst_box + 1, dst_slot + 1))
         }
+        PcCommand::SortBoxes {
+            scope_box,
+            active_box,
+            mode,
+        } => {
+            if in_battle || zone_id <= 0 {
+                return Some("PC sorting is only available in the overworld".to_owned());
+            }
+            let delta = live_ram_delta();
+            let base = addr_with_delta(PC_BOXES_BASE_V15, delta);
+            let (start_addr, slot_count) = match scope_box {
+                Some(b) => (base.wrapping_add((b * BOX_STRIDE) as u32), BOX_SLOTS),
+                None => (base, BOX_COUNT * BOX_SLOTS),
+            };
+            let byte_len = (slot_count * SIZE_6STORED) as u32;
+            if !mem.is_readable(start_addr, byte_len) || !mem.is_writable(start_addr, byte_len) {
+                return Some("PC Box RAM unavailable".to_owned());
+            }
+            let mut buf = vec![0u8; byte_len as usize];
+            mem.read_bytes(start_addr, &mut buf);
+            match sort_box_slice(&mut buf, slot_count, mode) {
+                Ok(count) => {
+                    mem.write_bytes(start_addr, &buf);
+                    if let Some(snap) = read_box_snapshot(mem, active_box, in_battle, zone_id) {
+                        *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                    }
+                    Some(match scope_box {
+                        Some(b) => format!("Sorted Box {} ({count} Pokémon)", b + 1),
+                        None => format!("Sorted Entire PC ({count} Pokémon)"),
+                    })
+                }
+                Err(err) => Some(err),
+            }
+        }
     }
 }
 
@@ -390,5 +525,51 @@ mod tests {
         assert_eq!(sum.gender, moved_to_box.gender);
         assert_eq!(sum.held_item, moved_to_box.held_item);
         assert_eq!(sum.ability, moved_to_box.ability);
+    }
+
+    #[test]
+    fn sorts_single_box_and_entire_pc_losslessly() {
+        let mut shiny_sp4 = make_encrypted_mon(4, 1_000, false, "Charmander");
+        // Flip TID/PID on slot 4 to make it shiny with valid PK6 checksum
+        let mut dec = shiny_sp4.clone();
+        pokexy_save::pk6_decrypt_if_needed(&mut dec);
+        dec[0x0C..0x10].copy_from_slice(&0u32.to_le_bytes());
+        dec[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes());
+        let chk = pokexy_save::pk6_checksum(&dec);
+        dec[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pokexy_save::pk6_encrypt(&mut dec);
+        shiny_sp4.copy_from_slice(&dec);
+
+        let high_sp653 = make_encrypted_mon(653, 125_000, false, "Fennekin");
+        let egg_sp133 = make_encrypted_mon(133, 0, true, "Egg");
+
+        // Leave gaps at slots 0, 1, 3 across a 6-slot test buffer
+        let mut buf = vec![0u8; 6 * SIZE_6STORED];
+        buf[2 * SIZE_6STORED..3 * SIZE_6STORED].copy_from_slice(&high_sp653);
+        buf[4 * SIZE_6STORED..5 * SIZE_6STORED].copy_from_slice(&egg_sp133);
+        buf[5 * SIZE_6STORED..6 * SIZE_6STORED].copy_from_slice(&shiny_sp4);
+
+        // Mode 3: Compact keeps original order (653, 133 Egg, 4) and zeroes 3..6
+        assert_eq!(sort_box_slice(&mut buf, 6, 3).unwrap(), 3);
+        assert_eq!(summarize_box_slot(0, &buf[0..SIZE_6STORED]).unwrap().species, 653);
+        assert!(summarize_box_slot(1, &buf[SIZE_6STORED..2 * SIZE_6STORED]).unwrap().is_egg);
+        assert_eq!(summarize_box_slot(2, &buf[2 * SIZE_6STORED..3 * SIZE_6STORED]).unwrap().species, 4);
+        assert!(buf[3 * SIZE_6STORED..].iter().all(|&b| b == 0));
+
+        // Mode 0: National Dex # pushes non-Egg #4 first, #653 second, Egg last
+        assert_eq!(sort_box_slice(&mut buf, 6, 0).unwrap(), 3);
+        assert_eq!(summarize_box_slot(0, &buf[0..SIZE_6STORED]).unwrap().species, 4);
+        assert_eq!(summarize_box_slot(1, &buf[SIZE_6STORED..2 * SIZE_6STORED]).unwrap().species, 653);
+        assert!(summarize_box_slot(2, &buf[2 * SIZE_6STORED..3 * SIZE_6STORED]).unwrap().is_egg);
+
+        // Mode 1: Level Desc puts Lv.50 (#653, 125k exp) before Lv.10 (#4), Egg last
+        assert_eq!(sort_box_slice(&mut buf, 6, 1).unwrap(), 3);
+        assert_eq!(summarize_box_slot(0, &buf[0..SIZE_6STORED]).unwrap().species, 653);
+        assert_eq!(summarize_box_slot(1, &buf[SIZE_6STORED..2 * SIZE_6STORED]).unwrap().species, 4);
+
+        // Mode 2: Shiny First puts shiny #4 first even though #653 is higher level
+        assert_eq!(sort_box_slice(&mut buf, 6, 2).unwrap(), 3);
+        assert_eq!(summarize_box_slot(0, &buf[0..SIZE_6STORED]).unwrap().species, 4);
+        assert_eq!(summarize_box_slot(1, &buf[SIZE_6STORED..2 * SIZE_6STORED]).unwrap().species, 653);
     }
 }

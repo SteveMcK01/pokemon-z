@@ -240,6 +240,26 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcMove
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcSort(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    scope_box: jint,
+    active_box: jint,
+    mode: jint,
+) {
+    let scope = if scope_box < 0 {
+        None
+    } else {
+        Some(scope_box as usize)
+    };
+    pokexy_pc::request_sort_pc(
+        scope,
+        active_box.max(0) as usize,
+        (mode.max(0).min(3)) as u8,
+    );
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUseFieldMove(
     _: JNIEnv<'_>,
     _: JObject<'_>,
