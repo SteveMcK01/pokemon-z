@@ -322,6 +322,8 @@ final class PokeZSprites {
         private int[] values = {60, 60, 60, 60, 60, 60};
         private int maxScale = 160;
         private int accentColor = 0xff38bdf8;
+        private int naturePlusIdx = -1;
+        private int natureMinusIdx = -1;
 
         StatRadarView(Context ctx) {
             super(ctx);
@@ -350,24 +352,40 @@ final class PokeZSprites {
 
             dotPaint.setStyle(Paint.Style.FILL);
 
-            labelPaint.setColor(0xff93c5fd);
-            labelPaint.setTextSize(10f * d);
+            labelPaint.setColor(0xff7dd3fc);
+            labelPaint.setTextSize(11.5f * d);
             labelPaint.setTypeface(Typeface.DEFAULT_BOLD);
             labelPaint.setTextAlign(Paint.Align.CENTER);
 
             valuePaint.setColor(0xfff8fafc);
-            valuePaint.setTextSize(11f * d);
+            valuePaint.setTextSize(13f * d);
             valuePaint.setTypeface(Typeface.DEFAULT_BOLD);
             valuePaint.setTextAlign(Paint.Align.CENTER);
         }
 
         void setStats(int[] stats6, int maxScaleValue, int accentArgb) {
+            setStats(stats6, maxScaleValue, accentArgb, -1);
+        }
+
+        void setStats(int[] stats6, int maxScaleValue, int accentArgb, int natureId) {
             if (stats6 != null && stats6.length >= 6) {
                 // Input order is Pokédex/PK6 [HP(0),Atk(1),Def(2),Spe(3),SpA(4),SpD(5)] -> display clockwise:
-                // Top=HP, TopR=Atk, BotR=Def, Bot=Spe, BotL=SpD, TopL=SpA
+                // 0=HP, 1=Attack, 2=Defense, 3=Speed, 4=Sp. Def, 5=Sp. Atk
                 this.values = new int[]{
                     stats6[0], stats6[1], stats6[2], stats6[3], stats6[5], stats6[4]
                 };
+            }
+            this.naturePlusIdx = -1;
+            this.natureMinusIdx = -1;
+            if (natureId >= 0 && natureId < 25) {
+                int up = natureId / 5;
+                int down = natureId % 5;
+                if (up != down) {
+                    // Nature indices: 0=Atk, 1=Def, 2=Spe, 3=SpA, 4=SpD -> axis indices [1, 2, 3, 5, 4]
+                    int[] axisMap = {1, 2, 3, 5, 4};
+                    this.naturePlusIdx = axisMap[up];
+                    this.natureMinusIdx = axisMap[down];
+                }
             }
             this.maxScale = Math.max(31, maxScaleValue);
             this.accentColor = accentArgb;
@@ -388,7 +406,7 @@ final class PokeZSprites {
             float d = getResources().getDisplayMetrics().density;
             float cx = w * 0.5f;
             float cy = h * 0.5f;
-            float radius = Math.min(w, h) * 0.31f;
+            float radius = Math.min(w * 0.28f, h * 0.30f);
 
             // Translucent dark backdrop hex inside outer ring + 4 concentric hexagonal rings
             for (int ring = 4; ring >= 1; ring--) {
@@ -410,19 +428,29 @@ final class PokeZSprites {
                 }
             }
 
-            // Spokes + Labels
-            String[] labels = {"HP", "Atk", "Def", "Spe", "SpD", "SpA"};
+            // Spokes + Full Stat Names & Tabular Values (with Nature ↑ / ↓ highlight)
+            String[] labels = {"HP", "Attack", "Defense", "Speed", "Sp. Def", "Sp. Atk"};
             for (int i = 0; i < 6; i++) {
                 double ang = -Math.PI * 0.5 + i * (Math.PI / 3.0);
                 float cos = (float) Math.cos(ang);
                 float sin = (float) Math.sin(ang);
                 canvas.drawLine(cx, cy, cx + cos * radius, cy + sin * radius, spokePaint);
 
-                float dist = radius + (i == 0 || i == 3 ? 19f : 23f) * d;
+                float dist = radius + (i == 0 || i == 3 ? 21f : 28f) * d;
                 float lx = cx + cos * dist;
                 float ly = cy + sin * dist;
-                canvas.drawText(labels[i], lx, ly - 2f * d, labelPaint);
-                canvas.drawText(String.format(Locale.ROOT, "%d", values[i]), lx, ly + 10f * d, valuePaint);
+                String lbl = labels[i];
+                if (i == naturePlusIdx) {
+                    labelPaint.setColor(0xff4ade80);
+                    lbl = lbl + " ↑";
+                } else if (i == natureMinusIdx) {
+                    labelPaint.setColor(0xfff87171);
+                    lbl = lbl + " ↓";
+                } else {
+                    labelPaint.setColor(0xff7dd3fc);
+                }
+                canvas.drawText(lbl, lx, ly - 2f * d, labelPaint);
+                canvas.drawText(String.format(Locale.ROOT, "%d", values[i]), lx, ly + 12f * d, valuePaint);
             }
 
             // Stat polygon

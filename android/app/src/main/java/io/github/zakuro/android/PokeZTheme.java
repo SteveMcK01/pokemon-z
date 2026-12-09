@@ -83,6 +83,7 @@ final class PokeZTheme {
     static final int ICON_SWORDS = 19;
     static final int ICON_RUN = 20;
     static final int ICON_MAP_PIN = 21;
+    static final int ICON_RIBBON = 22;
 
     private static final Map<String, Bitmap> RES_BMP_CACHE = new HashMap<>();
     private static final Set<String> RES_BMP_MISSING = new HashSet<>();
@@ -393,6 +394,16 @@ final class PokeZTheme {
                 new int[]{glow, 0xff0c172e, 0xff08101f});
         d.setCornerRadius(dp(ctx, 14));
         d.setStroke(dp(ctx, 2), (typeColor & 0x00FFFFFF) | 0xcc000000);
+        return d;
+    }
+
+    static GradientDrawable summaryHeroBackdrop(Context ctx, int typeColor) {
+        int topGlow = mixColor(0xff1b5688, typeColor, 0.22f);
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topGlow, 0xff133862, 0xff0b1d38});
+        d.setCornerRadius(dp(ctx, 14));
+        d.setStroke(Math.max(1, dp(ctx, 1.5f)), 0x9938bdf8);
         return d;
     }
 
@@ -1029,6 +1040,53 @@ final class PokeZTheme {
                     c.drawPath(path, p);
                     p.setColor(0xff0f172a);
                     c.drawCircle(12f, 10.5f, 2.5f, p);
+                    break;
+                }
+                case ICON_RIBBON: {
+                    int bowColor = tint != 0 ? tint : 0xfff472b6;
+                    int bowDark = mixColor(bowColor, 0xff831843, 0.42f);
+                    p.setStyle(Paint.Style.FILL);
+                    // Swallowtail bottom ribbons
+                    p.setColor(bowDark);
+                    path.reset();
+                    path.moveTo(10.5f, 12.2f);
+                    path.lineTo(6.2f, 20.5f);
+                    path.lineTo(9.0f, 18.8f);
+                    path.lineTo(10.6f, 21.0f);
+                    path.lineTo(12.2f, 13.0f);
+                    path.close();
+                    c.drawPath(path, p);
+
+                    path.reset();
+                    path.moveTo(13.5f, 12.2f);
+                    path.lineTo(17.8f, 20.5f);
+                    path.lineTo(15.0f, 18.8f);
+                    path.lineTo(13.4f, 21.0f);
+                    path.lineTo(11.8f, 13.0f);
+                    path.close();
+                    c.drawPath(path, p);
+
+                    // Left & right glossy bow loops
+                    p.setColor(bowColor);
+                    path.reset();
+                    path.moveTo(11.6f, 10.2f);
+                    path.cubicTo(7.2f, 4.4f, 2.8f, 5.6f, 3.2f, 10.4f);
+                    path.cubicTo(3.5f, 14.5f, 7.6f, 15.0f, 11.6f, 11.4f);
+                    path.close();
+                    c.drawPath(path, p);
+
+                    path.reset();
+                    path.moveTo(12.4f, 10.2f);
+                    path.cubicTo(16.8f, 4.4f, 21.2f, 5.6f, 20.8f, 10.4f);
+                    path.cubicTo(20.5f, 14.5f, 16.4f, 15.0f, 12.4f, 11.4f);
+                    path.close();
+                    c.drawPath(path, p);
+
+                    // Center knot with gold pin
+                    p.setColor(0xfffef08a);
+                    c.drawCircle(12f, 10.8f, 2.6f, p);
+                    p.setColor(bowColor);
+                    c.drawCircle(12f, 10.8f, 1.8f, p);
                     break;
                 }
                 default:

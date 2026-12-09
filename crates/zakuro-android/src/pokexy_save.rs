@@ -340,6 +340,8 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
     ];
     let is_egg = ((iv32 >> 30) & 1) == 1;
     let handler = buf[0x93];
+    let ot_name = read_utf16_string(&buf[0xB0..0xCA]);
+    let ribbon_count: u8 = buf[0x30..0x36].iter().map(|b| b.count_ones() as u8).sum();
     let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
     let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
     let friendship = if is_egg { 0 } else { friendship_or_cycles };
@@ -358,6 +360,9 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
         form,
         gender,
         friendship,
+        tid,
+        ot_name,
+        ribbon_count,
         nickname,
         level: computed_level,
         exp,
@@ -807,6 +812,9 @@ pub struct PartyMonSummary {
     pub form: u8,
     pub gender: u8,
     pub friendship: u8,
+    pub tid: u16,
+    pub ot_name: String,
+    pub ribbon_count: u8,
     pub nickname: String,
     pub level: u8,
     pub exp: u32,
@@ -927,6 +935,8 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
     ];
     let is_egg = ((iv32 >> 30) & 1) == 1;
     let handler = buf[0x93];
+    let ot_name = read_utf16_string(&buf[0xB0..0xCA]);
+    let ribbon_count: u8 = buf[0x30..0x36].iter().map(|b| b.count_ones() as u8).sum();
     let friendship_or_cycles = if handler == 0 { buf[0xCA] } else { buf[0xA2] };
     let egg_cycles = if is_egg { friendship_or_cycles } else { 0 };
     let friendship = if is_egg { 0 } else { friendship_or_cycles };
@@ -949,6 +959,9 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
         form,
         gender,
         friendship,
+        tid,
+        ot_name,
+        ribbon_count,
         nickname,
         level,
         exp,
