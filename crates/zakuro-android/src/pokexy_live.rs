@@ -123,6 +123,8 @@ enum MenuRamCommand {
     QuickHealParty { party_slot: usize },
     UseBagItem { pouch: u8, item_id: u16, party_slot: usize },
     SetPartyHeldItem { party_slot: usize, item_id: u16 },
+    PinBagItem { pouch: u8, item_id: u16 },
+    SortBagPouch { pouch: u8 },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -408,6 +410,44 @@ pub fn pin_pokeball_first_in_pouch(raw: &mut [u8], ball_id: u16) -> Option<u16> 
     Some(qty)
 }
 
+/// Moves `item_id` (if `qty > 0`) to slot 0 of the given pouch buffer by rotating preceding slots right.
+pub fn pin_item_first_in_pouch_slots(raw: &mut [u8], slots: usize, item_id: u16) -> Option<u16> {
+    if raw.len() < slots * 4 || item_id == 0 {
+        return None;
+    }
+    parse_pouch_slice(raw, slots)?;
+    for i in 0..slots {
+        let off = i * 4;
+        let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        if id == item_id && qty > 0 {
+            if i > 0 {
+                raw[0..(i + 1) * 4].rotate_right(4);
+            }
+            return Some(qty);
+        }
+    }
+    None
+}
+
+/// Compacts and sorts all valid `(id > 0, qty > 0)` entries in the pouch buffer by `id` ascending.
+pub fn sort_pouch_slots(raw: &mut [u8], slots: usize) -> usize {
+    if raw.len() < slots * 4 {
+        return 0;
+    }
+    let Some(mut entries) = parse_pouch_slice(raw, slots) else {
+        return 0;
+    };
+    entries.sort_by_key(|e| e.id);
+    raw[..slots * 4].fill(0);
+    for (idx, item) in entries.iter().enumerate() {
+        let off = idx * 4;
+        raw[off..off + 2].copy_from_slice(&item.id.to_le_bytes());
+        raw[off + 2..off + 4].copy_from_slice(&item.qty.to_le_bytes());
+    }
+    entries.len()
+}
+
 /// Live RAM wrapper for `pin_pokeball_first_in_pouch`.
 pub fn pin_pokeball_in_live_ram(
     mem: &mut zakuro_core::memory::Memory,
@@ -506,6 +546,16 @@ pub fn request_use_bag_item(pouch: u8, item_id: u16, party_slot: usize) {
 pub fn request_set_held_item(party_slot: usize, item_id: u16) {
     *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(MenuRamCommand::SetPartyHeldItem { party_slot, item_id });
+}
+
+pub fn request_pin_bag_item(pouch: u8, item_id: u16) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::PinBagItem { pouch, item_id });
+}
+
+pub fn request_sort_bag_pouch(pouch: u8) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::SortBagPouch { pouch });
 }
 
 pub fn has_pending_menu_command() -> bool {
@@ -2023,7 +2073,14 @@ fn medicine_effect(item_id: u16) -> Option<(u16, bool, bool, bool, &'static str)
         35 => (200, false, false, false, "Energy Root"),
         36 => (0, false, true, false, "Heal Powder"),
         37 => (0, true, true, true, "Revival Herb"),
+        149 => (0, false, true, false, "Cheri Berry"),
+        150 => (0, false, true, false, "Chesto Berry"),
+        151 => (0, false, true, false, "Pecha Berry"),
+        152 => (0, false, true, false, "Rawst Berry"),
+        153 => (0, false, true, false, "Aspear Berry"),
         155 => (10, false, false, false, "Oran Berry"),
+        156 => (0, false, true, false, "Persim Berry"),
+        157 => (0, false, true, false, "Lum Berry"),
         158 => (50, false, false, false, "Sitrus Berry"),
         504 => (20, false, false, false, "Sweet Heart"),
         _ => return None,
@@ -2182,7 +2239,7 @@ pub fn process_menu_commands(
                 return Some("Repel could not be applied right now".to_owned());
             }
             let Some((hp_delta, full_hp, cure_status, revive, label)) = medicine_effect(item_id) else {
-                return Some("Tap 'Open 3DS Bag' to use TMs or Key Items".to_owned());
+                return Some("Select a usable Medicine, Berry, or Repel to apply directly".to_owned());
             };
             if party_slot >= 6 {
                 return Some("Select a party Pokémon first".to_owned());
@@ -2270,6 +2327,53 @@ pub fn process_menu_commands(
             } else {
                 format!("Updated {}'s held item", mon.nickname)
             })
+        }
+        MenuRamCommand::PinBagItem { pouch, item_id } => {
+            if in_battle {
+                return Some("Cannot register items during battle".to_owned());
+            }
+            if pouch == 0 && is_pokeball_item(item_id) {
+                if let Some(qty) = pin_pokeball_in_live_ram(mem, item_id) {
+                    refresh_bag_snapshot(mem, in_battle);
+                    return Some(format!("Registered Poké Ball (×{qty}) as battle default"));
+                }
+                return Some("Poké Ball not found in live pouch".to_owned());
+            }
+            let Some((base, slots)) = pouch_meta(pouch) else {
+                return None;
+            };
+            let addr = addr_with_delta(base, delta);
+            let len = slots * 4;
+            if !mem.is_readable(addr, len as u32) || !mem.is_writable(addr, len as u32) {
+                return Some("Bag RAM not ready yet".to_owned());
+            }
+            let mut raw = vec![0u8; len];
+            mem.read_bytes(addr, &mut raw);
+            if pin_item_first_in_pouch_slots(&mut raw, slots, item_id).is_none() {
+                return Some("Item not found in selected pouch".to_owned());
+            }
+            mem.write_bytes(addr, &raw);
+            refresh_bag_snapshot(mem, in_battle);
+            Some("Registered item to top of pocket".to_owned())
+        }
+        MenuRamCommand::SortBagPouch { pouch } => {
+            if in_battle {
+                return Some("Cannot sort Bag during battle".to_owned());
+            }
+            let Some((base, slots)) = pouch_meta(pouch) else {
+                return None;
+            };
+            let addr = addr_with_delta(base, delta);
+            let len = slots * 4;
+            if !mem.is_readable(addr, len as u32) || !mem.is_writable(addr, len as u32) {
+                return Some("Bag RAM not ready yet".to_owned());
+            }
+            let mut raw = vec![0u8; len];
+            mem.read_bytes(addr, &mut raw);
+            let sorted = sort_pouch_slots(&mut raw, slots);
+            mem.write_bytes(addr, &raw);
+            refresh_bag_snapshot(mem, in_battle);
+            Some(format!("Sorted {sorted} items"))
         }
     }
 }
@@ -2743,5 +2847,34 @@ mod tests {
         }
         let parsed2 = parse_pouch_slice(&pouch, ITEMS_POUCH_SLOTS).unwrap();
         assert_eq!(parsed2, vec![LiveBagItem { id: 4, qty: 5 }]);
+    }
+
+    #[test]
+    fn pin_and_sort_pouch_slots_work_cleanly() {
+        let mut pouch = vec![0u8; ITEMS_POUCH_LEN];
+        assert!(add_item_to_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 79, 2)); // Repel
+        assert!(add_item_to_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 17, 4)); // Potion
+        assert!(add_item_to_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 4, 8));  // Poke Ball
+
+        assert_eq!(pin_item_first_in_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS, 4), Some(8));
+        assert_eq!(
+            parse_pouch_slice(&pouch, ITEMS_POUCH_SLOTS).unwrap(),
+            vec![
+                LiveBagItem { id: 4, qty: 8 },
+                LiveBagItem { id: 79, qty: 2 },
+                LiveBagItem { id: 17, qty: 4 },
+            ]
+        );
+
+        let count = sort_pouch_slots(&mut pouch, ITEMS_POUCH_SLOTS);
+        assert_eq!(count, 3);
+        assert_eq!(
+            parse_pouch_slice(&pouch, ITEMS_POUCH_SLOTS).unwrap(),
+            vec![
+                LiveBagItem { id: 4, qty: 8 },
+                LiveBagItem { id: 17, qty: 4 },
+                LiveBagItem { id: 79, qty: 2 },
+            ]
+        );
     }
 }

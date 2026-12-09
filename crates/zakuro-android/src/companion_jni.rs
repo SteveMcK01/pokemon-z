@@ -458,6 +458,29 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSetPar
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePinBagItem(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    pouch_idx: jint,
+    item_id: jint,
+) {
+    if let (Ok(p), Ok(id)) = (u8::try_from(pouch_idx), u16::try_from(item_id)) {
+        pokexy_live::request_pin_bag_item(p, id);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSortBagPouch(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    pouch_idx: jint,
+) {
+    if let Ok(p) = u8::try_from(pouch_idx) {
+        pokexy_live::request_sort_bag_pouch(p);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeLiveFashionJson(
     env: JNIEnv<'_>,
     _: JObject<'_>,
