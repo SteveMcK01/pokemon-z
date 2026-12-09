@@ -1,12 +1,12 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
 use crate::{
-    pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map, pokexy_pc,
-    pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_types,
+    pokexy_cry, pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map,
+    pokexy_pc, pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
-    sys::{jboolean, jfloat, jint, jintArray, jstring},
+    sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jstring},
     JNIEnv,
 };
 use std::{fs, path::Path};
@@ -356,6 +356,25 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemo
         )
     });
     return_sprite_argb(env, decoded)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemonCryWav(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    species_id: jint,
+    form: jint,
+) -> jbyteArray {
+    let decoded = u16::try_from(species_id).ok().and_then(|sp| {
+        let f = u8::try_from(form.max(0)).unwrap_or(0);
+        pokexy_cry::decode_pokemon_cry_wav(sp, f)
+    });
+    match decoded {
+        Some(wav) => env
+            .byte_array_from_slice(&wav)
+            .map_or(std::ptr::null_mut(), |a| a.into_raw()),
+        None => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

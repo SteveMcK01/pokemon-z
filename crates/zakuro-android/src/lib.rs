@@ -33,6 +33,8 @@ mod pokexy_bch;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_config;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_cry;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_custom_boy;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_dex;

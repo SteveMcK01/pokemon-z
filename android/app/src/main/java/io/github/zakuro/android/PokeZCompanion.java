@@ -63,6 +63,7 @@ final class PokeZCompanion {
     static native void nativeUiAction(int actionCode);
     static native int[] nativePokemonSpriteArgb(int speciesId);
     static native int[] nativePokemonModelArgb(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick);
+    static native byte[] nativePokemonCryWav(int speciesId, int form);
     static native int[] nativeItemSpriteArgb(int itemId);
     static native String nativeLiveBagJson();
     static native void nativeRequestLiveBag();

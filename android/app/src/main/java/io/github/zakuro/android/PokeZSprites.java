@@ -10,11 +10,15 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.LruCache;
 import android.view.View;
 import android.widget.ImageView;
+import android.widget.Toast;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
@@ -31,6 +35,7 @@ final class PokeZSprites {
     private static final int MAX_MODEL_CACHE_ENTRIES = 64;
     private static final LruCache<Integer, Bitmap> POKEMON_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
     private static final LruCache<String, Bitmap> MODEL_CACHE = new LruCache<>(MAX_MODEL_CACHE_ENTRIES);
+    private static final LruCache<String, byte[]> CRY_CACHE = new LruCache<>(16);
     private static final LruCache<Integer, Bitmap> ITEM_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
     private static final Set<Integer> MISSING_MONS = Collections.synchronizedSet(new HashSet<>());
     private static final Set<String> MISSING_MODELS = Collections.synchronizedSet(new HashSet<>());
@@ -46,6 +51,13 @@ final class PokeZSprites {
         t.setDaemon(true);
         return t;
     });
+    private static final ExecutorService CRY_LOADER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "pokez-cry-player");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Object CRY_LOCK = new Object();
+    private static AudioTrack activeCryTrack;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     private PokeZSprites() {}
@@ -53,6 +65,7 @@ final class PokeZSprites {
     static void clearCache() {
         POKEMON_CACHE.evictAll();
         MODEL_CACHE.evictAll();
+        CRY_CACHE.evictAll();
         ITEM_CACHE.evictAll();
         MISSING_MONS.clear();
         MISSING_MODELS.clear();
@@ -60,6 +73,82 @@ final class PokeZSprites {
         synchronized (PENDING_MODEL_KEYS) {
             PENDING_MODEL_KEYS.clear();
         }
+        synchronized (CRY_LOCK) {
+            releaseActiveCryTrack();
+        }
+    }
+
+    private static void releaseActiveCryTrack() {
+        if (activeCryTrack != null) {
+            try {
+                if (activeCryTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                    activeCryTrack.stop();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                activeCryTrack.release();
+            } catch (Exception ignored) {
+            }
+            activeCryTrack = null;
+        }
+    }
+
+    static void playPokemonCry(Context ctx, int speciesId, int form) {
+        if (speciesId <= 0) return;
+        final Context appCtx = ctx != null ? ctx.getApplicationContext() : null;
+        final String key = speciesId + ":" + form;
+        CRY_LOADER.execute(() -> {
+            byte[] wav = CRY_CACHE.get(key);
+            if (wav == null) {
+                try {
+                    wav = PokeZCompanion.nativePokemonCryWav(speciesId, form);
+                } catch (UnsatisfiedLinkError e) {
+                    wav = null;
+                }
+                if (wav != null && wav.length > 44) {
+                    CRY_CACHE.put(key, wav);
+                }
+            }
+            if (wav == null || wav.length <= 44) {
+                if (appCtx != null) {
+                    MAIN.post(() -> Toast.makeText(appCtx, "Boot game to play Pokémon cries", Toast.LENGTH_SHORT).show());
+                }
+                return;
+            }
+            int channels = (wav[22] & 0xFF) | ((wav[23] & 0xFF) << 8);
+            int sampleRate = (wav[24] & 0xFF)
+                    | ((wav[25] & 0xFF) << 8)
+                    | ((wav[26] & 0xFF) << 16)
+                    | ((wav[27] & 0xFF) << 24);
+            if (channels < 1 || channels > 2 || sampleRate < 4000 || sampleRate > 96000) {
+                return;
+            }
+            int pcmBytes = wav.length - 44;
+            int chanMask = channels == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+            synchronized (CRY_LOCK) {
+                releaseActiveCryTrack();
+                try {
+                    AudioTrack track = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_GAME)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                    .build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(sampleRate)
+                                    .setChannelMask(chanMask)
+                                    .build())
+                            .setTransferMode(AudioTrack.MODE_STATIC)
+                            .setBufferSizeInBytes(pcmBytes)
+                            .build();
+                    track.write(wav, 44, pcmBytes);
+                    track.play();
+                    activeCryTrack = track;
+                } catch (Exception ignored) {
+                }
+            }
+        });
     }
 
     static Bitmap pokemonModelBitmap(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick) {
