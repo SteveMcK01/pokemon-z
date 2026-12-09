@@ -41,7 +41,7 @@ final class PokeZConfig {
     static final String[] REPEL_MODE_NAMES = {
         "Off (Vanilla)", "Quick Prompt (≤5 steps)", "Auto-Renew (Seamless)"
     };
-    private static final String[] WILD_DENSITY_NAMES = {
+    static final String[] WILD_DENSITY_NAMES = {
         "1 (Sparse)", "2 (Light)", "3 (Balanced)", "4 (Standard)", "5 (Lively)", "6 (Dense)"
     };
 
@@ -68,6 +68,8 @@ final class PokeZConfig {
     boolean noOutlines = false;
     boolean fastMovement = false;
     boolean grayscaleCustomBoy = true;
+    boolean unlockAllClothes = false;
+    boolean customTrainerPortrait = true;
     boolean skateboardMode = true;
     boolean followingPokemon = true;
     boolean overworldWilds = true;
@@ -131,6 +133,8 @@ final class PokeZConfig {
             cfg.noOutlines = obj.optBoolean("no_outlines", cfg.noOutlines);
             cfg.fastMovement = obj.optBoolean("fast_movement", cfg.fastMovement);
             cfg.grayscaleCustomBoy = obj.optBoolean("grayscale_custom_boy", cfg.grayscaleCustomBoy);
+            cfg.unlockAllClothes = obj.optBoolean("unlock_all_clothes", cfg.unlockAllClothes);
+            cfg.customTrainerPortrait = obj.optBoolean("custom_trainer_portrait", cfg.customTrainerPortrait);
             cfg.skateboardMode = obj.optBoolean("skateboard_mode", cfg.skateboardMode);
             cfg.followingPokemon = obj.optBoolean("following_pokemon", cfg.followingPokemon);
             cfg.overworldWilds = obj.optBoolean("overworld_wilds", cfg.overworldWilds);
@@ -174,6 +178,8 @@ final class PokeZConfig {
             obj.put("no_outlines", noOutlines);
             obj.put("fast_movement", fastMovement);
             obj.put("grayscale_custom_boy", grayscaleCustomBoy);
+            obj.put("unlock_all_clothes", unlockAllClothes);
+            obj.put("custom_trainer_portrait", customTrainerPortrait);
             obj.put("skateboard_mode", skateboardMode);
             obj.put("following_pokemon", followingPokemon);
             obj.put("overworld_wilds", overworldWilds);
@@ -211,25 +217,6 @@ final class PokeZConfig {
         LinearLayout content = new LinearLayout(activity);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(p.dp(20), p.dp(12), p.dp(20), p.dp(12));
-
-        TextView themeHeading = new TextView(activity);
-        themeHeading.setText("Overlay Hardware Theme");
-        themeHeading.setTextSize(15);
-        themeHeading.setTextColor(p.ink);
-        content.addView(themeHeading);
-
-        RadioGroup themeGroup = new RadioGroup(activity);
-        themeGroup.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < THEME_NAMES.length; i++) {
-            RadioButton rb = new RadioButton(activity);
-            rb.setId(0x2100 + i);
-            rb.setText(THEME_NAMES[i]);
-            rb.setTextColor(p.ink);
-            rb.setMinHeight(p.dp(42));
-            themeGroup.addView(rb);
-        }
-        themeGroup.check(0x2100 + cfg.uiTheme);
-        content.addView(themeGroup);
 
         CheckBox showPad = new CheckBox(activity);
         showPad.setText("Show virtual 3DS controller");
@@ -293,53 +280,12 @@ final class PokeZConfig {
         ffGroup.check(0x2200 + cfg.fastForwardSpeed);
         content.addView(ffGroup);
 
-        CheckBox oneScreenCheck = new CheckBox(activity);
-        oneScreenCheck.setText("Smart One-Screen Mode (auto-hide bottom screen in overworld)");
-        oneScreenCheck.setTextColor(p.ink);
-        oneScreenCheck.setChecked(cfg.oneScreenMode);
-        oneScreenCheck.setMinHeight(p.dp(48));
-        content.addView(oneScreenCheck);
-
-        CheckBox fullScreenCheck = new CheckBox(activity);
-        fullScreenCheck.setText("Full-Screen 3D (aspect-adaptive, removes black bars)");
-        fullScreenCheck.setTextColor(p.ink);
-        fullScreenCheck.setChecked(cfg.fullScreen3d);
-        fullScreenCheck.setMinHeight(p.dp(48));
-        content.addView(fullScreenCheck);
-
-        TextView subHeading = new TextView(activity);
-        subHeading.setText("One-Screen Bottom Screen Style");
-        subHeading.setTextSize(15);
-        subHeading.setTextColor(p.ink);
-        subHeading.setPadding(0, p.dp(8), 0, p.dp(2));
-        content.addView(subHeading);
-
-        RadioGroup subGroup = new RadioGroup(activity);
-        subGroup.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < SUB_STYLE_NAMES.length; i++) {
-            RadioButton rb = new RadioButton(activity);
-            rb.setId(0x2300 + i);
-            rb.setText(SUB_STYLE_NAMES[i]);
-            rb.setTextColor(p.ink);
-            rb.setMinHeight(p.dp(40));
-            subGroup.addView(rb);
-        }
-        subGroup.check(0x2300 + cfg.oneScreenSubStyle);
-        content.addView(subGroup);
-
         CheckBox battleAutoHideCheck = new CheckBox(activity);
         battleAutoHideCheck.setText("Auto-hide touch controls in battles");
         battleAutoHideCheck.setTextColor(p.ink);
         battleAutoHideCheck.setChecked(cfg.battleAutoHide);
         battleAutoHideCheck.setMinHeight(p.dp(46));
         content.addView(battleAutoHideCheck);
-
-        CheckBox nativeGen6UiCheck = new CheckBox(activity);
-        nativeGen6UiCheck.setText("Eidos Native Gen 6 Battle & X-Menu UI (full-screen 3D)");
-        nativeGen6UiCheck.setTextColor(p.ink);
-        nativeGen6UiCheck.setChecked(cfg.nativeGen6Ui);
-        nativeGen6UiCheck.setMinHeight(p.dp(46));
-        content.addView(nativeGen6UiCheck);
 
         TextView qolHeading = new TextView(activity);
         qolHeading.setText("Gameplay QoL");
@@ -403,6 +349,20 @@ final class PokeZConfig {
         grayscaleBoyCheck.setChecked(cfg.grayscaleCustomBoy);
         grayscaleBoyCheck.setMinHeight(p.dp(46));
         content.addView(grayscaleBoyCheck);
+
+        CheckBox unlockClothesCheck = new CheckBox(activity);
+        unlockClothesCheck.setText("Unlock All Wardrobe Clothes (Kalos Boutique items on launch)");
+        unlockClothesCheck.setTextColor(p.ink);
+        unlockClothesCheck.setChecked(cfg.unlockAllClothes);
+        unlockClothesCheck.setMinHeight(p.dp(46));
+        content.addView(unlockClothesCheck);
+
+        CheckBox customPortraitCheck = new CheckBox(activity);
+        customPortraitCheck.setText("Custom Trainer Card Portrait (Off = standard character portrait)");
+        customPortraitCheck.setTextColor(p.ink);
+        customPortraitCheck.setChecked(cfg.customTrainerPortrait);
+        customPortraitCheck.setMinHeight(p.dp(46));
+        content.addView(customPortraitCheck);
 
         CheckBox skateboardCheck = new CheckBox(activity);
         skateboardCheck.setText("3D Skateboard (Replaces Bicycle + Text)");
@@ -595,19 +555,12 @@ final class PokeZConfig {
                 .setView(scroll)
                 .setPositiveButton("Save", (d, w) -> {
                     handled[0] = true;
-                    int checkedTheme = themeGroup.getCheckedRadioButtonId() - 0x2100;
-                    cfg.uiTheme = (checkedTheme == 1) ? 1 : 0;
                     cfg.touchVisible = showPad.isChecked();
                     cfg.touchScale = 70 + scaleBar.getProgress();
                     cfg.touchOpacity = 20 + opacityBar.getProgress();
                     int checkedFf = ffGroup.getCheckedRadioButtonId() - 0x2200;
                     cfg.fastForwardSpeed = Math.max(0, Math.min(3, checkedFf));
-                    cfg.oneScreenMode = oneScreenCheck.isChecked();
-                    cfg.fullScreen3d = fullScreenCheck.isChecked();
-                    int checkedSub = subGroup.getCheckedRadioButtonId() - 0x2300;
-                    cfg.oneScreenSubStyle = Math.max(0, Math.min(2, checkedSub));
                     cfg.battleAutoHide = battleAutoHideCheck.isChecked();
-                    cfg.nativeGen6Ui = nativeGen6UiCheck.isChecked();
                     cfg.tradeEvoFixes = tradeEvoCheck.isChecked();
                     cfg.catchEmAll = catchAllCheck.isChecked();
                     cfg.hmFreedom = hmFreedomCheck.isChecked();
@@ -615,6 +568,8 @@ final class PokeZConfig {
                     cfg.noOutlines = noOutlinesCheck.isChecked();
                     cfg.fastMovement = fastMoveCheck.isChecked();
                     cfg.grayscaleCustomBoy = grayscaleBoyCheck.isChecked();
+                    cfg.unlockAllClothes = unlockClothesCheck.isChecked();
+                    cfg.customTrainerPortrait = customPortraitCheck.isChecked();
                     cfg.skateboardMode = skateboardCheck.isChecked();
                     cfg.followingPokemon = followerCheck.isChecked();
                     cfg.overworldWilds = wildsCheck.isChecked();

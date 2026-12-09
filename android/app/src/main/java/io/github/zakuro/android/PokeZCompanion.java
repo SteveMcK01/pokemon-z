@@ -2,6 +2,8 @@ package io.github.zakuro.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.Editable;
@@ -10,6 +12,7 @@ import android.util.SparseArray;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -17,7 +20,9 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -32,10 +37,15 @@ import org.json.JSONObject;
 
 /**
  * Gen 6-styled Kalos Companion suite for Pokémon X & Y:
- * Live Location-Aware Kalos Route Radar, ROM Pokédex Lookup (with Type Matchups),
- * Party / Egg Step & Day Care Inspector, and PKForge-safe PC Box & Bag Auto-Sorter.
+ * Interactive Location Map, Kalos Route Radar, ROM Pokédex Lookup,
+ * and Live Gameplay Options / QOL Toggles.
  */
 final class PokeZCompanion {
+    static final int TAB_MAP = 0;
+    static final int TAB_RADAR = 1;
+    static final int TAB_POKEDEX = 2;
+    static final int TAB_GAMEPLAY = 3;
+
     static {
         System.loadLibrary("zakuro_android");
     }
@@ -97,20 +107,11 @@ final class PokeZCompanion {
         0xfff7d02c, 0xfff95587, 0xff96d9d6, 0xff6f35fc, 0xff705746, 0xffd685ad
     };
 
-    private static final String[] NATURES = {
-        "Hardy", "Lonely", "Brave", "Adamant", "Naughty",
-        "Bold", "Docile", "Relaxed", "Impish", "Lax",
-        "Timid", "Hasty", "Serious", "Jolly", "Naive",
-        "Modest", "Mild", "Quiet", "Bashful", "Rash",
-        "Calm", "Gentle", "Sassy", "Careful", "Quirky"
-    };
-
-    private static final int[] OBEDIENCE_CAPS = {20, 30, 40, 50, 60, 70, 80, 90, 100};
-
     private final Activity activity;
     private final Palette p;
     private final String titleId;
     private final boolean gameRunning;
+    private final Runnable onConfigChanged;
 
     private JSONObject dexRoot;
     private boolean dexLoading;
@@ -127,7 +128,7 @@ final class PokeZCompanion {
     private final Set<Integer> caughtSet = new HashSet<>();
     private final Set<Integer> seenSet = new HashSet<>();
 
-    private int activeTab; // 0=Map, 1=Radar, 2=Pokédex, 3=Party, 4=PC/Bag
+    private int activeTab; // 0=Map, 1=Radar, 2=Pokédex, 3=Gameplay / QoL
     private int selectedSpeciesId = -1;
     private String dexQuery = "";
     private int dexTypeFilter = -1;
@@ -140,28 +141,31 @@ final class PokeZCompanion {
     private float mapWpX = -1f, mapWpY = -1f;
     private String mapWpLabel = "";
 
-    private int activePcBox = 0;
-    private JSONObject pcBoxObj;
     private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
 
-    private final Button[] tabButtons = new Button[5];
+    private final Button[] tabButtons = new Button[4];
     private LinearLayout bodyHost;
     private TextView headerSub;
 
-    private PokeZCompanion(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab) {
+    private PokeZCompanion(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab, Runnable onConfigChanged) {
         this.activity = activity;
         this.p = p;
         this.titleId = titleId == null ? "" : titleId.toUpperCase(Locale.ROOT);
         this.gameRunning = gameRunning;
-        this.activeTab = Math.max(0, Math.min(4, initialTab));
+        this.onConfigChanged = onConfigChanged;
+        this.activeTab = Math.max(0, Math.min(3, initialTab));
     }
 
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, Runnable onDismiss) {
-        show(activity, p, titleId, gameRunning, gameRunning ? 0 : 2, onDismiss);
+        show(activity, p, titleId, gameRunning, gameRunning ? TAB_MAP : TAB_POKEDEX, null, onDismiss);
     }
 
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab, Runnable onDismiss) {
-        new PokeZCompanion(activity, p, titleId, gameRunning, initialTab).open(onDismiss);
+        show(activity, p, titleId, gameRunning, initialTab, null, onDismiss);
+    }
+
+    static void show(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab, Runnable onConfigChanged, Runnable onDismiss) {
+        new PokeZCompanion(activity, p, titleId, gameRunning, initialTab, onConfigChanged).open(onDismiss);
     }
 
     private int dp(float v) {
@@ -217,10 +221,10 @@ final class PokeZCompanion {
         header.addView(closeBtn);
         root.addView(header);
 
-        // 5-Tab Bar (Map, Radar, Pokédex, Party, PC/Bag)
+        // 4-Tab Bar (Map, Radar, Pokédex, Gameplay / QoL)
         LinearLayout tabs = new LinearLayout(activity);
         tabs.setPadding(0, dp(10), 0, dp(8));
-        String[] names = {"Map", "Radar", "Pokédex", "Party", "PC/Bag"};
+        String[] names = {"Map", "Radar", "Pokédex", "Gameplay / QoL"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             Button btn = new Button(activity);
@@ -247,7 +251,11 @@ final class PokeZCompanion {
 
         android.app.Dialog dialog = PokeZTheme.createFullscreenDialog(activity, root, PokeZTheme.BG_CANVAS);
         dlgHolder[0] = dialog;
+        PokeZFashionDialog.setOnSmImportCompleted(() -> {
+            if (activeTab == TAB_GAMEPLAY && bodyHost != null) renderTab();
+        });
         dialog.setOnDismissListener(d -> {
+            PokeZFashionDialog.setOnSmImportCompleted(null);
             if (onDismiss != null) onDismiss.run();
         });
         dialog.setOnKeyListener((d, code, event) -> {
@@ -432,18 +440,17 @@ final class PokeZCompanion {
         if (bodyHost == null) return;
         bodyHost.removeAllViews();
         switch (activeTab) {
-            case 0: renderMapTab(); break;
-            case 1: renderRadarTab(); break;
-            case 2: renderDexTab(); break;
-            case 3: renderPartyAndDaycareTab(); break;
-            default: renderToolsTab(); break;
+            case TAB_MAP: renderMapTab(); break;
+            case TAB_RADAR: renderRadarTab(); break;
+            case TAB_POKEDEX: renderDexTab(); break;
+            default: renderGameplayOptionsTab(); break;
         }
     }
 
     private void pollZoneMapAsync(int retries) {
         if (!gameRunning || retries <= 0) return;
         uiHandler.postDelayed(() -> {
-            if (bodyHost == null || activeTab != 0) return;
+            if (bodyHost == null || activeTab != TAB_MAP) return;
             try {
                 JSONObject m = new JSONObject(nativeZoneMapJson());
                 if (m.optInt("zone_id", -1) >= 0) {
@@ -454,27 +461,6 @@ final class PokeZCompanion {
             } catch (Exception ignored) {
             }
             pollZoneMapAsync(retries - 1);
-        }, 180);
-    }
-
-    private void pollPcBoxAsync(int retries) {
-        if (!gameRunning || retries <= 0) return;
-        uiHandler.postDelayed(() -> {
-            if (bodyHost == null || activeTab != 4) return;
-            try {
-                String lr = nativeLiveHudJson();
-                if (lr != null && !lr.isEmpty()) liveHudObj = new JSONObject(lr);
-                loadSaveSummarySync();
-                JSONObject box = new JSONObject(nativeLivePcBoxJson());
-                if (box.optJSONArray("slots") != null && box.optJSONArray("slots").length() > 0
-                        && box.optInt("box_index", -1) == activePcBox) {
-                    pcBoxObj = box;
-                    renderTab();
-                    return;
-                }
-            } catch (Exception ignored) {
-            }
-            pollPcBoxAsync(retries - 1);
         }, 180);
     }
 
@@ -1145,379 +1131,394 @@ final class PokeZCompanion {
         }
     }
 
-    private void renderPartyAndDaycareTab() {
-        if (saveLoading) {
-            bodyHost.addView(label("Reading raw SAV6XY main save...", 14, p.muted, false));
-            return;
-        }
-        if (saveSummary == null || saveSummary.has("error")) {
-            LinearLayout c = card();
-            c.addView(label("No Gen 6 Save Found Yet", 15, p.ink, true));
-            String msg = saveSummary != null ? saveSummary.optString("error", "Save in-game first.") : "Save in-game first to inspect Party, Eggs, and Day Care.";
-            c.addView(label(msg, 13, p.muted, false));
-            bodyHost.addView(c);
-            return;
-        }
+    // =========================================================================
+    // TAB 4: GAMEPLAY OPTIONS / QOL TOGGLES
+    // =========================================================================
+    private void renderGameplayOptionsTab() {
+        final PokeZConfig cfg = PokeZConfig.load(activity);
 
-        LinearLayout tr = card();
-        String ot = saveSummary.optString("ot_name", "Trainer");
-        int tid = saveSummary.optInt("tid");
-        int badges = saveSummary.optInt("badges");
-        int cap = OBEDIENCE_CAPS[Math.max(0, Math.min(8, badges))];
-        tr.addView(label(String.format(Locale.ROOT, "%s  (ID %05d)  ·  Badges: %d/8 (Obedience Lv %d)", ot, tid, badges, cap), 14, p.ink, true));
-        if (saveSummary.optBoolean("hard_level_cap")) {
-            int nuzCap = saveSummary.optInt("level_cap", 12);
-            tr.addView(label(String.format(Locale.ROOT, "Badge Level Cap Active: Lv.%d (%d/8 Badges)", nuzCap, badges), 13, KALOS_GOLD, true));
-        }
-        tr.addView(label(String.format(Locale.ROOT, "Play Time: %d:%02d:%02d  ·  Money: ₽%,d  ·  BP: %d  ·  Repel: %d steps",
-                saveSummary.optInt("played_hours"), saveSummary.optInt("played_minutes"), saveSummary.optInt("played_seconds"),
-                saveSummary.optLong("money"), saveSummary.optInt("bp"), saveSummary.optInt("repel_steps")), 12, p.muted, false));
-        bodyHost.addView(tr);
+        // Banner Summary Card
+        LinearLayout topBanner = qolSectionCard(
+                "Gameplay Options / QOL Toggles",
+                "Touch controls, movement, progression, and Sun/Moon 3D enhancements. Changes save immediately.");
+        bodyHost.addView(topBanner);
 
-        LinearLayout dc = card();
-        boolean eggReady = saveSummary.optBoolean("egg_available");
-        dc.addView(label(eggReady ? "Kalos Day Care (Route 7) — ★ EGG READY!" : "Kalos Day Care (Route 7)",
-                14, eggReady ? KALOS_GOLD : p.ink, true));
-        JSONArray dcArr = saveSummary.optJSONArray("daycare");
-        if (dcArr != null) {
-            for (int i = 0; i < dcArr.length(); i++) {
-                JSONObject slot = dcArr.optJSONObject(i);
-                if (slot == null) continue;
-                if (slot.optBoolean("occupied")) {
-                    int spId = slot.optInt("species");
-                    JSONObject spObj = speciesById.get(spId);
-                    String sName = spObj != null ? spObj.optString("name", "#" + spId) : "#" + spId;
-                    dc.addView(label(String.format(Locale.ROOT, "Slot %d: %s (%s) · +%d EXP gained",
-                            slot.optInt("slot"), sName, slot.optString("nickname"), slot.optLong("exp_gained")), 12, p.ink, false));
-                } else {
-                    dc.addView(label("Slot " + slot.optInt("slot") + ": Empty", 12, p.muted, false));
-                }
-            }
-        }
-        bodyHost.addView(dc);
+        // 1. Virtual Controller & Speed
+        LinearLayout ctrlCard = qolSectionCard(
+                "Virtual Controller & Speed",
+                "On-screen controls and emulation fast-forward.");
+        qolSwitchRow(ctrlCard, "Show Virtual Controller", "Display touch buttons & sticks over the screen",
+                cfg.touchVisible, true, v -> { cfg.touchVisible = v; saveQolConfig(cfg); });
+        qolSliderRow(ctrlCard, "Controller Scale", 70, 140, cfg.touchScale, "%",
+                val -> { cfg.touchScale = val; saveQolConfig(cfg); });
+        qolSliderRow(ctrlCard, "Controller Opacity", 20, 100, cfg.touchOpacity, "%",
+                val -> { cfg.touchOpacity = val; saveQolConfig(cfg); });
+        qolPillGroup(ctrlCard, "Fast Forward", PokeZConfig.FF_SPEED_NAMES, cfg.fastForwardSpeed, true, idx -> {
+            cfg.fastForwardSpeed = idx;
+            saveQolConfig(cfg);
+        });
+        qolSwitchRow(ctrlCard, "Auto-Hide Touch Controls in Battles", "Hide virtual controller while in Pokémon battles",
+                cfg.battleAutoHide, true, v -> { cfg.battleAutoHide = v; saveQolConfig(cfg); });
+        bodyHost.addView(ctrlCard);
 
-        JSONArray party = saveSummary.optJSONArray("party");
-        if (party != null) {
-            for (int i = 0; i < party.length(); i++) {
-                JSONObject mon = party.optJSONObject(i);
-                if (mon == null) continue;
-                LinearLayout mc = card();
-                int spId = mon.optInt("species");
-                JSONObject spObj = speciesById.get(spId);
-                String sName = spObj != null ? spObj.optString("name", "#" + spId) : "#" + spId;
-                boolean isEgg = mon.optBoolean("is_egg");
-                boolean shiny = mon.optBoolean("is_shiny");
-                String titleStr = (shiny ? "★ " : "") + sName + (isEgg ? " [EGG]" : "  Lv " + mon.optInt("level"));
-                mc.addView(label(titleStr, 15, shiny ? KALOS_GOLD : p.ink, true));
+        // 2. Core Gameplay & Exploration QoL
+        LinearLayout qolCard = qolSectionCard(
+                "Gameplay & Exploration QoL",
+                "RomFS patches (Trade Evo Fixes, Catch 'Em All, 3D Skateboard) apply after restarting the game.");
+        qolSwitchRow(qolCard, "Trade Evolution Fixes", "Evolve trade Pokémon offline (Restart game to apply)",
+                cfg.tradeEvoFixes, true, v -> { cfg.tradeEvoFixes = v; saveQolConfig(cfg); });
+        qolSwitchRow(qolCard, "Gotta Catch 'Em All", "Unlock both X/Y exclusives, starters & mythicals (Restart to apply)",
+                cfg.catchEmAll, true, v -> { cfg.catchEmAll = v; saveQolConfig(cfg); });
+        qolSwitchRow(qolCard, "HM Freedom", "Use Field Moves quickly without occupying move slots (Live)",
+                cfg.hmFreedom, true, v -> { cfg.hmFreedom = v; saveQolConfig(cfg); });
+        qolSwitchRow(qolCard, "Fly Anywhere", "Fly to destinations anytime from your Bag / Town Map (Live)",
+                cfg.flyAnywhere, true, v -> { cfg.flyAnywhere = v; saveQolConfig(cfg); });
+        qolSwitchRow(qolCard, "HD No Outlines", "Remove thick black 3D cel-shading outlines (Live)",
+                cfg.noOutlines, true, v -> { cfg.noOutlines = v; saveQolConfig(cfg); });
+        qolSwitchRow(qolCard, "Turbo Movement / Fast Skates", "2× walking, running, and roller skate speed (Live)",
+                cfg.fastMovement, true, v -> { cfg.fastMovement = v; saveQolConfig(cfg); });
+        qolSwitchRow(qolCard, "3D Skateboard", "Replaces Bicycle & cycling text with a Skateboard (Restart to apply)",
+                cfg.skateboardMode, true, v -> { cfg.skateboardMode = v; saveQolConfig(cfg); });
+        bodyHost.addView(qolCard);
 
-                if (isEgg) {
-                    int cyc = mon.optInt("egg_cycles");
-                    int steps = mon.optInt("egg_steps");
-                    int flame = mon.optInt("egg_steps_flame");
-                    mc.addView(label(String.format(Locale.ROOT, "Egg Hatch Counter: %d cycles (~%d steps, or ~%d w/ Flame Body)", cyc, steps, flame), 13, KALOS_BLUE, true));
-                } else {
-                    int natIdx = mon.optInt("nature");
-                    String nat = (natIdx >= 0 && natIdx < NATURES.length) ? NATURES[natIdx] : "?";
-                    mc.addView(label(String.format(Locale.ROOT, "HP %d/%d  ·  Nature: %s",
-                            mon.optInt("hp"), mon.optInt("hp_max"), nat), 12, p.muted, false));
-                    JSONArray ivs = mon.optJSONArray("ivs");
-                    if (ivs != null && ivs.length() == 6) {
-                        mc.addView(label(String.format(Locale.ROOT, "IVs: %d/%d/%d/%d/%d/%d",
-                                ivs.optInt(0), ivs.optInt(1), ivs.optInt(2), ivs.optInt(3), ivs.optInt(4), ivs.optInt(5)), 12, p.muted, false));
+        // 3. Trainer & Wardrobe Customization
+        LinearLayout trainerCard = qolSectionCard(
+                "Trainer & Wardrobe",
+                "Customize appearance presets and Trainer Card display.");
+        qolSwitchRow(trainerCard, "Grayscale Custom Boy (3D Beanie & Hoodie)",
+                "Apply custom forest-green beanie & charcoal hoodie textures (Restart to apply)",
+                cfg.grayscaleCustomBoy, true, v -> { cfg.grayscaleCustomBoy = v; saveQolConfig(cfg); });
+        qolSwitchRow(trainerCard, "Unlock All Wardrobe Clothes",
+                gameRunning
+                        ? "Unlock all Kalos Boutique items in your save on next game launch"
+                        : "Unlock all Kalos Boutique items in your save file now",
+                cfg.unlockAllClothes, true, v -> {
+                    cfg.unlockAllClothes = v;
+                    saveQolConfig(cfg);
+                    if (v && !gameRunning) {
+                        unlockBoutiqueClothesFromCompanion();
                     }
-                }
-                JSONArray mvs = mon.optJSONArray("moves");
-                if (mvs != null) {
-                    StringBuilder mvLine = new StringBuilder("Moves: ");
-                    boolean any = false;
-                    for (int m = 0; m < mvs.length(); m++) {
-                        int mvId = mvs.optInt(m);
-                        if (mvId == 0) continue;
-                        if (any) mvLine.append(" / ");
-                        any = true;
-                        JSONObject mv = moveById.get(mvId);
-                        mvLine.append(mv != null ? mv.optString("name", "#" + mvId) : "#" + mvId);
-                    }
-                    if (any) mc.addView(label(mvLine.toString(), 12, p.ink, false));
-                }
-                bodyHost.addView(mc);
-            }
-        }
-    }
+                });
+        qolSwitchRow(trainerCard, "Custom Trainer Card Portrait",
+                "On: Custom artwork · Off: Standard portrait matching your character",
+                cfg.customTrainerPortrait, true, v -> { cfg.customTrainerPortrait = v; saveQolConfig(cfg); });
+        bodyHost.addView(trainerCard);
 
-    private void renderToolsTab() {
-        if (gameRunning) {
-            renderLivePcBoxCard();
-        }
-
-        LinearLayout info = card();
-        info.addView(label("PKForge-Safe PC Box & Bag Auto-Sorter", 15, p.ink, true));
-        if (saveSummary != null && !saveSummary.has("error")) {
-            info.addView(label(String.format(Locale.ROOT, "PC Boxes: %d / %d Pokémon (CRC valid: %s)",
-                    saveSummary.optInt("box_occupied"), saveSummary.optInt("box_capacity"),
-                    saveSummary.optBoolean("valid") ? "Yes" : "Fixed on sort"), 13, p.ink, false));
-            JSONArray pouches = saveSummary.optJSONArray("bag_pouches");
-            if (pouches != null) {
-                StringBuilder pb = new StringBuilder("Bag: ");
-                for (int i = 0; i < pouches.length(); i++) {
-                    JSONObject po = pouches.optJSONObject(i);
-                    if (po == null) continue;
-                    if (i > 0) pb.append(" · ");
-                    pb.append(po.optString("name")).append(" ").append(po.optInt("used"));
-                }
-                info.addView(label(pb.toString(), 12, p.muted, false));
-            }
-        } else {
-            info.addView(label("No in-game save (main) detected yet.", 13, p.muted, false));
-        }
-        bodyHost.addView(info);
-
-        if (gameRunning) {
-            LinearLayout warn = card();
-            warn.addView(label("Disk Auto-Sorter (Library Only)", 13, p.muted, true));
-            warn.addView(label("Save in-game and open Kalos Companion from the Library to bulk-sort saved disk Boxes/Bag.", 12, p.muted, false));
-            bodyHost.addView(warn);
-            return;
-        }
-
-        LinearLayout boxCard = card();
-        boxCard.addView(label("Sort All 31 PC Boxes (Backs up pre_sort_main first)", 14, p.ink, true));
-        String[] boxLabels = {"Sort Boxes by National Dex #", "Sort Boxes by EXP (Highest First)", "Sort Boxes (Shiny First)", "Compact Empty Box Slots"};
-        for (int i = 0; i < boxLabels.length; i++) {
-            final int mode = i;
-            Button b = new Button(activity);
-            b.setText(boxLabels[i]);
-            b.setAllCaps(false);
-            b.setBackground(p.button(Palette.SECONDARY));
-            b.setTextColor(p.label(p.ink));
-            b.setOnClickListener(v -> runSaveMutation(true, mode));
-            boxCard.addView(b);
-        }
-        bodyHost.addView(boxCard);
-
-        LinearLayout bagCard = card();
-        bagCard.addView(label("Sort All 5 Bag Pouches", 14, p.ink, true));
-        String[] bagLabels = {"Sort Bag by Item ID", "Sort Bag by Quantity (Highest First)", "Compact Bag Slots"};
-        for (int i = 0; i < bagLabels.length; i++) {
-            final int mode = i;
-            Button b = new Button(activity);
-            b.setText(bagLabels[i]);
-            b.setAllCaps(false);
-            b.setBackground(p.button(Palette.SECONDARY));
-            b.setTextColor(p.label(p.ink));
-            b.setOnClickListener(v -> runSaveMutation(false, mode));
-            bagCard.addView(b);
-        }
-                bodyHost.addView(bagCard);
-    }
-
-    private void renderLivePcBoxCard() {
+        // 4. 3D Following & Overworld Pokémon (Requires Sun/Moon or USUM ROM)
+        boolean smImported = false;
+        String smStatus = "Sun/Moon ROM Pack: Not imported yet";
         try {
-            String pr = nativeLivePcBoxJson();
-            if (pr != null && !pr.isEmpty()) pcBoxObj = new JSONObject(pr);
+            JSONObject smObj = new JSONObject(
+                    PokeZFashionDialog.nativeSmWalkPackStatusJson(activity.getFilesDir().getAbsolutePath()));
+            smImported = smObj.optBoolean("imported", false);
+            smStatus = smObj.optString("status", smStatus);
         } catch (Exception ignored) {
         }
-        if (pcBoxObj == null || pcBoxObj.optInt("box_index", -1) != activePcBox
-                || pcBoxObj.optJSONArray("slots") == null || pcBoxObj.optJSONArray("slots").length() == 0) {
-            nativeRequestPcBox(activePcBox);
-            pollPcBoxAsync(6);
-        }
 
-        LinearLayout pc = card();
-        pc.addView(label("PC Anywhere · Live Box Transfer", 15, KALOS_BLUE, true));
+        LinearLayout smCard = qolSectionCard(
+                "3D Following & Overworld Pokémon",
+                smImported
+                        ? "Sun/Moon Walk/Run models active — toggles apply live."
+                        : "Import a decrypted Sun, Moon, Ultra Sun, or Ultra Moon ROM (or a/0/9/4) below to unlock these options.");
+        qolSwitchRow(smCard, "3D Following Pokémon",
+                smImported ? "Render your lead party Pokémon following behind you (Live)" : "Requires imported Sun/Moon ROM",
+                smImported && cfg.followingPokemon, smImported,
+                v -> { cfg.followingPokemon = v; saveQolConfig(cfg); });
+        qolSwitchRow(smCard, "3D Overworld Pokémon",
+                smImported ? "Spawn roaming wild 3D Pokémon across Kalos routes (Live)" : "Requires imported Sun/Moon ROM",
+                smImported && cfg.overworldWilds, smImported,
+                v -> { cfg.overworldWilds = v; saveQolConfig(cfg); });
 
-        JSONArray counts = pcBoxObj != null ? pcBoxObj.optJSONArray("occupied_counts") : null;
-        int boxUsed = (counts != null && activePcBox < counts.length()) ? counts.optInt(activePcBox) : 0;
-
-        LinearLayout nav = new LinearLayout(activity);
-        nav.setGravity(Gravity.CENTER_VERTICAL);
-        nav.setPadding(0, dp(4), 0, dp(6));
-
-        Button prev = new Button(activity);
-        prev.setText("◀");
-        prev.setBackground(p.shape(KALOS_NAVY, KALOS_BLUE, 1, 8));
-        prev.setTextColor(0xffffffff);
-        prev.setOnClickListener(v -> {
-            activePcBox = (activePcBox + 30) % 31;
-            nativeRequestPcBox(activePcBox);
-            pollPcBoxAsync(6);
-            renderTab();
-        });
-        nav.addView(prev, new LinearLayout.LayoutParams(dp(48), dp(36)));
-
-        TextView boxTitle = label("Box " + (activePcBox + 1) + " / 31  (" + boxUsed + "/30)", 13, p.ink, true);
-        boxTitle.setGravity(Gravity.CENTER);
-        nav.addView(boxTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        Button next = new Button(activity);
-        next.setText("▶");
-        next.setBackground(p.shape(KALOS_NAVY, KALOS_BLUE, 1, 8));
-        next.setTextColor(0xffffffff);
-        next.setOnClickListener(v -> {
-            activePcBox = (activePcBox + 1) % 31;
-            nativeRequestPcBox(activePcBox);
-            pollPcBoxAsync(6);
-            renderTab();
-        });
-        nav.addView(next, new LinearLayout.LayoutParams(dp(48), dp(36)));
-        pc.addView(nav);
-
-        boolean safeToEdit = pcBoxObj != null && pcBoxObj.optBoolean("safe_to_edit");
-        JSONArray slots = pcBoxObj != null ? pcBoxObj.optJSONArray("slots") : null;
-        if (slots == null || slots.length() == 0) {
-            pc.addView(label("Loading Box " + (activePcBox + 1) + " from live RAM...", 12, p.muted, false));
-            bodyHost.addView(pc);
-            return;
-        }
-        if (!safeToEdit) {
-            pc.addView(label("View-only during battles or title screen (swaps enable in overworld).", 12, p.danger, false));
-        }
-
-        int shown = 0;
-        for (int s = 0; s < slots.length(); s++) {
-            JSONObject mon = slots.optJSONObject(s);
-            if (mon == null) continue;
-            shown++;
-            int sp = mon.optInt("species");
-            JSONObject spObj = speciesById.get(sp);
-            String spName = spObj != null ? spObj.optString("name", "#" + sp) : "#" + sp;
-            String nick = mon.optString("nickname", "");
-            boolean shiny = mon.optBoolean("is_shiny");
-            boolean egg = mon.optBoolean("is_egg");
-            int lv = mon.optInt("level", 1);
-
-            LinearLayout row = new LinearLayout(activity);
-            row.setOrientation(LinearLayout.VERTICAL);
-            row.setBackground(p.shape(p.raised, p.border, 1, 8));
-            row.setPadding(dp(10), dp(6), dp(10), dp(6));
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-            rlp.setMargins(0, dp(3), 0, dp(3));
-
-            String title = String.format(Locale.ROOT, "#%02d %s%s (%s)%s",
-                    s + 1, shiny ? "★ " : "", nick.isEmpty() ? spName : nick, spName,
-                    egg ? " [Egg]" : (" Lv." + lv));
-            row.addView(label(title, 13, shiny ? KALOS_GOLD : p.ink, true));
-
-            if (safeToEdit) {
-                final int boxSlotIdx = s;
-                row.setOnClickListener(v -> showPcSlotDialog(boxSlotIdx, title, mon, slots));
-            }
-            pc.addView(row, rlp);
-        }
-        if (shown == 0) {
-            pc.addView(label("Box " + (activePcBox + 1) + " is empty.", 12, p.muted, false));
-        }
-        bodyHost.addView(pc);
-    }
-
-    private void showPcSlotDialog(int boxSlotIdx, String title, JSONObject mon, JSONArray curSlots) {
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(12), dp(18), dp(8));
-
-        JSONArray ivs = mon.optJSONArray("ivs");
-        if (ivs != null && ivs.length() == 6) {
-            int nIdx = mon.optInt("nature");
-            String nat = (nIdx >= 0 && nIdx < NATURES.length) ? NATURES[nIdx] : "?";
-            box.addView(label(String.format(Locale.ROOT, "Nature: %s  ·  IVs: %d/%d/%d/%d/%d/%d",
-                    nat, ivs.optInt(0), ivs.optInt(1), ivs.optInt(2),
-                    ivs.optInt(3), ivs.optInt(4), ivs.optInt(5)), 12, p.muted, false));
-        }
-        box.addView(label("Swap into active Party slot:", 13, p.ink, true));
-
-        AlertDialog[] holder = new AlertDialog[1];
-        JSONArray party = saveSummary != null ? saveSummary.optJSONArray("party") : null;
-        if (party != null) {
-            for (int i = 0; i < party.length(); i++) {
-                JSONObject pm = party.optJSONObject(i);
-                if (pm == null) continue;
-                int pSp = pm.optInt("species");
-                JSONObject pObj = speciesById.get(pSp);
-                String pName = pObj != null ? pObj.optString("name", "#" + pSp) : "#" + pSp;
-                final int partySlotIdx = i;
-                Button btn = new Button(activity);
-                btn.setText(String.format(Locale.ROOT, "Slot %d: %s (%s)",
-                        i + 1, pName, pm.optBoolean("is_egg") ? "Egg" : ("Lv." + pm.optInt("level"))));
-                btn.setAllCaps(false);
-                btn.setBackground(p.button(Palette.SECONDARY));
-                btn.setTextColor(p.label(p.ink));
-                btn.setOnClickListener(v -> {
-                    nativePcSwapParty(partySlotIdx, activePcBox, boxSlotIdx);
-                    if (holder[0] != null) holder[0].dismiss();
-                    pollPcBoxAsync(6);
+        String[] densityShort = {"1", "2", "3", "4", "5", "6"};
+        int densityIdx = Math.max(0, Math.min(5, cfg.overworldWildDensity - 1));
+        qolPillGroup(smCard,
+                "Overworld Wild Spawn Density · " + PokeZConfig.WILD_DENSITY_NAMES[densityIdx],
+                densityShort, densityIdx, smImported, idx -> {
+                    cfg.overworldWildDensity = idx + 1;
+                    saveQolConfig(cfg);
                 });
-                box.addView(btn);
-            }
-        }
 
-        // Offer moving to first empty slot in current box if one exists
-        int firstEmpty = -1;
-        for (int k = 0; k < curSlots.length(); k++) {
-            if (curSlots.isNull(k)) {
-                firstEmpty = k;
-                break;
-            }
-        }
-        if (firstEmpty >= 0) {
-            final int dst = firstEmpty;
-            Button mv = new Button(activity);
-            mv.setText("Move to Empty Slot #" + (dst + 1) + " in Box " + (activePcBox + 1));
-            mv.setAllCaps(false);
-            mv.setBackground(p.button(Palette.SECONDARY));
-            mv.setTextColor(p.label(p.ink));
-            mv.setOnClickListener(v -> {
-                nativePcMoveSlot(activePcBox, boxSlotIdx, activePcBox, dst);
-                if (holder[0] != null) holder[0].dismiss();
-                pollPcBoxAsync(6);
-            });
-            box.addView(mv);
-        }
+        TextView smStatusTv = label(smStatus, 11.5f, smImported ? KALOS_GOLD : 0xff94a3b8, smImported);
+        smStatusTv.setPadding(0, dp(8), 0, dp(6));
+        smCard.addView(smStatusTv);
 
-        ScrollView sc = new ScrollView(activity);
-        sc.addView(box);
-        AlertDialog d = new AlertDialog.Builder(activity, p.dialogTheme())
-                .setTitle(title)
-                .setView(sc)
-                .setNegativeButton("Cancel", null)
-                .create();
-        holder[0] = d;
-        d.show();
-        p.dialog(d, false);
+        Button smImportBtn = new Button(activity);
+        smImportBtn.setText(smImported ? "Re-import Sun/Moon / USUM ROM…" : "Import Sun/Moon / USUM ROM…");
+        smImportBtn.setAllCaps(false);
+        smImportBtn.setTextSize(13.5f);
+        smImportBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        smImportBtn.setTextColor(0xffffffff);
+        smImportBtn.setMinimumHeight(dp(44));
+        smImportBtn.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff60a5fa, 10));
+        smImportBtn.setOnClickListener(v -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .setType("*/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE);
+            activity.startActivityForResult(pick, PokeZFashionDialog.REQ_SM_WALK_PACK);
+        });
+        LinearLayout.LayoutParams smBtnLp = new LinearLayout.LayoutParams(-1, -2);
+        smBtnLp.topMargin = dp(4);
+        smCard.addView(smImportBtn, smBtnLp);
+        bodyHost.addView(smCard);
+
+        // 5. Challenge, Encounters & World
+        LinearLayout challengeCard = qolSectionCard(
+                "Challenge, Encounters & World",
+                "Level caps, encounters, shiny odds, Repel automation, and live Kalos clock.");
+        qolSwitchRow(challengeCard, "Hard Badge Level Caps", "Enforce Kalos Gym Ace level caps (Live)",
+                cfg.hardLevelCap, true, v -> { cfg.hardLevelCap = v; saveQolConfig(cfg); });
+        qolSwitchRow(challengeCard, "No Random Encounters", "Disable grass, cave, and surf random battles (Live)",
+                cfg.noRandomEncounters, true, v -> { cfg.noRandomEncounters = v; saveQolConfig(cfg); });
+        qolSwitchRow(challengeCard, "Remove Shiny Locks", "Allow legendaries and gift Pokémon to shine (Live)",
+                cfg.disableShinyLock, true, v -> { cfg.disableShinyLock = v; saveQolConfig(cfg); });
+
+        qolChoiceRow(challengeCard, "Shiny Odds Multiplier", PokeZConfig.SHINY_ODDS_NAMES[cfg.shinyOddsMode], valTv -> {
+            AlertDialog list = new AlertDialog.Builder(activity, p.dialogTheme())
+                    .setTitle("Shiny Odds Multiplier")
+                    .setSingleChoiceItems(PokeZConfig.SHINY_ODDS_NAMES, cfg.shinyOddsMode, (d, which) -> {
+                        cfg.shinyOddsMode = which;
+                        saveQolConfig(cfg);
+                        valTv.setText(PokeZConfig.SHINY_ODDS_NAMES[which] + " ▾");
+                        d.dismiss();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .create();
+            list.show();
+            p.dialog(list, false);
+        });
+
+        String[] repelShort = {"Off", "Quick Prompt", "Auto-Renew"};
+        qolPillGroup(challengeCard, "Repel Helper", repelShort, cfg.repelMode, true, idx -> {
+            cfg.repelMode = idx;
+            saveQolConfig(cfg);
+        });
+
+        qolChoiceRow(challengeCard, "Live RTC Clock Override", PokeZConfig.CLOCK_NAMES[cfg.clockOverride], valTv -> {
+            AlertDialog list = new AlertDialog.Builder(activity, p.dialogTheme())
+                    .setTitle("Live RTC Clock Override")
+                    .setSingleChoiceItems(PokeZConfig.CLOCK_NAMES, cfg.clockOverride, (d, which) -> {
+                        cfg.clockOverride = which;
+                        saveQolConfig(cfg);
+                        valTv.setText(PokeZConfig.CLOCK_NAMES[which] + " ▾");
+                        d.dismiss();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .create();
+            list.show();
+            p.dialog(list, false);
+        });
+        bodyHost.addView(challengeCard);
     }
 
-    private void runSaveMutation(boolean isBoxes, int mode) {
+    private void saveQolConfig(PokeZConfig cfg) {
+        try {
+            cfg.save(activity);
+            if (onConfigChanged != null) onConfigChanged.run();
+        } catch (Exception e) {
+            Toast.makeText(activity, e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void unlockBoutiqueClothesFromCompanion() {
         new Thread(() -> {
             String msg;
             try (SaveArchive.Guard ignored = SaveArchive.lock(activity.getFilesDir(), titleId)) {
                 SaveArchive.recover(activity.getFilesDir(), titleId);
                 File main = SaveManager.findMainSaveFile(activity, titleId);
-                if (!main.isFile()) {
-                    throw new IllegalStateException("No main save file found yet.");
-                }
+                if (!main.isFile()) throw new IllegalStateException("No main save found yet.");
                 byte[] backup = SaveManager.readFileBytes(main);
-                File safety = new File(activity.getFilesDir(), "savedata/" + titleId + "/backups/pre_sort_main");
+                File safety = new File(activity.getFilesDir(), "savedata/" + titleId + "/backups/pre_wardrobe_main");
                 SaveManager.writeFileAtomic(safety, backup, System.currentTimeMillis());
 
-                String resJson = isBoxes
-                        ? nativeSortBoxes(main.getAbsolutePath(), mode)
-                        : nativeSortBag(main.getAbsolutePath(), mode);
-                JSONObject res = new JSONObject(resJson == null ? "{}" : resJson);
+                String resRaw = PokeZFashionDialog.nativeUnlockBoutiqueClothes(main.getAbsolutePath());
+                JSONObject res = new JSONObject(resRaw == null ? "{}" : resRaw);
                 if (!res.optBoolean("ok", false)) {
-                    throw new IllegalStateException(res.optString("error", "Sort failed"));
+                    throw new IllegalStateException(res.optString("error", "Unlock failed"));
                 }
-                msg = res.optString("message", "Sorted cleanly.");
+                msg = res.optString("message", "All Boutique clothes unlocked!");
             } catch (Exception e) {
-                msg = "Sort aborted: " + e.getMessage();
+                msg = "Unlock skipped: " + e.getMessage();
             }
-            String synced = msg.startsWith("Sort aborted:") ? null : SaveManager.syncToExternal(activity, titleId);
-            if (synced != null) msg = msg + " · " + synced;
-            loadSaveSummarySync();
             final String finalMsg = msg;
-            activity.runOnUiThread(() -> {
-                Toast.makeText(activity, finalMsg, Toast.LENGTH_LONG).show();
-                updateHeaderSubtitle();
-                renderTab();
-            });
-        }, "pokez-sort-save").start();
+            uiHandler.post(() -> Toast.makeText(activity, finalMsg, Toast.LENGTH_LONG).show());
+        }, "pokez-qol-unlock-clothes").start();
+    }
+
+    private LinearLayout qolSectionCard(String title, String subtitle) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(PokeZTheme.glassPanel(activity, 0xff132544, 0xff0d1a33, 0xff2b4776, 1, 12));
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, dp(8), 0, 0);
+        box.setLayoutParams(lp);
+
+        TextView titleTv = label(title, 15, 0xffffffff, true);
+        box.addView(titleTv);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subTv = label(subtitle, 11.5f, 0xffcbd5e1, false);
+            subTv.setPadding(0, dp(2), 0, dp(6));
+            box.addView(subTv);
+        }
+        return box;
+    }
+
+    private void qolSwitchRow(
+            LinearLayout parent, String title, String subtitle, boolean checked, boolean enabled,
+            java.util.function.Consumer<Boolean> onChanged) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(PokeZTheme.glassPanel(activity, 0xff193058, 0xff122342, 0xff34548a, 1, 10));
+        row.setPadding(dp(12), dp(9), dp(12), dp(9));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = dp(6);
+        row.setAlpha(enabled ? 1f : 0.45f);
+        row.setEnabled(enabled);
+
+        LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.addView(label(title, 13.5f, 0xffffffff, true));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subTv = label(subtitle, 11f, enabled ? 0xffcbd5e1 : 0xff94a3b8, false);
+            subTv.setPadding(0, dp(2), 0, 0);
+            textCol.addView(subTv);
+        }
+        row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Switch sw = new Switch(activity);
+        sw.setChecked(checked);
+        sw.setEnabled(enabled);
+        sw.setThumbTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{0xff60a5fa, 0xff94a3b8}));
+        sw.setTrackTintList(new ColorStateList(
+                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+                new int[]{0xff1d4ed8, 0xff334155}));
+        if (enabled) {
+            sw.setOnCheckedChangeListener((b, isChecked) -> onChanged.accept(isChecked));
+            row.setOnClickListener(v -> sw.toggle());
+        }
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(-2, -2);
+        swLp.setMarginStart(dp(10));
+        row.addView(sw, swLp);
+        parent.addView(row, rlp);
+    }
+
+    private void qolSliderRow(
+            LinearLayout parent, String title, int min, int max, int current, String unit,
+            java.util.function.Consumer<Integer> onChanged) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackground(PokeZTheme.glassPanel(activity, 0xff193058, 0xff122342, 0xff34548a, 1, 10));
+        row.setPadding(dp(12), dp(9), dp(12), dp(9));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = dp(6);
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(label(title, 13.5f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView valTv = label(current + unit, 13f, 0xff93c5fd, true);
+        hdr.addView(valTv);
+        row.addView(hdr);
+
+        SeekBar sb = new SeekBar(activity);
+        sb.setMax(max - min);
+        sb.setProgress(Math.max(0, Math.min(max - min, current - min)));
+        sb.setProgressTintList(ColorStateList.valueOf(0xff3b82f6));
+        sb.setProgressBackgroundTintList(ColorStateList.valueOf(0xff334155));
+        sb.setThumbTintList(ColorStateList.valueOf(0xff93c5fd));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar bar, int progress, boolean user) {
+                int v = min + progress;
+                valTv.setText(v + unit);
+                if (user) onChanged.accept(v);
+            }
+            public void onStartTrackingTouch(SeekBar bar) {}
+            public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+        slp.topMargin = dp(4);
+        row.addView(sb, slp);
+        parent.addView(row, rlp);
+    }
+
+    private void qolPillGroup(
+            LinearLayout parent, String title, String[] options, int initialIdx, boolean enabled,
+            java.util.function.Consumer<Integer> onSelected) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackground(PokeZTheme.glassPanel(activity, 0xff193058, 0xff122342, 0xff34548a, 1, 10));
+        row.setPadding(dp(12), dp(9), dp(12), dp(10));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = dp(6);
+        row.setAlpha(enabled ? 1f : 0.45f);
+
+        TextView hdrTv = label(title, 13.5f, 0xffffffff, true);
+        row.addView(hdrTv);
+
+        LinearLayout pillRow = new LinearLayout(activity);
+        pillRow.setOrientation(LinearLayout.HORIZONTAL);
+        pillRow.setPadding(0, dp(7), 0, 0);
+
+        final TextView[] pills = new TextView[options.length];
+        final int[] activeIdx = {Math.max(0, Math.min(options.length - 1, initialIdx))};
+        Runnable refreshStyles = () -> {
+            for (int i = 0; i < pills.length; i++) {
+                boolean sel = enabled && i == activeIdx[0];
+                pills[i].setBackground(PokeZTheme.glassPanel(
+                        activity,
+                        sel ? 0xff2563eb : 0xff0f1e3a,
+                        sel ? 0xff1d4ed8 : 0xff091326,
+                        sel ? 0xff93c5fd : 0xff334e7c,
+                        1, 8));
+                pills[i].setTextColor(sel ? 0xffffffff : 0xffcbd5e1);
+            }
+        };
+        for (int i = 0; i < options.length; i++) {
+            final int idx = i;
+            TextView tv = label(options[i], 12.5f, 0xffffffff, true);
+            tv.setGravity(Gravity.CENTER);
+            tv.setPadding(dp(6), dp(8), dp(6), dp(8));
+            tv.setEnabled(enabled);
+            if (enabled) {
+                tv.setOnClickListener(v -> {
+                    activeIdx[0] = idx;
+                    refreshStyles.run();
+                    if (title.startsWith("Overworld Wild Spawn Density")) {
+                        hdrTv.setText("Overworld Wild Spawn Density · " + PokeZConfig.WILD_DENSITY_NAMES[idx]);
+                    }
+                    onSelected.accept(idx);
+                });
+            }
+            pills[i] = tv;
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i > 0) plp.setMarginStart(dp(5));
+            pillRow.addView(tv, plp);
+        }
+        refreshStyles.run();
+        row.addView(pillRow);
+        parent.addView(row, rlp);
+    }
+
+    private void qolChoiceRow(
+            LinearLayout parent, String title, String valueLabel,
+            java.util.function.Consumer<TextView> onClick) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(PokeZTheme.glassPanel(activity, 0xff193058, 0xff122342, 0xff34548a, 1, 10));
+        row.setPadding(dp(12), dp(11), dp(12), dp(11));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+        rlp.topMargin = dp(6);
+
+        row.addView(label(title, 13.5f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView valTv = label(valueLabel + " ▾", 12.5f, 0xff93c5fd, true);
+        valTv.setBackground(PokeZTheme.glassPanel(activity, 0xff0f1e3a, 0xff091326, 0xff3b5b92, 1, 8));
+        valTv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        row.addView(valTv);
+        row.setOnClickListener(v -> onClick.accept(valTv));
+        parent.addView(row, rlp);
     }
 }

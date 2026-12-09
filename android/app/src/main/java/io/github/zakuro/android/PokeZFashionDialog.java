@@ -48,6 +48,11 @@ final class PokeZFashionDialog {
     static final int REQ_SM_WALK_PACK = 0x5A4D;
     private static volatile WeakReference<TextView> sSmStatusTv;
     private static volatile Palette sSmPalette;
+    private static volatile WeakReference<Runnable> sOnSmImportDone;
+
+    static void setOnSmImportCompleted(Runnable callback) {
+        sOnSmImportDone = callback == null ? null : new WeakReference<>(callback);
+    }
 
     static boolean handleActivityResult(Activity act, int requestCode, int resultCode, Intent data) {
         if (requestCode != REQ_SM_WALK_PACK) return false;
@@ -85,6 +90,8 @@ final class PokeZFashionDialog {
                     } catch (Exception ignored) {
                     }
                 }
+                Runnable cb = sOnSmImportDone != null ? sOnSmImportDone.get() : null;
+                if (cb != null) cb.run();
             });
         }, "zakuro-sm-import").start();
         return true;

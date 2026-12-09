@@ -52,7 +52,7 @@ final class PokeZHudOverlay {
     interface HostActions {
         void openCompanion(int initialTab);
         void openWardrobe();
-        void openSettings();
+        void openEmulatorSettings();
         void openMenuHub(int initialTab, boolean openedByXButton);
     }
 
@@ -637,7 +637,7 @@ final class PokeZHudOverlay {
         gearBtn.setBackground(PokeZTheme.glassPanel(activity, 0xe8182e54, 0xe80b162a, 0xff5b7db1, 1, 17));
         gearBtn.addView(PokeZTheme.iconView(activity, PokeZTheme.ICON_SETTINGS, 18, 0xffe2e8f0));
         gearBtn.setOnClickListener(v -> {
-            if (hostActions != null) hostActions.openSettings();
+            if (hostActions != null) hostActions.openEmulatorSettings();
         });
 
         if (cfg.pipCollapsed) {
@@ -2048,7 +2048,7 @@ final class PokeZHudOverlay {
             () -> PokeZCompanion.nativeUiAction(50),
             () -> {
                 PokeZCompanion.nativeUiAction(46);
-                if (hostActions != null) hostActions.openSettings();
+                if (hostActions != null) hostActions.openCompanion(PokeZCompanion.TAB_GAMEPLAY);
             }
         };
 

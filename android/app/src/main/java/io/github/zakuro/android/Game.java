@@ -166,8 +166,6 @@ public final class Game extends NativeActivity {
         }
         updateBattleDockMargin();
     }
-    private AlertDialog pauseDialog;
-    private android.view.View heldA;
     private Palette palette;
     private boolean menuOpen;
     private android.widget.TextView stats;
@@ -246,16 +244,13 @@ public final class Game extends NativeActivity {
         if(settings.flag("show_battery")) {
             registerReceiver(batteryReceiver,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)); batteryRegistered=true;
         }
-        android.widget.Button menu = new android.widget.Button(this); menu.setText("Pause");
-        menu.setContentDescription("Open game pause menu"); menu.setOnClickListener(v -> pauseMenu());
-        if (settings.flag("show_pause_button")) panel(menu, android.view.Gravity.TOP | android.view.Gravity.END, true);
         stats = new android.widget.TextView(this); stats.setTextColor(0xffffffff); stats.setBackgroundColor(0x99000000); stats.setTextSize(13); stats.setTypeface(android.graphics.Typeface.MONOSPACE);
         stats.setPadding(dp(6), dp(3), dp(6), dp(3)); stats.setVisibility(android.view.View.GONE);
         panel(stats, android.view.Gravity.TOP | android.view.Gravity.START, false);
         pokezHud = new PokeZHudOverlay(this, id, new PokeZHudOverlay.HostActions() {
             @Override public void openCompanion(int initialTab) { openCompanionDirect(initialTab); }
             @Override public void openWardrobe() { openWardrobeDirect(); }
-            @Override public void openSettings() { openSettingsDirect(); }
+            @Override public void openEmulatorSettings() { openEmulatorSettingsDirect(); }
             @Override public void openMenuHub(int initialTab, boolean openedByXButton) { openMenuHubDirect(initialTab, openedByXButton); }
         });
         panel(pokezHud.locationView(), android.view.Gravity.TOP | android.view.Gravity.START, false, -2, -2, dp(10), dp(10));
@@ -301,152 +296,66 @@ public final class Game extends NativeActivity {
         hud.post(clock);
         hud.post(mapTick);
     }
-    @Override public void onBackPressed() { pauseMenu(); }
+    @Override public void onBackPressed() { }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if((event.getKeyCode()==KeyEvent.KEYCODE_BACK || event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_MODE) && !menuOpen && errorDialog==null) {
-            if(event.getAction()==KeyEvent.ACTION_UP) pauseMenu(); return true;
+            return true;
         }
         return super.dispatchKeyEvent(event);
     }
-    public void showPauseMenu() { runOnUiThread(this::pauseMenu); }
+    public void showPauseMenu() { }
     public void showCompanionScreen() { runOnUiThread(() -> openCompanionDirect(0)); }
-    private void pauseMenu() {
-        if(menuOpen || errorDialog!=null || isFinishing()) return;
-        menuOpen=true; nativeCommand(PAUSE);
-        // Two per row in reading order; the index is the case in pauseAction.
-        boolean nightly = GameImport.nightly(this);
-        String[] entries = nightly
-                ? new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","PC Anywhere…","Wardrobe…","Local wireless room…"}
-                : new String[]{"Resume","Settings…","Save state…","Load state…","Swap screens","Recalibrate motion",hudLabel(),"Screenshot","Restart game","Exit to library","Pokémon Z settings…","Kalos Companion…","PC Anywhere…","Wardrobe…"};
-        Palette p=palette;
-        android.widget.LinearLayout card=new android.widget.LinearLayout(this);
-        card.setOrientation(android.widget.LinearLayout.VERTICAL); card.setPadding(p.dp(24),p.dp(22),p.dp(24),p.dp(22));
-        android.widget.LinearLayout head=new android.widget.LinearLayout(this); head.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        android.widget.TextView title=new android.widget.TextView(this); title.setText("Paused"); title.setTextSize(24); title.setTextColor(p.ink);
-        android.widget.TextView name=new android.widget.TextView(this); name.setText(getIntent().getStringExtra("game_name")); name.setTextSize(14); name.setTextColor(p.muted);
-        name.setSingleLine(true); name.setEllipsize(android.text.TextUtils.TruncateAt.END); name.setGravity(android.view.Gravity.END);
-        head.addView(title); head.addView(name,new android.widget.LinearLayout.LayoutParams(0,android.view.ViewGroup.LayoutParams.WRAP_CONTENT,1));
-        card.addView(head);
-        android.widget.Button first=null;
-        android.widget.LinearLayout line=null;
-        android.widget.ScrollView scroll=new android.widget.ScrollView(this); scroll.addView(card); // large font: focus moves scroll the rows into view
-        pauseDialog=new AlertDialog.Builder(this,p.dialogTheme()).setView(scroll).create();
-        for(int i=0;i<entries.length;i++) {
-            final int which=i;
-            if(i%2==0) { line=new android.widget.LinearLayout(this); card.addView(line,new android.widget.LinearLayout.LayoutParams(-1,-2)); }
-            android.widget.Button tile=new android.widget.Button(this);
-            tile.setText(entries[which]); tile.setAllCaps(false); tile.setTextSize(17); tile.setStateListAnimator(null);
-            tile.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
-            tile.setMinHeight(p.dp(66)); tile.setBackground(p.button(Palette.SECONDARY)); tile.setPadding(p.dp(23),0,p.dp(18),0); // after the background: its inset would replace the padding
-            tile.setTextColor(p.label(which==8 || which==9 ? p.danger : p.ink));
-            tile.setOnClickListener(v -> { if(pauseAction(which,tile) && pauseDialog!=null) pauseDialog.dismiss(); });
-            line.addView(tile,new android.widget.LinearLayout.LayoutParams(0,-2,1));
-            if(first==null) first=tile;
-        }
-        card.addView(p.legend("A Select · B Resume · X Quick save · Y Quick load"));
-        pauseDialog.setOnDismissListener(d -> { pauseDialog=null; if(!menuOpen) return; menuOpen=false; nativeCommand(RESUME); });
-        pauseDialog.setOnKeyListener((d,code,event) -> {
-            if(code==KeyEvent.KEYCODE_BUTTON_B) { if(event.getAction()==KeyEvent.ACTION_UP) d.cancel(); return true; }
-            if(code==KeyEvent.KEYCODE_BUTTON_X) { if(event.getAction()==KeyEvent.ACTION_UP) { saveState(0); d.dismiss(); } return true; }
-            if(code==KeyEvent.KEYCODE_BUTTON_Y) { if(event.getAction()==KeyEvent.ACTION_UP) confirmLoad(false); return true; }
-            if(code==KeyEvent.KEYCODE_BUTTON_A) {
-                if(event.getAction()==KeyEvent.ACTION_DOWN) { if(event.getRepeatCount()==0) heldA=pauseDialog.getCurrentFocus(); }
-                else {
-                    android.view.View view=heldA; heldA=null; // click what had focus on press, even if focus moved meanwhile
-                    if(event.getAction()==KeyEvent.ACTION_UP && view!=null && view.isAttachedToWindow() && view.isEnabled()) view.performClick();
-                }
-                return true;
-            }
-            return false;
-        });
-        pauseDialog.show();
-        p.dialog(pauseDialog,false); pauseDialog.getWindow().setLayout(Math.min(p.dp(560),getResources().getDisplayMetrics().widthPixels-p.dp(32)),-2);
-        android.widget.Button focus=first; focus.post(focus::requestFocusFromTouch); // lit on open even in touch mode, once the window is shown
+
+    private void reloadConfigAndHud() {
+        nativeReloadPokeZConfig();
+        if (pokezHud != null) pokezHud.reloadConfig();
     }
-    /** Runs a tile; true when the menu should close and the game resume. */
-    private boolean pauseAction(int which, android.widget.Button tile) {
-        switch(which) {
-            case 1: openSettings(); break;
-            case 2: slotMenu(true); break;
-            case 3: slotMenu(false); break;
-            case 4: nativeCommand(SWAP); break;
-            case 5: nativeCommand(RECALIBRATE); break;
-            case 6: toggleHud(); tile.setText(hudLabel()); return false;
-            case 7: hud.postDelayed(this::screenshot,250); break; // once the menu is gone
-            case 8: confirmRestart(); break;
-            case 9: confirmExit(); break;
-            case 10: openPokeZSettings(); break;
-            case 11: openKalosCompanion(0); break;
-            case 12: openKalosCompanion(4); break;
-            case 13: openWardrobe(); break;
-            case 14: roomMenu(); break;
-        }
-        return true;
-    }
-    private void openWardrobe() {
-        menuOpen = false;
-        PokeZFashionDialog.show(
-                this,
-                palette,
-                getIntent().getStringExtra("game_id"),
-                true,
-                () -> {
-                    nativeReloadPokeZConfig();
-                    if (pokezHud != null) pokezHud.reloadConfig();
-                },
-                this::pauseMenu);
-    }
-    private void openKalosCompanion(int initialTab) {
-        menuOpen = false;
+
+    private void showCompanionAfterPause(int initialTab) {
         PokeZCompanion.show(
                 this,
                 palette,
                 getIntent().getStringExtra("game_id"),
                 true,
                 initialTab,
-                this::pauseMenu);
+                this::reloadConfigAndHud,
+                () -> { menuOpen = false; nativeCommand(RESUME); });
     }
-    private void openPokeZSettings() {
-        menuOpen = false;
-        PokeZConfig.showSettingsDialog(
+
+    private void showWardrobeAfterPause() {
+        PokeZFashionDialog.show(
                 this,
                 palette,
-                () -> {
-                    nativeReloadPokeZConfig();
-                    if (pokezHud != null) pokezHud.reloadConfig();
-                    nativeCommand(RESUME);
-                },
-                this::pauseMenu,
-                null,
-                null);
+                getIntent().getStringExtra("game_id"),
+                true,
+                this::reloadConfigAndHud,
+                () -> { menuOpen = false; nativeCommand(RESUME); });
     }
+
     private void openCompanionDirect(int initialTab) {
-        if (menuOpen) return;
+        if (menuOpen || errorDialog != null || isFinishing()) return;
+        menuOpen = true;
         nativeCommand(PAUSE);
-        PokeZCompanion.show(
-                this,
-                palette,
-                getIntent().getStringExtra("game_id"),
-                true,
-                initialTab,
-                () -> nativeCommand(RESUME));
+        showCompanionAfterPause(initialTab);
     }
+
     private void openWardrobeDirect() {
-        if (menuOpen) return;
+        if (menuOpen || errorDialog != null || isFinishing()) return;
+        menuOpen = true;
         nativeCommand(PAUSE);
-        PokeZFashionDialog.show(
-                this,
-                palette,
-                getIntent().getStringExtra("game_id"),
-                true,
-                () -> {
-                    nativeReloadPokeZConfig();
-                    if (pokezHud != null) pokezHud.reloadConfig();
-                },
-                () -> nativeCommand(RESUME));
+        showWardrobeAfterPause();
     }
+
+    private void openEmulatorSettingsDirect() {
+        if (menuOpen || errorDialog != null || isFinishing()) return;
+        menuOpen = true;
+        nativeCommand(PAUSE);
+        openSettingsAfterPause();
+    }
+
     private void openMenuHubDirect(int initialTab, boolean openedByXButton) {
-        if (menuOpen) return;
+        if (menuOpen || errorDialog != null || isFinishing()) return;
+        menuOpen = true;
         nativeCommand(PAUSE);
         PokeZMenuHub.show(
                 this,
@@ -455,49 +364,39 @@ public final class Game extends NativeActivity {
                 initialTab,
                 new PokeZMenuHub.HubCallbacks() {
                     @Override public void onDismiss() {
+                        menuOpen = false;
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
                         nativeCommand(RESUME);
                     }
                     @Override public void onOpenCompanion(int tab) {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
-                        PokeZCompanion.show(Game.this, palette, getIntent().getStringExtra("game_id"), true, tab, () -> nativeCommand(RESUME));
+                        showCompanionAfterPause(tab);
                     }
                     @Override public void onOpenWardrobe() {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
-                        PokeZFashionDialog.show(
-                                Game.this,
-                                palette,
-                                getIntent().getStringExtra("game_id"),
-                                true,
-                                () -> {
-                                    nativeReloadPokeZConfig();
-                                    if (pokezHud != null) pokezHud.reloadConfig();
-                                },
-                                () -> nativeCommand(RESUME));
+                        showWardrobeAfterPause();
                     }
                     @Override public void onOpenSettings() {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
-                        PokeZConfig.showSettingsDialog(
-                                Game.this,
-                                palette,
-                                () -> {
-                                    nativeReloadPokeZConfig();
-                                    if (pokezHud != null) pokezHud.reloadConfig();
-                                    nativeCommand(RESUME);
-                                },
-                                () -> nativeCommand(RESUME),
-                                null,
-                                null);
+                        showCompanionAfterPause(PokeZCompanion.TAB_GAMEPLAY);
                     }
                     @Override public void onOpenEmulatorSettings() {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
-                        openSettings();
+                        openSettingsAfterPause();
                     }
                     @Override public void onPokeZConfigChanged() {
-                        nativeReloadPokeZConfig();
-                        if (pokezHud != null) pokezHud.reloadConfig();
+                        reloadConfigAndHud();
+                    }
+                    @Override public void onRestartGame() {
+                        if (openedByXButton) PokeZCompanion.nativeUiAction(46);
+                        confirmRestart();
+                    }
+                    @Override public void onQuitToLibrary() {
+                        if (openedByXButton) PokeZCompanion.nativeUiAction(46);
+                        confirmExit();
                     }
                     @Override public void onClassic3dsAction(int uiActionCode) {
+                        menuOpen = false;
                         if (uiActionCode == 51 && openedByXButton) {
                             PokeZCompanion.nativeSetRawBottomScreen(true);
                         } else if (uiActionCode > 0) {
@@ -507,162 +406,27 @@ public final class Game extends NativeActivity {
                     }
                 });
     }
-    private void openSettingsDirect() {
-        if (menuOpen) return;
-        nativeCommand(PAUSE);
-        PokeZConfig.showSettingsDialog(
-                this,
-                palette,
-                () -> {
-                    nativeReloadPokeZConfig();
-                    if (pokezHud != null) pokezHud.reloadConfig();
-                    nativeCommand(RESUME);
-                },
-                () -> nativeCommand(RESUME),
-                null,
-                null);
-    }
     /** The game's cheat file changed in its settings: the core reads it again, enhancements stay as they are. */
     void reloadCheats() { nativeCommand(RELOADCHEATS); }
-    /** Nightly: leave the room, or join (host) it again with this launch's room settings. */
-    private void roomMenu() {
-        menuOpen=false;
-        int[] ran={-1};
-        AlertDialog d=new AlertDialog.Builder(this,palette.dialogTheme()).setTitle("Local wireless room")
-            .setMessage(nativeRoomStatus()+"\n\nLeave the room, or join it again with this game's room settings from when it started. The game keeps running while it joins; a message says when it is in.")
-            .setPositiveButton("Join",(dd,w) -> ran[0]=JOINROOM).setNeutralButton("Leave",(dd,w) -> ran[0]=LEAVEROOM).setNegativeButton("Cancel",null).create();
-        // the command before RESUME: native runs them in order, and joining waits while the game is paused
-        d.setOnDismissListener(dd -> { if(ran[0]<0) { pauseMenu(); return; } nativeCommand(ran[0]); nativeCommand(RESUME); });
-        d.setOnKeyListener((dd,code,event) -> {
-            if(code!=KeyEvent.KEYCODE_BUTTON_A && code!=KeyEvent.KEYCODE_BUTTON_B) return false;
-            if(event.getAction()==KeyEvent.ACTION_UP) {
-                if(code==KeyEvent.KEYCODE_BUTTON_B) dd.cancel();
-                else if(d.getCurrentFocus()!=null) d.getCurrentFocus().performClick();
-            }
-            return true;
-        });
-        d.show(); palette.dialog(d,true); android.widget.Button cancel=d.getButton(AlertDialog.BUTTON_NEGATIVE); cancel.post(cancel::requestFocusFromTouch);
-    }
     private void confirmRestart() {
-        menuOpen=false;
         // Relaunch from saved settings: a core-only restart would keep this launch's options (e.g. HD textures).
-        confirm("Restart game?","Unsaved progress will be lost. Saved states and in-game saves are kept.","Restart",() -> {
+        confirm("Restart game?","Unsaved progress will be lost. In-game saves are kept.","Restart",() -> {
+            menuOpen = false;
             String id=getIntent().getStringExtra("game_id");
             android.content.Intent next=new android.content.Intent(getIntent());
             try { GameSettings.load(this,id).apply(next,GameImport.active(this,id)); pendingRestart=next; finish(); }
             catch(Exception e) { nativeCommand(RESTART); }
-        },this::pauseMenu);
+        },() -> { menuOpen=false; nativeCommand(RESUME); });
     }
-    /** Y in the pause menu, or the Quick load hotkey in game: the quick slot, after asking. Cancel goes back where it came from. */
-    private void confirmLoad(boolean inGame) {
-        if(!stateFile(0).isFile()) { showNativeMessage(inGame ? "No quick state yet" : "No quick state yet. Press X in this menu to save one."); return; }
-        menuOpen=false; if(inGame) nativeCommand(PAUSE); else if(pauseDialog!=null) pauseDialog.dismiss();
-        confirm("Load quick state?","Progress since it was saved is lost.","Load",() -> nativeCommand(LOAD),inGame ? () -> nativeCommand(RESUME) : this::pauseMenu);
-    }
-    /** A bound controller hotkey went down. runtime.rs consumes those keys, so they never reach dispatchKeyEvent or the game. */
-    public void runHotkey(String name) { runOnUiThread(() -> {
-        if(menuOpen || errorDialog!=null || isFinishing()) return;
-        switch(name) {
-            case "quick_save": thumbnail(shot -> saveThumbnail(0,shot)); nativeCommand(SAVE); break; // native shows "Quick state saved"
-            case "quick_load": confirmLoad(true); break;
-            case "swap_screens": nativeCommand(SWAP); break;
-            case "cycle_layout": nativeCommand(CYCLELAYOUT); break;
-            case "screenshot": screenshot(); break;
-            case "pause_menu": pauseMenu(); break;
-        }
-    }); }
-    /** The game as the pause menu opened, taken before any dialog dims it, for the thumbnail of a state saved from the menu. */
-    // The picture is taken at the save, not when the menu opens: on Android 13 and older the copy blocks the UI thread, and Back must stay cheap.
-    private void saveState(int slot) { nativeCommand(SAVE | slot<<4); thumbnail(shot -> saveThumbnail(slot,shot)); }
-    private java.io.File thumbnailFile(int slot) { return new java.io.File(stateFile(slot).getParentFile(),slot+".png"); }
-    /** A copy of the game surface about 160 px wide, or null. Dialogs are separate windows, so they are never in it. */
-    private void thumbnail(java.util.function.Consumer<android.graphics.Bitmap> done) {
-        android.view.SurfaceHolder holder=gameSurface;
-        if(holder==null || surfaceWidth<=0 || surfaceHeight<=0) { done.accept(null); return; }
-        android.graphics.Bitmap shot=android.graphics.Bitmap.createBitmap(160,Math.max(1,160*surfaceHeight/surfaceWidth),android.graphics.Bitmap.Config.ARGB_8888);
-        try { android.view.PixelCopy.request(holder.getSurface(),shot,result -> done.accept(result==android.view.PixelCopy.SUCCESS ? shot : null),hud); } // scales to the bitmap's size
-        catch(RuntimeException e) { done.accept(null); }
-    }
-    /**
-     * Writes <slot>.png beside the state file; a missing or unreadable one shows a blank tile.
-     * ponytail: written when the save is asked for, not when it succeeds, so a failed save leaves the new picture beside the old state. Report the native result to Java if that shows up.
-     */
-    private void saveThumbnail(int slot, android.graphics.Bitmap shot) {
-        java.io.File file=thumbnailFile(slot);
-        if(shot==null) { file.delete(); return; } // no picture beats the previous state's picture
-        new Thread(() -> {
-            file.getParentFile().mkdirs();
-            try(java.io.FileOutputStream out=new java.io.FileOutputStream(file)) { if(!shot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out)) throw new java.io.IOException(); }
-            catch(java.io.IOException e) { file.delete(); }
-        },"state-thumbnail").start();
-    }
-    /** Slot files sit beside the quick state (slot 0), named <n>.state; the native side builds the same path. */
-    private java.io.File stateFile(int slot) {
-        return new java.io.File(getIntent().getStringExtra("data"),"states/"+getIntent().getStringExtra("game_id")+"/"+slot+".state");
-    }
-    /** Quick slot (0) then slots 1-9 with their save time (load: only filled ones). A picks, B goes back to the pause menu. Overwrite and load ask first. */
-    private void slotMenu(boolean save) {
-        menuOpen=false;
-        Palette p=palette;
-        java.text.DateFormat when=java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,java.text.DateFormat.SHORT);
-        java.util.List<Integer> slots=new java.util.ArrayList<>(); java.util.List<String> dates=new java.util.ArrayList<>();
-        java.util.List<android.graphics.Bitmap> thumbs=new java.util.ArrayList<>(); // at most ten 160 px PNGs: cheap enough to decode here
-        for(int n=0;n<=9;n++) {
-            java.io.File f=stateFile(n); boolean used=f.isFile();
-            if(!save && !used) continue;
-            slots.add(n); dates.add(used ? when.format(new java.util.Date(f.lastModified())) : null);
-            thumbs.add(used ? android.graphics.BitmapFactory.decodeFile(thumbnailFile(n).getPath()) : null); // null when missing or unreadable, as for states from older builds
-        }
-        if(slots.isEmpty()) { showNativeMessage("No saved states yet"); pauseMenu(); return; }
-        android.widget.ArrayAdapter<Integer> rows=new android.widget.ArrayAdapter<Integer>(this,0,slots) {
-            @Override public android.view.View getView(int i,android.view.View old,android.view.ViewGroup parent) {
-                android.widget.LinearLayout row=new android.widget.LinearLayout(Game.this); row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-                row.setPadding(p.dp(24),p.dp(12),p.dp(24),p.dp(12)); row.setMinimumHeight(p.dp(56));
-                android.widget.ImageView art=new android.widget.ImageView(Game.this); art.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
-                art.setBackground(p.shape(p.soft,p.border,1,8)); art.setClipToOutline(true); art.setImageBitmap(thumbs.get(i)); // the rounded background also clips the picture
-                android.widget.LinearLayout.LayoutParams at=new android.widget.LinearLayout.LayoutParams(p.dp(96),p.dp(58)); at.setMarginEnd(p.dp(16)); row.addView(art,at);
-                android.widget.TextView name=new android.widget.TextView(Game.this); name.setText(slotName(slots.get(i),true)); name.setTextSize(17); name.setTextColor(p.ink);
-                android.widget.TextView date=new android.widget.TextView(Game.this); date.setText(dates.get(i)==null ? "Empty" : dates.get(i)); date.setTextSize(15); date.setTextColor(p.muted);
-                row.addView(name,new android.widget.LinearLayout.LayoutParams(0,-2,1)); row.addView(date);
-                return row;
-            }
-        };
-        boolean[] chained={false}, ran={false}; // chained: a confirm took over and decides what follows
-        AlertDialog d=new AlertDialog.Builder(this,p.dialogTheme()).setTitle(save ? "Save state" : "Load state")
-            .setAdapter(rows,(dd,i) -> {
-                int n=slots.get(i); String date=dates.get(i);
-                Runnable command=save ? () -> saveState(n) : () -> nativeCommand(LOAD | n<<4);
-                if(save && date==null) { ran[0]=true; command.run(); return; }
-                chained[0]=true;
-                confirm((save ? "Overwrite " : "Load ")+slotName(n,false)+"?",save ? "It holds the state saved "+date+"." : "Progress since it was saved ("+date+") is lost.",
-                    save ? "Overwrite" : "Load",command,() -> slotMenu(save));
-            }).setNegativeButton("Back",null).create();
-        android.view.View legend=p.legend((save ? "A Save" : "A Load")+" · B Back · ✚ Move"); legend.setPadding(p.dp(24),p.dp(8),p.dp(24),p.dp(4));
-        d.getListView().addFooterView(legend,null,false);
-        d.setOnDismissListener(dd -> { if(chained[0]) return; if(ran[0]) nativeCommand(RESUME); else pauseMenu(); });
-        d.setOnKeyListener((dd,code,event) -> {
-            if(code!=KeyEvent.KEYCODE_BUTTON_A && code!=KeyEvent.KEYCODE_BUTTON_B) return false;
-            if(event.getAction()==KeyEvent.ACTION_UP) {
-                android.widget.ListView list=d.getListView(); int at=list.getSelectedItemPosition();
-                if(code==KeyEvent.KEYCODE_BUTTON_B) d.cancel();
-                else if(at>=0 && at<slots.size()) list.performItemClick(list.getSelectedView(),at,list.getItemIdAtPosition(at));
-            }
-            return true;
-        });
-        d.show(); p.dialog(d,false);
-        android.widget.ListView list=d.getListView(); list.setSelector(p.row()); list.setItemsCanFocus(false); list.setFocusableInTouchMode(true); list.post(() -> { list.requestFocusFromTouch(); list.setSelection(0); }); // FromTouch: in touch mode a plain requestFocus leaves no row selected, so A did nothing until the D-pad moved
-    }
-    private static String slotName(int n, boolean title) { return n==0 ? (title ? "Quick slot" : "the quick slot") : (title ? "Slot " : "slot ")+n; }
     private void confirmExit() {
-        menuOpen=false;
-        confirm("Exit to library?","Unsaved progress is lost. In-game saves are kept.","Exit",() -> { nativeCommand(EXIT); finish(); },this::pauseMenu);
+        confirm("Exit to library?","Unsaved progress is lost. In-game saves are kept.","Exit",() -> { menuOpen=false; nativeCommand(EXIT); finish(); },() -> { menuOpen=false; nativeCommand(RESUME); });
     }
     /** A confirmation with Cancel focused; A clicks the focused button, B cancels. Yes runs the action and resumes the game, cancel runs back. */
     private void confirm(String title, String message, String yes, Runnable action, Runnable back) {
         boolean[] ran={false};
         AlertDialog d=new AlertDialog.Builder(this,palette.dialogTheme()).setTitle(title).setMessage(message)
             .setPositiveButton(yes,(dd,w) -> { ran[0]=true; action.run(); }).setNegativeButton("Cancel",null).create();
-        d.setOnDismissListener(dd -> { if(ran[0]) nativeCommand(RESUME); else back.run(); });
+        d.setOnDismissListener(dd -> { menuOpen=false; if(ran[0]) nativeCommand(RESUME); else back.run(); });
         d.setOnKeyListener((dd,code,event) -> {
             if(code!=KeyEvent.KEYCODE_BUTTON_A && code!=KeyEvent.KEYCODE_BUTTON_B) return false;
             if(event.getAction()==KeyEvent.ACTION_UP) {
@@ -672,17 +436,6 @@ public final class Game extends NativeActivity {
             return true;
         });
         d.show(); palette.dialog(d,true); android.widget.Button cancel=d.getButton(AlertDialog.BUTTON_NEGATIVE); cancel.post(cancel::requestFocusFromTouch);
-    }
-    private String hudLabel() { return "HUD · "+(settings!=null && (settings.flag("show_clock") || settings.flag("show_battery")) ? "On" : "Off"); }
-    /** Clock and battery are drawn here, not by the native side, so they switch at once; the choice is stored for this game. */
-    private void toggleHud() {
-        if(settings==null) return;
-        boolean on=!(settings.flag("show_clock") || settings.flag("show_battery"));
-        try {
-            GameSettings stored=GameSettings.load(this,settings.id);
-            stored.values.put("show_clock",on); stored.values.put("show_battery",on); stored.save(this);
-        } catch(RuntimeException e) { showNativeMessage("The HUD setting could not be saved."); return; }
-        settings.values.put("show_clock",on); settings.values.put("show_battery",on); liveHud();
     }
     private void liveHud() {
         if(settings.flag("show_battery") && !batteryRegistered) {
@@ -697,58 +450,20 @@ public final class Game extends NativeActivity {
         same.values.put("show_clock",stored.values.get("show_clock")); same.values.put("show_battery",stored.values.get("show_battery"));
         return same.json().equals(stored.json()) && same.resolution==stored.resolution && same.textures==stored.textures && same.driver.equals(stored.driver);
     }
-    private android.view.SurfaceHolder gameSurface;
-    private int surfaceWidth, surfaceHeight;
-    @Override public void surfaceChanged(android.view.SurfaceHolder holder,int format,int width,int height) {
-        super.surfaceChanged(holder,format,width,height); gameSurface=holder; surfaceWidth=width; surfaceHeight=height;
-    }
-    @Override public void surfaceDestroyed(android.view.SurfaceHolder holder) { gameSurface=null; super.surfaceDestroyed(holder); }
-    /** Asks the game for a picture of both screens, the top above the bottom; the native side answers with storeNativeScreenshot. */
-    private void screenshot() {
-        if(isFinishing()) return;
-        nativeCommand(SCREENSHOT);
-    }
-    /** Called from the native thread with the RGBA pixels of the picture. */
-    public void storeNativeScreenshot(byte[] pixels, int width, int height) {
-        android.graphics.Bitmap shot=android.graphics.Bitmap.createBitmap(width,height,android.graphics.Bitmap.Config.ARGB_8888);
-        shot.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(pixels));
-        new Thread(() -> showNativeMessage(storeScreenshot(shot)),"screenshot").start();
-    }
-    /** MediaStore needs no permission on API 30+ for the app's own pictures. Returns the message to show. */
-    private String storeScreenshot(android.graphics.Bitmap shot) {
-        android.content.ContentResolver resolver=getContentResolver();
-        android.content.ContentValues values=new android.content.ContentValues();
-        values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,"PokemonZ_"+new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.ROOT).format(new java.util.Date())+".png");
-        values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"image/png");
-        values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_PICTURES+"/PokemonZ");
-        values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
-        android.net.Uri uri=null;
-        try {
-            uri=resolver.insert(android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY),values);
-            if(uri==null) throw new java.io.IOException("no room in the picture library");
-            try(java.io.OutputStream out=resolver.openOutputStream(uri)) {
-                if(out==null || !shot.compress(android.graphics.Bitmap.CompressFormat.PNG,100,out)) throw new java.io.IOException("the picture could not be written");
-            }
-            values.clear(); values.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0); resolver.update(uri,values,null,null);
-            return "Screenshot saved to Pictures/PokemonZ";
-        } catch(Exception e) {
-            if(uri!=null) try { resolver.delete(uri,null,null); } catch(RuntimeException ignored) {}
-            return "Screenshot failed: "+e.getMessage();
-        } finally { shot.recycle(); }
-    }
     @Override protected void onNewIntent(android.content.Intent next) {
         super.onNewIntent(next);
         if (java.util.Objects.equals(getIntent().getStringExtra("game_id"),next.getStringExtra("game_id"))) return;
+        menuOpen=true;
         nativeCommand(PAUSE);
         confirm("Switch games?","Unsaved progress in the current game will be lost. In-game saves are kept.","Switch",
-            () -> { pendingRestart=next; finish(); },() -> nativeCommand(RESUME));
+            () -> { pendingRestart=next; finish(); },() -> { menuOpen=false; nativeCommand(RESUME); });
     }
-    private void openSettings() {
-        menuOpen=false;
+    private void openSettingsAfterPause() {
         String id=getIntent().getStringExtra("game_id");
         try {
             SettingsDialog.show(this,id,GameImport.active(this,id),getIntent().getStringExtra("game_name"),true,
                 () -> {
+                    menuOpen=false;
                     android.content.Intent next=new android.content.Intent(getIntent());
                     try {
                         GameSettings stored=GameSettings.load(this,id);
@@ -760,9 +475,23 @@ public final class Game extends NativeActivity {
                     }
                     catch(Exception e) { showNativeMessage(e.getMessage()); nativeCommand(RESUME); return; }
                     pendingRestart = next; finish();
-                }, this::pauseMenu,null,null,null);
-        } catch(Exception e) { showNativeMessage(e.getMessage()); pauseMenu(); }
+                }, () -> { menuOpen=false; nativeCommand(RESUME); },null,null,null);
+        } catch(Exception e) { menuOpen=false; showNativeMessage(e.getMessage()); nativeCommand(RESUME); }
     }
+    /** A bound controller hotkey went down. runtime.rs consumes those keys, so they never reach dispatchKeyEvent or the game. */
+    public void runHotkey(String name) {
+        if (name == null) return;
+        switch (name) {
+            case "quick_save":
+            case "quick_load":
+            case "swap_screens":
+            case "cycle_layout":
+            case "screenshot":
+            case "pause_menu":
+                break;
+        }
+    }
+    public void storeNativeScreenshot(byte[] pixels, int width, int height) { }
     private String runtimeError;
     private volatile SaveArchive.Guard saveGuard;
     /** Called before the native runtime opens any save files. */
@@ -776,6 +505,20 @@ public final class Game extends NativeActivity {
             SaveArchive.recover(getFilesDir(), id);
             String syncMsg = SaveManager.syncFromExternalLocked(this, id);
             if (syncMsg != null) android.util.Log.i("Zakuro", syncMsg);
+            if (PokeZConfig.load(this).unlockAllClothes) {
+                java.io.File main = SaveManager.findMainSaveFile(this, id);
+                if (main.isFile()) {
+                    try {
+                        String rawInspect = PokeZFashionDialog.nativeInspectSaveFashion(main.getAbsolutePath());
+                        org.json.JSONObject snap = new org.json.JSONObject(rawInspect == null ? "{}" : rawInspect);
+                        if (snap.optBoolean("ok", false) && !snap.optBoolean("boutique_unlocked", false)) {
+                            PokeZFashionDialog.nativeUnlockBoutiqueClothes(main.getAbsolutePath());
+                        }
+                    } catch (Exception e) {
+                        android.util.Log.w("Zakuro", "Auto-unlock wardrobe skipped", e);
+                    }
+                }
+            }
             return null;
         } catch (Exception e) {
             return "Cannot open saves. " + e.getMessage();
@@ -862,7 +605,6 @@ public final class Game extends NativeActivity {
             try { getWindowManager().removeViewImmediate(view); } catch (RuntimeException e) { android.util.Log.w("Zakuro", "Removing a HUD window", e); }
         }
         panels.clear();
-        if (pauseDialog != null) pauseDialog.dismiss();
         if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
         // NativeActivity unload joins android_main; only then may a new native session start.
         super.onDestroy();

@@ -667,6 +667,15 @@ final class PokeZTheme {
         return new TrainerPortraitPlaceholderDrawable();
     }
 
+    static Drawable trainerPortraitDrawable(
+            Context ctx, boolean useCustom,
+            int gender, int skin, int hairColor, int contactColor, int hatId, int topId) {
+        if (useCustom) {
+            return trainerPortraitDrawable(ctx);
+        }
+        return new StandardTrainerPortraitDrawable(gender, skin, hairColor, contactColor, hatId, topId);
+    }
+
     static Drawable badgeCaseDrawable(Context ctx) {
         Drawable custom = optionalResDrawable(ctx, "badge_case_kalos");
         if (custom != null) {
@@ -1204,6 +1213,171 @@ final class PokeZTheme {
             p.setColor(0xff0f172a);
             canvas.drawCircle(32.5f, 41f, 1.8f, p);
             canvas.drawCircle(43.5f, 41f, 1.8f, p);
+
+            canvas.restore();
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** Standard Trainer Card portrait rendered dynamically from the player's X/Y fashion appearance. */
+    private static final class StandardTrainerPortraitDrawable extends Drawable {
+        private static final int[] SKIN_TONES = {0xfffde3ce, 0xfff1c9a5, 0xffd9a072, 0xff9c6644};
+        private static final int[] HAIR_TONES = {0xff1e2430, 0xff5c3b24, 0xffd4a24c, 0xffc85a28, 0xffe5dfc8};
+        private static final int[] EYE_TONES = {0xff4a2e1b, 0xff7c5d2b, 0xff1e293b, 0xff15803d, 0xff2563eb};
+
+        private final int gender;
+        private final int skin;
+        private final int hairColor;
+        private final int contactColor;
+        private final int hatId;
+        private final int topId;
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rf = new RectF();
+
+        StandardTrainerPortraitDrawable(
+                int gender, int skin, int hairColor, int contactColor, int hatId, int topId) {
+            this.gender = gender == 1 ? 1 : 0;
+            this.skin = Math.max(0, Math.min(SKIN_TONES.length - 1, skin));
+            this.hairColor = Math.max(0, Math.min(HAIR_TONES.length - 1, hairColor));
+            this.contactColor = Math.max(0, Math.min(EYE_TONES.length - 1, contactColor));
+            this.hatId = Math.max(0, hatId);
+            this.topId = Math.max(0, topId);
+        }
+
+        private static int topTintColor(int topId, int gender) {
+            if (gender == 1) {
+                switch (topId % 6) {
+                    case 0: return 0xffdc2626;
+                    case 1: return 0xff2563eb;
+                    case 2: return 0xffec4899;
+                    case 3: return 0xff1e293b;
+                    case 4: return 0xff0d9488;
+                    default: return 0xfff1f5f9;
+                }
+            }
+            switch (topId) {
+                case 0: case 1: case 29: return 0xff2563eb;
+                case 2: case 8: case 12: case 15: case 27: case 32: return 0xffdc2626;
+                case 3: case 20: case 28: return 0xff16a34a;
+                case 19: return 0xff272b36;
+                case 21: case 30: return 0xffd97706;
+                case 23: case 26: return 0xffe2e8f0;
+                default: return 0xff1e3a5f;
+            }
+        }
+
+        private static int hatTintColor(int hatId, int gender) {
+            if (hatId == 18) return 0xff166534;
+            switch (hatId % 6) {
+                case 0: return gender == 1 ? 0xffe11d48 : 0xffdc2626;
+                case 1: return 0xff1e293b;
+                case 2: return 0xff2563eb;
+                case 3: return 0xffdc2626;
+                case 4: return 0xff15803d;
+                default: return 0xffe2e8f0;
+            }
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            canvas.save();
+            canvas.clipRect(b);
+
+            p.setStyle(Paint.Style.FILL);
+            p.setShader(new LinearGradient(b.left, b.top, b.left, b.bottom,
+                    0xff1c3668, 0xff0e1b38, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, p);
+            p.setShader(null);
+
+            float sx = b.width() / 76f;
+            float sy = b.height() / 96f;
+            float s = Math.min(sx, sy);
+            canvas.translate(b.left + (b.width() - 76f * s) * 0.5f, b.top + (b.height() - 96f * s) * 0.5f);
+            canvas.scale(s, s);
+
+            // Dusk Lumiose bokeh glows
+            p.setColor(0x3838bdf8);
+            canvas.drawCircle(16f, 20f, 8f, p);
+            canvas.drawCircle(62f, 26f, 6f, p);
+            p.setColor(0x48fde047);
+            canvas.drawCircle(58f, 16f, 3.2f, p);
+
+            int skinColor = SKIN_TONES[skin];
+            int hair = HAIR_TONES[hairColor];
+            int eyes = EYE_TONES[contactColor];
+            int coat = topTintColor(topId, gender);
+
+            // Back hair layer for Serena (female)
+            if (gender == 1) {
+                p.setColor(hair);
+                rf.set(17f, 28f, 59f, 70f);
+                canvas.drawRoundRect(rf, 14f, 14f, p);
+            }
+
+            // Torso jacket / shirt
+            p.setColor(coat);
+            path.reset();
+            if (gender == 1) {
+                path.moveTo(15f, 96f);
+                path.quadTo(18f, 65f, 38f, 63f);
+                path.quadTo(58f, 65f, 61f, 96f);
+            } else {
+                path.moveTo(12f, 96f);
+                path.quadTo(14f, 63f, 38f, 61f);
+                path.quadTo(62f, 63f, 64f, 96f);
+            }
+            path.close();
+            canvas.drawPath(path, p);
+
+            // White inner shirt & collar accent
+            p.setColor(0xfff8fafc);
+            path.reset();
+            path.moveTo(31f, 63f);
+            path.lineTo(45f, 63f);
+            path.lineTo(38f, 80f);
+            path.close();
+            canvas.drawPath(path, p);
+
+            // Neck & head
+            p.setColor(skinColor);
+            canvas.drawRect(33f, 52f, 43f, 64f, p);
+            canvas.drawCircle(38f, 41f, 14.5f, p);
+
+            // Front hair crown / bangs
+            p.setColor(hair);
+            rf.set(22f, 22f, 54f, 44f);
+            canvas.drawArc(rf, 180f, 180f, true, p);
+            canvas.drawCircle(24.5f, 38f, 4.2f, p);
+            canvas.drawCircle(51.5f, 38f, 4.2f, p);
+
+            // Hat (if worn)
+            if (hatId > 0) {
+                int hatC = hatTintColor(hatId, gender);
+                p.setColor(hatC);
+                rf.set(20f, 14f, 56f, 36f);
+                canvas.drawArc(rf, 180f, 180f, true, p);
+                // Brim / band
+                rf.set(18f, 25f, 58f, 31f);
+                canvas.drawRoundRect(rf, 3f, 3f, p);
+                // Clean white Kalos visor emblem
+                p.setColor(0xbbf8fafc);
+                rf.set(32f, 19f, 44f, 23f);
+                canvas.drawRoundRect(rf, 2f, 2f, p);
+            }
+
+            // Expressive eyes tinted by lens/contact color + specular dot
+            p.setColor(eyes);
+            canvas.drawCircle(32.5f, 41.5f, 2.2f, p);
+            canvas.drawCircle(43.5f, 41.5f, 2.2f, p);
+            p.setColor(0xffffffff);
+            canvas.drawCircle(33.1f, 40.8f, 0.75f, p);
+            canvas.drawCircle(44.1f, 40.8f, 0.75f, p);
 
             canvas.restore();
         }

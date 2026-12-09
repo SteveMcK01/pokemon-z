@@ -13,6 +13,17 @@ import java.util.function.BooleanSupplier;
 
 /** One short category at a time, with native focus, font scaling and controller navigation. */
 final class SettingsDialog {
+    private static final Set<String> HIDDEN_SETTINGS = new HashSet<>(Arrays.asList(
+        "dual_display", "layout", "swap_screens", "external_stretch",
+        "screen_gap", "small_screen",
+        "top_x", "top_y", "top_size", "bottom_x", "bottom_y", "bottom_size",
+        "show_pause_button", "right_stick", "cursor_speed"
+    ));
+    private static final Set<String> HIDDEN_BINDINGS = new HashSet<>(Arrays.asList(
+        "swap_screens", "cycle_layout", "pause_menu",
+        "quick_save", "quick_load", "screenshot"
+    ));
+
     private final Activity activity;
     private final File version;
     private final GameSettings settings;
@@ -306,7 +317,11 @@ final class SettingsDialog {
         }); addButton(rows, preset);
         rows.addView(text("Sets resolution, HD textures, frame rate cap and in-between pictures at once. Change any of them afterwards.", true));
         picture(rows, settings);
-        for (GameSettings.Setting setting : GameSettings.ALL) if (GameSettings.SIMPLE.contains(setting.key)) control(rows, settings, setting);
+        for (GameSettings.Setting setting : GameSettings.ALL) {
+            if (GameSettings.SIMPLE.contains(setting.key) && !HIDDEN_SETTINGS.contains(setting.key)) {
+                control(rows, settings, setting);
+            }
+        }
         Button all = button("All settings…"); all.setTag("all"); all.setOnClickListener(v -> groups()); addButton(rows, all);
         Button mapping = button("Button mapping…"); mapping.setTag("mapping"); mapping.setOnClickListener(v -> group("Button mapping")); addButton(rows, mapping);
         if (!inGame && !defaults) { Button files = button("Game files…"); files.setTag("files"); files.setOnClickListener(v -> files()); addButton(rows, files); }
@@ -473,16 +488,16 @@ final class SettingsDialog {
             picture(content, draft);
         }
         for (GameSettings.Setting setting : GameSettings.ALL) if (setting.group.equals(group)) {
+            if (HIDDEN_SETTINGS.contains(setting.key)) continue; // 2-screen and obsolete pause options hidden from UI
             if (defaults && setting.key.equals("custom_driver")) continue; // the driver is chosen per game
             if (setting.key.startsWith("room_") && !GameImport.nightly(activity)) continue; // local wireless: nightly only
             int rowStart = content.getChildCount();
             String section;
             switch (setting.key) {
-                case "dual_display": section = "Screens"; break;
+                case "orientation": section = "Display"; break;
                 case "filter": section = "Scaling & shape"; break;
                 case "show_fps": section = "On-screen info"; break;
                 case "background": section = "Background"; break;
-                case "top_x": section = "Custom layout · used by Screen layout → Custom"; break;
                 case "stereo": section = "3D"; break;
                 case "speed_limit": section = "Everyday"; break;
                 case "frame_generation": section = "Frame generation"; break;
@@ -544,8 +559,9 @@ final class SettingsDialog {
         }
         if (group.equals("Button mapping")) {
             content.addView(heading("Controller bindings" + (draft.changedBindings() ? " · changed" : "")));
-            content.addView(text("Select an action, then press a physical controller button. Back cancels capture. Press X on an action here (or hold it) to clear its custom bindings; while capturing, choose Clear binding. Touch buttons keep their printed actions. Fast-forward restores normal speed when released. Quick save, Quick load, Swap screens, Screenshot, Pause menu and Cycle layout act once per press and never reach the game.", true));
+            content.addView(text("Select an action, then press a physical controller button. Back cancels capture. Press X on an action here (or hold it) to clear its custom bindings; while capturing, choose Clear binding. Touch buttons keep their printed actions. Fast-forward restores normal speed when released.", true));
             for (String target : GameSettings.BINDING_TARGETS) {
+                if (HIDDEN_BINDINGS.contains(target)) continue;
                 Button bind = button(bindingLabel(draft,target));
                 bind.setOnClickListener(v -> {
                     AlertDialog capture = new AlertDialog.Builder(activity, p.dialogTheme()).setTitle("Bind " + label(target))
@@ -569,7 +585,6 @@ final class SettingsDialog {
             Button reset = button("Reset controller bindings");
             reset.setOnClickListener(v -> { draft.controllerBindings.clear(); draft.controllerBindings.putAll(draft.inheritedBindings()); refreshBindings(content,draft); Toast.makeText(activity,"Default controller bindings restored in this draft",Toast.LENGTH_SHORT).show(); }); addButton(content,reset);
         }
-        if (group.equals("Motion")) content.addView(text("To recalibrate during play, open the game menu and choose Recalibrate motion, then hold the device still.", true));
         if (group.equals("System") && !defaults) enhancements(content, draft);
         AlertDialog dialog = dialog(group, content).setNegativeButton("Cancel", null).setPositiveButton("Done", (d, which) -> {
             settings.driver=draft.driver;

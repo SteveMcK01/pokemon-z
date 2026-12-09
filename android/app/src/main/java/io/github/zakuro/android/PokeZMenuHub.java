@@ -117,6 +117,8 @@ final class PokeZMenuHub {
         void onOpenSettings();
         void onOpenEmulatorSettings();
         void onPokeZConfigChanged();
+        void onRestartGame();
+        void onQuitToLibrary();
         void onClassic3dsAction(int uiActionCode);
     }
 
@@ -139,6 +141,7 @@ final class PokeZMenuHub {
     private JSONObject liveHudObj;
     private JSONObject liveBagObj;
     private JSONObject livePcBoxObj;
+    private JSONObject trainerFashionObj;
 
     private final SparseArray<JSONObject> speciesById = new SparseArray<>();
     private final SparseArray<JSONObject> moveById = new SparseArray<>();
@@ -621,10 +624,21 @@ final class PokeZMenuHub {
 
             PokeZCompanion.nativeRequestLiveBag();
             PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
+            PokeZFashionDialog.nativeRequestLiveFashion();
+
+            JSONObject savFashion = null;
+            if (mainSav.isFile()) {
+                try {
+                    String fJson = PokeZFashionDialog.nativeInspectSaveFashion(mainSav.getAbsolutePath());
+                    if (fJson != null && !fJson.isEmpty()) savFashion = new JSONObject(fJson);
+                } catch (Exception ignored) {
+                }
+            }
 
             final JSONObject fLive = live;
             final JSONObject fDex = dex;
             final JSONObject fSav = sav;
+            final JSONObject fSavFashion = savFashion;
             final boolean fCfgValid = cfgValid;
             final int fSavRawCfg = savRawCfg;
             handler.postDelayed(() -> {
@@ -638,6 +652,7 @@ final class PokeZMenuHub {
                 }
                 JSONObject bag = null;
                 JSONObject pc = null;
+                JSONObject liveFashion = null;
                 try {
                     bag = new JSONObject(PokeZCompanion.nativeLiveBagJson());
                 } catch (Exception ignored) {
@@ -646,6 +661,12 @@ final class PokeZMenuHub {
                     pc = new JSONObject(PokeZCompanion.nativeLivePcBoxJson());
                 } catch (Exception ignored) {
                 }
+                try {
+                    JSONObject cand = new JSONObject(PokeZFashionDialog.nativeLiveFashionJson());
+                    if (cand.optBoolean("ok", false)) liveFashion = cand;
+                } catch (Exception ignored) {
+                }
+                trainerFashionObj = liveFashion != null ? liveFashion : fSavFashion;
                 applyLoadedData(fLive, fDex, fSav, bag, pc);
             }, 90L);
         }, "pokez-hub-load").start();
@@ -4718,11 +4739,27 @@ final class PokeZMenuHub {
         heroSplit.setOrientation(LinearLayout.HORIZONTAL);
         heroSplit.setGravity(Gravity.CENTER_VERTICAL);
 
+        final PokeZConfig cfg = PokeZConfig.load(activity);
+        int pGender = 0, pSkin = 1, pHairColor = 1, pContactColor = 2, pHat = 3, pTop = 1;
+        if (trainerFashionObj != null && trainerFashionObj.optBoolean("ok", false)) {
+            JSONObject f = trainerFashionObj.optJSONObject("fields");
+            pGender = f != null ? f.optInt("gender", trainerFashionObj.optInt("gender", 0))
+                    : trainerFashionObj.optInt("gender", 0);
+            if (f != null) {
+                pSkin = f.optInt("skin", pSkin);
+                pHairColor = f.optInt("hair_color", pHairColor);
+                pContactColor = f.optInt("contact_color", pContactColor);
+                pHat = f.optInt("hat", pHat);
+                pTop = f.optInt("top", pTop);
+            }
+        }
+
         // Portrait + subtle right-edge dusk scrim blend
         FrameLayout portraitHost = new FrameLayout(activity);
         ImageView portraitIv = new ImageView(activity);
         portraitIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(activity));
+        portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
+                activity, cfg.customTrainerPortrait, pGender, pSkin, pHairColor, pContactColor, pHat, pTop));
         portraitHost.addView(portraitIv, new FrameLayout.LayoutParams(-1, -1));
 
         View portraitScrim = new View(activity);
@@ -4827,8 +4864,37 @@ final class PokeZMenuHub {
             callbacks.onClassic3dsAction(51);
         });
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(-1, -2);
-        sblp.setMargins(dp(18), dp(2), dp(18), dp(12));
+        sblp.setMargins(dp(18), dp(2), dp(18), dp(8));
         rightPane.addView(saveBtn, sblp);
+
+        // Restart Game & Quit to Library right beneath Save Game
+        LinearLayout powerRow = new LinearLayout(activity);
+        powerRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams prlp = new LinearLayout.LayoutParams(-1, -2);
+        prlp.setMargins(dp(18), 0, dp(18), dp(10));
+
+        TextView restartBtn = txt("↻ Restart Game", 12.5f, 0xff1e3a8a, true);
+        restartBtn.setGravity(Gravity.CENTER);
+        restartBtn.setMinimumHeight(dp(38));
+        restartBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 10));
+        restartBtn.setOnClickListener(v -> {
+            dismissWithoutCallback();
+            callbacks.onRestartGame();
+        });
+        powerRow.addView(restartBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView quitBtn = txt("✕ Quit to Library", 12.5f, 0xffb91c1c, true);
+        quitBtn.setGravity(Gravity.CENTER);
+        quitBtn.setMinimumHeight(dp(38));
+        quitBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xfffee2e2, 0xfffca5a5, 10));
+        quitBtn.setOnClickListener(v -> {
+            dismissWithoutCallback();
+            callbacks.onQuitToLibrary();
+        });
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(0, -2, 1f);
+        qlp.setMarginStart(dp(8));
+        powerRow.addView(quitBtn, qlp);
+        rightPane.addView(powerRow, prlp);
 
         // Shaded Edge-to-Edge Current Stats Strip
         View statsTopDiv = new View(activity);
@@ -4868,12 +4934,11 @@ final class PokeZMenuHub {
         statsBotDiv.setBackgroundColor(0xffcbd5e1);
         rightPane.addView(statsBotDiv, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
 
-        // Scrollable Inline In-Game & System Options List (no old 3DS screen!)
+        // Scrollable Inline In-Game & Audio Options List (no old 3DS screen!)
         if (liveHudObj != null && liveHudObj.optBoolean("config_valid", false)) {
             hasGameConfig = true;
             currentGameConfigRaw = liveHudObj.optInt("config_raw", currentGameConfigRaw);
         }
-        final PokeZConfig cfg = PokeZConfig.load(activity);
         GameSettings loadedGs = null;
         try {
             if (!titleId.isEmpty()) loadedGs = GameSettings.load(activity, titleId);
@@ -4942,9 +5007,9 @@ final class PokeZMenuHub {
             valTv.setText(formatForcedSaveLabel(updated));
         });
 
-        TextView sysOptHdr = txt("SYSTEM & GAMEPLAY", 10.5f, 0xff475569, true);
-        sysOptHdr.setPadding(dp(18), dp(12), dp(18), dp(4));
-        optCol.addView(sysOptHdr);
+        TextView audioHdr = txt("AUDIO", 10.5f, 0xff475569, true);
+        audioHdr.setPadding(dp(18), dp(12), dp(18), dp(4));
+        optCol.addView(audioHdr);
 
         // 7. Audio (live mute toggle synced with AAudio output & GameSettings)
         final boolean[] audioMutedState = {gs != null && gs.flag("mute")};
@@ -4963,41 +5028,12 @@ final class PokeZMenuHub {
             valTv.setText(formatAudioLabel(nextMuted, audioVol));
         });
 
-        // 8. Touch Controls (live on/off)
-        addInlineOptionRow(optCol, "Touch Controls", cfg.touchVisible ? "On" : "Off", valTv -> {
-            cfg.touchVisible = !cfg.touchVisible;
-            savePokeZConfigInline(cfg);
-            valTv.setText(cfg.touchVisible ? "On" : "Off");
-        });
-
-        // 9. Fast-Forward Speed (2x / 3x / 4x / Max)
-        addInlineOptionRow(optCol, "Fast-Forward Speed", PokeZConfig.FF_SPEED_NAMES[cfg.fastForwardSpeed], valTv -> {
-            cfg.fastForwardSpeed = (cfg.fastForwardSpeed + 1) % PokeZConfig.FF_SPEED_NAMES.length;
-            savePokeZConfigInline(cfg);
-            valTv.setText(PokeZConfig.FF_SPEED_NAMES[cfg.fastForwardSpeed]);
-        });
-
-        // 10. Hard Level Cap (On / Off)
-        addInlineOptionRow(optCol, "Hard Level Cap", cfg.hardLevelCap ? "On" : "Off", valTv -> {
-            cfg.hardLevelCap = !cfg.hardLevelCap;
-            savePokeZConfigInline(cfg);
-            valTv.setText(cfg.hardLevelCap ? "On" : "Off");
-        });
-
-        // 11. Repel Behavior (Off / Quick Prompt / Auto-Renew)
-        String[] repelShort = {"Off", "Quick Prompt", "Auto-Renew"};
-        addInlineOptionRow(optCol, "Repel Behavior", repelShort[Math.min(2, cfg.repelMode)], valTv -> {
-            cfg.repelMode = (cfg.repelMode + 1) % 3;
-            savePokeZConfigInline(cfg);
-            valTv.setText(repelShort[cfg.repelMode]);
-        });
-
         optScroll.addView(optCol);
         rightPane.addView(optScroll, wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
                 : new LinearLayout.LayoutParams(-1, dp(280)));
 
-        // Bottom Utility Bar (Pokémon Z Settings + Trainer Wardrobe)
+        // Bottom Utility Bar (Gameplay / QoL + Trainer Wardrobe)
         View utilTopDiv = new View(activity);
         utilTopDiv.setBackgroundColor(0xffcbd5e1);
         rightPane.addView(utilTopDiv, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
@@ -5006,13 +5042,13 @@ final class PokeZMenuHub {
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
         utilRow.setPadding(dp(18), dp(10), dp(18), dp(12));
 
-        TextView pzSettingsBtn = txt("Pokémon Z Settings", 13.5f, 0xff0f172a, true);
+        TextView pzSettingsBtn = txt("Gameplay / QoL", 13.5f, 0xff0f172a, true);
         pzSettingsBtn.setGravity(Gravity.CENTER);
         pzSettingsBtn.setMinimumHeight(dp(42));
         pzSettingsBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 10));
         pzSettingsBtn.setOnClickListener(v -> {
             dismissWithoutCallback();
-            callbacks.onOpenSettings();
+            callbacks.onOpenCompanion(PokeZCompanion.TAB_GAMEPLAY);
         });
         utilRow.addView(pzSettingsBtn, new LinearLayout.LayoutParams(0, -2, 1f));
 
@@ -5056,14 +5092,6 @@ final class PokeZMenuHub {
                 liveHudObj.put("config_raw", updatedRaw);
             } catch (Exception ignored) {
             }
-        }
-    }
-
-    private void savePokeZConfigInline(PokeZConfig cfg) {
-        try {
-            cfg.save(activity);
-            callbacks.onPokeZConfigChanged();
-        } catch (Exception ignored) {
         }
     }
 
