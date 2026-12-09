@@ -16,7 +16,6 @@ pub const CRO_FLAG_BAG: u32 = 1 << 0;
 pub const CRO_FLAG_TOWN_MAP: u32 = 1 << 1;
 pub const CRO_FLAG_OTHER_SUBMENU: u32 = 1 << 2;
 pub const CRO_FLAG_FIELD: u32 = 1 << 3;
-pub const CRO_FLAG_REPORT: u32 = 1 << 4;
 
 pub fn live_cro_flags() -> u32 {
     LIVE_CRO_FLAGS.load(Ordering::Acquire)
@@ -143,9 +142,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         }
         if name == "dlltownmap" {
             flags |= CRO_FLAG_TOWN_MAP;
-        }
-        if name == "dllreport" {
-            flags |= CRO_FLAG_REPORT;
         }
         if name.starts_with("dllzukan")
             || name.starts_with("dlltrainercard")

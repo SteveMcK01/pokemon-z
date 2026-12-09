@@ -10,7 +10,7 @@ use crate::pokexy_dex::{
 use crate::pokexy_field::{self, ActiveFieldBorrowSummary};
 use crate::pokexy_save::{self, DaycareSlotSummary, PartyMonSummary};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 
 static LIVE_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
@@ -20,6 +20,8 @@ static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
 static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
 static PENDING_GRANT_SKATEBOARD: AtomicBool = AtomicBool::new(false);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
+static LIVE_SELECT_ITEMS_ADDR: AtomicU32 = AtomicU32::new(0);
+static LIVE_SELECT_ITEMS_DELTA: AtomicI32 = AtomicI32::new(i32::MIN);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
 static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
@@ -215,6 +217,191 @@ pub fn live_zone_source() -> u8 {
 
 pub fn live_ram_delta() -> i32 {
     LIVE_RAM_DELTA.load(Ordering::Acquire)
+}
+
+const SAVE_ITEM_SCAN_START_V15: u32 = 0x08C6_7F00;
+const SAVE_ITEM_SCAN_END_V15: u32 = 0x08C6_A6A4;
+const MY_ITEM_END_V15: u32 = ITEMS_POUCH_ADDR + 0xB88; // 0x08C6_80EC
+const ITEM_INFO_BLOCK_LEN: usize = 0x2C;
+const GAME_TIME_BLOCK_LEN: usize = 0x38;
+const MAX_XY_ITEM_ID: u16 = 721;
+
+fn looks_like_3ds_vtable(val: u32) -> bool {
+    (val & 3) == 0 && (0x0010_0000..0x0090_0000).contains(&val)
+}
+
+fn looks_like_gametime6(buf: &[u8]) -> bool {
+    if buf.len() < GAME_TIME_BLOCK_LEN {
+        return false;
+    }
+    let year = u32::from_le_bytes([buf[0x04], buf[0x05], buf[0x06], buf[0x07]]);
+    let month = buf[0x08];
+    let day = buf[0x09];
+    let dow = buf[0x0A];
+    let hour = buf[0x0B];
+    let min = buf[0x0C];
+    let sec = buf[0x0D];
+    let secs_to_start = u32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
+    (2000..=2100).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && dow <= 6
+        && hour <= 23
+        && min <= 59
+        && sec <= 59
+        && (1..0xF000_0000).contains(&secs_to_start)
+}
+
+fn looks_like_item_info6(buf: &[u8]) -> bool {
+    if buf.len() < ITEM_INFO_BLOCK_LEN {
+        return false;
+    }
+    for i in 0..4usize {
+        let off = 10 + i * 2;
+        let id = u16::from_le_bytes([buf[off], buf[off + 1]]);
+        if id > MAX_XY_ITEM_ID {
+            return false;
+        }
+    }
+    let pad = u16::from_le_bytes([buf[18], buf[19]]);
+    if pad > 1 {
+        return false;
+    }
+    for i in 0..12usize {
+        let off = 20 + i * 2;
+        let id = u16::from_le_bytes([buf[off], buf[off + 1]]);
+        if id > MAX_XY_ITEM_ID {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scans a slice of XY `SaveData` live RAM (`SAVE_ITEM_SCAN_START..SAVE_ITEM_SCAN_END`) to locate
+/// `GameTime6` (`0x38` bytes) and the immediately preceding `ItemInfo6` (`0x2C` bytes), returning
+/// `(select_items_addr, gametime_addr)` where `select_items_addr = item_info_addr + 10`.
+pub fn locate_item_info_select_in_slice(base_addr: u32, buf: &[u8]) -> Option<(u32, u32)> {
+    if buf.len() < ITEM_INFO_BLOCK_LEN + GAME_TIME_BLOCK_LEN {
+        return None;
+    }
+    let max_gt = buf.len() - GAME_TIME_BLOCK_LEN;
+    for gt_off in (0..=max_gt).step_by(4) {
+        if !looks_like_gametime6(&buf[gt_off..gt_off + GAME_TIME_BLOCK_LEN]) {
+            continue;
+        }
+        // Prefer matching a symmetric C++ vtable/header gap `gap` (4, 8, 12, 16) before both blocks.
+        for gap in [4usize, 8, 12, 16, 0] {
+            let back = ITEM_INFO_BLOCK_LEN + gap;
+            if gt_off < back {
+                continue;
+            }
+            let ii_off = gt_off - back;
+            if gap >= 4 {
+                if ii_off < 4 {
+                    continue;
+                }
+                let gt_vt = u32::from_le_bytes([
+                    buf[gt_off - 4],
+                    buf[gt_off - 3],
+                    buf[gt_off - 2],
+                    buf[gt_off - 1],
+                ]);
+                let ii_vt = u32::from_le_bytes([
+                    buf[ii_off - 4],
+                    buf[ii_off - 3],
+                    buf[ii_off - 2],
+                    buf[ii_off - 1],
+                ]);
+                if !(looks_like_3ds_vtable(gt_vt) && looks_like_3ds_vtable(ii_vt)) {
+                    continue;
+                }
+            }
+            if looks_like_item_info6(&buf[ii_off..ii_off + ITEM_INFO_BLOCK_LEN]) {
+                return Some((
+                    base_addr.wrapping_add(ii_off as u32 + 10),
+                    base_addr.wrapping_add(gt_off as u32),
+                ));
+            }
+        }
+        // Fallback: accept packed block or aligned gap anchored after `MyItem` end.
+        for back in [ITEM_INFO_BLOCK_LEN, ITEM_INFO_BLOCK_LEN + 4, ITEM_INFO_BLOCK_LEN + 8] {
+            if gt_off >= back {
+                let ii_off = gt_off - back;
+                if looks_like_item_info6(&buf[ii_off..ii_off + ITEM_INFO_BLOCK_LEN]) {
+                    return Some((
+                        base_addr.wrapping_add(ii_off as u32 + 10),
+                        base_addr.wrapping_add(gt_off as u32),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns the live RAM address of `ItemInfo6.SelectItems` (`[u16; 4]`, 8 bytes) in XY RAM.
+pub fn find_live_item_info_select_addr(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+) -> Option<u32> {
+    let cached_delta = LIVE_SELECT_ITEMS_DELTA.load(Ordering::Acquire);
+    let cached = LIVE_SELECT_ITEMS_ADDR.load(Ordering::Acquire);
+    if cached != 0 && cached_delta == delta && cached >= 10 {
+        let ii_addr = cached - 10;
+        if mem.is_readable(ii_addr, ITEM_INFO_BLOCK_LEN as u32)
+            && mem.is_writable(cached, 8)
+        {
+            let mut ii_buf = [0u8; ITEM_INFO_BLOCK_LEN];
+            mem.read_bytes(ii_addr, &mut ii_buf);
+            if looks_like_item_info6(&ii_buf) {
+                return Some(cached);
+            }
+        }
+        LIVE_SELECT_ITEMS_ADDR.store(0, Ordering::Release);
+    }
+
+    let scan_start = addr_with_delta(SAVE_ITEM_SCAN_START_V15, delta);
+    let scan_len = (SAVE_ITEM_SCAN_END_V15 - SAVE_ITEM_SCAN_START_V15) as usize;
+    if !mem.is_readable(scan_start, scan_len as u32) {
+        return None;
+    }
+    let mut buf = vec![0u8; scan_len];
+    mem.read_bytes(scan_start, &mut buf);
+    if let Some((select_addr, gt_addr)) = locate_item_info_select_in_slice(scan_start, &buf) {
+        if mem.is_writable(select_addr, 8) {
+            LIVE_SELECT_ITEMS_DELTA.store(delta, Ordering::Release);
+            LIVE_SELECT_ITEMS_ADDR.store(select_addr, Ordering::Release);
+            log::info!(
+                "Located XY ItemInfo6.SelectItems at 0x{select_addr:08X} (GameTime6=0x{gt_addr:08X}, MyItemEnd=0x{:08X})",
+                addr_with_delta(MY_ITEM_END_V15, delta)
+            );
+            return Some(select_addr);
+        }
+    }
+    None
+}
+
+/// Checks whether `item_id` is currently owned (`qty > 0`) in XY Key Items pouch RAM.
+pub fn key_items_has_item(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    item_id: u16,
+) -> Option<bool> {
+    let addr = addr_with_delta(KEY_ITEMS_POUCH_ADDR, delta);
+    if !mem.is_readable(addr, KEY_ITEMS_POUCH_LEN as u32) {
+        return None;
+    }
+    let mut raw = vec![0u8; KEY_ITEMS_POUCH_LEN];
+    mem.read_bytes(addr, &mut raw);
+    for slot in 0..KEY_ITEMS_POUCH_SLOTS {
+        let off = slot * 4;
+        let id = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        let qty = u16::from_le_bytes([raw[off + 2], raw[off + 3]]);
+        if id == item_id && qty > 0 {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 pub fn live_player_pose() -> Option<SituationPose> {
@@ -2876,5 +3063,37 @@ mod tests {
                 LiveBagItem { id: 79, qty: 2 },
             ]
         );
+    }
+
+    #[test]
+    fn locate_item_info_select_finds_adjacent_block_and_rejects_corrupt() {
+        let base = SAVE_ITEM_SCAN_START_V15;
+        let mut ram = vec![0u8; 0x300];
+        let ii_off = 0x1F0usize;
+        let gt_off = ii_off + ITEM_INFO_BLOCK_LEN + 4; // 4-byte vtable before both
+        ram[ii_off - 4..ii_off].copy_from_slice(&0x0045_1200u32.to_le_bytes());
+        // SelectItems (slots UP, RIGHT, DOWN, LEFT)
+        ram[ii_off + 10..ii_off + 12].copy_from_slice(&450u16.to_le_bytes());
+        ram[ii_off + 12..ii_off + 14].copy_from_slice(&442u16.to_le_bytes());
+        ram[ii_off + 20..ii_off + 22].copy_from_slice(&17u16.to_le_bytes());
+        // GameTime6 vtable + timestamp
+        ram[gt_off - 4..gt_off].copy_from_slice(&0x0045_1240u32.to_le_bytes());
+        ram[gt_off + 0x04..gt_off + 0x08].copy_from_slice(&2026u32.to_le_bytes());
+        ram[gt_off + 0x08] = 12;
+        ram[gt_off + 0x09] = 9;
+        ram[gt_off + 0x0A] = 3;
+        ram[gt_off + 0x0B] = 16;
+        ram[gt_off + 0x0C] = 25;
+        ram[gt_off + 0x0D] = 40;
+        ram[gt_off + 0x18..gt_off + 0x1C].copy_from_slice(&1234u32.to_le_bytes());
+
+        assert_eq!(
+            locate_item_info_select_in_slice(base, &ram),
+            Some((base + ii_off as u32 + 10, base + gt_off as u32))
+        );
+
+        // Corrupt year -> rejected
+        ram[gt_off + 0x04..gt_off + 0x08].copy_from_slice(&1995u32.to_le_bytes());
+        assert_eq!(locate_item_info_select_in_slice(base, &ram), None);
     }
 }

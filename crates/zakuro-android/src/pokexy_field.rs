@@ -7,9 +7,7 @@
 //!   PK6 patching, keeps an exact `BorrowedMoveBackup`, and auto-restores the original move on
 //!   battle entry, countdown expiry, pause/save-state/restart/exit, PC Anywhere edits, or tap.
 
-use crate::one_screen::{
-    CRO_FLAG_BAG, CRO_FLAG_OTHER_SUBMENU, CRO_FLAG_REPORT, CRO_FLAG_TOWN_MAP,
-};
+use crate::one_screen::{live_cro_flags, CRO_FLAG_TOWN_MAP};
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{
     species_field_hm_mask, FIELD_BIT_CUT, FIELD_BIT_DIG, FIELD_BIT_FLASH, FIELD_BIT_FLY,
@@ -17,9 +15,9 @@ use crate::pokexy_dex::{
     FIELD_BIT_WATERFALL,
 };
 use crate::pokexy_live::{
-    addr_with_delta, live_ram_delta, pin_item_first_in_pouch_slots, pin_pokeball_in_live_ram,
-    refresh_party_only, BATTLE_PLAYER_PTR_ADDR, KEY_ITEMS_POUCH_ADDR, KEY_ITEMS_POUCH_SLOTS,
-    PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
+    addr_with_delta, find_live_item_info_select_addr, key_items_has_item, live_ram_delta,
+    pin_pokeball_in_live_ram, refresh_party_only, BATTLE_PLAYER_PTR_ADDR, PARTY_BASE_ADDR,
+    STRIDE_PARTY_RAM,
 };
 use crate::pokexy_save::{
     parse_live_ram_party_slot, patch_live_party_slot_move, restore_live_party_slot_move,
@@ -156,18 +154,6 @@ static PENDING_THROW_BALL: AtomicU16 = AtomicU16::new(0);
 static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
 static PENDING_BOTTOM_TAP_XY: AtomicU32 = AtomicU32::new(0);
 static TOWN_MAP_FLY_MODE: AtomicBool = AtomicBool::new(false);
-static CACHED_BAG_XMENU_XY: AtomicU32 = AtomicU32::new(0);
-
-const BAG_XMENU_CANDIDATES: [(u16, u16); 6] = [
-    (62, 76),   // Top-Left: Bag (XY default)
-    (160, 76),  // Top-Center
-    (258, 76),  // Top-Right
-    (62, 148),  // Bottom-Left
-    (160, 148), // Bottom-Center
-    (258, 148), // Bottom-Right
-];
-
-const KEY_ITEMS_TAB_CANDIDATES: [(u16, u16); 3] = [(268, 20), (292, 20), (242, 22)];
 
 // Eidos Single-Screen UI action codes (mirrored in PokeZHudOverlay.java):
 //   1..=4   : Battle Move slot 0..=3 (normal)
@@ -438,120 +424,54 @@ pub fn build_interact_macro() -> Vec<MacroStep> {
     }]
 }
 
-#[cfg(test)]
-pub fn build_open_town_map_macro(was_x_open: bool) -> Vec<MacroStep> {
-    let mut steps = Vec::with_capacity(10);
-    if !was_x_open {
+/// Single-button overworld `Y` Key Item shortcut macro (closes X-Menu first if open).
+pub fn build_y_key_item_macro(was_x_open: bool) -> Vec<MacroStep> {
+    let mut steps = Vec::with_capacity(4);
+    if was_x_open {
         steps.push(MacroStep {
             touch: None,
-            buttons: PadState::X,
-            frames: 8,
+            buttons: PadState::B,
+            frames: 6,
         });
         steps.push(MacroStep {
             touch: None,
             buttons: PadState::empty(),
-            frames: 22,
+            frames: 26,
         });
     }
     steps.extend([
         MacroStep {
-            touch: Some(XMENU_SLOT_COORDS[2]), // Bag
-            buttons: PadState::empty(),
+            touch: None,
+            buttons: PadState::Y,
             frames: 8,
         },
         MacroStep {
             touch: None,
             buttons: PadState::empty(),
-            frames: 46,
-        },
-        MacroStep {
-            touch: Some((242, 22)), // Key Items pouch tab
-            buttons: PadState::empty(),
-            frames: 8,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 18,
-        },
-        MacroStep {
-            touch: Some((140, 62)), // Slot 1 (Town Map pinned here)
-            buttons: PadState::empty(),
-            frames: 8,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 16,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::A, // Confirm Use
-            frames: 8,
-        },
-        MacroStep {
-            touch: None,
-            buttons: PadState::empty(),
-            frames: 12,
+            frames: 6,
         },
     ]);
     steps
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TownMapLaunchStage {
-    OpeningXMenu,
-    TryBagCandidate {
-        idx: usize,
-        wait_frames: u8,
-        last_tapped: Option<(u16, u16)>,
-    },
-    BackingOutWrongSubmenu {
-        next_idx: usize,
-        wait_frames: u8,
-        reopen_x: bool,
-    },
-    InBagTryKeyItems {
-        tab_idx: usize,
-        wait_frames: u8,
-    },
-}
-
-fn bag_candidate_at(idx: usize) -> Option<(u16, u16)> {
-    let packed = CACHED_BAG_XMENU_XY.load(Ordering::Acquire);
-    if packed != 0 {
-        let cached = (((packed >> 16) & 0xFFFF) as u16, (packed & 0xFFFF) as u16);
-        if idx == 0 {
-            return Some(cached);
-        }
-        let mut cursor = 1usize;
-        for &pt in &BAG_XMENU_CANDIDATES {
-            if pt == cached {
-                continue;
-            }
-            if cursor == idx {
-                return Some(pt);
-            }
-            cursor += 1;
-        }
-        None
-    } else {
-        BAG_XMENU_CANDIDATES.get(idx).copied()
-    }
+struct ActiveYItemBorrow {
+    select_addr: u32,
+    orig_select: [u16; 4],
+    frames_remaining: u16,
 }
 
 #[derive(Default)]
 pub struct FieldAndBattleController {
     active_borrow: Option<ActiveBorrow>,
+    active_y_borrow: Option<ActiveYItemBorrow>,
     macro_queue: VecDeque<MacroStep>,
     prev_raw_bottom_in_battle: bool,
     battle_needs_b_reset: bool,
-    town_map_launcher: Option<TownMapLaunchStage>,
 }
 
 impl FieldAndBattleController {
     pub fn is_macro_busy(&self) -> bool {
-        !self.macro_queue.is_empty() || self.town_map_launcher.is_some()
+        !self.macro_queue.is_empty()
     }
 
     pub fn is_fly_mode_active(&self) -> bool {
@@ -563,219 +483,26 @@ impl FieldAndBattleController {
 
     pub fn reset(&mut self) {
         self.active_borrow = None;
+        self.active_y_borrow = None;
         self.macro_queue.clear();
         self.prev_raw_bottom_in_battle = false;
         self.battle_needs_b_reset = false;
-        self.town_map_launcher = None;
         PENDING_UI_ACTION.store(0, Ordering::Release);
         PENDING_BOTTOM_TAP_XY.store(0, Ordering::Release);
         TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
         publish_borrow_summary(None);
     }
 
-    pub fn step_town_map_launcher(&mut self, cro_flags: u32) {
-        if self.town_map_launcher.is_none() {
+    pub fn restore_y_item_borrow(&mut self, mem: &mut Memory) {
+        let Some(borrow) = self.active_y_borrow.take() else {
             return;
-        }
-        if (cro_flags & CRO_FLAG_TOWN_MAP) != 0 {
-            self.macro_queue.clear();
-            self.town_map_launcher = None;
-            return;
-        }
-        if !self.macro_queue.is_empty() {
-            return;
-        }
-
-        match self.town_map_launcher.clone() {
-            None => {}
-            Some(TownMapLaunchStage::OpeningXMenu) => {
-                self.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
-                    idx: 0,
-                    wait_frames: 0,
-                    last_tapped: None,
-                });
+        };
+        if mem.is_readable(borrow.select_addr, 8) && mem.is_writable(borrow.select_addr, 8) {
+            let mut raw = [0u8; 8];
+            for (i, id) in borrow.orig_select.iter().enumerate() {
+                raw[i * 2..i * 2 + 2].copy_from_slice(&id.to_le_bytes());
             }
-            Some(TownMapLaunchStage::TryBagCandidate {
-                idx,
-                wait_frames,
-                last_tapped,
-            }) => {
-                if (cro_flags & CRO_FLAG_BAG) != 0 {
-                    if let Some((cx, cy)) = last_tapped {
-                        CACHED_BAG_XMENU_XY.store(
-                            ((cx as u32) << 16) | (cy as u32),
-                            Ordering::Release,
-                        );
-                    }
-                    self.macro_queue.push_back(MacroStep {
-                        touch: None,
-                        buttons: PadState::empty(),
-                        frames: 24,
-                    });
-                    self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
-                        tab_idx: 0,
-                        wait_frames: 0,
-                    });
-                } else if (cro_flags & CRO_FLAG_OTHER_SUBMENU) != 0 {
-                    self.macro_queue.extend([
-                        MacroStep {
-                            touch: None,
-                            buttons: PadState::empty(),
-                            frames: 10,
-                        },
-                        MacroStep {
-                            touch: None,
-                            buttons: PadState::B,
-                            frames: 8,
-                        },
-                        MacroStep {
-                            touch: None,
-                            buttons: PadState::empty(),
-                            frames: 32,
-                        },
-                    ]);
-                    self.town_map_launcher = Some(TownMapLaunchStage::BackingOutWrongSubmenu {
-                        next_idx: idx + 1,
-                        wait_frames: 0,
-                        reopen_x: (cro_flags & CRO_FLAG_REPORT) != 0,
-                    });
-                } else if wait_frames == 0 {
-                    if let Some(pt) = bag_candidate_at(idx) {
-                        self.macro_queue.extend(build_touch_tap_macro(pt));
-                        self.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
-                            idx,
-                            wait_frames: 44,
-                            last_tapped: Some(pt),
-                        });
-                    } else {
-                        self.town_map_launcher = None;
-                    }
-                } else {
-                    let next_wait = wait_frames - 1;
-                    self.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
-                        idx: if next_wait == 0 { idx + 1 } else { idx },
-                        wait_frames: next_wait,
-                        last_tapped,
-                    });
-                }
-            }
-            Some(TownMapLaunchStage::BackingOutWrongSubmenu {
-                next_idx,
-                wait_frames,
-                reopen_x,
-            }) => {
-                if (cro_flags & CRO_FLAG_OTHER_SUBMENU) == 0 || wait_frames >= 40 {
-                    if reopen_x {
-                        self.macro_queue.extend([
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::X,
-                                frames: 8,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 34,
-                            },
-                        ]);
-                    }
-                    self.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
-                        idx: next_idx,
-                        wait_frames: 0,
-                        last_tapped: None,
-                    });
-                } else {
-                    self.town_map_launcher = Some(TownMapLaunchStage::BackingOutWrongSubmenu {
-                        next_idx,
-                        wait_frames: wait_frames + 1,
-                        reopen_x,
-                    });
-                }
-            }
-            Some(TownMapLaunchStage::InBagTryKeyItems {
-                tab_idx,
-                wait_frames,
-            }) => {
-                if (cro_flags & (CRO_FLAG_BAG | CRO_FLAG_TOWN_MAP)) == 0 {
-                    self.town_map_launcher = None;
-                } else if wait_frames == 0 {
-                    if let Some(&tab_pt) = KEY_ITEMS_TAB_CANDIDATES.get(tab_idx) {
-                        self.macro_queue.extend([
-                            MacroStep {
-                                touch: Some(tab_pt),
-                                buttons: PadState::empty(),
-                                frames: 8,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 22,
-                            },
-                            MacroStep {
-                                touch: Some((200, 52)),
-                                buttons: PadState::empty(),
-                                frames: 8,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 18,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::A,
-                                frames: 8,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 18,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::A,
-                                frames: 8,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 18,
-                            },
-                        ]);
-                        self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
-                            tab_idx,
-                            wait_frames: 42,
-                        });
-                    } else {
-                        self.town_map_launcher = None;
-                    }
-                } else {
-                    let next_wait = wait_frames - 1;
-                    if next_wait == 0 {
-                        self.macro_queue.extend([
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::B,
-                                frames: 8,
-                            },
-                            MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 14,
-                            },
-                        ]);
-                        self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
-                            tab_idx: tab_idx + 1,
-                            wait_frames: 0,
-                        });
-                    } else {
-                        self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
-                            tab_idx,
-                            wait_frames: next_wait,
-                        });
-                    }
-                }
-            }
+            mem.write_bytes(borrow.select_addr, &raw);
         }
     }
 
@@ -852,6 +579,15 @@ impl FieldAndBattleController {
 
         if in_battle && self.active_borrow.is_some() {
             toast = self.restore_active_borrow(mem, true);
+        }
+
+        if let Some(yb) = self.active_y_borrow.as_mut() {
+            yb.frames_remaining = yb.frames_remaining.saturating_sub(1);
+            let expired = yb.frames_remaining == 0;
+            let map_open = (live_cro_flags() & CRO_FLAG_TOWN_MAP) != 0;
+            if in_battle || map_open || expired {
+                self.restore_y_item_borrow(mem);
+            }
         }
 
         if PENDING_RESTORE_FIELD.swap(false, Ordering::AcqRel) {
@@ -1147,58 +883,47 @@ impl FieldAndBattleController {
                 }
                 52 if !in_battle => {
                     let delta = live_ram_delta();
-                    let addr = addr_with_delta(KEY_ITEMS_POUCH_ADDR, delta);
-                    let len = KEY_ITEMS_POUCH_SLOTS * 4;
-                    if mem.is_readable(addr, len as u32) && mem.is_writable(addr, len as u32) {
-                        let mut raw = vec![0u8; len];
-                        mem.read_bytes(addr, &mut raw);
-                        if pin_item_first_in_pouch_slots(&mut raw, KEY_ITEMS_POUCH_SLOTS, ITEM_TOWN_MAP).is_some() {
-                            mem.write_bytes(addr, &raw);
+                    if key_items_has_item(mem, delta, ITEM_TOWN_MAP) == Some(false) {
+                        toast = Some("Town Map not found in Key Items".to_owned());
+                    } else {
+                        self.restore_y_item_borrow(mem);
+                        if let Some(select_addr) = find_live_item_info_select_addr(mem, delta) {
+                            let mut orig_raw = [0u8; 8];
+                            mem.read_bytes(select_addr, &mut orig_raw);
+                            let orig_select = [
+                                u16::from_le_bytes([orig_raw[0], orig_raw[1]]),
+                                u16::from_le_bytes([orig_raw[2], orig_raw[3]]),
+                                u16::from_le_bytes([orig_raw[4], orig_raw[5]]),
+                                u16::from_le_bytes([orig_raw[6], orig_raw[7]]),
+                            ];
+                            let mut patched = [0u8; 8];
+                            patched[0..2].copy_from_slice(&ITEM_TOWN_MAP.to_le_bytes());
+                            mem.write_bytes(select_addr, &patched);
+
+                            self.active_y_borrow = Some(ActiveYItemBorrow {
+                                select_addr,
+                                orig_select,
+                                frames_remaining: 120,
+                            });
+
                             let was_x_open = crate::one_screen::is_x_menu_open_live();
-                            let cro_flags = crate::one_screen::live_cro_flags();
                             TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
-                            crate::one_screen::mark_x_menu_submenu_launched();
                             crate::one_screen::request_x_menu_open(false);
                             self.macro_queue.clear();
-                            if (cro_flags & CRO_FLAG_BAG) != 0 {
-                                self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
-                                    tab_idx: 0,
-                                    wait_frames: 0,
-                                });
-                            } else if !was_x_open {
-                                self.macro_queue.extend([
-                                    MacroStep {
-                                        touch: None,
-                                        buttons: PadState::X,
-                                        frames: 8,
-                                    },
-                                    MacroStep {
-                                        touch: None,
-                                        buttons: PadState::empty(),
-                                        frames: 34,
-                                    },
-                                ]);
-                                self.town_map_launcher = Some(TownMapLaunchStage::OpeningXMenu);
-                            } else {
-                                self.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
-                                    idx: 0,
-                                    wait_frames: 0,
-                                    last_tapped: None,
-                                });
-                            }
+                            self.macro_queue.extend(build_y_key_item_macro(was_x_open));
                             toast = Some("Opening Kalos Town Map…".to_owned());
                         } else {
-                            toast = Some("Town Map not found in Key Items".to_owned());
+                            log::warn!(
+                                "ItemInfo6.SelectItems scan failed (delta=0x{:X}); cannot auto-press Y for Town Map",
+                                delta
+                            );
+                            toast = Some("Register Town Map to Y in Bag to open".to_owned());
                         }
-                    } else {
-                        toast = Some("Key Items RAM unavailable right now".to_owned());
                     }
                 }
                 _ => {}
             }
         }
-
-        self.step_town_map_launcher(crate::one_screen::live_cro_flags());
 
         toast
     }
@@ -1208,9 +933,8 @@ impl FieldAndBattleController {
         configured: &mut InputState,
         user_touched_or_pressed: bool,
     ) {
-        if user_touched_or_pressed && (!self.macro_queue.is_empty() || self.town_map_launcher.is_some()) {
+        if user_touched_or_pressed && !self.macro_queue.is_empty() {
             self.macro_queue.clear();
-            self.town_map_launcher = None;
             return;
         }
         if let Some(front) = self.macro_queue.front_mut() {
@@ -1382,63 +1106,16 @@ mod tests {
     }
 
     #[test]
-    fn open_town_map_macro_sequence_is_valid() {
-        let with_x = build_open_town_map_macro(false);
-        assert_eq!(with_x.len(), 10);
-        assert_eq!(with_x[0].buttons, PadState::X);
-        assert_eq!(with_x[2].touch, Some(XMENU_SLOT_COORDS[2]));
-        assert_eq!(with_x[4].touch, Some((242, 22)));
-        assert_eq!(with_x[6].touch, Some((140, 62)));
-        assert_eq!(with_x[8].buttons, PadState::A);
+    fn y_key_item_macro_sequence_is_valid() {
+        let direct = build_y_key_item_macro(false);
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].buttons, PadState::Y);
+        assert!(direct.iter().all(|s| s.touch.is_none()));
 
-        let already_open = build_open_town_map_macro(true);
-        assert_eq!(already_open.len(), 8);
-        assert_eq!(already_open[0].touch, Some(XMENU_SLOT_COORDS[2]));
-    }
-
-    #[test]
-    fn town_map_launcher_recovers_from_pokedex_and_opens_bag_then_map() {
-        CACHED_BAG_XMENU_XY.store(0, Ordering::Release);
-        let mut ctrl = FieldAndBattleController::default();
-        ctrl.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
-            idx: 0,
-            wait_frames: 0,
-            last_tapped: None,
-        });
-
-        // 1) Taps first candidate Bag coordinate
-        ctrl.step_town_map_launcher(0);
-        assert_eq!(ctrl.macro_queue.front().and_then(|s| s.touch), Some(BAG_XMENU_CANDIDATES[0]));
-        ctrl.macro_queue.clear();
-
-        // 2) Suppose candidate 0 opened Save (CRO_FLAG_OTHER_SUBMENU | CRO_FLAG_REPORT) -> backs out with B, then reopens X before idx=1
-        ctrl.step_town_map_launcher(CRO_FLAG_OTHER_SUBMENU | CRO_FLAG_REPORT);
-        assert!(ctrl.macro_queue.iter().any(|s| s.buttons == PadState::B));
-        ctrl.macro_queue.clear();
-
-        // 3) Once OTHER_SUBMENU clears, re-presses X because CRO_FLAG_REPORT closed the X menu, then taps candidate 1
-        ctrl.step_town_map_launcher(0);
-        assert!(ctrl.macro_queue.iter().any(|s| s.buttons == PadState::X));
-        ctrl.macro_queue.clear();
-        ctrl.step_town_map_launcher(0);
-        assert_eq!(ctrl.macro_queue.front().and_then(|s| s.touch), Some(BAG_XMENU_CANDIDATES[1]));
-        ctrl.macro_queue.clear();
-
-        // 4) Candidate 1 opened Bag (CRO_FLAG_BAG) -> caches coordinate, waits, enters InBagTryKeyItems
-        ctrl.step_town_map_launcher(CRO_FLAG_BAG);
-        assert_eq!(
-            CACHED_BAG_XMENU_XY.load(Ordering::Acquire),
-            ((BAG_XMENU_CANDIDATES[1].0 as u32) << 16) | (BAG_XMENU_CANDIDATES[1].1 as u32)
-        );
-        assert_eq!(bag_candidate_at(0), Some(BAG_XMENU_CANDIDATES[1]));
-        ctrl.macro_queue.clear();
-        ctrl.step_town_map_launcher(CRO_FLAG_BAG);
-        assert_eq!(ctrl.macro_queue.front().and_then(|s| s.touch), Some(KEY_ITEMS_TAB_CANDIDATES[0]));
-
-        // 5) Once TownMap loads (CRO_FLAG_TOWN_MAP), launcher completes cleanly
-        ctrl.step_town_map_launcher(CRO_FLAG_TOWN_MAP);
-        assert!(ctrl.town_map_launcher.is_none());
-        assert!(ctrl.macro_queue.is_empty());
-        CACHED_BAG_XMENU_XY.store(0, Ordering::Release);
+        let from_x = build_y_key_item_macro(true);
+        assert_eq!(from_x.len(), 4);
+        assert_eq!(from_x[0].buttons, PadState::B);
+        assert_eq!(from_x[2].buttons, PadState::Y);
+        assert!(from_x.iter().all(|s| s.touch.is_none()));
     }
 }
