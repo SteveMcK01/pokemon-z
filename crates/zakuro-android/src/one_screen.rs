@@ -3,12 +3,21 @@
 use crate::pokexy_config::PokeZConfig;
 use crate::settings::{Advanced, Layout};
 use crate::touch_controls::bits;
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU32, Ordering};
 
 static PENDING_RAW_BOTTOM: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_MENU: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_SUBMENU_LAUNCHED: AtomicBool = AtomicBool::new(false);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
+static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
+static TOWN_MAP_RECT_Y: AtomicI32 = AtomicI32::new(0);
+static TOWN_MAP_RECT_W: AtomicI32 = AtomicI32::new(0);
+static TOWN_MAP_RECT_H: AtomicI32 = AtomicI32::new(0);
+static TOWN_MAP_WIN_W: AtomicI32 = AtomicI32::new(0);
+static TOWN_MAP_WIN_H: AtomicI32 = AtomicI32::new(0);
+static TOWN_MAP_TOUCH_X: AtomicI32 = AtomicI32::new(-1);
+static TOWN_MAP_TOUCH_Y: AtomicI32 = AtomicI32::new(-1);
+static TOWN_MAP_TOUCH_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneKind {
@@ -17,6 +26,7 @@ pub enum SceneKind {
     Cutscene,
     Battle,
     Menu,
+    TownMap,
 }
 
 impl SceneKind {
@@ -27,8 +37,38 @@ impl SceneKind {
             Self::Cutscene => 2,
             Self::Battle => 3,
             Self::Menu => 4,
+            Self::TownMap => 5,
         }
     }
+}
+
+pub fn publish_town_map_rect(x: i32, y: i32, w: i32, h: i32, ww: i32, wh: i32) {
+    TOWN_MAP_RECT_X.store(x, Ordering::Release);
+    TOWN_MAP_RECT_Y.store(y, Ordering::Release);
+    TOWN_MAP_RECT_W.store(w, Ordering::Release);
+    TOWN_MAP_RECT_H.store(h, Ordering::Release);
+    TOWN_MAP_WIN_W.store(ww, Ordering::Release);
+    TOWN_MAP_WIN_H.store(wh, Ordering::Release);
+}
+
+pub fn publish_town_map_touch(tx: u16, ty: u16) {
+    TOWN_MAP_TOUCH_X.store(tx as i32, Ordering::Release);
+    TOWN_MAP_TOUCH_Y.store(ty as i32, Ordering::Release);
+    TOWN_MAP_TOUCH_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn town_map_state() -> [i32; 9] {
+    [
+        TOWN_MAP_RECT_X.load(Ordering::Acquire),
+        TOWN_MAP_RECT_Y.load(Ordering::Acquire),
+        TOWN_MAP_RECT_W.load(Ordering::Acquire),
+        TOWN_MAP_RECT_H.load(Ordering::Acquire),
+        TOWN_MAP_WIN_W.load(Ordering::Acquire),
+        TOWN_MAP_WIN_H.load(Ordering::Acquire),
+        TOWN_MAP_TOUCH_X.load(Ordering::Acquire),
+        TOWN_MAP_TOUCH_Y.load(Ordering::Acquire),
+        TOWN_MAP_TOUCH_SEQ.load(Ordering::Acquire) as i32,
+    ]
 }
 
 pub fn request_raw_bottom(show: bool) {
@@ -57,12 +97,14 @@ pub fn publish_ui_state(
     raw_bottom_visible: bool,
     macro_busy: bool,
     scene: SceneKind,
+    fly_mode: bool,
 ) {
     let bits = ((in_battle as u32) << 0)
         | ((x_menu_open as u32) << 1)
         | ((raw_bottom_visible as u32) << 2)
         | ((macro_busy as u32) << 3)
-        | ((scene.code() & 0xF) << 4);
+        | ((scene.code() & 0xF) << 4)
+        | ((fly_mode as u32) << 8);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -73,6 +115,7 @@ fn normalize_cro_name(name: &str) -> String {
 
 pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneKind {
     let mut has_battle = false;
+    let mut has_town_map = false;
     let mut has_field = false;
     let mut has_cutscene = false;
     let mut has_menu = false;
@@ -84,6 +127,8 @@ pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneK
         }
         if name == "dllbattle" || name == "dllcolosseum" || name == "dllsparring" {
             has_battle = true;
+        } else if name == "dlltownmap" {
+            has_town_map = true;
         } else if name == "dllfield" || name.starts_with("dllfieldevent") {
             has_field = true;
         } else if matches!(
@@ -145,7 +190,6 @@ pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneK
                 | "dlllangselect"
                 | "dllintro"
                 | "dlltitle"
-                | "dlltownmap"
         ) || name.starts_with("dllzukan")
             || name.starts_with("dlltrainercard")
         {
@@ -155,6 +199,8 @@ pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneK
 
     if has_battle {
         SceneKind::Battle
+    } else if has_town_map {
+        SceneKind::TownMap
     } else if has_menu {
         SceneKind::Menu
     } else if has_field {
@@ -274,6 +320,9 @@ impl OneScreenState {
     }
 
     pub fn effective_touch_visible(&self, cfg: &PokeZConfig) -> bool {
+        if self.scene == SceneKind::TownMap && cfg.one_screen_mode && cfg.native_gen6_ui {
+            return false;
+        }
         if cfg.battle_auto_hide && self.scene == SceneKind::Battle {
             self.battle_pad_override.unwrap_or(false)
         } else {
@@ -339,9 +388,30 @@ impl OneScreenState {
         match self.scene {
             SceneKind::Overworld | SceneKind::Cutscene => self.x_peek,
             SceneKind::Battle => !(cfg.one_screen_mode && cfg.native_gen6_ui),
-            SceneKind::BootOrTitle | SceneKind::Menu => true,
+            SceneKind::BootOrTitle | SceneKind::Menu | SceneKind::TownMap => true,
         }
     }
+}
+
+pub fn compute_custom_bottom_rect(cfg: &Advanced, ww: u32, wh: u32) -> (i32, i32, i32, i32) {
+    let layout_w = ww.max(1) as f32;
+    let layout_h = wh.max(1) as f32;
+    let size = (cfg.bottom_size.clamp(1, 100) as f32) / 100.0;
+    let scale = (size * layout_w / 320.0).min(layout_h / 240.0);
+    let width = 320.0 * scale;
+    let height = 240.0 * scale;
+    let x = ((cfg.bottom_x as f32 / 100.0) * layout_w)
+        .min(layout_w - width)
+        .max(0.0);
+    let y = ((cfg.bottom_y as f32 / 100.0) * layout_h)
+        .min(layout_h - height)
+        .max(0.0);
+    (
+        x.round() as i32,
+        y.round() as i32,
+        width.round() as i32,
+        height.round() as i32,
+    )
 }
 
 pub fn effective_display(
@@ -351,13 +421,29 @@ pub fn effective_display(
     cfg: &PokeZConfig,
     sub_visible: bool,
     aspect_override: Option<f32>,
-    in_battle: bool,
+    scene: SceneKind,
 ) -> Advanced {
     if !cfg.one_screen_mode {
         return base.clone();
     }
     let mut out = base.clone();
     out.swap_screens = false;
+    if scene == SceneKind::TownMap && cfg.native_gen6_ui {
+        out.layout = Layout::Custom;
+        out.top_size = 0;
+        let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
+        let size_pct = ((0.69 / (0.75 * aspect)) * 100.0)
+            .min(60.0)
+            .clamp(28.0, 60.0)
+            .round() as i32;
+        let x_pct = ((64 - size_pct) / 2).clamp(2, 14);
+        out.bottom_x = x_pct;
+        out.bottom_y = 9;
+        out.bottom_size = size_pct;
+        return out;
+    }
+
+    let in_battle = scene == SceneKind::Battle || crate::pokexy_live::live_in_battle();
     if let Some(target_aspect) = aspect_override {
         out.top_width = (240.0 * target_aspect).clamp(200.0, 640.0);
     }
@@ -582,6 +668,10 @@ mod tests {
             SceneKind::Menu
         );
         assert_eq!(
+            classify_scene(["DllField", "DllTownMap.cro"]),
+            SceneKind::TownMap
+        );
+        assert_eq!(
             classify_scene(["DllShinkaDemo"]),
             SceneKind::Cutscene
         );
@@ -694,17 +784,17 @@ mod tests {
         let mut cfg = PokeZConfig::default();
 
         // Hidden -> TopOnly with optional full-screen aspect width
-        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25), false);
+        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25), SceneKind::Overworld);
         assert_eq!(hidden.layout, Layout::TopOnly);
         assert_eq!(hidden.top_width, 300.0);
         assert!(!hidden.swap_screens);
 
         // Overworld on Fold (5:3 top without vertical full-screen aspect) -> stays centered TopOnly
-        let overworld_fold = effective_display(&base, 2160, 1848, &cfg, false, None, false);
+        let overworld_fold = effective_display(&base, 2160, 1848, &cfg, false, None, SceneKind::Overworld);
         assert_eq!(overworld_fold.layout, Layout::TopOnly);
 
         // Battle on Fold unfolded (2160x1848) -> top-aligned Custom with bottom hidden, clearing bottom bar for UI
-        let battle_fold = effective_display(&base, 2160, 1848, &cfg, false, None, true);
+        let battle_fold = effective_display(&base, 2160, 1848, &cfg, false, None, SceneKind::Battle);
         assert_eq!(battle_fold.layout, Layout::Custom);
         assert_eq!((battle_fold.top_x, battle_fold.top_y, battle_fold.top_size), (0, 0, 100));
         assert_eq!(battle_fold.bottom_size, 0);
@@ -715,7 +805,7 @@ mod tests {
         assert_eq!(crate::geometry::touch(&battle_fold, 2160, 1848, 1080.0, 1600.0), None);
 
         // Battle on wider Fold inner screen (2208x1768) keeps full-width edge-to-edge (no pillarboxes) flush at top
-        let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, true);
+        let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::Battle);
         assert_eq!(battle_wide_fold.layout, Layout::Custom);
         assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (0, 0, 100));
         let wide_fold_places = crate::geometry::places(&battle_wide_fold, 2208, 1768, false);
@@ -724,34 +814,47 @@ mod tests {
         assert!((wide_fold_places[0].0.width - 2208.0).abs() < 0.01);
 
         // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
-        let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, true);
+        let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, SceneKind::Battle);
         assert_eq!(battle_wide.layout, Layout::TopOnly);
 
         // Floating Sheet on Z Fold unfolded: clears bottom pill bar and side buttons
-        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0), false);
+        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0), SceneKind::Overworld);
         assert_eq!(fold.layout, Layout::Custom);
         assert_eq!((fold.top_x, fold.top_y, fold.top_size), (0, 0, 100));
         assert_eq!((fold.bottom_x, fold.bottom_size), (31, 38));
         assert!(fold.bottom_y <= 52);
 
         // Floating Sheet on 20:9 wide phone without aspect override centers top
-        let wide = effective_display(&base, 2400, 1080, &cfg, true, None, false);
+        let wide = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::Overworld);
         assert_eq!(wide.layout, Layout::Custom);
         assert!(wide.top_x > 0 && wide.bottom_size == 34 && wide.bottom_x == 33);
 
         // With aspect override on wide phone, top stretches edge-to-edge
-        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0), false);
+        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0), SceneKind::Overworld);
         assert_eq!(wide_fs.top_x, 0);
 
         // Floating Sheet on Portrait
-        let port = effective_display(&base, 1080, 2400, &cfg, true, None, false);
+        let port = effective_display(&base, 1080, 2400, &cfg, true, None, SceneKind::Overworld);
         assert_eq!(port.layout, Layout::Custom);
         assert_eq!((port.bottom_x, port.bottom_y, port.bottom_size), (9, 36, 82));
 
         // Large Top Split & Full Swap
         cfg.one_screen_sub_style = 1;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, false).layout, Layout::LargeTop);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, SceneKind::Overworld).layout, Layout::LargeTop);
         cfg.one_screen_sub_style = 2;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, false).layout, Layout::BottomOnly);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, SceneKind::Overworld).layout, Layout::BottomOnly);
+
+        // Town Map Option 2 Fixed Split + Bottom Bar bounds (Fold unfolded & 20:9 wide phone)
+        cfg.one_screen_sub_style = 0;
+        let tm_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::TownMap);
+        assert_eq!(tm_fold.layout, Layout::Custom);
+        assert_eq!(tm_fold.top_size, 0);
+        assert_eq!((tm_fold.bottom_x, tm_fold.bottom_y, tm_fold.bottom_size), (2, 9, 60));
+        let (rx, ry, rw, rh) = compute_custom_bottom_rect(&tm_fold, 2208, 1768);
+        assert!(rx > 0 && ry > 0 && rw > 1200 && rx + rw < 1420 && ry + rh < 1200);
+
+        let tm_phone = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::TownMap);
+        let (px, py, pw, ph) = compute_custom_bottom_rect(&tm_phone, 2400, 1080);
+        assert!(px > 0 && py > 0 && pw > 800 && px + pw < 1350 && py + ph < 850);
     }
 }

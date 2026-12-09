@@ -3303,14 +3303,15 @@ final class PokeZMenuHub {
                     int hmMoveId = fieldMoveIdForItem(selectedId);
                     if (hmMoveId > 0) {
                         PokeZCompanion.nativeUseFieldMove(hmMoveId);
-                        if (dialog != null) dialog.dismiss();
+                        dismissWithoutCallback();
+                        callbacks.onClassic3dsAction(0);
                     } else {
                         Toast.makeText(activity, itemName(selectedId) + " — teach TMs from Party Summary", Toast.LENGTH_SHORT).show();
                     }
                 } else {
                     if (selectedId == 442) {
                         dismissWithoutCallback();
-                        callbacks.onOpenCompanion(0);
+                        callbacks.onClassic3dsAction(52);
                     } else {
                         Toast.makeText(activity, itemName(selectedId) + " is active in your Satchel", Toast.LENGTH_SHORT).show();
                     }

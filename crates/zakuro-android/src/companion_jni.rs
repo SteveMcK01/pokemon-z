@@ -297,6 +297,35 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUiActi
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeTownMapState(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jintArray {
+    let st = crate::one_screen::town_map_state();
+    let Ok(arr) = env.new_int_array(st.len() as jint) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_int_array_region(&arr, 0, &st).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeBottomTouchTap(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    x: jint,
+    y: jint,
+) {
+    if let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) {
+        if tx < 320 && ty < 240 {
+            pokexy_field::request_bottom_touch_tap(tx, ty);
+        }
+    }
+}
+
 fn return_sprite_argb(
     env: JNIEnv<'_>,
     decoded: Option<(u32, u32, Vec<u32>)>,

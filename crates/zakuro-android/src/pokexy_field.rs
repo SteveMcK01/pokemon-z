@@ -14,8 +14,9 @@ use crate::pokexy_dex::{
     FIELD_BIT_WATERFALL,
 };
 use crate::pokexy_live::{
-    addr_with_delta, live_ram_delta, pin_pokeball_in_live_ram, refresh_party_only,
-    BATTLE_PLAYER_PTR_ADDR, PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
+    addr_with_delta, live_ram_delta, pin_item_first_in_pouch_slots, pin_pokeball_in_live_ram,
+    refresh_party_only, BATTLE_PLAYER_PTR_ADDR, KEY_ITEMS_POUCH_ADDR, KEY_ITEMS_POUCH_SLOTS,
+    PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
 };
 use crate::pokexy_save::{
     parse_live_ram_party_slot, patch_live_party_slot_move, restore_live_party_slot_move,
@@ -143,11 +144,15 @@ struct ActiveBorrow {
     last_seconds_published: u16,
 }
 
+const ITEM_TOWN_MAP: u16 = 442;
+
 static ACTIVE_BORROW_SUMMARY: RwLock<Option<ActiveFieldBorrowSummary>> = RwLock::new(None);
 static PENDING_FIELD_MOVE: AtomicU16 = AtomicU16::new(0);
 static PENDING_RESTORE_FIELD: AtomicBool = AtomicBool::new(false);
 static PENDING_THROW_BALL: AtomicU16 = AtomicU16::new(0);
 static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
+static PENDING_BOTTOM_TAP_XY: AtomicU32 = AtomicU32::new(0);
+static TOWN_MAP_FLY_MODE: AtomicBool = AtomicBool::new(false);
 
 // Eidos Single-Screen UI action codes (mirrored in PokeZHudOverlay.java):
 //   1..=4   : Battle Move slot 0..=3 (normal)
@@ -188,6 +193,11 @@ pub fn request_ui_action(action_code: u32) {
 
 pub fn request_ui_action_if_idle(action_code: u32) {
     let _ = PENDING_UI_ACTION.compare_exchange(0, action_code, Ordering::AcqRel, Ordering::Acquire);
+}
+
+pub fn request_bottom_touch_tap(x: u16, y: u16) {
+    let packed = 0x8000_0000 | ((x as u32) << 16) | (y as u32);
+    PENDING_BOTTOM_TAP_XY.store(packed, Ordering::Release);
 }
 
 pub fn active_borrow_summary() -> Option<ActiveFieldBorrowSummary> {
@@ -413,6 +423,65 @@ pub fn build_interact_macro() -> Vec<MacroStep> {
     }]
 }
 
+pub fn build_open_town_map_macro(was_x_open: bool) -> Vec<MacroStep> {
+    let mut steps = Vec::with_capacity(10);
+    if !was_x_open {
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::X,
+            frames: 8,
+        });
+        steps.push(MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 22,
+        });
+    }
+    steps.extend([
+        MacroStep {
+            touch: Some(XMENU_SLOT_COORDS[2]), // Bag
+            buttons: PadState::empty(),
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 46,
+        },
+        MacroStep {
+            touch: Some((242, 22)), // Key Items pouch tab
+            buttons: PadState::empty(),
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 18,
+        },
+        MacroStep {
+            touch: Some((140, 62)), // Slot 1 (Town Map pinned here)
+            buttons: PadState::empty(),
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 16,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::A, // Confirm Use
+            frames: 8,
+        },
+        MacroStep {
+            touch: None,
+            buttons: PadState::empty(),
+            frames: 12,
+        },
+    ]);
+    steps
+}
+
 #[derive(Default)]
 pub struct FieldAndBattleController {
     active_borrow: Option<ActiveBorrow>,
@@ -426,18 +495,28 @@ impl FieldAndBattleController {
         !self.macro_queue.is_empty()
     }
 
+    pub fn is_fly_mode_active(&self) -> bool {
+        self.active_borrow
+            .as_ref()
+            .is_some_and(|b| b.backup.borrowed_move == 19)
+            || TOWN_MAP_FLY_MODE.load(Ordering::Acquire)
+    }
+
     pub fn reset(&mut self) {
         self.active_borrow = None;
         self.macro_queue.clear();
         self.prev_raw_bottom_in_battle = false;
         self.battle_needs_b_reset = false;
         PENDING_UI_ACTION.store(0, Ordering::Release);
+        PENDING_BOTTOM_TAP_XY.store(0, Ordering::Release);
+        TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
         publish_borrow_summary(None);
     }
 
     /// Restores any temporarily borrowed field move back into live party RAM (and `BtlPoke` if
     /// combat just started) after verifying Personality Value (`pv`). Safe to call repeatedly.
     pub fn restore_active_borrow(&mut self, mem: &mut Memory, in_battle: bool) -> Option<String> {
+        TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
         let borrow = self.active_borrow.take()?;
         publish_borrow_summary(None);
 
@@ -575,6 +654,9 @@ impl FieldAndBattleController {
                             spec.name
                         ));
                     }
+                    if spec.move_id == 19 {
+                        TOWN_MAP_FLY_MODE.store(true, Ordering::Release);
+                    }
                 } else if !cfg.hm_freedom {
                     toast = Some(
                         "Enable HM Freedom in Pokémon Z Settings to borrow field moves".to_owned(),
@@ -635,6 +717,9 @@ impl FieldAndBattleController {
                                     }
                                     self.macro_queue.extend(build_interact_macro());
                                 }
+                                if spec.move_id == 19 {
+                                    TOWN_MAP_FLY_MODE.store(true, Ordering::Release);
+                                }
                                 toast = Some(format!(
                                     "Borrowed {} on {} (auto-restores safely)",
                                     spec.name, pokemon_name
@@ -684,6 +769,14 @@ impl FieldAndBattleController {
             } else {
                 toast = Some("Selected Poké Ball not in Bag".to_owned());
             }
+        }
+
+        let req_tap = PENDING_BOTTOM_TAP_XY.swap(0, Ordering::AcqRel);
+        if (req_tap & 0x8000_0000) != 0 && !self.is_macro_busy() {
+            let x = ((req_tap >> 16) & 0x1FF) as u16;
+            let y = (req_tap & 0xFF) as u16;
+            self.macro_queue.clear();
+            self.macro_queue.extend(build_touch_tap_macro((x, y)));
         }
 
         let ui_act = PENDING_UI_ACTION.swap(0, Ordering::AcqRel);
@@ -785,6 +878,29 @@ impl FieldAndBattleController {
                         self.macro_queue.extend(build_button_tap_macro(PadState::X));
                     }
                     toast = Some("Classic 3DS screen open — tap Save to save your game".to_owned());
+                }
+                52 if !in_battle => {
+                    let delta = live_ram_delta();
+                    let addr = addr_with_delta(KEY_ITEMS_POUCH_ADDR, delta);
+                    let len = KEY_ITEMS_POUCH_SLOTS * 4;
+                    if mem.is_readable(addr, len as u32) && mem.is_writable(addr, len as u32) {
+                        let mut raw = vec![0u8; len];
+                        mem.read_bytes(addr, &mut raw);
+                        if pin_item_first_in_pouch_slots(&mut raw, KEY_ITEMS_POUCH_SLOTS, ITEM_TOWN_MAP).is_some() {
+                            mem.write_bytes(addr, &raw);
+                            let was_x_open = crate::one_screen::is_x_menu_open_live();
+                            TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
+                            crate::one_screen::mark_x_menu_submenu_launched();
+                            crate::one_screen::request_x_menu_open(false);
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_open_town_map_macro(was_x_open));
+                            toast = Some("Opening Kalos Town Map…".to_owned());
+                        } else {
+                            toast = Some("Town Map not found in Key Items".to_owned());
+                        }
+                    } else {
+                        toast = Some("Key Items RAM unavailable right now".to_owned());
+                    }
                 }
                 _ => {}
             }
@@ -968,5 +1084,20 @@ mod tests {
             dummy_mon(2, 656, false, [1, 45, 0, 0]),
         ];
         assert_eq!(choose_field_borrow_slot(&party2, surf), Some((1, 2)));
+    }
+
+    #[test]
+    fn open_town_map_macro_sequence_is_valid() {
+        let with_x = build_open_town_map_macro(false);
+        assert_eq!(with_x.len(), 10);
+        assert_eq!(with_x[0].buttons, PadState::X);
+        assert_eq!(with_x[2].touch, Some(XMENU_SLOT_COORDS[2]));
+        assert_eq!(with_x[4].touch, Some((242, 22)));
+        assert_eq!(with_x[6].touch, Some((140, 62)));
+        assert_eq!(with_x[8].buttons, PadState::A);
+
+        let already_open = build_open_town_map_macro(true);
+        assert_eq!(already_open.len(), 8);
+        assert_eq!(already_open[0].touch, Some(XMENU_SLOT_COORDS[2]));
     }
 }

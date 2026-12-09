@@ -862,11 +862,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
                         let safe = bridge::safe_rect(ww, wh);
                         let sub_visible = one_screen.bottom_visible(&pz_cfg);
-                        touch_ctrl.set_rail_visible(!one_screen.x_menu_open());
+                        touch_ctrl.set_rail_visible(
+                            !one_screen.x_menu_open()
+                                && one_screen.scene() != one_screen::SceneKind::TownMap,
+                        );
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
-                            let in_battle = one_screen.scene() == one_screen::SceneKind::Battle
-                                || pokexy_live::live_in_battle();
                             let desired = one_screen::effective_display(
                                 &geometry::display(&settings, false, false),
                                 ww as u32,
@@ -874,8 +875,23 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 &pz_cfg,
                                 sub_visible,
                                 active_aspect,
-                                in_battle,
+                                one_screen.scene(),
                             );
+                            if one_screen.scene() == one_screen::SceneKind::TownMap {
+                                let (rx, ry, rw, rh) = one_screen::compute_custom_bottom_rect(
+                                    &desired,
+                                    ww as u32,
+                                    wh as u32,
+                                );
+                                one_screen::publish_town_map_rect(
+                                    rx,
+                                    ry,
+                                    rw,
+                                    rh,
+                                    ww as i32,
+                                    wh as i32,
+                                );
+                            }
                             let key = display_key(&desired);
                             if last_display_key != Some(key) {
                                 s.configure(&desired);
@@ -1502,6 +1518,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         field_ctrl.apply_macro_input(&mut configured, user_active);
+        if one_screen.scene() == one_screen::SceneKind::TownMap {
+            if let Some((tx, ty)) = configured.touch {
+                one_screen::publish_town_map_touch(tx, ty);
+            }
+        }
         one_screen.drain_requests();
         one_screen::publish_ui_state(
             in_battle,
@@ -1509,6 +1530,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             one_screen.bottom_visible(&pz_cfg),
             field_ctrl.is_macro_busy(),
             one_screen.scene(),
+            field_ctrl.is_fly_mode_active(),
         );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
@@ -1652,15 +1674,23 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     &pz_cfg,
                     sub_visible,
                     active_aspect,
-                    in_battle,
+                    one_screen.scene(),
                 );
+                if one_screen.scene() == one_screen::SceneKind::TownMap {
+                    let (rx, ry, rw, rh) =
+                        one_screen::compute_custom_bottom_rect(&desired, ww as u32, wh as u32);
+                    one_screen::publish_town_map_rect(rx, ry, rw, rh, ww as i32, wh as i32);
+                }
                 let key = display_key(&desired);
                 if last_display_key != Some(key) {
                     s.configure(&desired);
                     last_display_key = Some(key);
                 }
             }
-            touch_ctrl.set_rail_visible(!one_screen.x_menu_open());
+            touch_ctrl.set_rail_visible(
+                !one_screen.x_menu_open()
+                    && one_screen.scene() != one_screen::SceneKind::TownMap,
+            );
             match s.present(
                 system,
                 (settings.right_stick == RightStick::Cursor).then_some(input.cursor),

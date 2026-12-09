@@ -61,6 +61,8 @@ final class PokeZCompanion {
     static native int nativeUiStateBits();
     static native void nativeSetRawBottomScreen(boolean show);
     static native void nativeUiAction(int actionCode);
+    static native int[] nativeTownMapState();
+    static native void nativeBottomTouchTap(int x, int y);
     static native int[] nativePokemonSpriteArgb(int speciesId);
     static native int[] nativePokemonModelArgb(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick);
     static native byte[] nativePokemonCryWav(int speciesId, int form);

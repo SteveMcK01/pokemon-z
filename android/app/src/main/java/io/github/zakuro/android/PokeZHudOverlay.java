@@ -1,7 +1,10 @@
 package io.github.zakuro.android;
 
 import android.app.Activity;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
@@ -18,6 +21,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -73,6 +77,10 @@ final class PokeZHudOverlay {
     private final LinearLayout battleRoot;
     private final LinearLayout repelRoot;
     private final LinearLayout xMenuRoot;
+    private final LinearLayout townMapTopRoot;
+    private final LinearLayout townMapRightRoot;
+    private final LinearLayout townMapBottomRoot;
+    private final TownMapRingView townMapRingView;
     private int pipScreen = 0; // 0=MINI-MAP, 1=RADAR, 2=DAY CARE / EGGS
     private int selectedBallId = 4;
     private String lastLiveJson = "";
@@ -90,6 +98,12 @@ final class PokeZHudOverlay {
     private boolean uiXMenuOpen = false;
     private boolean uiRawBottomVisible = false;
     private boolean uiMacroBusy = false;
+    private boolean uiInTownMap = false;
+    private boolean uiTownMapFlyMode = false;
+    private int townMapFilter = KalosTownMapData.FILTER_ALL;
+    private KalosTownMapData.KalosNode selectedTownNode = null;
+    private final int[] lastTownMapRect = new int[]{-1, -1, -1, -1, -1, -1};
+    private int lastTownTouchSeq = -1;
     private boolean megaArmed = false;
     private boolean battlePartyOpen = false;
     private boolean battleDeckCollapsed = false;
@@ -134,6 +148,21 @@ final class PokeZHudOverlay {
         this.xMenuRoot.setOrientation(LinearLayout.VERTICAL);
         this.xMenuRoot.setVisibility(View.GONE);
 
+        this.townMapTopRoot = new LinearLayout(activity);
+        this.townMapTopRoot.setOrientation(LinearLayout.VERTICAL);
+        this.townMapTopRoot.setVisibility(View.GONE);
+
+        this.townMapRightRoot = new LinearLayout(activity);
+        this.townMapRightRoot.setOrientation(LinearLayout.VERTICAL);
+        this.townMapRightRoot.setVisibility(View.GONE);
+
+        this.townMapBottomRoot = new LinearLayout(activity);
+        this.townMapBottomRoot.setOrientation(LinearLayout.VERTICAL);
+        this.townMapBottomRoot.setVisibility(View.GONE);
+
+        this.townMapRingView = new TownMapRingView(activity);
+        this.townMapRingView.setVisibility(View.GONE);
+
         loadStaticDataAsync();
     }
 
@@ -161,6 +190,22 @@ final class PokeZHudOverlay {
         return xMenuRoot;
     }
 
+    View townMapTopView() {
+        return townMapTopRoot;
+    }
+
+    View townMapRightView() {
+        return townMapRightRoot;
+    }
+
+    View townMapBottomView() {
+        return townMapBottomRoot;
+    }
+
+    View townMapRingView() {
+        return townMapRingView;
+    }
+
     void reloadConfig() {
         cfg = PokeZConfig.load(activity);
         selectedBallId = cfg.lastPokeballId;
@@ -171,19 +216,28 @@ final class PokeZHudOverlay {
         renderBattleDock();
         renderXMenu();
         renderRepelBanner();
+        renderTownMapOverlay();
     }
 
-    /** Fast UI state poll (160 ms) for Battle Command Deck & Classic Right-Side X-Menu transitions. */
+    /** Fast UI state poll (160 ms) for Battle Command Deck, X-Menu, & Option 2 Town Map transitions. */
     void tickFastUi() {
         int bits = PokeZCompanion.nativeUiStateBits();
         if (bits != lastUiBits) {
             lastUiBits = bits;
             boolean nextInBattle = (bits & (1 << 0)) != 0;
             boolean nextXMenu = (bits & (1 << 1)) != 0;
+            int sceneCode = (bits >> 4) & 0xF;
+            boolean nextTownMap = (sceneCode == 5);
             uiInBattle = nextInBattle;
             uiXMenuOpen = nextXMenu;
             uiRawBottomVisible = (bits & (1 << 2)) != 0;
             uiMacroBusy = (bits & (1 << 3)) != 0;
+            uiTownMapFlyMode = (bits & (1 << 8)) != 0;
+            if (!nextTownMap) {
+                selectedTownNode = null;
+                lastTownTouchSeq = -1;
+            }
+            uiInTownMap = nextTownMap;
             if (!nextInBattle || uiRawBottomVisible) {
                 megaArmed = false;
                 battlePartyOpen = false;
@@ -209,6 +263,9 @@ final class PokeZHudOverlay {
             renderBattleDock();
             renderXMenu();
             renderRepelBanner();
+            pollTownMapAndSync(true);
+        } else if (uiInTownMap) {
+            pollTownMapAndSync(false);
         } else if (uiInBattle && !uiRawBottomVisible && (++battleTickCount % 2 == 0)) {
             String raw = PokeZCompanion.nativeLiveHudJson();
             if (raw != null && !raw.equals(lastLiveJson)) {
@@ -1942,7 +1999,7 @@ final class PokeZHudOverlay {
     private void renderXMenu() {
         xMenuRoot.removeAllViews();
         boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
-        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || !uiXMenuOpen || inBattle || uiRawBottomVisible || !dexReady) {
+        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || !uiXMenuOpen || inBattle || uiRawBottomVisible || uiInTownMap || !dexReady) {
             xMenuRoot.setVisibility(View.GONE);
             syncTouchable(xMenuRoot, false);
             return;
@@ -2140,7 +2197,7 @@ final class PokeZHudOverlay {
     private void renderRepelBanner() {
         repelRoot.removeAllViews();
         boolean inBattle = lastLiveObj != null && lastLiveObj.optBoolean("in_battle");
-        if (cfg.repelMode != 1 || inBattle || lastLiveObj == null || !lastLiveObj.optBoolean("repel_prompt")) {
+        if (cfg.repelMode != 1 || inBattle || uiInTownMap || lastLiveObj == null || !lastLiveObj.optBoolean("repel_prompt")) {
             repelRoot.setVisibility(View.GONE);
             syncTouchable(repelRoot, false);
             return;
@@ -2213,5 +2270,481 @@ final class PokeZHudOverlay {
         if (mult <= 0.26f) return badge("¼×", 0xffc2410c);
         if (mult < 0.95f) return badge("½×", 0xffea580c);
         return badge("1×", 0xff334155);
+    }
+
+    private void syncWindowBounds(View v, int x, int y, int w, int h, boolean touchable) {
+        if (!(v.getLayoutParams() instanceof WindowManager.LayoutParams) || !v.isAttachedToWindow()) {
+            return;
+        }
+        WindowManager.LayoutParams lp = (WindowManager.LayoutParams) v.getLayoutParams();
+        int nextFlags = touchable
+                ? ((lp.flags & ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+                : ((lp.flags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                        & ~WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+        int wantGravity = Gravity.TOP | Gravity.START;
+        if (lp.gravity != wantGravity || lp.x != x || lp.y != y || lp.width != w || lp.height != h || lp.flags != nextFlags) {
+            lp.gravity = wantGravity;
+            lp.x = x;
+            lp.y = y;
+            lp.width = w;
+            lp.height = h;
+            lp.flags = nextFlags;
+            try {
+                activity.getWindowManager().updateViewLayout(v, lp);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void pollTownMapAndSync(boolean forceRender) {
+        if (!uiInTownMap || !cfg.oneScreenMode || !cfg.nativeGen6Ui) {
+            if (forceRender) {
+                renderTownMapOverlay();
+            }
+            return;
+        }
+        int[] st = PokeZCompanion.nativeTownMapState();
+        if (st == null || st.length < 9) {
+            if (forceRender) {
+                renderTownMapOverlay();
+            }
+            return;
+        }
+        boolean rectChanged = false;
+        for (int i = 0; i < 4; i++) {
+            if (lastTownMapRect[i] != st[i]) {
+                lastTownMapRect[i] = st[i];
+                rectChanged = true;
+            }
+        }
+        if (lastTownMapRect[4] != st[7] || lastTownMapRect[5] != st[8]) {
+            lastTownMapRect[4] = st[7];
+            lastTownMapRect[5] = st[8];
+            rectChanged = true;
+        }
+        int touchSeq = st[6];
+        boolean touchChanged = (touchSeq != lastTownTouchSeq);
+        if (touchChanged) {
+            lastTownTouchSeq = touchSeq;
+            if (touchSeq > 0) {
+                selectedTownNode = KalosTownMapData.nearestNode(st[4], st[5]);
+            }
+        }
+        if (selectedTownNode == null) {
+            int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
+            String zoneName = zoneId >= 0 ? zoneNames.get(zoneId) : null;
+            selectedTownNode = KalosTownMapData.findByZoneName(zoneName);
+        }
+        if (forceRender || rectChanged || touchChanged) {
+            renderTownMapOverlay();
+        }
+    }
+
+    /** Returns {caughtCount, totalCount, displayZoneName} for Nearby Radar on the selected node. */
+    private int[] findRadarStats(KalosTownMapData.KalosNode node) {
+        if (node == null || node.radarZone == null || node.radarZone.isEmpty()) {
+            return new int[]{0, 0};
+        }
+        String needle = node.radarZone.toLowerCase(Locale.ROOT);
+        Set<Integer> zoneSpecies = new HashSet<>();
+        for (int i = 0; i < zoneById.size(); i++) {
+            int zid = zoneById.keyAt(i);
+            JSONObject zo = zoneById.valueAt(i);
+            String loc = zoneNames.get(zid);
+            if ((loc == null || loc.isEmpty()) && zo != null) {
+                loc = zo.optString("loc", "");
+            }
+            if (loc != null && loc.toLowerCase(Locale.ROOT).contains(needle)) {
+                if (zo != null) {
+                    JSONArray enc = zo.optJSONArray("sp");
+                    if (enc != null) {
+                        for (int k = 0; k < enc.length(); k++) {
+                            int sid = enc.optInt(k);
+                            if (sid > 0) zoneSpecies.add(sid);
+                        }
+                    }
+                }
+            }
+        }
+        if (zoneSpecies.isEmpty()) {
+            for (int i = 0; i < speciesById.size(); i++) {
+                int sid = speciesById.keyAt(i);
+                JSONObject sp = speciesById.valueAt(i);
+                JSONArray zones = sp != null ? sp.optJSONArray("zones") : null;
+                if (zones == null) continue;
+                for (int k = 0; k < zones.length(); k++) {
+                    int zid = zones.optInt(k);
+                    String loc = zoneNames.get(zid);
+                    if (loc == null && zoneById.get(zid) != null) {
+                        loc = zoneById.get(zid).optString("loc", "");
+                    }
+                    if (loc != null && loc.toLowerCase(Locale.ROOT).contains(needle)) {
+                        zoneSpecies.add(sid);
+                        break;
+                    }
+                }
+            }
+        }
+        int caught = 0;
+        for (int sid : zoneSpecies) {
+            if (caughtSet.contains(sid)) caught++;
+        }
+        return new int[]{caught, zoneSpecies.size()};
+    }
+
+    private void renderTownMapOverlay() {
+        townMapTopRoot.removeAllViews();
+        townMapRightRoot.removeAllViews();
+        townMapBottomRoot.removeAllViews();
+
+        int mapX = lastTownMapRect[0];
+        int mapY = lastTownMapRect[1];
+        int mapW = lastTownMapRect[2];
+        int mapH = lastTownMapRect[3];
+        int screenW = lastTownMapRect[4] > 0 ? lastTownMapRect[4] : activity.getResources().getDisplayMetrics().widthPixels;
+        int screenH = lastTownMapRect[5] > 0 ? lastTownMapRect[5] : activity.getResources().getDisplayMetrics().heightPixels;
+
+        if (!uiInTownMap || !cfg.oneScreenMode || !cfg.nativeGen6Ui || mapW <= 0 || mapH <= 0) {
+            townMapTopRoot.setVisibility(View.GONE);
+            townMapRightRoot.setVisibility(View.GONE);
+            townMapBottomRoot.setVisibility(View.GONE);
+            townMapRingView.setVisibility(View.GONE);
+            syncWindowBounds(townMapTopRoot, 0, 0, 1, 1, false);
+            syncWindowBounds(townMapRightRoot, 0, 0, 1, 1, false);
+            syncWindowBounds(townMapBottomRoot, 0, 0, 1, 1, false);
+            syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
+            return;
+        }
+
+        if (selectedTownNode == null) {
+            int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
+            selectedTownNode = KalosTownMapData.findByZoneName(zoneId >= 0 ? zoneNames.get(zoneId) : null);
+        }
+
+        int topH = Math.max(dp(42), mapY);
+        int rightX = mapX + mapW;
+        int rightW = Math.max(dp(210), screenW - rightX);
+        int rightH = Math.max(dp(200), screenH - topH);
+        int bottomY = mapY + mapH;
+        int bottomW = Math.max(dp(260), rightX);
+        int bottomH = Math.max(dp(94), screenH - bottomY);
+
+        // 1) Top Header Bar (<- Back | KALOS TOWN MAP [FLY MODE] | B: Back)
+        LinearLayout topBar = new LinearLayout(activity);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
+        topBar.setBackground(PokeZTheme.glassPanel(activity, 0xf20b1528, 0xf2070f1d, 0x5538bdf8, 1, 0));
+
+        TextView backLeft = txt("← Back", 11, 0xffe2e8f0, true);
+        backLeft.setPadding(dp(12), dp(6), dp(12), dp(6));
+        backLeft.setBackground(boxBg(0xff162642, 0x883b598a, 1, 9));
+        backLeft.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+        topBar.addView(backLeft);
+
+        LinearLayout titleWrap = new LinearLayout(activity);
+        titleWrap.setOrientation(LinearLayout.HORIZONTAL);
+        titleWrap.setGravity(Gravity.CENTER);
+        titleWrap.addView(txt("KALOS TOWN MAP", 15, 0xfff8fafc, true));
+        if (uiTownMapFlyMode) {
+            TextView flyTag = txt("FLY MODE", 10, 0xffe0f2fe, true);
+            flyTag.setPadding(dp(8), dp(3), dp(8), dp(3));
+            flyTag.setBackground(boxBg(0xff1d4ed8, 0xff60a5fa, 1, 6));
+            LinearLayout.LayoutParams ftLp = new LinearLayout.LayoutParams(-2, -2);
+            ftLp.setMarginStart(dp(10));
+            titleWrap.addView(flyTag, ftLp);
+        }
+        topBar.addView(titleWrap, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView backRight = txt("B: Back", 11, 0xffe2e8f0, true);
+        backRight.setPadding(dp(12), dp(6), dp(12), dp(6));
+        backRight.setBackground(boxBg(0xff162642, 0x883b598a, 1, 9));
+        backRight.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+        topBar.addView(backRight);
+        townMapTopRoot.addView(topBar, new LinearLayout.LayoutParams(-1, -1));
+
+        // 2) Non-blocking Cyan Border + Category Highlight Ring Overlay over exact 4:3 native map
+        townMapRingView.setState(townMapFilter, selectedTownNode);
+
+        // 3) Fixed Right Location Panel (Location Title, Summary, Landmarks, Nearby Radar, Quick-Jump Picker, FLY HERE)
+        LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xf40d192d, 0xf4081120, 0x6638bdf8, 1, 0));
+
+        TextView nameTv = txt(selectedTownNode.name, 17, 0xfff8fafc, true);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        rightCol.addView(nameTv);
+
+        TextView regionBadge = txt(selectedTownNode.region, 10, 0xffbae6fd, true);
+        regionBadge.setPadding(dp(9), dp(3), dp(9), dp(3));
+        regionBadge.setBackground(boxBg(0xff172a4a, 0xff3b598a, 1, 10));
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(-2, -2);
+        rbLp.topMargin = dp(4);
+        rbLp.bottomMargin = dp(8);
+        rightCol.addView(regionBadge, rbLp);
+
+        LinearLayout summaryCard = new LinearLayout(activity);
+        summaryCard.setOrientation(LinearLayout.VERTICAL);
+        summaryCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+        summaryCard.setBackground(PokeZTheme.glassPanel(activity, PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_SUBTLE, 1, 10));
+        summaryCard.addView(txt(selectedTownNode.summary, 11, 0xffcbd5e1, false));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(-1, -2);
+        scLp.bottomMargin = dp(7);
+        rightCol.addView(summaryCard, scLp);
+
+        LinearLayout lmCard = new LinearLayout(activity);
+        lmCard.setOrientation(LinearLayout.VERTICAL);
+        lmCard.setPadding(dp(10), dp(7), dp(10), dp(7));
+        lmCard.setBackground(PokeZTheme.glassPanel(activity, PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_SUBTLE, 1, 10));
+        lmCard.addView(txt("LANDMARKS", 10, 0xff93c5fd, true));
+        for (String lm : selectedTownNode.landmarks) {
+            TextView lmRow = txt("•  " + lm, 11, 0xffe2e8f0, false);
+            lmRow.setPadding(0, dp(3), 0, 0);
+            lmCard.addView(lmRow);
+        }
+        LinearLayout.LayoutParams lmLp = new LinearLayout.LayoutParams(-1, -2);
+        lmLp.bottomMargin = dp(7);
+        rightCol.addView(lmCard, lmLp);
+
+        LinearLayout radarCard = new LinearLayout(activity);
+        radarCard.setOrientation(LinearLayout.VERTICAL);
+        radarCard.setPadding(dp(10), dp(7), dp(10), dp(7));
+        radarCard.setBackground(PokeZTheme.glassPanel(activity, PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_SUBTLE, 1, 10));
+        radarCard.addView(txt("NEARBY RADAR", 10, 0xff93c5fd, true));
+        int[] rStats = findRadarStats(selectedTownNode);
+        String radarLine = rStats[1] > 0
+                ? (selectedTownNode.radarZone + " • Caught: " + rStats[0] + "/" + rStats[1])
+                : (selectedTownNode.radarZone + " • Scenic Overlook");
+        TextView radarTv = txt(radarLine, 11, 0xfff8fafc, true);
+        radarTv.setPadding(0, dp(3), 0, dp(4));
+        radarCard.addView(radarTv);
+        if (rStats[1] > 0) {
+            radarCard.addView(PokeZTheme.statBarView(activity, rStats[0], rStats[1], 0xff4ade80, 0xff16a34a, 6));
+        }
+        LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(-1, -2);
+        rcLp.bottomMargin = dp(7);
+        rightCol.addView(radarCard, rcLp);
+
+        // Filtered Quick-Jump Destination List (tap-to-jump onto 3DS bottom map!)
+        LinearLayout jumpHeader = new LinearLayout(activity);
+        jumpHeader.setOrientation(LinearLayout.HORIZONTAL);
+        jumpHeader.setGravity(Gravity.CENTER_VERTICAL);
+        List<KalosTownMapData.KalosNode> filtered = KalosTownMapData.nodesForFilter(townMapFilter);
+        jumpHeader.addView(txt("DESTINATIONS (" + filtered.size() + ")", 10, 0xff93c5fd, true));
+        LinearLayout.LayoutParams jhLp = new LinearLayout.LayoutParams(-1, -2);
+        jhLp.bottomMargin = dp(4);
+        rightCol.addView(jumpHeader, jhLp);
+
+        ScrollView pickerScroll = new ScrollView(activity);
+        pickerScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout pickerCol = new LinearLayout(activity);
+        pickerCol.setOrientation(LinearLayout.VERTICAL);
+        for (KalosTownMapData.KalosNode n : filtered) {
+            boolean isSel = (n == selectedTownNode) || n.name.equals(selectedTownNode.name);
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(9), dp(6), dp(9), dp(6));
+            row.setBackground(isSel
+                    ? boxBg(0xff1e3a8a, 0xff38bdf8, 1, 8)
+                    : boxBg(0x9912223d, 0x443b598a, 1, 8));
+            int dotCol = n.category == KalosTownMapData.CAT_TOWN ? 0xff38bdf8
+                    : (n.category == KalosTownMapData.CAT_PLAZA ? 0xfffacc15 : 0xff4ade80);
+            View dot = new View(activity);
+            dot.setBackground(boxBg(dotCol, 0, 0, 4));
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+            dLp.setMarginEnd(dp(7));
+            row.addView(dot, dLp);
+            TextView rName = txt(n.name, 11, isSel ? 0xffffffff : 0xffe2e8f0, isSel);
+            rName.setSingleLine(true);
+            rName.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(rName, new LinearLayout.LayoutParams(0, -2, 1f));
+            TextView rReg = txt(n.region.replace(" Kalos", ""), 9, 0xff94a3b8, false);
+            row.addView(rReg);
+            row.setOnClickListener(v -> {
+                selectedTownNode = n;
+                PokeZCompanion.nativeBottomTouchTap(n.mapX, n.mapY);
+                renderTownMapOverlay();
+            });
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
+            rLp.bottomMargin = dp(4);
+            pickerCol.addView(row, rLp);
+        }
+        pickerScroll.addView(pickerCol);
+        rightCol.addView(pickerScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        TextView flyBtn = txt(uiTownMapFlyMode ? "✈  FLY HERE" : "SELECT DESTINATION", 13, 0xffffffff, true);
+        flyBtn.setGravity(Gravity.CENTER);
+        flyBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+        flyBtn.setBackground(PokeZTheme.glossButton(activity, 0xff3b82f6, 0xff1d4ed8, 0xff93c5fd, 12));
+        flyBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
+        LinearLayout.LayoutParams fbLp = new LinearLayout.LayoutParams(-1, -2);
+        fbLp.topMargin = dp(7);
+        rightCol.addView(flyBtn, fbLp);
+        townMapRightRoot.addView(rightCol, new LinearLayout.LayoutParams(-1, -1));
+
+        // 4) Bottom Utility Bar beneath 4:3 Map (QUICK-FLY FILTERS + KALOS DEX PROGRESS)
+        LinearLayout bottomRow = new LinearLayout(activity);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
+        bottomRow.setPadding(dp(10), dp(7), dp(10), dp(7));
+        bottomRow.setBackground(PokeZTheme.glassPanel(activity, 0xf20b1528, 0xf2070f1d, 0x5538bdf8, 1, 0));
+
+        LinearLayout filterCard = new LinearLayout(activity);
+        filterCard.setOrientation(LinearLayout.VERTICAL);
+        filterCard.setPadding(dp(10), dp(7), dp(10), dp(7));
+        filterCard.setBackground(PokeZTheme.glassPanel(activity, PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_SUBTLE, 1, 12));
+        filterCard.addView(txt("QUICK-FLY FILTERS", 10, 0xff93c5fd, true));
+
+        String[] fLabels = {"All", "Towns", "Routes", "Lumiose Plazas"};
+        int[] fModes = {
+            KalosTownMapData.FILTER_ALL,
+            KalosTownMapData.FILTER_TOWNS,
+            KalosTownMapData.FILTER_ROUTES,
+            KalosTownMapData.FILTER_PLAZAS
+        };
+        for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
+            LinearLayout btnRow = new LinearLayout(activity);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int colIdx = 0; colIdx < 2; colIdx++) {
+                int idx = rowIdx * 2 + colIdx;
+                int mode = fModes[idx];
+                boolean active = (townMapFilter == mode);
+                TextView fb = txt(fLabels[idx], 11, active ? 0xffffffff : 0xffcbd5e1, active);
+                fb.setGravity(Gravity.CENTER);
+                fb.setSingleLine(true);
+                fb.setPadding(dp(6), dp(6), dp(6), dp(6));
+                fb.setBackground(active
+                        ? boxBg(0xff1e3a8a, 0xff38bdf8, 2, 16)
+                        : boxBg(0xff15243e, 0xff334d7a, 1, 16));
+                fb.setOnClickListener(v -> {
+                    townMapFilter = mode;
+                    renderTownMapOverlay();
+                });
+                LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (colIdx == 0) bLp.setMarginEnd(dp(6));
+                btnRow.addView(fb, bLp);
+            }
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(-1, -2);
+            brLp.topMargin = dp(5);
+            filterCard.addView(btnRow, brLp);
+        }
+        LinearLayout.LayoutParams fcLp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        fcLp.setMarginEnd(dp(8));
+        bottomRow.addView(filterCard, fcLp);
+
+        LinearLayout dexCard = new LinearLayout(activity);
+        dexCard.setOrientation(LinearLayout.VERTICAL);
+        dexCard.setPadding(dp(11), dp(7), dp(11), dp(7));
+        dexCard.setBackground(PokeZTheme.glassPanel(activity, PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_SUBTLE, 1, 12));
+        dexCard.addView(txt("KALOS DEX PROGRESS", 10, 0xff93c5fd, true));
+
+        int[] dexCounts = KalosTownMapData.computeKalosDexCounts(caughtSet, speciesById, zoneById);
+        String[] regNames = {"Central:", "Coastal:", "Mountain:"};
+        for (int r = 0; r < 3; r++) {
+            int caught = dexCounts[r * 2];
+            int total = dexCounts[r * 2 + 1];
+            LinearLayout regRow = new LinearLayout(activity);
+            regRow.setOrientation(LinearLayout.HORIZONTAL);
+            regRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView rLabel = txt(regNames[r], 11, 0xffe2e8f0, false);
+            rLabel.setMinWidth(dp(64));
+            regRow.addView(rLabel);
+            LinearLayout bar = PokeZTheme.statBarView(activity, caught, total, 0xff4ade80, 0xff16a34a, 6);
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            barLp.setMarginStart(dp(6));
+            barLp.setMarginEnd(dp(8));
+            regRow.addView(bar, barLp);
+            regRow.addView(txt(caught + "/" + total, 11, 0xfff8fafc, true));
+            LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(-1, -2);
+            rrLp.topMargin = dp(5);
+            dexCard.addView(regRow, rrLp);
+        }
+        bottomRow.addView(dexCard, new LinearLayout.LayoutParams(0, -1, 1.1f));
+        townMapBottomRoot.addView(bottomRow, new LinearLayout.LayoutParams(-1, -1));
+
+        // Mount and position every panel precisely without obstructing the native 4:3 map
+        townMapTopRoot.setVisibility(View.VISIBLE);
+        townMapRightRoot.setVisibility(View.VISIBLE);
+        townMapBottomRoot.setVisibility(View.VISIBLE);
+        townMapRingView.setVisibility(View.VISIBLE);
+
+        syncWindowBounds(townMapTopRoot, 0, 0, screenW, topH, true);
+        syncWindowBounds(townMapRightRoot, rightX, topH, rightW, rightH, true);
+        syncWindowBounds(townMapBottomRoot, 0, bottomY, bottomW, bottomH, true);
+        syncWindowBounds(townMapRingView, mapX, mapY, mapW, mapH, false);
+    }
+
+    private static final class TownMapRingView extends View {
+        private int filterMode = KalosTownMapData.FILTER_ALL;
+        private KalosTownMapData.KalosNode selectedNode = null;
+        private final Paint framePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint selOuterPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint selInnerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF frameRect = new RectF();
+
+        TownMapRingView(Activity ctx) {
+            super(ctx);
+            framePaint.setStyle(Paint.Style.STROKE);
+            framePaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 2.5f);
+            framePaint.setColor(0xff38bdf8);
+
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 2.0f);
+
+            fillPaint.setStyle(Paint.Style.FILL);
+
+            selOuterPaint.setStyle(Paint.Style.STROKE);
+            selOuterPaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 2.5f);
+            selOuterPaint.setColor(0xfffacc15);
+
+            selInnerPaint.setStyle(Paint.Style.STROKE);
+            selInnerPaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 1.5f);
+            selInnerPaint.setColor(0xffffffff);
+        }
+
+        void setState(int filterMode, KalosTownMapData.KalosNode selectedNode) {
+            this.filterMode = filterMode;
+            this.selectedNode = selectedNode;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0f || h <= 0f) return;
+
+            float dens = getResources().getDisplayMetrics().density;
+            float inset = dens * 2f;
+            frameRect.set(inset, inset, w - inset, h - inset);
+            canvas.drawRoundRect(frameRect, dens * 10f, dens * 10f, framePaint);
+
+            if (filterMode != KalosTownMapData.FILTER_ALL) {
+                int ringColor = filterMode == KalosTownMapData.FILTER_TOWNS ? 0xff38bdf8
+                        : (filterMode == KalosTownMapData.FILTER_ROUTES ? 0xff4ade80 : 0xfffacc15);
+                ringPaint.setColor(ringColor);
+                fillPaint.setColor((ringColor & 0x00ffffff) | 0x33000000);
+                float r = dens * 11f;
+                for (KalosTownMapData.KalosNode n : KalosTownMapData.nodesForFilter(filterMode)) {
+                    float cx = (n.mapX / 320f) * w;
+                    float cy = (n.mapY / 240f) * h;
+                    canvas.drawCircle(cx, cy, r, fillPaint);
+                    canvas.drawCircle(cx, cy, r, ringPaint);
+                }
+            }
+
+            if (selectedNode != null) {
+                float sx = (selectedNode.mapX / 320f) * w;
+                float sy = (selectedNode.mapY / 240f) * h;
+                canvas.drawCircle(sx, sy, dens * 14f, selOuterPaint);
+                canvas.drawCircle(sx, sy, dens * 9f, selInnerPaint);
+            }
+        }
     }
 }
