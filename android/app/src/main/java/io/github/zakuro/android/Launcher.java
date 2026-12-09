@@ -1065,7 +1065,22 @@ public final class Launcher extends Activity {
 
     /** Screen 09 (Master Spec Sheet 2): Pokémon Z Splash + Glass Continue Card + New Game / Options / Settings. */
     private void renderMainMenu(String activeId) {
-        rootHost.setBackground(PokeZTheme.titleScreenSplashDrawable(this));
+        rootHost.setBackground(null);
+        rootHost.setBackgroundColor(0xff060c18);
+
+        ImageView splashBg = new ImageView(this);
+        splashBg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        splashBg.setImageDrawable(PokeZTheme.titleScreenSplashDrawable(this));
+        splashBg.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        rootHost.addView(splashBg, new FrameLayout.LayoutParams(-1, -1));
+
+        // Subtle bottom readability gradient so the Continue Card & action pills stay crisp over artwork
+        View vignette = new View(this);
+        vignette.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x00040914, 0xb8040914}));
+        int vigH = Math.max(dp(180), Math.round(getResources().getDisplayMetrics().heightPixels * 0.45f));
+        rootHost.addView(vignette, new FrameLayout.LayoutParams(-1, vigH, Gravity.BOTTOM));
 
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
