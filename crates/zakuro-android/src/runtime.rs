@@ -1638,7 +1638,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         if let Some(audio) = &audio {
             if effective_speed == 100 || last_audio_push.elapsed() >= Duration::from_micros(15_500) {
-                audio.push(&sound, if settings.mute { 0.0 } else { settings.volume });
+                audio.push(
+                    &sound,
+                    if pokexy_live::live_audio_muted(settings.mute) {
+                        0.0
+                    } else {
+                        settings.volume
+                    },
+                );
                 last_audio_push = Instant::now();
             }
         }

@@ -75,6 +75,8 @@ final class PokeZCompanion {
     static native void nativeSetPartyHeldItem(int partySlot, int itemId);
     static native void nativePinBagItem(int pouchIdx, int itemId);
     static native void nativeSortBagPouch(int pouchIdx);
+    static native void nativeSetLiveGameConfig(int rawBits);
+    static native void nativeSetLiveAudioMute(boolean muted);
 
     private static final int KALOS_NAVY = 0xff18325a;
     private static final int KALOS_BLUE = 0xff2563eb;

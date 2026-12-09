@@ -493,6 +493,10 @@ public final class Game extends NativeActivity {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
                         openSettings();
                     }
+                    @Override public void onPokeZConfigChanged() {
+                        nativeReloadPokeZConfig();
+                        if (pokezHud != null) pokezHud.reloadConfig();
+                    }
                     @Override public void onClassic3dsAction(int uiActionCode) {
                         if (uiActionCode == 51 && openedByXButton) {
                             PokeZCompanion.nativeSetRawBottomScreen(true);

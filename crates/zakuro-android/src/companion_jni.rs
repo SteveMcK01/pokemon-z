@@ -510,6 +510,24 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSortBa
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSetLiveGameConfig(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    raw_bits: jint,
+) {
+    pokexy_live::request_set_game_config(raw_bits as u32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSetLiveAudioMute(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    muted: jboolean,
+) {
+    pokexy_live::set_live_audio_mute(muted != 0);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeLiveFashionJson(
     env: JNIEnv<'_>,
     _: JObject<'_>,

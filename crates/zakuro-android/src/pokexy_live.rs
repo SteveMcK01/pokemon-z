@@ -10,7 +10,7 @@ use crate::pokexy_dex::{
 use crate::pokexy_field::{self, ActiveFieldBorrowSummary};
 use crate::pokexy_save::{self, DaycareSlotSummary, PartyMonSummary};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI8, AtomicU16, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 
 static LIVE_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
@@ -22,6 +22,9 @@ static PENDING_GRANT_SKATEBOARD: AtomicBool = AtomicBool::new(false);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
 static LIVE_SELECT_ITEMS_ADDR: AtomicU32 = AtomicU32::new(0);
 static LIVE_SELECT_ITEMS_DELTA: AtomicI32 = AtomicI32::new(i32::MIN);
+static LIVE_CONFIG_SAVE_ADDR: AtomicU32 = AtomicU32::new(0);
+static LIVE_CONFIG_SAVE_DELTA: AtomicI32 = AtomicI32::new(i32::MIN);
+static LIVE_AUDIO_MUTE_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
 static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
@@ -71,6 +74,9 @@ const BERRIES_POUCH_LEN: usize = BERRIES_POUCH_SLOTS * 4;
 const ENCOUNT_REPEL_ITEM_ADDR: u32 = 0x08C7_D238;
 const ENCOUNT_REPEL_STEPS_ADDR: u32 = 0x08C7_D23A;
 const ZUKAN_PTR_ADDR: u32 = 0x08CC_8D4C;
+const CONFIG_SAVE_ADDR_V15: u32 = 0x08C7_B6D4;
+const PLAY_TIME_ADDR_V15: u32 = 0x08CE_2814;
+const CONFIG_SAVE_EDIT_MASK: u32 = 0x0000_FF0F;
 
 pub const ITEM_REPEL: u16 = 79;
 pub const ITEM_SUPER_REPEL: u16 = 76;
@@ -127,6 +133,7 @@ enum MenuRamCommand {
     SetPartyHeldItem { party_slot: usize, item_id: u16 },
     PinBagItem { pouch: u8, item_id: u16 },
     SortBagPouch { pouch: u8 },
+    SetGameConfig { raw: u32 },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +166,10 @@ pub struct LiveHudSnapshot {
     pub repel_counts: [u16; 3],
     pub pokeballs: Vec<LiveBagItem>,
     pub enemy_caught: Option<bool>,
+    pub config_valid: bool,
+    pub config_raw: u32,
+    pub play_hours: Option<u16>,
+    pub play_minutes: Option<u8>,
 }
 
 pub fn request_grant_skateboard() {
@@ -687,6 +698,10 @@ pub fn live_hud_json() -> String {
         "repel_counts": [0, 0, 0],
         "pokeballs": [],
         "enemy_caught": null,
+        "config_valid": false,
+        "config_raw": 2,
+        "play_hours": null,
+        "play_minutes": null,
     })
     .to_string()
 }
@@ -745,6 +760,23 @@ pub fn request_sort_bag_pouch(pouch: u8) {
         Some(MenuRamCommand::SortBagPouch { pouch });
 }
 
+pub fn request_set_game_config(raw: u32) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::SetGameConfig { raw });
+}
+
+pub fn set_live_audio_mute(muted: bool) {
+    LIVE_AUDIO_MUTE_OVERRIDE.store(if muted { 1 } else { 0 }, Ordering::Release);
+}
+
+pub fn live_audio_muted(default_muted: bool) -> bool {
+    match LIVE_AUDIO_MUTE_OVERRIDE.load(Ordering::Acquire) {
+        0 => false,
+        1 => true,
+        _ => default_muted,
+    }
+}
+
 pub fn has_pending_menu_command() -> bool {
     PENDING_MENU_CMD
         .lock()
@@ -759,6 +791,11 @@ pub fn clear_live_zone() {
     LIVE_IN_BATTLE.store(false, Ordering::Release);
     PENDING_REPEL_ITEM.store(0, Ordering::Release);
     DISMISS_REPEL_FLAG.store(false, Ordering::Release);
+    LIVE_SELECT_ITEMS_ADDR.store(0, Ordering::Release);
+    LIVE_SELECT_ITEMS_DELTA.store(i32::MIN, Ordering::Release);
+    LIVE_CONFIG_SAVE_ADDR.store(0, Ordering::Release);
+    LIVE_CONFIG_SAVE_DELTA.store(i32::MIN, Ordering::Release);
+    LIVE_AUDIO_MUTE_OVERRIDE.store(-1, Ordering::Release);
     *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_HUD_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
     LIVE_BAG_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
@@ -792,6 +829,91 @@ fn read_u32(mem: &mut zakuro_core::memory::Memory, addr: u32) -> Option<u32> {
     let mut b = [0u8; 4];
     mem.read_bytes(addr, &mut b);
     Some(u32::from_le_bytes(b))
+}
+
+#[inline]
+pub(crate) fn looks_like_config_save6(val: u32) -> bool {
+    let talk = val & 0x3;
+    let bg = (val >> 8) & 0x1F;
+    let btn = (val >> 13) & 0x3;
+    talk <= 2 && bg <= 14 && btn <= 2 && (val >> 19) == 0
+}
+
+#[inline]
+pub(crate) fn merge_config_save6(current: u32, requested: u32) -> u32 {
+    let talk = (requested & 0x3).min(2);
+    let anim = requested & (1 << 2);
+    let style = requested & (1 << 3);
+    let bg = ((requested >> 8) & 0x1F).min(14) << 8;
+    let btn = ((requested >> 13) & 0x3).min(2) << 13;
+    let forced = requested & (1 << 15);
+    let sanitized = talk | anim | style | bg | btn | forced;
+    (current & !CONFIG_SAVE_EDIT_MASK) | sanitized
+}
+
+fn verify_config_save_at(mem: &mut zakuro_core::memory::Memory, addr: u32) -> bool {
+    if addr < 0x108
+        || !mem.is_readable(addr - 0x108, 4)
+        || !mem.is_readable(addr - 4, 12)
+        || !mem.is_readable(addr + 0x428, 4)
+        || !mem.is_writable(addr, 4)
+    {
+        return false;
+    }
+    let vt_union = read_u32(mem, addr - 0x108).unwrap_or(0);
+    let vt_cfg = read_u32(mem, addr - 4).unwrap_or(0);
+    let vt_amie = read_u32(mem, addr + 4).unwrap_or(0);
+    let vt_opw = read_u32(mem, addr + 0x428).unwrap_or(0);
+    if !looks_like_3ds_vtable(vt_union)
+        || !looks_like_3ds_vtable(vt_cfg)
+        || !looks_like_3ds_vtable(vt_amie)
+        || !looks_like_3ds_vtable(vt_opw)
+    {
+        return false;
+    }
+    read_u32(mem, addr).is_some_and(looks_like_config_save6)
+}
+
+fn locate_live_config_save_addr(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Option<u32> {
+    let cached_delta = LIVE_CONFIG_SAVE_DELTA.load(Ordering::Acquire);
+    let cached = LIVE_CONFIG_SAVE_ADDR.load(Ordering::Acquire);
+    if cached != 0 && cached_delta == delta && verify_config_save_at(mem, cached) {
+        return Some(cached);
+    }
+    let base = addr_with_delta(CONFIG_SAVE_ADDR_V15, delta);
+    if verify_config_save_at(mem, base) {
+        LIVE_CONFIG_SAVE_DELTA.store(delta, Ordering::Release);
+        LIVE_CONFIG_SAVE_ADDR.store(base, Ordering::Release);
+        log::info!("Located XY ConfigSave6 at 0x{base:08X} (delta=0x{delta:X})");
+        return Some(base);
+    }
+    let scan_start = base.saturating_sub(0x200);
+    let scan_end = base.saturating_add(0x200);
+    let mut addr = scan_start;
+    while addr <= scan_end {
+        if verify_config_save_at(mem, addr) {
+            LIVE_CONFIG_SAVE_DELTA.store(delta, Ordering::Release);
+            LIVE_CONFIG_SAVE_ADDR.store(addr, Ordering::Release);
+            log::info!("Located XY ConfigSave6 via scan at 0x{addr:08X} (delta=0x{delta:X})");
+            return Some(addr);
+        }
+        addr = addr.saturating_add(4);
+    }
+    None
+}
+
+fn read_live_play_time(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Option<(u16, u8)> {
+    let addr = addr_with_delta(PLAY_TIME_ADDR_V15, delta);
+    let raw = read_u32(mem, addr)?;
+    let bytes = raw.to_le_bytes();
+    let hours = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let minutes = bytes[2];
+    let seconds = bytes[3];
+    if hours <= 999 && minutes < 60 && seconds < 60 && (hours > 0 || minutes > 0 || seconds > 0) {
+        Some((hours, minutes))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1990,6 +2112,11 @@ impl LiveZoneTracker {
             .filter(|&m| m <= 9_999_999)
             .unwrap_or(0);
         let (trainer_name, trainer_tid) = read_live_trainer_identity(mem, delta);
+        let config_raw_opt = locate_live_config_save_addr(mem, delta).and_then(|a| read_u32(mem, a));
+        let (play_hours, play_minutes) = match read_live_play_time(mem, delta) {
+            Some((h, m)) => (Some(h), Some(m)),
+            None => (None, None),
+        };
         let owned_field_items = read_owned_field_items_mask(mem, delta);
         let active_field_borrow = pokexy_field::active_borrow_summary();
         let level_cap = kalos_level_cap_for_badges(badges);
@@ -2102,6 +2229,10 @@ impl LiveZoneTracker {
             repel_counts,
             pokeballs,
             enemy_caught,
+            config_valid: config_raw_opt.is_some(),
+            config_raw: config_raw_opt.unwrap_or(2),
+            play_hours,
+            play_minutes,
         };
         publish_live_hud_json(&snapshot);
         *LIVE_HUD.write().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
@@ -2561,6 +2692,26 @@ pub fn process_menu_commands(
             mem.write_bytes(addr, &raw);
             refresh_bag_snapshot(mem, in_battle);
             Some(format!("Sorted {sorted} items"))
+        }
+        MenuRamCommand::SetGameConfig { raw } => {
+            let Some(cfg_addr) = locate_live_config_save_addr(mem, delta) else {
+                log::warn!("SetGameConfig: live ConfigSave6 RAM not located yet (delta=0x{delta:X})");
+                return Some("In-game options RAM not ready yet".to_owned());
+            };
+            let Some(cur) = read_u32(mem, cfg_addr) else {
+                return Some("In-game options RAM unreadable".to_owned());
+            };
+            let merged = merge_config_save6(cur, raw);
+            mem.write_bytes(cfg_addr, &merged.to_le_bytes());
+            {
+                let mut hud_guard = LIVE_HUD.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(snap) = hud_guard.as_mut() {
+                    snap.config_valid = true;
+                    snap.config_raw = merged;
+                    publish_live_hud_json(snap);
+                }
+            }
+            None
         }
     }
 }
@@ -3095,5 +3246,30 @@ mod tests {
         // Corrupt year -> rejected
         ram[gt_off + 0x04..gt_off + 0x08].copy_from_slice(&1995u32.to_le_bytes());
         assert_eq!(locate_item_info_select_in_slice(base, &ram), None);
+    }
+
+    #[test]
+    fn config_save6_merge_and_validation() {
+        assert!(looks_like_config_save6(0x0000_0002));
+        assert!(looks_like_config_save6(0x0000_CE0E));
+        // talkSpeed=3 invalid
+        assert!(!looks_like_config_save6(0x0000_0003));
+        // battleBG=15 invalid
+        assert!(!looks_like_config_save6(15 << 8));
+        // buttonMode=3 invalid
+        assert!(!looks_like_config_save6(3 << 13));
+        // upper bits >= 19 non-zero invalid
+        assert!(!looks_like_config_save6(1 << 19));
+
+        // Preserve unknown bits 4..7 and 16..31 while clamping editable fields
+        let current = 0x0005_00B2u32; // talk=2, unk4..7=0xB, unk16..18=5
+        let requested = 0xFFFF_FFFFu32; // talk=3->clamped 2, anim=1, style=1, bg=31->14, btn=3->2, forced=1
+        let merged = merge_config_save6(current, requested);
+        assert_eq!(merged & 0xF, 0b1110);
+        assert_eq!((merged >> 4) & 0xF, 0xB);
+        assert_eq!((merged >> 8) & 0x1F, 14);
+        assert_eq!((merged >> 13) & 0x3, 2);
+        assert_eq!((merged >> 15) & 0x1, 1);
+        assert_eq!(merged >> 16, 5);
     }
 }
