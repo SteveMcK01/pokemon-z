@@ -8,7 +8,7 @@
 //!   battle entry, countdown expiry, pause/save-state/restart/exit, PC Anywhere edits, or tap.
 
 use crate::one_screen::{
-    CRO_FLAG_BAG, CRO_FLAG_OTHER_SUBMENU, CRO_FLAG_TOWN_MAP,
+    CRO_FLAG_BAG, CRO_FLAG_OTHER_SUBMENU, CRO_FLAG_REPORT, CRO_FLAG_TOWN_MAP,
 };
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{
@@ -158,17 +158,16 @@ static PENDING_BOTTOM_TAP_XY: AtomicU32 = AtomicU32::new(0);
 static TOWN_MAP_FLY_MODE: AtomicBool = AtomicBool::new(false);
 static CACHED_BAG_XMENU_XY: AtomicU32 = AtomicU32::new(0);
 
-const BAG_XMENU_CANDIDATES: [(u16, u16); 7] = [
-    (160, 76),
-    (80, 128),
-    (62, 76),
-    (62, 164),
-    (160, 164),
-    (258, 164),
-    (258, 76),
+const BAG_XMENU_CANDIDATES: [(u16, u16); 6] = [
+    (62, 76),   // Top-Left: Bag (XY default)
+    (160, 76),  // Top-Center
+    (258, 76),  // Top-Right
+    (62, 148),  // Bottom-Left
+    (160, 148), // Bottom-Center
+    (258, 148), // Bottom-Right
 ];
 
-const KEY_ITEMS_TAB_CANDIDATES: [(u16, u16); 3] = [(264, 20), (216, 216), (242, 22)];
+const KEY_ITEMS_TAB_CANDIDATES: [(u16, u16); 3] = [(268, 20), (292, 20), (242, 22)];
 
 // Eidos Single-Screen UI action codes (mirrored in PokeZHudOverlay.java):
 //   1..=4   : Battle Move slot 0..=3 (normal)
@@ -439,6 +438,7 @@ pub fn build_interact_macro() -> Vec<MacroStep> {
     }]
 }
 
+#[cfg(test)]
 pub fn build_open_town_map_macro(was_x_open: bool) -> Vec<MacroStep> {
     let mut steps = Vec::with_capacity(10);
     if !was_x_open {
@@ -509,6 +509,7 @@ enum TownMapLaunchStage {
     BackingOutWrongSubmenu {
         next_idx: usize,
         wait_frames: u8,
+        reopen_x: bool,
     },
     InBagTryKeyItems {
         tab_idx: usize,
@@ -609,7 +610,7 @@ impl FieldAndBattleController {
                     self.macro_queue.push_back(MacroStep {
                         touch: None,
                         buttons: PadState::empty(),
-                        frames: 18,
+                        frames: 24,
                     });
                     self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
                         tab_idx: 0,
@@ -636,6 +637,7 @@ impl FieldAndBattleController {
                     self.town_map_launcher = Some(TownMapLaunchStage::BackingOutWrongSubmenu {
                         next_idx: idx + 1,
                         wait_frames: 0,
+                        reopen_x: (cro_flags & CRO_FLAG_REPORT) != 0,
                     });
                 } else if wait_frames == 0 {
                     if let Some(pt) = bag_candidate_at(idx) {
@@ -660,8 +662,23 @@ impl FieldAndBattleController {
             Some(TownMapLaunchStage::BackingOutWrongSubmenu {
                 next_idx,
                 wait_frames,
+                reopen_x,
             }) => {
                 if (cro_flags & CRO_FLAG_OTHER_SUBMENU) == 0 || wait_frames >= 40 {
+                    if reopen_x {
+                        self.macro_queue.extend([
+                            MacroStep {
+                                touch: None,
+                                buttons: PadState::X,
+                                frames: 8,
+                            },
+                            MacroStep {
+                                touch: None,
+                                buttons: PadState::empty(),
+                                frames: 34,
+                            },
+                        ]);
+                    }
                     self.town_map_launcher = Some(TownMapLaunchStage::TryBagCandidate {
                         idx: next_idx,
                         wait_frames: 0,
@@ -671,6 +688,7 @@ impl FieldAndBattleController {
                     self.town_map_launcher = Some(TownMapLaunchStage::BackingOutWrongSubmenu {
                         next_idx,
                         wait_frames: wait_frames + 1,
+                        reopen_x,
                     });
                 }
             }
@@ -691,10 +709,10 @@ impl FieldAndBattleController {
                             MacroStep {
                                 touch: None,
                                 buttons: PadState::empty(),
-                                frames: 20,
+                                frames: 22,
                             },
                             MacroStep {
-                                touch: Some((140, 56)),
+                                touch: Some((200, 52)),
                                 buttons: PadState::empty(),
                                 frames: 8,
                             },
@@ -711,7 +729,7 @@ impl FieldAndBattleController {
                             MacroStep {
                                 touch: None,
                                 buttons: PadState::empty(),
-                                frames: 16,
+                                frames: 18,
                             },
                             MacroStep {
                                 touch: None,
@@ -721,7 +739,7 @@ impl FieldAndBattleController {
                             MacroStep {
                                 touch: None,
                                 buttons: PadState::empty(),
-                                frames: 16,
+                                frames: 18,
                             },
                         ]);
                         self.town_map_launcher = Some(TownMapLaunchStage::InBagTryKeyItems {
@@ -1393,13 +1411,15 @@ mod tests {
         assert_eq!(ctrl.macro_queue.front().and_then(|s| s.touch), Some(BAG_XMENU_CANDIDATES[0]));
         ctrl.macro_queue.clear();
 
-        // 2) Suppose candidate 0 opened Pokedex (CRO_FLAG_OTHER_SUBMENU) -> backs out with B and advances idx=1
-        ctrl.step_town_map_launcher(CRO_FLAG_OTHER_SUBMENU);
+        // 2) Suppose candidate 0 opened Save (CRO_FLAG_OTHER_SUBMENU | CRO_FLAG_REPORT) -> backs out with B, then reopens X before idx=1
+        ctrl.step_town_map_launcher(CRO_FLAG_OTHER_SUBMENU | CRO_FLAG_REPORT);
         assert!(ctrl.macro_queue.iter().any(|s| s.buttons == PadState::B));
         ctrl.macro_queue.clear();
 
-        // 3) Once OTHER_SUBMENU clears, advances to TryBagCandidate idx=1 and taps candidate 1
+        // 3) Once OTHER_SUBMENU clears, re-presses X because CRO_FLAG_REPORT closed the X menu, then taps candidate 1
         ctrl.step_town_map_launcher(0);
+        assert!(ctrl.macro_queue.iter().any(|s| s.buttons == PadState::X));
+        ctrl.macro_queue.clear();
         ctrl.step_town_map_launcher(0);
         assert_eq!(ctrl.macro_queue.front().and_then(|s| s.touch), Some(BAG_XMENU_CANDIDATES[1]));
         ctrl.macro_queue.clear();
