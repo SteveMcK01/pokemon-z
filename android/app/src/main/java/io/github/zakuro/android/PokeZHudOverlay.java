@@ -2318,17 +2318,19 @@ final class PokeZHudOverlay {
                 rectChanged = true;
             }
         }
-        if (lastTownMapRect[4] != st[7] || lastTownMapRect[5] != st[8]) {
-            lastTownMapRect[4] = st[7];
-            lastTownMapRect[5] = st[8];
+        if (lastTownMapRect[4] != st[4] || lastTownMapRect[5] != st[5]) {
+            lastTownMapRect[4] = st[4];
+            lastTownMapRect[5] = st[5];
             rectChanged = true;
         }
-        int touchSeq = st[6];
+        int touchX = st[6];
+        int touchY = st[7];
+        int touchSeq = st[8];
         boolean touchChanged = (touchSeq != lastTownTouchSeq);
         if (touchChanged) {
             lastTownTouchSeq = touchSeq;
-            if (touchSeq > 0) {
-                selectedTownNode = KalosTownMapData.nearestNode(st[4], st[5]);
+            if (touchSeq > 0 && touchX >= 0 && touchY >= 0) {
+                selectedTownNode = KalosTownMapData.nearestNode(touchX, touchY);
             }
         }
         if (selectedTownNode == null) {
@@ -2398,12 +2400,14 @@ final class PokeZHudOverlay {
         townMapRightRoot.removeAllViews();
         townMapBottomRoot.removeAllViews();
 
-        int mapX = lastTownMapRect[0];
-        int mapY = lastTownMapRect[1];
+        int mapX = Math.max(0, lastTownMapRect[0]);
+        int mapY = Math.max(0, lastTownMapRect[1]);
         int mapW = lastTownMapRect[2];
         int mapH = lastTownMapRect[3];
-        int screenW = lastTownMapRect[4] > 0 ? lastTownMapRect[4] : activity.getResources().getDisplayMetrics().widthPixels;
-        int screenH = lastTownMapRect[5] > 0 ? lastTownMapRect[5] : activity.getResources().getDisplayMetrics().heightPixels;
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        activity.getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int screenW = lastTownMapRect[4] > 0 ? lastTownMapRect[4] : dm.widthPixels;
+        int screenH = lastTownMapRect[5] > 0 ? lastTownMapRect[5] : dm.heightPixels;
 
         if (!uiInTownMap || !cfg.oneScreenMode || !cfg.nativeGen6Ui || mapW <= 0 || mapH <= 0) {
             townMapTopRoot.setVisibility(View.GONE);
@@ -2422,13 +2426,13 @@ final class PokeZHudOverlay {
             selectedTownNode = KalosTownMapData.findByZoneName(zoneId >= 0 ? zoneNames.get(zoneId) : null);
         }
 
-        int topH = Math.max(dp(42), mapY);
+        int topH = Math.max(dp(36), mapY);
         int rightX = mapX + mapW;
-        int rightW = Math.max(dp(210), screenW - rightX);
-        int rightH = Math.max(dp(200), screenH - topH);
+        int rightW = Math.max(1, screenW - rightX);
+        int rightH = Math.max(1, screenH - topH);
         int bottomY = mapY + mapH;
-        int bottomW = Math.max(dp(260), rightX);
-        int bottomH = Math.max(dp(94), screenH - bottomY);
+        int bottomW = Math.max(1, rightX);
+        int bottomH = Math.max(1, screenH - bottomY);
 
         // 1) Top Header Bar (<- Back | KALOS TOWN MAP [FLY MODE] | B: Back)
         LinearLayout topBar = new LinearLayout(activity);
@@ -2608,6 +2612,7 @@ final class PokeZHudOverlay {
         for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
             LinearLayout btnRow = new LinearLayout(activity);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            btnRow.setGravity(Gravity.CENTER_VERTICAL);
             for (int colIdx = 0; colIdx < 2; colIdx++) {
                 int idx = rowIdx * 2 + colIdx;
                 int mode = fModes[idx];
@@ -2615,7 +2620,7 @@ final class PokeZHudOverlay {
                 TextView fb = txt(fLabels[idx], 11, active ? 0xffffffff : 0xffcbd5e1, active);
                 fb.setGravity(Gravity.CENTER);
                 fb.setSingleLine(true);
-                fb.setPadding(dp(6), dp(6), dp(6), dp(6));
+                fb.setPadding(dp(6), dp(4), dp(6), dp(4));
                 fb.setBackground(active
                         ? boxBg(0xff1e3a8a, 0xff38bdf8, 2, 16)
                         : boxBg(0xff15243e, 0xff334d7a, 1, 16));
@@ -2623,12 +2628,12 @@ final class PokeZHudOverlay {
                     townMapFilter = mode;
                     renderTownMapOverlay();
                 });
-                LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, -2, 1f);
+                LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, -1, 1f);
                 if (colIdx == 0) bLp.setMarginEnd(dp(6));
                 btnRow.addView(fb, bLp);
             }
-            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(-1, -2);
-            brLp.topMargin = dp(5);
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+            brLp.topMargin = dp(6);
             filterCard.addView(btnRow, brLp);
         }
         LinearLayout.LayoutParams fcLp = new LinearLayout.LayoutParams(0, -1, 1.0f);
@@ -2658,8 +2663,8 @@ final class PokeZHudOverlay {
             barLp.setMarginEnd(dp(8));
             regRow.addView(bar, barLp);
             regRow.addView(txt(caught + "/" + total, 11, 0xfff8fafc, true));
-            LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(-1, -2);
-            rrLp.topMargin = dp(5);
+            LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+            rrLp.topMargin = dp(4);
             dexCard.addView(regRow, rrLp);
         }
         bottomRow.addView(dexCard, new LinearLayout.LayoutParams(0, -1, 1.1f));

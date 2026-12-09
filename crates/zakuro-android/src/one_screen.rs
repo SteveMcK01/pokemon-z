@@ -9,7 +9,17 @@ static PENDING_RAW_BOTTOM: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_MENU: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_SUBMENU_LAUNCHED: AtomicBool = AtomicBool::new(false);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
+static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
 static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
+
+pub const CRO_FLAG_BAG: u32 = 1 << 0;
+pub const CRO_FLAG_TOWN_MAP: u32 = 1 << 1;
+pub const CRO_FLAG_OTHER_SUBMENU: u32 = 1 << 2;
+pub const CRO_FLAG_FIELD: u32 = 1 << 3;
+
+pub fn live_cro_flags() -> u32 {
+    LIVE_CRO_FLAGS.load(Ordering::Acquire)
+}
 static TOWN_MAP_RECT_Y: AtomicI32 = AtomicI32::new(0);
 static TOWN_MAP_RECT_W: AtomicI32 = AtomicI32::new(0);
 static TOWN_MAP_RECT_H: AtomicI32 = AtomicI32::new(0);
@@ -113,17 +123,34 @@ fn normalize_cro_name(name: &str) -> String {
     lower.strip_suffix(".cro").unwrap_or(&lower).to_owned()
 }
 
-pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneKind {
+fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
     let mut has_battle = false;
     let mut has_town_map = false;
+    let mut has_zukan = false;
     let mut has_field = false;
     let mut has_cutscene = false;
     let mut has_menu = false;
+    let mut flags = 0u32;
 
     for raw in modules {
         let name = normalize_cro_name(raw);
         if name.is_empty() {
             continue;
+        }
+        if name == "dllbag" {
+            flags |= CRO_FLAG_BAG;
+        }
+        if name == "dlltownmap" {
+            flags |= CRO_FLAG_TOWN_MAP;
+        }
+        if name.starts_with("dllzukan")
+            || name.starts_with("dlltrainercard")
+            || matches!(
+                name.as_str(),
+                "dllpokelist" | "dllconfig" | "dllreport" | "dllstatus"
+            )
+        {
+            flags |= CRO_FLAG_OTHER_SUBMENU;
         }
         if name == "dllbattle" || name == "dllcolosseum" || name == "dllsparring" {
             has_battle = true;
@@ -131,6 +158,7 @@ pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneK
             has_town_map = true;
         } else if name == "dllfield" || name.starts_with("dllfieldevent") {
             has_field = true;
+            flags |= CRO_FLAG_FIELD;
         } else if matches!(
             name.as_str(),
             "dllshinkademo" | "dlleggdemo" | "dlldendoudemo" | "dllstaffroll" | "dllfielddemo"
@@ -193,13 +221,16 @@ pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneK
         ) || name.starts_with("dllzukan")
             || name.starts_with("dlltrainercard")
         {
+            if name.starts_with("dllzukan") {
+                has_zukan = true;
+            }
             has_menu = true;
         }
     }
 
-    if has_battle {
+    let scene = if has_battle {
         SceneKind::Battle
-    } else if has_town_map {
+    } else if has_town_map && !has_zukan {
         SceneKind::TownMap
     } else if has_menu {
         SceneKind::Menu
@@ -209,7 +240,12 @@ pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneK
         SceneKind::Cutscene
     } else {
         SceneKind::BootOrTitle
-    }
+    };
+    (scene, flags)
+}
+
+pub fn classify_scene<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> SceneKind {
+    inspect_cros(modules).0
 }
 
 pub struct OneScreenState {
@@ -249,6 +285,7 @@ impl OneScreenState {
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
+        LIVE_CRO_FLAGS.store(0, Ordering::Release);
     }
 
     pub fn scene(&self) -> SceneKind {
@@ -299,8 +336,9 @@ impl OneScreenState {
             return;
         }
         self.last_cro_sig = sig;
-        let new_scene = classify_scene(names.iter().map(String::as_str));
-        log::info!("One-Screen CROs: [{}] -> {:?}", self.last_cro_sig, new_scene);
+        let (new_scene, cro_flags) = inspect_cros(names.iter().map(String::as_str));
+        LIVE_CRO_FLAGS.store(cro_flags, Ordering::Release);
+        log::info!("One-Screen CROs: [{}] -> {:?} (flags=0x{:X})", self.last_cro_sig, new_scene, cro_flags);
         if new_scene != self.scene {
             let resync_x = self.scene == SceneKind::Menu
                 && new_scene == SceneKind::Overworld
@@ -432,13 +470,12 @@ pub fn effective_display(
         out.layout = Layout::Custom;
         out.top_size = 0;
         let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
-        let size_pct = ((0.69 / (0.75 * aspect)) * 100.0)
-            .min(60.0)
-            .clamp(28.0, 60.0)
+        let size_pct = ((0.66 / (0.75 * aspect)) * 100.0)
+            .min(64.0)
+            .clamp(32.0, 64.0)
             .round() as i32;
-        let x_pct = ((64 - size_pct) / 2).clamp(2, 14);
-        out.bottom_x = x_pct;
-        out.bottom_y = 9;
+        out.bottom_x = 0;
+        out.bottom_y = 8;
         out.bottom_size = size_pct;
         return out;
     }
@@ -668,7 +705,15 @@ mod tests {
             SceneKind::Menu
         );
         assert_eq!(
+            classify_scene(["DllField", "DllZukan.cro", "DllTownMap.cro"]),
+            SceneKind::Menu
+        );
+        assert_eq!(
             classify_scene(["DllField", "DllTownMap.cro"]),
+            SceneKind::TownMap
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllBag.cro", "DllTownMap.cro"]),
             SceneKind::TownMap
         );
         assert_eq!(
@@ -849,12 +894,12 @@ mod tests {
         let tm_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::TownMap);
         assert_eq!(tm_fold.layout, Layout::Custom);
         assert_eq!(tm_fold.top_size, 0);
-        assert_eq!((tm_fold.bottom_x, tm_fold.bottom_y, tm_fold.bottom_size), (2, 9, 60));
+        assert_eq!((tm_fold.bottom_x, tm_fold.bottom_y, tm_fold.bottom_size), (0, 8, 64));
         let (rx, ry, rw, rh) = compute_custom_bottom_rect(&tm_fold, 2208, 1768);
-        assert!(rx > 0 && ry > 0 && rw > 1200 && rx + rw < 1420 && ry + rh < 1200);
+        assert!(rx == 0 && ry > 100 && rw > 1380 && rx + rw <= 1450 && ry + rh < 1260);
 
         let tm_phone = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::TownMap);
         let (px, py, pw, ph) = compute_custom_bottom_rect(&tm_phone, 2400, 1080);
-        assert!(px > 0 && py > 0 && pw > 800 && px + pw < 1350 && py + ph < 850);
+        assert!(px == 0 && py > 60 && pw > 850 && px + pw <= 1050 && py + ph < 850);
     }
 }
