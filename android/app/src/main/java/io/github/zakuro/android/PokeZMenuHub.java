@@ -37,6 +37,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -56,7 +57,7 @@ import org.json.JSONObject;
  * - Screen 04: Kalos Pokedex (Filterable List + Hero Sprite + Evolution + Where to Catch / Spawns)
  * - Screen 05: Bag & Inventory (5 Live Pouches w/ ROM Item Icons + Use / Give / Sort)
  * - Screen 07: PC Box Storage (31 Live Boxes + Party Dock + Swap / Move)
- * - Screen 09: Trainer Card & Save / Settings (Badges, Money, Play Time, Save, & low-priority 3DS PSS/Amie/ST buttons)
+ * - Screen 08: Kalos Trainer Profile, Save & System Settings (Portrait, 8 Badges, Save, Live Options)
  */
 final class PokeZMenuHub {
     private static final int BG_CANVAS = 0xff09111f;
@@ -91,8 +92,16 @@ final class PokeZMenuHub {
         "Calm", "Gentle", "Sassy", "Careful", "Quirky"
     };
     private static final String[] GYM_LEADERS = {
-        "Bug (Viola)", "Rock (Grant)", "Fight (Korrina)", "Grass (Ramos)",
-        "Elec (Clemont)", "Fairy (Valerie)", "Psychic (Olympia)", "Ice (Wulfric)"
+        "Viola", "Grant", "Korrina", "Ramos",
+        "Clemont", "Valerie", "Olympia", "Wulfric"
+    };
+    private static final String[] GYM_BADGE_NAMES = {
+        "Bug Badge", "Cliff Badge", "Rumble Badge", "Plant Badge",
+        "Voltage Badge", "Fairy Badge", "Psychic Badge", "Iceberg Badge"
+    };
+    private static final String[] GYM_CITIES = {
+        "Santalune City", "Cyllage City", "Shalour City", "Coumarine City",
+        "Lumiose City", "Laverre City", "Anistar City", "Snowbelle City"
     };
     private static final String[] HM_NAMES = {
         "Fly", "Surf", "Cut", "Strength", "Rock Smash", "Waterfall", "Dig", "Flash", "Sweet Scent"
@@ -104,6 +113,7 @@ final class PokeZMenuHub {
         void onOpenCompanion(int initialTab);
         void onOpenWardrobe();
         void onOpenSettings();
+        void onOpenEmulatorSettings();
         void onClassic3dsAction(int uiActionCode);
     }
 
@@ -164,6 +174,13 @@ final class PokeZMenuHub {
     private int pcBoxIdx = 0;
     private int pcSelectedSlot = -1;
     private String pcQuery = "";
+
+    private boolean hasSavedConfig = false;
+    private int savedTalkSpeed = 2; // 0=Slow, 1=Normal, 2=Fast
+    private boolean savedBattleAnimOff = false;
+    private boolean savedBattleStyleSet = false;
+    private int savedButtonMode = 0; // 0=Default, 1=L=A, 2=L/R
+    private int selectedBadgeIdx = -1;
 
     private int inspectorAnimGen = 0;
     private int summaryYawDeg = -22;
@@ -565,12 +582,36 @@ final class PokeZMenuHub {
             }
 
             JSONObject sav = null;
+            boolean cfgValid = false;
+            int cfgTalk = 2;
+            boolean cfgAnimOff = false;
+            boolean cfgStyleSet = false;
+            int cfgBtnMode = 0;
             File mainSav = SaveManager.findMainSaveFile(activity, titleId);
             if (mainSav.isFile()) {
                 try {
                     String sJson = PokeZCompanion.nativeInspectSaveJson(mainSav.getAbsolutePath());
                     if (sJson != null && !sJson.isEmpty()) sav = new JSONObject(sJson);
                 } catch (Exception ignored) {
+                }
+                if (mainSav.length() >= 0x16204L) {
+                    try (RandomAccessFile raf = new RandomAccessFile(mainSav, "r")) {
+                        byte[] buf4 = new byte[4];
+                        raf.seek(0x16200L);
+                        raf.readFully(buf4);
+                        int rawCfg = (buf4[0] & 0xff)
+                                | ((buf4[1] & 0xff) << 8)
+                                | ((buf4[2] & 0xff) << 16)
+                                | ((buf4[3] & 0xff) << 24);
+                        int ts = rawCfg & 0x3;
+                        cfgTalk = ts > 2 ? 1 : ts;
+                        cfgAnimOff = ((rawCfg >> 2) & 0x1) != 0;
+                        cfgStyleSet = ((rawCfg >> 3) & 0x1) != 0;
+                        int bm = (rawCfg >> 13) & 0x3;
+                        cfgBtnMode = bm > 2 ? 0 : bm;
+                        cfgValid = true;
+                    } catch (Exception ignored) {
+                    }
                 }
             }
 
@@ -580,8 +621,18 @@ final class PokeZMenuHub {
             final JSONObject fLive = live;
             final JSONObject fDex = dex;
             final JSONObject fSav = sav;
+            final boolean fCfgValid = cfgValid;
+            final int fCfgTalk = cfgTalk;
+            final boolean fCfgAnimOff = cfgAnimOff;
+            final boolean fCfgStyleSet = cfgStyleSet;
+            final int fCfgBtnMode = cfgBtnMode;
             handler.postDelayed(() -> {
                 if (destroyed) return;
+                hasSavedConfig = fCfgValid;
+                savedTalkSpeed = fCfgTalk;
+                savedBattleAnimOff = fCfgAnimOff;
+                savedBattleStyleSet = fCfgStyleSet;
+                savedButtonMode = fCfgBtnMode;
                 JSONObject bag = null;
                 JSONObject pc = null;
                 try {
@@ -3901,16 +3952,10 @@ final class PokeZMenuHub {
     }
 
     // =========================================================================
-    // SCREEN 09: TRAINER CARD, SAVE / SETTINGS & CLASSIC 3DS PSS/AMIE/TRAINING
+    // SCREEN 08: KALOS TRAINER PROFILE, BADGE CASE, SAVE & SYSTEM OPTIONS
     // =========================================================================
     private void renderTrainerAndSaveScreen09() {
         boolean wide = isWideFold();
-        LinearLayout outer = new LinearLayout(activity);
-        outer.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-
-        // Left: Framed Kalos Trainer Card + Portrait & 8 Kalos Badges
-        LinearLayout card = cardPanel(12);
-        card.addView(txt("KALOS TRAINER CARD", 13, KALOS_CYAN, true));
 
         String name = liveHudObj != null ? liveHudObj.optString("trainer_name", "") : "";
         if (name.isEmpty() && saveSummary != null) name = saveSummary.optString("ot_name", "Trainer");
@@ -3921,182 +3966,459 @@ final class PokeZMenuHub {
         if (money == 0 && saveSummary != null) money = saveSummary.optInt("money", 0);
         int badgeCount = liveHudObj != null ? liveHudObj.optInt("badges", 0) : 0;
         int badgeMask = liveHudObj != null ? liveHudObj.optInt("badge_mask", 0) : 0;
+        if (badgeCount == 0 && saveSummary != null) badgeCount = saveSummary.optInt("badges", 0);
         int cap = liveHudObj != null ? liveHudObj.optInt("level_cap", 12) : 12;
 
-        LinearLayout profileRow = new LinearLayout(activity);
-        profileRow.setOrientation(LinearLayout.HORIZONTAL);
-        profileRow.setGravity(Gravity.CENTER_VERTICAL);
-        profileRow.setPadding(0, dp(6), 0, dp(4));
+        String loc = "Kalos";
+        int zid = liveHudObj != null ? liveHudObj.optInt("zone_id", -1) : -1;
+        JSONObject zObj = zid >= 0 ? zoneById.get(zid) : null;
+        if (zObj != null && !zObj.optString("loc").isEmpty()) loc = zObj.optString("loc");
 
-        LinearLayout portraitFrame = new LinearLayout(activity);
-        portraitFrame.setGravity(Gravity.CENTER);
-        portraitFrame.setPadding(dp(2), dp(2), dp(2), dp(2));
-        portraitFrame.setBackground(PokeZTheme.glassPanel(activity, 0xff1e3a6e, 0xff0d1b34, KALOS_GOLD, 2, 10));
+        String playTimeStr = "";
+        if (saveSummary != null && saveSummary.has("played_hours")) {
+            playTimeStr = String.format(Locale.ROOT, "%d:%02d",
+                    saveSummary.optInt("played_hours"), saveSummary.optInt("played_minutes"));
+        }
+
+        // Seamless edge-to-edge 50/50 split frame matching Sheet 2 Screen 08 & Bag Screen 07
+        LinearLayout outerFrame = new LinearLayout(activity);
+        outerFrame.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        outerFrame.setBackground(PokeZTheme.glassPanel(activity, 0xfff8fafc, 0xffeef3f9, 0x5538bdf8, 1, 14));
+        outerFrame.setClipToOutline(true);
+
+        // =====================================================================
+        // LEFT 50%: Kalos Trainer Profile Card + Dusk Portrait + Mahogany Case
+        // =====================================================================
+        LinearLayout leftPane = new LinearLayout(activity);
+        leftPane.setOrientation(LinearLayout.VERTICAL);
+        leftPane.setBackgroundColor(0xffeef3f9);
+        leftPane.setPadding(dp(11), dp(11), dp(11), dp(11));
+
+        LinearLayout profileCard = new LinearLayout(activity);
+        profileCard.setOrientation(LinearLayout.VERTICAL);
+        profileCard.setBackground(PokeZTheme.glassPanel(activity, 0xff162e57, 0xff0d1e3a, 0xff94a3b8, 1, 12));
+        profileCard.setClipToOutline(true);
+
+        // Top Angled Pearl-to-Navy Header Banner
+        LinearLayout hdrRibbon = new LinearLayout(activity);
+        hdrRibbon.setOrientation(LinearLayout.HORIZONTAL);
+        hdrRibbon.setGravity(Gravity.CENTER_VERTICAL);
+        hdrRibbon.setBackground(PokeZTheme.trainerProfileHeaderRibbon(activity));
+        hdrRibbon.setPadding(dp(14), dp(6), dp(12), dp(6));
+        TextView hdrTitle = txt("Kalos Trainer Profile", 15.5f, 0xff0f172a, true);
+        hdrTitle.setSingleLine(true);
+        hdrRibbon.addView(hdrTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView capTag = txt("Cap Lv." + cap, 11.5f, 0xffe0f2fe, true);
+        hdrRibbon.addView(capTag);
+        profileCard.addView(hdrRibbon, new LinearLayout.LayoutParams(-1, dp(38)));
+
+        // Middle Hero Banner: Dusk Lumiose Portrait (left) + Trainer Stats (right)
+        FrameLayout heroBox = new FrameLayout(activity);
+        heroBox.setMinimumHeight(dp(135));
+        heroBox.setBackground(PokeZTheme.glassPanel(activity, 0xff1b2b52, 0xff2b2f5e, 0xff4a6792, 1, 10));
+        heroBox.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(10));
+            }
+        });
+        heroBox.setClipToOutline(true);
+
+        LinearLayout heroSplit = new LinearLayout(activity);
+        heroSplit.setOrientation(LinearLayout.HORIZONTAL);
+        heroSplit.setGravity(Gravity.CENTER_VERTICAL);
+
+        // Portrait + subtle right-edge dusk scrim blend
+        FrameLayout portraitHost = new FrameLayout(activity);
         ImageView portraitIv = new ImageView(activity);
         portraitIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(activity));
-        portraitIv.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(8));
-            }
-        });
-        portraitIv.setClipToOutline(true);
-        portraitFrame.addView(portraitIv, new LinearLayout.LayoutParams(dp(76), dp(96)));
-        profileRow.addView(portraitFrame);
+        portraitHost.addView(portraitIv, new FrameLayout.LayoutParams(-1, -1));
 
+        View portraitScrim = new View(activity);
+        portraitScrim.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0x001b2b52, 0x001b2b52, 0xd8232d58}));
+        portraitHost.addView(portraitScrim, new FrameLayout.LayoutParams(-1, -1));
+        heroSplit.addView(portraitHost, new LinearLayout.LayoutParams(0, -1, 0.92f));
+
+        // High-contrast Trainer metadata right column
         LinearLayout infoCol = new LinearLayout(activity);
         infoCol.setOrientation(LinearLayout.VERTICAL);
-        infoCol.setPadding(dp(11), 0, 0, 0);
-        infoCol.addView(txt(name, 16, 0xffffffff, true));
-        infoCol.addView(txt("ID No. " + String.format(Locale.ROOT, "%05d", tid), 11, 0xff93c5fd, true));
-        infoCol.addView(txt("Money: ₽" + String.format(Locale.US, "%,d", money), 12, KALOS_GOLD, true));
-        infoCol.addView(txt("Pokédex: " + caughtSet.size() + " Caught / " + seenSet.size() + " Seen", 11, 0xffe2e8f0, false));
-        LinearLayout dexProg = PokeZTheme.expBarView(activity, caughtSet.size() / 721f, 6);
-        LinearLayout.LayoutParams dplp = new LinearLayout.LayoutParams(-1, dp(6));
+        infoCol.setGravity(Gravity.CENTER_VERTICAL);
+        infoCol.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+        TextView nameTv = txt("Name: " + name, 16.5f, 0xffffffff, true);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        nameTv.setShadowLayer(3f, 0f, 1f, 0xbb000000);
+        infoCol.addView(nameTv);
+
+        TextView tidTv = txt("ID: " + String.format(Locale.ROOT, "%05d", tid), 13.5f, 0xffe2e8f0, true);
+        tidTv.setPadding(0, dp(3), 0, 0);
+        tidTv.setShadowLayer(3f, 0f, 1f, 0xbb000000);
+        infoCol.addView(tidTv);
+
+        TextView moneyTv = txt("Money: ₽" + String.format(Locale.US, "%,d", money), 13.5f, 0xfffde047, true);
+        moneyTv.setPadding(0, dp(3), 0, 0);
+        moneyTv.setShadowLayer(3f, 0f, 1f, 0xbb000000);
+        infoCol.addView(moneyTv);
+
+        String fourthLine = !playTimeStr.isEmpty()
+                ? ("Play Time: " + playTimeStr)
+                : ("Badges: " + badgeCount + " / 8");
+        TextView timeTv = txt(fourthLine, 13.5f, 0xffe2e8f0, true);
+        timeTv.setPadding(0, dp(3), 0, 0);
+        timeTv.setShadowLayer(3f, 0f, 1f, 0xbb000000);
+        infoCol.addView(timeTv);
+
+        TextView dexTv = txt("Pokédex: " + caughtSet.size() + " Caught / " + seenSet.size() + " Seen",
+                11.5f, 0xff93c5fd, true);
+        dexTv.setPadding(0, dp(5), 0, 0);
+        dexTv.setShadowLayer(2f, 0f, 1f, 0xaa000000);
+        infoCol.addView(dexTv);
+
+        LinearLayout dexProg = PokeZTheme.expBarView(activity, caughtSet.size() / 721f, 5);
+        LinearLayout.LayoutParams dplp = new LinearLayout.LayoutParams(-1, dp(5));
         dplp.topMargin = dp(4);
-        dplp.bottomMargin = dp(3);
         infoCol.addView(dexProg, dplp);
-        if (saveSummary != null && saveSummary.has("played_hours")) {
-            infoCol.addView(txt(String.format(Locale.ROOT, "Play Time: %d:%02d",
-                    saveSummary.optInt("played_hours"), saveSummary.optInt("played_minutes")),
-                    10, 0xff94a3b8, false));
-        }
-        profileRow.addView(infoCol, new LinearLayout.LayoutParams(0, -2, 1f));
-        card.addView(profileRow);
 
-        TextView bh = txt("Kalos Gym Badges Case (Hard Cap Lv." + cap + ")", 11, 0xffe2e8f0, true);
-        bh.setPadding(0, dp(8), 0, dp(5));
-        card.addView(bh);
-        for (int r = 0; r < 2; r++) {
-            LinearLayout bRow = new LinearLayout(activity);
-            if (r > 0) bRow.setPadding(0, dp(5), 0, 0);
-            for (int c = 0; c < 4; c++) {
-                int idx = r * 4 + c;
-                boolean won = (badgeMask & (1 << idx)) != 0;
-                LinearLayout bCell = new LinearLayout(activity);
-                bCell.setOrientation(LinearLayout.VERTICAL);
-                bCell.setGravity(Gravity.CENTER);
-                bCell.setPadding(dp(4), dp(6), dp(4), dp(6));
-                bCell.setBackground(PokeZTheme.glassPanel(activity,
-                        won ? 0xff1e3a6e : PokeZTheme.BG_CARD_TOP,
-                        won ? 0xff102244 : PokeZTheme.BG_CARD_BOT,
-                        won ? KALOS_GOLD : PokeZTheme.STROKE_SUBTLE, won ? 2 : 1, 9));
+        heroSplit.addView(infoCol, new LinearLayout.LayoutParams(0, -1, 1.08f));
+        heroBox.addView(heroSplit, new FrameLayout.LayoutParams(-1, -1));
 
-                LinearLayout socket = new LinearLayout(activity);
-                socket.setGravity(Gravity.CENTER);
-                socket.setBackground(boxBg(0xff081122, won ? KALOS_GOLD : 0xff28426e, 1, 22));
-                socket.setPadding(dp(4), dp(4), dp(4), dp(4));
-                socket.addView(PokeZTheme.iconView(activity, PokeZTheme.gymBadgeDrawable(activity, idx, won), 36));
-                bCell.addView(socket);
+        LinearLayout.LayoutParams hblp = wide
+                ? new LinearLayout.LayoutParams(-1, 0, 1f)
+                : new LinearLayout.LayoutParams(-1, dp(165));
+        hblp.setMargins(dp(10), dp(10), dp(10), dp(8));
+        profileCard.addView(heroBox, hblp);
 
-                TextView lbl = txt(GYM_LEADERS[idx], 9, won ? 0xffffffff : 0xff64748b, won);
-                lbl.setGravity(Gravity.CENTER);
-                lbl.setPadding(0, dp(3), 0, 0);
-                bCell.addView(lbl);
-                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, -2, 1f);
-                if (c > 0) blp.setMarginStart(dp(5));
-                bRow.addView(bCell, blp);
-            }
-            card.addView(bRow);
-        }
+        // Bottom Mahogany & Crimson Velvet 2x4 Kalos Badge Case + interactive slot status footer
+        final TextView badgeHintTv = txt(formatBadgeSelectionHint(badgeCount, badgeMask), 11f, 0xffcbd5e1, true);
+        badgeHintTv.setGravity(Gravity.CENTER);
+        badgeHintTv.setSingleLine(true);
+        badgeHintTv.setEllipsize(TextUtils.TruncateAt.END);
+        badgeHintTv.setPadding(dp(10), dp(4), dp(10), dp(8));
 
-        // Right: Save & System Console + 2x2 System Grid + Classic 3DS Features
-        LinearLayout sys = cardPanel(12);
-        sys.addView(txt("SYSTEM & SAVE CONSOLE", 13, KALOS_CYAN, true));
+        final int fBadgeCount = badgeCount;
+        final int fBadgeMask = badgeMask;
+        KalosBadgeCaseView badgeCase = new KalosBadgeCaseView(activity, fBadgeMask, selectedBadgeIdx, idx -> {
+            selectedBadgeIdx = idx;
+            badgeHintTv.setText(formatBadgeSelectionHint(fBadgeCount, fBadgeMask));
+        });
+        LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(-1, -2);
+        bclp.setMargins(dp(10), 0, dp(10), dp(2));
+        profileCard.addView(badgeCase, bclp);
+        profileCard.addView(badgeHintTv);
 
-        TextView saveBtn = glossBtn("SAVE GAME (Open Classic 3DS Save)", KALOS_BLUE, 0xff1d4ed8, KALOS_CYAN, () -> {
+        leftPane.addView(profileCard, wide
+                ? new LinearLayout.LayoutParams(-1, -1)
+                : new LinearLayout.LayoutParams(-1, -2));
+
+        // =====================================================================
+        // RIGHT 50%: Seamless Crisp-Light System & Save Panel
+        // =====================================================================
+        LinearLayout rightPane = new LinearLayout(activity);
+        rightPane.setOrientation(LinearLayout.VERTICAL);
+        rightPane.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xfff5f8fc, 0xffe5edf6}));
+
+        TextView sysHdr = txt("System & Save", 19f, 0xff0f172a, true);
+        sysHdr.setPadding(dp(18), dp(14), dp(18), dp(10));
+        rightPane.addView(sysHdr);
+
+        // Prominent Gen 6 Bevel SAVE GAME button
+        TextView saveBtn = txt("SAVE GAME", 16f, 0xff0f172a, true);
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setMinimumHeight(dp(50));
+        saveBtn.setElevation(dp(2));
+        saveBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 12));
+        saveBtn.setOnClickListener(v -> {
             dismissWithoutCallback();
             callbacks.onClassic3dsAction(51);
         });
-        saveBtn.setTextSize(13);
-        saveBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
-        slp.topMargin = dp(8);
-        sys.addView(saveBtn, slp);
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(-1, -2);
+        sblp.setMargins(dp(18), dp(2), dp(18), dp(14));
+        rightPane.addView(saveBtn, sblp);
 
-        LinearLayout reviewStrip = new LinearLayout(activity);
-        reviewStrip.setGravity(Gravity.CENTER);
-        reviewStrip.setPadding(dp(8), dp(6), dp(8), dp(6));
-        reviewStrip.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1c36, 0xff081224, STROKE_SUB, 1, 8));
-        reviewStrip.addView(txt(String.format(Locale.ROOT,
-                "Badges: %d/8  ·  Hard Cap Lv.%d  ·  Pokédex: %d/721",
-                badgeCount, cap, caughtSet.size()), 10, 0xff93c5fd, true));
-        LinearLayout.LayoutParams rslp = new LinearLayout.LayoutParams(-1, -2);
-        rslp.topMargin = dp(8);
-        sys.addView(reviewStrip, rslp);
+        // Shaded Edge-to-Edge Current Stats Strip
+        View statsTopDiv = new View(activity);
+        statsTopDiv.setBackgroundColor(0xffcbd5e1);
+        rightPane.addView(statsTopDiv, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
 
-        // Clean 2x2 System Grid
-        LinearLayout setRow1 = new LinearLayout(activity);
-        setRow1.setPadding(0, dp(8), 0, 0);
-        TextView cfgBtn = glossBtn("Pokémon Z Settings", 0xff293852, 0xff192335, 0xff64748b, () -> {
+        LinearLayout statsBand = new LinearLayout(activity);
+        statsBand.setOrientation(LinearLayout.VERTICAL);
+        statsBand.setBackgroundColor(0xffe2eaf4);
+        statsBand.setPadding(dp(18), dp(11), dp(18), dp(11));
+
+        TextView csTitle = txt("Current Stats", 14f, 0xff0f172a, true);
+        csTitle.setPadding(0, 0, 0, dp(6));
+        statsBand.addView(csTitle);
+
+        LinearLayout csRow1 = new LinearLayout(activity);
+        csRow1.setGravity(Gravity.CENTER_VERTICAL);
+        TextView locTv = txt(loc, 14.5f, 0xff1e293b, true);
+        locTv.setSingleLine(true);
+        locTv.setEllipsize(TextUtils.TruncateAt.END);
+        csRow1.addView(locTv, new LinearLayout.LayoutParams(0, -2, 1f));
+        String rightStat1 = !playTimeStr.isEmpty() ? playTimeStr : ("Cap Lv." + cap);
+        csRow1.addView(txt(rightStat1, 14.5f, 0xff334155, true));
+        statsBand.addView(csRow1);
+
+        LinearLayout csRow2 = new LinearLayout(activity);
+        csRow2.setGravity(Gravity.CENTER_VERTICAL);
+        csRow2.setPadding(0, dp(4), 0, 0);
+        csRow2.addView(txt(badgeCount + (badgeCount == 1 ? " Badge" : " Badges"), 14f, 0xff1e293b, false),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        csRow2.addView(txt("Pokédex " + caughtSet.size() + "/721", 13.5f, 0xff334155, false));
+        statsBand.addView(csRow2);
+
+        rightPane.addView(statsBand);
+
+        View statsBotDiv = new View(activity);
+        statsBotDiv.setBackgroundColor(0xffcbd5e1);
+        rightPane.addView(statsBotDiv, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+
+        // Interactive 4-Row Options List matching Sheet 2 Screen 08
+        PokeZConfig cfg = PokeZConfig.load(activity);
+        GameSettings gs = null;
+        try {
+            if (!titleId.isEmpty()) gs = GameSettings.load(activity, titleId);
+        } catch (Exception ignored) {
+        }
+
+        String textSpeedVal = !hasSavedConfig ? "Fast"
+                : (savedTalkSpeed == 0 ? "Slow" : (savedTalkSpeed == 1 ? "Normal" : "Fast"));
+        String battleSceneVal = !hasSavedConfig ? "On"
+                : (savedBattleAnimOff ? "Off" : "On");
+        String controlsVal = savedButtonMode == 1 ? "L = A"
+                : (savedButtonMode == 2 ? "L / R" : (cfg.touchVisible ? "Default" : "Gamepad"));
+
+        boolean muted = gs != null && gs.flag("mute");
+        float vol = gs != null ? gs.number("volume") : 1.0f;
+        String audioVal = (muted || vol <= 0.01f) ? "Muted"
+                : (vol >= 0.99f ? "Stereo" : ("Stereo " + Math.round(vol * 100f) + "%"));
+
+        addTrainerOptionRow(rightPane, "Text Speed", textSpeedVal, () -> {
+            Toast.makeText(activity, "Tap Options on the 3DS screen to change Text Speed", Toast.LENGTH_SHORT).show();
+            dismissWithoutCallback();
+            callbacks.onClassic3dsAction(51);
+        });
+        addTrainerOptionRow(rightPane, "Battle Scene", battleSceneVal, () -> {
+            Toast.makeText(activity, "Tap Options on the 3DS screen to change Battle Scene", Toast.LENGTH_SHORT).show();
+            dismissWithoutCallback();
+            callbacks.onClassic3dsAction(51);
+        });
+        addTrainerOptionRow(rightPane, "Controls", controlsVal, () -> {
             dismissWithoutCallback();
             callbacks.onOpenSettings();
         });
-        TextView gameOptBtn = glossBtn("3DS Game Options", PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_METALLIC, () -> {
+        addTrainerOptionRow(rightPane, "Audio", audioVal, () -> {
             dismissWithoutCallback();
-            callbacks.onClassic3dsAction(45);
+            callbacks.onOpenEmulatorSettings();
         });
-        setRow1.addView(cfgBtn, new LinearLayout.LayoutParams(0, -2, 1f));
-        LinearLayout.LayoutParams golp = new LinearLayout.LayoutParams(0, -2, 1f);
-        golp.setMarginStart(dp(6));
-        setRow1.addView(gameOptBtn, golp);
-        sys.addView(setRow1);
 
-        LinearLayout setRow2 = new LinearLayout(activity);
-        setRow2.setPadding(0, dp(6), 0, 0);
-        TextView wardBtn = glossBtn("Trainer Wardrobe", 0xff1e3a8a, 0xff142554, KALOS_BLUE, () -> {
+        if (wide) {
+            rightPane.addView(new View(activity), new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
+
+        // Compact Bottom Utility Row (Pokémon Z Settings + Trainer Wardrobe)
+        LinearLayout utilRow = new LinearLayout(activity);
+        utilRow.setOrientation(LinearLayout.HORIZONTAL);
+        utilRow.setPadding(dp(18), dp(10), dp(18), dp(14));
+
+        TextView pzSettingsBtn = txt("Pokémon Z Settings", 13.5f, 0xff0f172a, true);
+        pzSettingsBtn.setGravity(Gravity.CENTER);
+        pzSettingsBtn.setMinimumHeight(dp(44));
+        pzSettingsBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 10));
+        pzSettingsBtn.setOnClickListener(v -> {
+            dismissWithoutCallback();
+            callbacks.onOpenSettings();
+        });
+        utilRow.addView(pzSettingsBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView wardBtn = txt("Trainer Wardrobe", 13.5f, 0xff0f172a, true);
+        wardBtn.setGravity(Gravity.CENTER);
+        wardBtn.setMinimumHeight(dp(44));
+        wardBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 10));
+        wardBtn.setOnClickListener(v -> {
             dismissWithoutCallback();
             callbacks.onOpenWardrobe();
         });
-        TextView compBtn = glossBtn("Companion Hub", 0xff164e63, 0xff0e3447, KALOS_CYAN, () -> {
-            dismissWithoutCallback();
-            callbacks.onOpenCompanion(0);
-        });
-        setRow2.addView(wardBtn, new LinearLayout.LayoutParams(0, -2, 1f));
-        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(0, -2, 1f);
-        cblp.setMarginStart(dp(6));
-        setRow2.addView(compBtn, cblp);
-        sys.addView(setRow2);
-
-        // Low-priority Individual Classic 3DS Buttons for PSS, Pokémon-Amie & Super Training
-        TextView pssHdr = txt("Classic 3DS Bottom Features (Opens Native 3DS Screen)", 10, 0xff94a3b8, true);
-        pssHdr.setPadding(0, dp(12), 0, dp(5));
-        sys.addView(pssHdr);
-
-        LinearLayout classicRow = new LinearLayout(activity);
-        TextView pssBtn = glossBtn("PSS", 0xffca8a04, 0xff854d0e, 0xfffacc15, () -> {
-            dismissWithoutCallback();
-            callbacks.onClassic3dsAction(48);
-        });
-        TextView amieBtn = glossBtn("Pokémon-Amie", 0xffdb2777, 0xff831843, 0xfff472b6, () -> {
-            dismissWithoutCallback();
-            callbacks.onClassic3dsAction(49);
-        });
-        TextView stBtn = glossBtn("Super Training", 0xff0d9488, 0xff115e59, 0xff2dd4bf, () -> {
-            dismissWithoutCallback();
-            callbacks.onClassic3dsAction(50);
-        });
-        classicRow.addView(pssBtn, new LinearLayout.LayoutParams(0, -2, 1f));
-        LinearLayout.LayoutParams amlp = new LinearLayout.LayoutParams(0, -2, 1f);
-        amlp.setMarginStart(dp(5));
-        classicRow.addView(amieBtn, amlp);
-        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(0, -2, 1f);
-        stlp.setMarginStart(dp(5));
-        classicRow.addView(stBtn, stlp);
-        sys.addView(classicRow);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
+        wlp.setMarginStart(dp(10));
+        utilRow.addView(wardBtn, wlp);
+        rightPane.addView(utilRow);
 
         if (wide) {
-            outer.addView(card, new LinearLayout.LayoutParams(0, -2, 1.1f));
-            LinearLayout.LayoutParams syslp = new LinearLayout.LayoutParams(0, -2, 1f);
-            syslp.setMarginStart(dp(10));
-            outer.addView(sys, syslp);
+            outerFrame.addView(leftPane, new LinearLayout.LayoutParams(0, -1, 1.04f));
+            View div = new View(activity);
+            div.setBackgroundColor(0xffcbd5e1);
+            outerFrame.addView(div, new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1));
+            outerFrame.addView(rightPane, new LinearLayout.LayoutParams(0, -1, 0.96f));
         } else {
-            outer.addView(card, new LinearLayout.LayoutParams(-1, -2));
-            LinearLayout.LayoutParams syslp = new LinearLayout.LayoutParams(-1, -2);
-            syslp.topMargin = dp(8);
-            outer.addView(sys, syslp);
+            outerFrame.addView(leftPane, new LinearLayout.LayoutParams(-1, -2));
+            View div = new View(activity);
+            div.setBackgroundColor(0xffcbd5e1);
+            outerFrame.addView(div, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+            outerFrame.addView(rightPane, new LinearLayout.LayoutParams(-1, -2));
         }
-        bodyHost.addView(outer);
+
+        bodyHost.addView(outerFrame, wide
+                ? new LinearLayout.LayoutParams(-1, 0, 1f)
+                : new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private String formatBadgeSelectionHint(int badgeCount, int badgeMask) {
+        if (selectedBadgeIdx >= 0 && selectedBadgeIdx < 8) {
+            boolean won = (badgeMask & (1 << selectedBadgeIdx)) != 0;
+            return (won ? "✓ " : "") + GYM_BADGE_NAMES[selectedBadgeIdx]
+                    + " · Leader " + GYM_LEADERS[selectedBadgeIdx]
+                    + " (" + GYM_CITIES[selectedBadgeIdx] + ")"
+                    + (won ? "" : " · Not Earned");
+        }
+        return "Tap any badge slot for Gym info · " + badgeCount + "/8 Badges Earned";
+    }
+
+    private void addTrainerOptionRow(LinearLayout parent, String label, String value, Runnable onClick) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(48));
+        row.setPadding(dp(18), dp(8), dp(16), dp(8));
+
+        TextView lblTv = txt(label, 15.5f, 0xff0f172a, false);
+        row.addView(lblTv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView valTv = txt(value, 15f, 0xff334155, true);
+        row.addView(valTv);
+
+        TextView chevTv = txt("  ›", 19f, 0xff64748b, true);
+        row.addView(chevTv);
+
+        row.setOnClickListener(v -> onClick.run());
+        parent.addView(row);
+
+        View div = new View(activity);
+        div.setBackgroundColor(0xffcbd5e1);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        dlp.setMargins(dp(18), 0, dp(18), 0);
+        parent.addView(div, dlp);
+    }
+
+    /** Aspect-locked Mahogany & Crimson Velvet Kalos Badge Case with 8 cutout-aligned badge slots. */
+    private static final class KalosBadgeCaseView extends FrameLayout {
+        private static final float CASE_ASPECT = 916f / 484f; // exact trimmed badge_case_kalos.png ratio
+        private static final float[] SLOT_CX = {
+            0.1496f, 0.3816f, 0.6135f, 0.8444f,
+            0.1496f, 0.3805f, 0.6130f, 0.8444f
+        };
+        private static final float[] SLOT_CY = {
+            0.2820f, 0.2820f, 0.2882f, 0.2820f,
+            0.7118f, 0.7159f, 0.7118f, 0.7118f
+        };
+
+        interface OnBadgeClick {
+            void onTap(int badgeIdx);
+        }
+
+        private final View[] slotViews = new View[8];
+        private int selectedSlotIdx = -1;
+
+        KalosBadgeCaseView(Context ctx, int badgeMask, int initialSelectedIdx, OnBadgeClick onTap) {
+            super(ctx);
+            this.selectedSlotIdx = initialSelectedIdx;
+            ImageView caseBg = new ImageView(ctx);
+            caseBg.setScaleType(ImageView.ScaleType.FIT_XY);
+            caseBg.setImageDrawable(PokeZTheme.badgeCaseDrawable(ctx));
+            addView(caseBg, new LayoutParams(-1, -1));
+
+            for (int i = 0; i < 8; i++) {
+                final int idx = i;
+                boolean won = (badgeMask & (1 << idx)) != 0;
+                View slotView;
+                if (won) {
+                    ImageView badgeIv = new ImageView(ctx);
+                    badgeIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    badgeIv.setImageDrawable(PokeZTheme.gymBadgeDrawable(ctx, idx, true));
+                    slotView = badgeIv;
+                } else {
+                    // Transparent hitbox so the embossed crimson velvet cutout remains untouched
+                    slotView = new View(ctx);
+                }
+                slotView.setClickable(true);
+                slotView.setFocusable(true);
+                slotView.setOnClickListener(v -> {
+                    selectedSlotIdx = idx;
+                    updateSelectionRings(ctx);
+                    onTap.onTap(idx);
+                });
+                slotViews[i] = slotView;
+                addView(slotView, new LayoutParams(0, 0));
+            }
+            updateSelectionRings(ctx);
+        }
+
+        private void updateSelectionRings(Context ctx) {
+            int strokePx = Math.max(2, Math.round(1.5f * ctx.getResources().getDisplayMetrics().density));
+            for (int i = 0; i < 8; i++) {
+                View v = slotViews[i];
+                if (v == null) continue;
+                if (i == selectedSlotIdx) {
+                    GradientDrawable ring = new GradientDrawable();
+                    ring.setShape(GradientDrawable.OVAL);
+                    ring.setColor(0x1ffde047);
+                    ring.setStroke(strokePx, 0xcceab308);
+                    v.setBackground(ring);
+                } else {
+                    v.setBackground(null);
+                }
+            }
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int wMode = MeasureSpec.getMode(widthMeasureSpec);
+            int wSize = MeasureSpec.getSize(widthMeasureSpec);
+            int hMode = MeasureSpec.getMode(heightMeasureSpec);
+            int hSize = MeasureSpec.getSize(heightMeasureSpec);
+
+            if (wMode != MeasureSpec.UNSPECIFIED && wSize > 0) {
+                int finalW = wSize;
+                int finalH = Math.round(wSize / CASE_ASPECT);
+                if (hMode != MeasureSpec.UNSPECIFIED && hSize > 0 && finalH > hSize) {
+                    finalH = hSize;
+                    finalW = Math.round(hSize * CASE_ASPECT);
+                }
+                super.onMeasure(
+                        MeasureSpec.makeMeasureSpec(finalW, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(finalH, MeasureSpec.EXACTLY));
+                int side = Math.round(Math.min(0.205f * finalW, 0.380f * finalH));
+                int sideSpec = MeasureSpec.makeMeasureSpec(Math.max(1, side), MeasureSpec.EXACTLY);
+                for (View v : slotViews) {
+                    if (v != null) v.measure(sideSpec, sideSpec);
+                }
+                return;
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            super.onLayout(changed, left, top, right, bottom);
+            int cw = right - left;
+            int ch = bottom - top;
+            if (cw <= 0 || ch <= 0) return;
+            int side = Math.round(Math.min(0.205f * cw, 0.380f * ch));
+            for (int i = 0; i < 8; i++) {
+                View v = slotViews[i];
+                if (v == null) continue;
+                int cx = Math.round(SLOT_CX[i] * cw);
+                int cy = Math.round(SLOT_CY[i] * ch);
+                int sl = cx - side / 2;
+                int st = cy - side / 2;
+                v.layout(sl, st, sl + side, st + side);
+            }
+        }
     }
 }

@@ -667,6 +667,23 @@ final class PokeZTheme {
         return new TrainerPortraitPlaceholderDrawable();
     }
 
+    static Drawable badgeCaseDrawable(Context ctx) {
+        Drawable custom = optionalResDrawable(ctx, "badge_case_kalos");
+        if (custom != null) {
+            return custom;
+        }
+        GradientDrawable fallback = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xff5c2b1c, 0xff3a1710});
+        fallback.setCornerRadius(dp(ctx, 10));
+        fallback.setStroke(dp(ctx, 2), 0xffd4af37);
+        return fallback;
+    }
+
+    static Drawable trainerProfileHeaderRibbon(Context ctx) {
+        return new TrainerProfileHeaderDrawable(ctx.getResources().getDisplayMetrics().density);
+    }
+
     /** Crisp 24x24 unit-space Canvas vector icons covering HUD, X-Menu, Battle, and Bag art. */
     static final class VectorIconDrawable extends Drawable {
         private final int iconId;
@@ -1863,6 +1880,67 @@ final class PokeZTheme {
                 paint.setColor(0x4460a5fa);
                 canvas.drawPath(path, paint);
             }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    /** Angled pearl-white-to-navy Kalos Trainer Profile header banner matching Sheet 2 Screen 08. */
+    private static final class TrainerProfileHeaderDrawable extends Drawable {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path ribbonPath = new Path();
+
+        TrainerProfileHeaderDrawable(float density) {
+            this.density = density;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+
+            float l = b.left;
+            float t = b.top;
+            float r = b.right;
+            float bot = b.bottom;
+            float w = r - l;
+            float h = bot - t;
+
+            // Full-width deep royal Kalos navy background
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(l, t, r, bot,
+                    new int[]{0xff264c8c, 0xff1a3668, 0xff102347}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(l, t, r, bot, paint);
+            paint.setShader(null);
+
+            // Crisp pearl-white-to-ice-silver left ribbon with diagonal right slash
+            float topCutX = l + w * 0.68f;
+            float botCutX = l + w * 0.58f;
+            ribbonPath.reset();
+            ribbonPath.moveTo(l, t);
+            ribbonPath.lineTo(topCutX, t);
+            ribbonPath.lineTo(botCutX, bot);
+            ribbonPath.lineTo(l, bot);
+            ribbonPath.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(l, t, l, bot,
+                    0xffffffff, 0xffe8eff7, Shader.TileMode.CLAMP));
+            canvas.drawPath(ribbonPath, paint);
+            paint.setShader(null);
+
+            // Subtle metallic blue accent along the diagonal slash & bottom hairline
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, 1.5f * density));
+            paint.setColor(0xff60a5fa);
+            canvas.drawLine(topCutX, t, botCutX, bot, paint);
+
+            paint.setStrokeWidth(Math.max(1f, 1.0f * density));
+            paint.setColor(0x9938bdf8);
+            canvas.drawLine(l, bot - 0.5f * density, r, bot - 0.5f * density, paint);
         }
 
         @Override public void setAlpha(int alpha) {}
