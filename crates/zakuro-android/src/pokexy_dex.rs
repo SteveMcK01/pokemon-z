@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 7;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 8;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -65,6 +65,18 @@ pub struct DexSpecies {
     pub exp_growth: u8,
     #[serde(default)]
     pub field_hm_mask: u16,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub height_cm: u16,
+    #[serde(default)]
+    pub weight_hg: u16,
+    #[serde(default)]
+    pub form_count: u8,
+    #[serde(default)]
+    pub gender_ratio: u8,
     pub evos: Vec<DexEvo>,
     pub learnset: Vec<[u16; 2]>, // [level, move_id]
     pub zones: Vec<u16>,
@@ -612,6 +624,64 @@ fn resolve_parent_loc_name(zd: &[u8], ind: usize, loc_names: &[String], zone_id:
     name.unwrap_or_else(|| format!("Kalos Zone #{zone_id:03}"))
 }
 
+fn clean_dex_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_dex_category_and_flavor(
+    gametext: &[u8],
+    text_idx: &GarcIndex,
+    title_id: u64,
+) -> (Vec<String>, Vec<String>) {
+    let start = 97usize;
+    let end = text_idx.entries().len().min(170);
+    let mut categories: Vec<String> = Vec::new();
+    let mut flavor_tables: Vec<Vec<String>> = Vec::new();
+
+    for entry_id in start..end {
+        let Some(raw) = text_idx.entry_slice(gametext, entry_id) else {
+            continue;
+        };
+        let Ok(lines) = parse_text_file(raw) else {
+            continue;
+        };
+        if lines.len() < 722 {
+            continue;
+        }
+        let l1 = clean_dex_line(&lines[1]);
+        let l25 = clean_dex_line(&lines[25]);
+        if l1.is_empty() || l25.is_empty() {
+            continue;
+        }
+        let len1 = l1.chars().count();
+        let len25 = l25.chars().count();
+
+        if len1 >= 38 && len25 >= 38 {
+            flavor_tables.push(lines);
+        } else if categories.is_empty()
+            && len1 <= 36
+            && len25 <= 36
+            && !l1.contains('.')
+            && !l25.contains('.')
+            && (l1.contains("Pokémon")
+                || l1.contains("Pokemon")
+                || l25.contains("Pokémon")
+                || (l1.split_whitespace().count() <= 3 && l25.split_whitespace().count() <= 3))
+        {
+            categories = lines;
+        }
+    }
+
+    let flavor = if title_id == TITLE_POKEMON_Y && flavor_tables.len() >= 2 {
+        flavor_tables.swap_remove(1)
+    } else if !flavor_tables.is_empty() {
+        flavor_tables.swap_remove(0)
+    } else {
+        Vec::new()
+    };
+    (categories, flavor)
+}
+
 /// Pure buffer-driven builder for `DexCache`, testable cleanly on host without an NCCH image.
 pub fn extract_dex_cache_from_buffers(
     title_id: u64,
@@ -625,6 +695,8 @@ pub fn extract_dex_cache_from_buffers(
     let loc_names = load_text_entry(rom.gametext, &text_idx, TEXT_LOCATIONS);
     let species_names = load_text_entry(rom.gametext, &text_idx, TEXT_SPECIES);
     let item_names = load_text_entry(rom.gametext, &text_idx, TEXT_ITEMS);
+    let (dex_categories, dex_flavors) =
+        find_dex_category_and_flavor(rom.gametext, &text_idx, title_id);
 
     let personal_idx = GarcIndex::parse(rom.personal)?;
     let personal_count = personal_idx.entries().len();
@@ -822,6 +894,18 @@ pub fn extract_dex_cache_from_buffers(
         let t1 = p_slice[0x06];
         let t2 = if p_slice[0x07] == t1 { 255 } else { p_slice[0x07] };
         let field_hm_mask = extract_field_hm_mask(p_slice, &learnset);
+        let height_cm = u16::from_le_bytes([p_slice[0x24], p_slice[0x25]]);
+        let weight_hg = u16::from_le_bytes([p_slice[0x26], p_slice[0x27]]);
+        let form_count = p_slice[0x20].max(1);
+        let gender_ratio = p_slice[0x12];
+        let category = dex_categories
+            .get(sp)
+            .map(|s| clean_dex_line(s))
+            .unwrap_or_default();
+        let flavor = dex_flavors
+            .get(sp)
+            .map(|s| clean_dex_line(s))
+            .unwrap_or_default();
 
         species_out.push(DexSpecies {
             id: sp as u16,
@@ -841,6 +925,12 @@ pub fn extract_dex_cache_from_buffers(
             catch_rate: p_slice[0x08],
             exp_growth: p_slice[0x15].min(5),
             field_hm_mask,
+            category,
+            flavor,
+            height_cm,
+            weight_hg,
+            form_count,
+            gender_ratio,
             evos,
             learnset,
             zones: species_zones.remove(&(sp as u16)).unwrap_or_default(),
@@ -954,12 +1044,26 @@ mod tests {
 
     #[test]
     fn extracts_dex_moves_evos_learnsets_and_zones() {
-        let mut text_entries = vec![build_test_text_file(&["---"]); 97];
+        let mut text_entries = vec![build_test_text_file(&["---"]); 102];
         text_entries[TEXT_MOVES] = build_test_text_file(&["---", "Pound", "Vine Whip"]);
         text_entries[TEXT_ABILITIES] = build_test_text_file(&["---", "Overgrow", "Chlorophyll"]);
         text_entries[TEXT_LOCATIONS] = build_test_text_file(&["---", "Route 2"]);
         text_entries[TEXT_SPECIES] = build_test_text_file(&["---", "Bulbasaur", "Ivysaur"]);
         text_entries[TEXT_ITEMS] = build_test_text_file(&["---", "Potion"]);
+
+        let mut cat_lines = vec!["Unknown Pokémon"; 722];
+        cat_lines[1] = "Seed Pokémon";
+        cat_lines[25] = "Mouse Pokémon";
+        text_entries[98] = build_test_text_file(&cat_lines);
+
+        let mut flavor_x = vec!["A wild Pokemon found roaming across the Kalos region."; 722];
+        flavor_x[1] = "A strange seed was planted on its\nback at birth. It grows with this Pokémon.";
+        text_entries[99] = build_test_text_file(&flavor_x);
+
+        let mut flavor_y = vec!["Another wild Pokemon found across the Kalos region today."; 722];
+        flavor_y[1] = "For some time after its birth, it grows by gaining nourishment from the seed on its back.";
+        text_entries[100] = build_test_text_file(&flavor_y);
+
         let text_refs: Vec<&[u8]> = text_entries.iter().map(Vec::as_slice).collect();
         let gametext = build_test_garc(&text_refs);
 
@@ -970,8 +1074,12 @@ mod tests {
         b[0x06] = 11; // Grass
         b[0x07] = 3; // Poison
         b[0x08] = 45;
+        b[0x12] = 31; // 12.5% female
         b[0x13] = 20;
         b[0x18..0x1B].copy_from_slice(&[1, 1, 2]);
+        b[0x20] = 2; // form count
+        b[0x24..0x26].copy_from_slice(&70u16.to_le_bytes()); // 0.7 m
+        b[0x26..0x28].copy_from_slice(&69u16.to_le_bytes()); // 6.9 kg
         let personal = build_test_garc(&[&[0u8; 4][..], &ptable[..]]);
 
         let mut evo1 = [0u8; EVO_FILE_SIZE];
@@ -1031,6 +1139,15 @@ mod tests {
         assert_eq!(bulba.name, "Bulbasaur");
         assert_eq!(bulba.t1, 11);
         assert_eq!(bulba.t2, 3);
+        assert_eq!(bulba.category, "Seed Pokémon");
+        assert_eq!(
+            bulba.flavor,
+            "A strange seed was planted on its back at birth. It grows with this Pokémon."
+        );
+        assert_eq!(bulba.height_cm, 70);
+        assert_eq!(bulba.weight_hg, 69);
+        assert_eq!(bulba.form_count, 2);
+        assert_eq!(bulba.gender_ratio, 31);
         assert_eq!(bulba.evos, vec![DexEvo { sp: 2, m: 4, a: 16 }]);
         assert_eq!(bulba.learnset, vec![[1, 1], [7, 2]]);
         assert_eq!(bulba.zones, vec![0]);

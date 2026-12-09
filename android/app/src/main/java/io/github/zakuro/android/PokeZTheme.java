@@ -520,19 +520,21 @@ final class PokeZTheme {
     }
 
     static LinearLayout statBarView(Context ctx, int val, int maxVal, int colorTop, int colorBot, int heightDp) {
+        int hPx = Math.max(2, dp(ctx, heightDp));
         LinearLayout track = new LinearLayout(ctx);
         track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setMinimumHeight(hPx);
         track.setBackground(progressBarTrack(ctx, heightDp));
         float frac = Math.max(0.04f, Math.min(1f, val / (float) Math.max(1, maxVal)));
         View fill = new View(ctx);
         GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{colorBot, colorTop});
         fd.setCornerRadius(dp(ctx, heightDp));
         fill.setBackground(fd);
-        track.addView(fill, new LinearLayout.LayoutParams(0, -1, frac));
+        track.addView(fill, new LinearLayout.LayoutParams(0, hPx, frac));
         if (frac < 1f) {
-            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, -1, 1f - frac));
+            track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - frac));
         }
-        track.setLayoutParams(new LinearLayout.LayoutParams(0, dp(ctx, heightDp), 1f));
+        track.setLayoutParams(new LinearLayout.LayoutParams(0, hPx, 1f));
         return track;
     }
 
@@ -1298,6 +1300,7 @@ final class PokeZTheme {
         private final Path starPath = new Path();
         private final RectF rf = new RectF();
         private final List<String> zoneNames = new ArrayList<>();
+        private String focusedZone = null;
 
         KalosHabitatMapView(Context ctx) {
             super(ctx);
@@ -1306,6 +1309,11 @@ final class PokeZTheme {
         void setZones(List<String> locs) {
             zoneNames.clear();
             if (locs != null) zoneNames.addAll(locs);
+            invalidate();
+        }
+
+        void setFocusedZone(String loc) {
+            this.focusedZone = loc;
             invalidate();
         }
 
@@ -1454,17 +1462,49 @@ final class PokeZTheme {
                     float[] xy = kalosCoordsForZone(loc);
                     float px = xy[0] * w;
                     float py = xy[1] * h;
+                    boolean focused = focusedZone != null && focusedZone.equalsIgnoreCase(loc);
                     paint.setStyle(Paint.Style.FILL);
-                    paint.setColor(0x554ade80);
-                    canvas.drawCircle(px, py, 10f * d, paint);
-                    paint.setColor(0x7738bdf8);
-                    canvas.drawCircle(px, py, 6.8f * d, paint);
-                    paint.setColor(0xfffacc15);
-                    canvas.drawCircle(px, py, 4.2f * d, paint);
+                    if (focused) {
+                        paint.setColor(0x6600d4ff);
+                        canvas.drawCircle(px, py, 14f * d, paint);
+                        paint.setColor(0x9938bdf8);
+                        canvas.drawCircle(px, py, 9.5f * d, paint);
+                        paint.setColor(0xfffde047);
+                        canvas.drawCircle(px, py, 5.2f * d, paint);
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(2.0f * d);
+                        paint.setColor(0xffffffff);
+                        canvas.drawCircle(px, py, 8.2f * d, paint);
+                    } else {
+                        paint.setColor(0x554ade80);
+                        canvas.drawCircle(px, py, 10f * d, paint);
+                        paint.setColor(0x7738bdf8);
+                        canvas.drawCircle(px, py, 6.8f * d, paint);
+                        paint.setColor(0xfffacc15);
+                        canvas.drawCircle(px, py, 4.2f * d, paint);
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(1.3f * d);
+                        paint.setColor(0xff0f172a);
+                        canvas.drawCircle(px, py, 4.2f * d, paint);
+                    }
+                }
+                if (focusedZone != null && !focusedZone.isEmpty()) {
+                    paint.setTextSize(9.5f * d);
+                    paint.setTypeface(Typeface.DEFAULT_BOLD);
+                    paint.setTextAlign(Paint.Align.LEFT);
+                    float tw = paint.measureText(focusedZone);
+                    float padX = 6f * d;
+                    rf.set(6f * d, h - 22f * d, 6f * d + tw + padX * 2f, h - 5f * d);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(0xcc061326);
+                    canvas.drawRoundRect(rf, 5f * d, 5f * d, paint);
                     paint.setStyle(Paint.Style.STROKE);
-                    paint.setStrokeWidth(1.3f * d);
-                    paint.setColor(0xff0f172a);
-                    canvas.drawCircle(px, py, 4.2f * d, paint);
+                    paint.setStrokeWidth(1f * d);
+                    paint.setColor(0xff00d4ff);
+                    canvas.drawRoundRect(rf, 5f * d, 5f * d, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(0xffffffff);
+                    canvas.drawText(focusedZone, 6f * d + padX, h - 9.5f * d, paint);
                 }
                 String label = zoneNames.size() + (zoneNames.size() == 1 ? " HABITAT PIN" : " HABITAT PINS");
                 paint.setTextSize(9f * d);
