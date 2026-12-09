@@ -175,6 +175,13 @@ final class PokeZCompanion {
         this.dexPanel = new PokeZDexPanel(activity, false, this::renderTab);
     }
 
+    private static volatile Runnable sStandaloneRefresh;
+
+    static void refreshStandaloneQol() {
+        Runnable r = sStandaloneRefresh;
+        if (r != null) r.run();
+    }
+
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, Runnable onDismiss) {
         show(activity, p, titleId, gameRunning, gameRunning ? TAB_MAP : TAB_POKEDEX, null, onDismiss);
     }
@@ -185,6 +192,19 @@ final class PokeZCompanion {
 
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, int initialTab, Runnable onConfigChanged, Runnable onDismiss) {
         new PokeZCompanion(activity, p, titleId, gameRunning, initialTab, onConfigChanged).open(onDismiss);
+    }
+
+    static void showStandaloneGameplayOptions(
+            Activity activity,
+            Palette p,
+            String titleId,
+            boolean gameRunning,
+            Runnable onPickSaveFolder,
+            Runnable onResetSaveFolder,
+            Runnable onConfigChanged,
+            Runnable onDismiss) {
+        new PokeZCompanion(activity, p, titleId, gameRunning, TAB_GAMEPLAY, onConfigChanged)
+                .openStandaloneGameplayOptions(onPickSaveFolder, onResetSaveFolder, onDismiss);
     }
 
     private int dp(float v) {
@@ -1193,18 +1213,112 @@ final class PokeZCompanion {
     }
 
     // =========================================================================
-    // TAB 3: GAMEPLAY OPTIONS / QOL TOGGLES (04 | COMPANION — 2-COL FOLD)
+    // TAB 3: GAMEPLAY OPTIONS / QOL TOGGLES (04 | COMPANION + STANDALONE MODAL)
     // =========================================================================
-    private void renderGameplayOptionsTab() {
-        final PokeZConfig cfg = PokeZConfig.load(activity);
-        boolean wide = isWideFold();
+    private void openStandaloneGameplayOptions(
+            Runnable onPickSaveFolder, Runnable onResetSaveFolder, Runnable onDismiss) {
+        android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        int maxW = Math.min(dp(920), Math.round(dm.widthPixels * 0.94f));
+        int maxH = Math.round(dm.heightPixels * 0.92f);
 
+        FrameLayout scrim = new FrameLayout(activity);
+        scrim.setBackgroundColor(0xb0040a14);
+
+        LinearLayout modal = new LinearLayout(activity);
+        modal.setOrientation(LinearLayout.VERTICAL);
+        modal.setBackground(PokeZTheme.settingsModalBg(activity));
+        modal.setPadding(dp(18), dp(14), dp(18), dp(14));
+
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(0, 0, 0, dp(10));
+
+        header.addView(PokeZTheme.settingsGearBadgeView(activity, 34));
+
+        LinearLayout hdrText = new LinearLayout(activity);
+        hdrText.setOrientation(LinearLayout.VERTICAL);
+        TextView hdrTitle = label("GAMEPLAY OPTIONS / QOL", 16.5f, 0xffffffff, true);
+        hdrText.addView(hdrTitle);
+        TextView hdrSub = label(
+                "Touch controls, movement, progression & Sun/Moon 3D enhancements · Changes save immediately",
+                11.5f, 0xff93c5fd, false);
+        hdrText.addView(hdrSub);
+        LinearLayout.LayoutParams htlp = new LinearLayout.LayoutParams(0, -2, 1f);
+        htlp.setMarginStart(dp(12));
+        header.addView(hdrText, htlp);
+
+        final android.app.Dialog[] dlgHolder = new android.app.Dialog[1];
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("✕ Close");
+        closeBtn.setTextColor(0xffffffff);
+        closeBtn.setTextSize(12.5f);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a5f, 0xff11233b, 0xff4b7cb0, 9));
+        closeBtn.setOnClickListener(v -> {
+            if (dlgHolder[0] != null) dlgHolder[0].dismiss();
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+        clp.setMarginStart(dp(10));
+        header.addView(closeBtn, clp);
+        modal.addView(header);
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setFillViewport(true);
+        LinearLayout scrollHost = new LinearLayout(activity);
+        scrollHost.setOrientation(LinearLayout.VERTICAL);
+        scrollHost.setPadding(0, dp(2), dp(2), dp(6));
+        scroll.addView(scrollHost);
+        modal.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        FrameLayout.LayoutParams mlp = new FrameLayout.LayoutParams(maxW, maxH, Gravity.CENTER);
+        scrim.addView(modal, mlp);
+
+        Runnable rebuild = () -> {
+            int y = scroll.getScrollY();
+            scrollHost.removeAllViews();
+            populateGameplayOptions(scrollHost, onPickSaveFolder, onResetSaveFolder);
+            scroll.post(() -> scroll.scrollTo(0, y));
+        };
+        rebuild.run();
+
+        android.app.Dialog dialog = PokeZTheme.createFullscreenDialog(activity, scrim, 0x99040a14);
+        dlgHolder[0] = dialog;
+        sStandaloneRefresh = rebuild;
+        PokeZFashionDialog.setOnSmImportCompleted(rebuild);
+        dialog.setOnDismissListener(d -> {
+            sStandaloneRefresh = null;
+            PokeZFashionDialog.setOnSmImportCompleted(null);
+            if (onDismiss != null) onDismiss.run();
+        });
+        dialog.setOnKeyListener((d, code, event) -> {
+            if ((code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)
+                    && event.getAction() == KeyEvent.ACTION_UP) {
+                d.dismiss();
+                return true;
+            }
+            return false;
+        });
+        dialog.show();
+        PokeZTheme.applyFullscreenWindow(dialog.getWindow(), 0x99040a14);
+    }
+
+    private void renderGameplayOptionsTab() {
         // Top Banner Summary Card
         LinearLayout topBanner = qolSectionCard(
                 "Gameplay Options / QoL Toggles",
                 "Touch controls, movement, progression, and Sun/Moon 3D enhancements. Changes save immediately.",
                 0);
         bodyHost.addView(topBanner);
+        populateGameplayOptions(bodyHost, null, null);
+    }
+
+    private void populateGameplayOptions(
+            LinearLayout host, Runnable onPickSaveFolder, Runnable onResetSaveFolder) {
+        final PokeZConfig cfg = PokeZConfig.load(activity);
+        boolean wide = isWideFold();
 
         // 1. Virtual Controller & Speed Card
         LinearLayout ctrlCard = qolSectionCard(
@@ -1372,6 +1486,56 @@ final class PokeZCompanion {
             p.dialog(list, false);
         });
 
+        LinearLayout extSaveCard = null;
+        if (onPickSaveFolder != null) {
+            extSaveCard = qolSectionCard(
+                    "PKForge External Save Folder",
+                    "Sync raw 415 KB Gen 6 main save files automatically between launches.",
+                    8);
+            String curLabel = cfg.externalSaveLabel == null || cfg.externalSaveLabel.isEmpty()
+                    ? "Not set — using internal storage"
+                    : "Active folder: " + cfg.externalSaveLabel;
+            TextView curTv = label(curLabel, 12f,
+                    cfg.externalSaveLabel.isEmpty() ? 0xffcbd5e1 : 0xff86efac, false);
+            curTv.setPadding(0, dp(4), 0, dp(8));
+            extSaveCard.addView(curTv);
+
+            LinearLayout btnRow = new LinearLayout(activity);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            Button pickBtn = new Button(activity);
+            pickBtn.setText("Choose Folder…");
+            pickBtn.setAllCaps(false);
+            pickBtn.setTextSize(13f);
+            pickBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            pickBtn.setTextColor(0xffffffff);
+            pickBtn.setMinimumHeight(dp(42));
+            pickBtn.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff60a5fa, 9));
+            pickBtn.setOnClickListener(v -> onPickSaveFolder.run());
+            btnRow.addView(pickBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            if (onResetSaveFolder != null) {
+                Button resetBtn = new Button(activity);
+                resetBtn.setText("Reset");
+                resetBtn.setAllCaps(false);
+                resetBtn.setTextSize(13f);
+                resetBtn.setTextColor(0xffe2e8f0);
+                resetBtn.setMinimumHeight(dp(42));
+                resetBtn.setBackground(PokeZTheme.glassPanel(activity, 0xff182c4e, 0xff0f1e36, 0xff3b5b92, 1, 9));
+                resetBtn.setOnClickListener(v -> {
+                    cfg.externalSaveUri = "";
+                    cfg.externalSaveLabel = "";
+                    saveQolConfig(cfg);
+                    onResetSaveFolder.run();
+                    curTv.setText("Not set — using internal storage");
+                    curTv.setTextColor(0xffcbd5e1);
+                });
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
+                rlp.setMarginStart(dp(8));
+                btnRow.addView(resetBtn, rlp);
+            }
+            extSaveCard.addView(btnRow);
+        }
+
         if (wide) {
             LinearLayout twoCol = new LinearLayout(activity);
             twoCol.setOrientation(LinearLayout.HORIZONTAL);
@@ -1387,17 +1551,19 @@ final class PokeZCompanion {
             rightCol.setOrientation(LinearLayout.VERTICAL);
             rightCol.addView(smCard);
             rightCol.addView(challengeCard);
+            if (extSaveCard != null) rightCol.addView(extSaveCard);
             LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -2, 1f);
             rclp.setMarginStart(dp(10));
             twoCol.addView(rightCol, rclp);
 
-            bodyHost.addView(twoCol);
+            host.addView(twoCol);
         } else {
-            bodyHost.addView(ctrlCard);
-            bodyHost.addView(smCard);
-            bodyHost.addView(qolCard);
-            bodyHost.addView(trainerCard);
-            bodyHost.addView(challengeCard);
+            host.addView(ctrlCard);
+            host.addView(smCard);
+            host.addView(qolCard);
+            host.addView(trainerCard);
+            host.addView(challengeCard);
+            if (extSaveCard != null) host.addView(extSaveCard);
         }
     }
 

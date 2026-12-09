@@ -33,6 +33,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -2332,6 +2333,516 @@ final class PokeZTheme {
             paint.setStrokeWidth(Math.max(1.2f, 1.2f * density));
             paint.setColor(0xff0f172a);
             canvas.drawRoundRect(rf, inRad, inRad, paint);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    // =========================================================================
+    // FIRST-TIME SETUP, GAME SETTINGS MODAL & MAIN MENU (SCREEN 09) HELPERS
+    // =========================================================================
+
+    /** Full-bleed dark emerald-navy tech circuit & hex honeycomb backdrop for First-Time Setup. */
+    static Drawable firstTimeCircuitBackdrop(Context ctx) {
+        return new FirstTimeCircuitBackdropDrawable(ctx.getResources().getDisplayMetrics().density);
+    }
+
+    /** Glowing teal-rimmed dark-glass central card for First-Time Setup. */
+    static Drawable firstTimeGlassCard(Context ctx) {
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xeb0b1a26, 0xf207111a});
+        base.setCornerRadius(dp(ctx, 16));
+        base.setStroke(Math.max(2, dp(ctx, 1.5f)), 0xbb3ee0bd);
+        return base;
+    }
+
+    /** Glowing emerald-cyan hexagonal Z emblem for First-Time Setup. */
+    static View zygardeHexEmblemView(Context ctx, int sizeDp) {
+        Drawable custom = optionalResDrawable(ctx, "first_time_z_emblem");
+        if (custom != null) {
+            return iconView(ctx, custom, sizeDp);
+        }
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageDrawable(new ZygardeHexEmblemDrawable(ctx.getResources().getDisplayMetrics().density));
+        int px = dp(ctx, sizeDp);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        return iv;
+    }
+
+    /** Atmospheric Pokémon Z Title Screen Splash (Xerneas sapphire aurora + Yveltal crimson energy + Zygarde Z). */
+    static Drawable titleScreenSplashDrawable(Context ctx) {
+        Drawable custom = optionalResDrawable(ctx, "title_screen_splash");
+        if (custom != null) {
+            return custom;
+        }
+        return new TitleScreenSplashDrawable(ctx.getResources().getDisplayMetrics().density);
+    }
+
+    /** Translucent Gen 6 dark-glass modal backdrop for Game Settings & Standalone QoL. */
+    static GradientDrawable settingsModalBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xf2102238, 0xf7091423});
+        d.setCornerRadius(dp(ctx, 16));
+        d.setStroke(Math.max(2, dp(ctx, 1.4f)), 0xff497eb0);
+        return d;
+    }
+
+    /** Dark-glass notice banner inside Game Settings modal. */
+    static GradientDrawable settingsNoticeBannerBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xe0162d49, 0xe811243b});
+        d.setCornerRadius(dp(ctx, 10));
+        d.setStroke(Math.max(1, dp(ctx, 1f)), 0xff3b6896);
+        return d;
+    }
+
+    /** Dark-glass option row card inside Game Settings modal. */
+    static GradientDrawable settingsOptionCardBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xe6142842, 0xee0f1e33});
+        d.setCornerRadius(dp(ctx, 10));
+        d.setStroke(Math.max(1, dp(ctx, 1f)), 0xff2b4b72);
+        return d;
+    }
+
+    /** Recessed track behind segmented pills (Resolution / Tabs / Preset). */
+    static GradientDrawable settingsSegmentTrackBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0xd80b1729);
+        d.setCornerRadius(dp(ctx, 9));
+        d.setStroke(Math.max(1, dp(ctx, 1f)), 0xff31527a);
+        return d;
+    }
+
+    /** Glowing cyan active segment / tab pill. */
+    static GradientDrawable settingsSegmentActiveBg(Context ctx) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xff2876a8, 0xff164e75});
+        d.setCornerRadius(dp(ctx, 8));
+        d.setStroke(Math.max(2, dp(ctx, 1.3f)), 0xff38bdf8);
+        return d;
+    }
+
+    /** Glowing cyan circular gear icon badge for GAME SETTINGS header. */
+    static View settingsGearBadgeView(Context ctx, int sizeDp) {
+        FrameLayout badge = new FrameLayout(ctx);
+        GradientDrawable ring = new GradientDrawable();
+        ring.setShape(GradientDrawable.OVAL);
+        ring.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        ring.setColors(new int[]{0xff1c527a, 0xff0d2842});
+        ring.setGradientRadius(dp(ctx, sizeDp * 0.55f));
+        ring.setStroke(Math.max(2, dp(ctx, 1.5f)), 0xff38bdf8);
+        badge.setBackground(ring);
+        ImageView gear = iconView(ctx, ICON_SETTINGS, Math.max(14, sizeDp - 14), 0xffe0f2fe);
+        badge.addView(gear, new FrameLayout.LayoutParams(
+                dp(ctx, Math.max(14, sizeDp - 14)), dp(ctx, Math.max(14, sizeDp - 14)), Gravity.CENTER));
+        int px = dp(ctx, sizeDp);
+        badge.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        return badge;
+    }
+
+    /** Compact keycap badge + label for Settings / Main Menu controller legend. */
+    static LinearLayout keycapChip(Context ctx, String keyText, String labelText) {
+        LinearLayout chip = new LinearLayout(ctx);
+        chip.setOrientation(LinearLayout.HORIZONTAL);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView key = new TextView(ctx);
+        key.setText(keyText);
+        key.setTextColor(0xffe2e8f0);
+        key.setTextSize(10.5f);
+        key.setTypeface(Typeface.DEFAULT_BOLD);
+        key.setGravity(Gravity.CENTER);
+        boolean roundKey = keyText.length() == 1;
+        GradientDrawable kb = new GradientDrawable();
+        kb.setColor(0xff102238);
+        kb.setCornerRadius(dp(ctx, roundKey ? 10 : 5));
+        kb.setStroke(Math.max(1, dp(ctx, 1f)), 0xff5a7a9e);
+        key.setBackground(kb);
+        key.setPadding(dp(ctx, roundKey ? 6 : 6), dp(ctx, 2), dp(ctx, roundKey ? 6 : 6), dp(ctx, 2));
+        chip.addView(key);
+
+        if (labelText != null && !labelText.isEmpty()) {
+            TextView lbl = new TextView(ctx);
+            lbl.setText(labelText);
+            lbl.setTextColor(0xffcbd5e1);
+            lbl.setTextSize(11.5f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.setMarginStart(dp(ctx, 5));
+            chip.addView(lbl, lp);
+        }
+        return chip;
+    }
+
+    private static final class FirstTimeCircuitBackdropDrawable extends Drawable {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path hexPath = new Path();
+
+        FirstTimeCircuitBackdropDrawable(float density) {
+            this.density = density;
+        }
+
+        private void drawHex(Canvas c, float cx, float cy, float r, boolean fillGlow, int strokeCol, int fillCol) {
+            hexPath.reset();
+            for (int i = 0; i < 6; i++) {
+                double a = Math.toRadians(60 * i + 30);
+                float x = cx + (float) (r * Math.cos(a));
+                float y = cy + (float) (r * Math.sin(a));
+                if (i == 0) hexPath.moveTo(x, y);
+                else hexPath.lineTo(x, y);
+            }
+            hexPath.close();
+            if (fillGlow) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(fillCol);
+                c.drawPath(hexPath, paint);
+            }
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, 1.3f * density));
+            paint.setColor(strokeCol);
+            c.drawPath(hexPath, paint);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            int w = b.width();
+            int h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(0, 0, w, h,
+                    new int[]{0xff05101a, 0xff091a26, 0xff06131c}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Subtle ambient emerald/cyan corner glows
+            paint.setShader(new RadialGradient(w * 0.14f, h * 0.88f, Math.max(w, h) * 0.42f,
+                    new int[]{0x4410b981, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(new RadialGradient(w * 0.88f, h * 0.18f, Math.max(w, h) * 0.45f,
+                    new int[]{0x3d2dd4bf, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Fine dark tech grid
+            float step = Math.max(18f, 24f * density);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(0.8f, 0.7f * density));
+            paint.setColor(0x162dd4bf);
+            for (float x = 0; x < w; x += step) canvas.drawLine(x, 0, x, h, paint);
+            for (float y = 0; y < h; y += step) canvas.drawLine(0, y, w, y, paint);
+
+            // Hex clusters (bottom-left & top-right)
+            float hexR = Math.max(18f, 26f * density);
+            float dx = hexR * 1.732f;
+            float dy = hexR * 1.5f;
+            for (int row = 0; row < 4; row++) {
+                for (int col = 0; col < 4; col++) {
+                    if (row + col > 4) continue;
+                    float cx = w * 0.03f + col * dx + (row % 2) * (dx * 0.5f);
+                    float cy = h * 0.96f - row * dy;
+                    boolean lit = (row == 1 && col == 1) || (row == 0 && col == 2);
+                    drawHex(canvas, cx, cy, hexR * 0.92f, lit, lit ? 0xaa34d399 : 0x332dd4bf, 0x2610b981);
+
+                    float rx = w * 0.97f - col * dx - (row % 2) * (dx * 0.5f);
+                    float ry = h * 0.12f + row * dy;
+                    boolean litR = (row == 1 && col == 1) || (row == 2 && col == 0);
+                    drawHex(canvas, rx, ry, hexR * 0.92f, litR, litR ? 0x8834d399 : 0x2c2dd4bf, 0x2210b981);
+                }
+            }
+
+            // Crisp circuit traces
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, 1.2f * density));
+            paint.setColor(0x4434d399);
+            float[][] traces = {
+                {0.02f, 0.25f, 0.12f, 0.25f, 0.16f, 0.30f},
+                {0.05f, 0.42f, 0.14f, 0.42f, 0.19f, 0.37f},
+                {0.82f, 0.68f, 0.91f, 0.68f, 0.95f, 0.63f},
+                {0.78f, 0.85f, 0.89f, 0.85f, 0.93f, 0.90f},
+            };
+            for (float[] tr : traces) {
+                Path p = new Path();
+                p.moveTo(w * tr[0], h * tr[1]);
+                p.lineTo(w * tr[2], h * tr[3]);
+                p.lineTo(w * tr[4], h * tr[5]);
+                canvas.drawPath(p, paint);
+                paint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(w * tr[4], h * tr[5], 2.5f * density, paint);
+                paint.setStyle(Paint.Style.STROKE);
+            }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    private static final class ZygardeHexEmblemDrawable extends Drawable {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        ZygardeHexEmblemDrawable(float density) {
+            this.density = density;
+        }
+
+        private void buildHex(float cx, float cy, float r) {
+            path.reset();
+            for (int i = 0; i < 6; i++) {
+                double a = Math.toRadians(60 * i - 90);
+                float x = cx + (float) (r * Math.cos(a));
+                float y = cy + (float) (r * Math.sin(a));
+                if (i == 0) path.moveTo(x, y);
+                else path.lineTo(x, y);
+            }
+            path.close();
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            if (w <= 0 || h <= 0) return;
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            float r = Math.min(w, h) * 0.44f;
+
+            // Emerald aura halo
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new RadialGradient(cx, cy, r * 1.25f,
+                    new int[]{0x8834d399, 0x3310b981, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawCircle(cx, cy, r * 1.2f, paint);
+            paint.setShader(null);
+
+            // Outer glowing hex shield
+            buildHex(cx, cy, r);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(cx, cy - r, cx, cy + r,
+                    new int[]{0xff0e2b36, 0xff071821}, null, Shader.TileMode.CLAMP));
+            canvas.drawPath(path, paint);
+            paint.setShader(null);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(2f, 2.2f * density));
+            paint.setColor(0xff4ade80);
+            canvas.drawPath(path, paint);
+
+            // Inner honeycomb facet ring
+            buildHex(cx, cy, r * 0.78f);
+            paint.setStrokeWidth(Math.max(1f, 1.1f * density));
+            paint.setColor(0x665eead4);
+            canvas.drawPath(path, paint);
+
+            // Metallic beveled Z glyph
+            float zw = r * 0.52f;
+            float zh = r * 0.58f;
+            float bar = r * 0.18f;
+            path.reset();
+            path.moveTo(cx - zw, cy - zh);
+            path.lineTo(cx + zw, cy - zh);
+            path.lineTo(cx + zw, cy - zh + bar);
+            path.lineTo(cx - zw * 0.35f, cy + zh - bar);
+            path.lineTo(cx + zw, cy + zh - bar);
+            path.lineTo(cx + zw, cy + zh);
+            path.lineTo(cx - zw, cy + zh);
+            path.lineTo(cx - zw, cy + zh - bar);
+            path.lineTo(cx + zw * 0.35f, cy - zh + bar);
+            path.lineTo(cx - zw, cy - zh + bar);
+            path.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(cx - zw, cy - zh, cx + zw, cy + zh,
+                    new int[]{0xff86efac, 0xff22c55e, 0xff14b8a6, 0xff0d9488}, null, Shader.TileMode.CLAMP));
+            canvas.drawPath(path, paint);
+            paint.setShader(null);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, 1.8f * density));
+            paint.setColor(0xffecfdf5);
+            canvas.drawPath(path, paint);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    private static final class TitleScreenSplashDrawable extends Drawable {
+        private final float density;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        TitleScreenSplashDrawable(float density) {
+            this.density = density;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            // Deep cosmic night canvas
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(0, 0, w, h,
+                    new int[]{0xff050b18, 0xff0a1529, 0xff070d1b}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Xerneas Sapphire-Cyan Aura Rays (Left)
+            paint.setShader(new RadialGradient(w * 0.18f, h * 0.42f, Math.max(w, h) * 0.55f,
+                    new int[]{0x990284c7, 0x4438bdf8, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Yveltal Crimson-Scarlet Aura Plumes (Right)
+            paint.setShader(new RadialGradient(w * 0.84f, h * 0.44f, Math.max(w, h) * 0.55f,
+                    new int[]{0x99dc2626, 0x44f43f5e, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Zygarde Emerald Core Bloom (Center)
+            paint.setShader(new RadialGradient(w * 0.50f, h * 0.56f, Math.max(w, h) * 0.42f,
+                    new int[]{0x7710b981, 0x2a22c55e, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Dynamic geometric aurora ribbons (Xerneas cyan antlers / Yveltal crimson wings feel)
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, 2f * density));
+            for (int i = 0; i < 6; i++) {
+                float yOff = h * (0.20f + i * 0.08f);
+                paint.setColor(0x3838bdf8);
+                path.reset();
+                path.moveTo(-w * 0.05f, yOff - h * 0.12f);
+                path.quadTo(w * 0.25f, yOff + h * 0.05f, w * 0.46f, h * 0.45f);
+                canvas.drawPath(path, paint);
+
+                paint.setColor(0x38f87171);
+                path.reset();
+                path.moveTo(w * 1.05f, yOff - h * 0.10f);
+                path.quadTo(w * 0.75f, yOff + h * 0.06f, w * 0.54f, h * 0.45f);
+                canvas.drawPath(path, paint);
+            }
+
+            // Rising Zygarde Hex Cells around center-bottom
+            float cellR = Math.max(12f, 16f * density);
+            float[][] cells = {
+                {0.44f, 0.74f}, {0.50f, 0.78f}, {0.56f, 0.74f},
+                {0.47f, 0.67f}, {0.53f, 0.67f}, {0.50f, 0.60f}
+            };
+            for (float[] pt : cells) {
+                float cx = w * pt[0];
+                float cy = h * pt[1];
+                path.reset();
+                for (int k = 0; k < 6; k++) {
+                    double a = Math.toRadians(60 * k + 30);
+                    float x = cx + (float) (cellR * Math.cos(a));
+                    float y = cy + (float) (cellR * Math.sin(a));
+                    if (k == 0) path.moveTo(x, y); else path.lineTo(x, y);
+                }
+                path.close();
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0x2e22c55e);
+                canvas.drawPath(path, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, 1.2f * density));
+                paint.setColor(0x884ade80);
+                canvas.drawPath(path, paint);
+            }
+
+            // Hero Upper-Center Pokémon Z Logo Cluster
+            float logoCx = w * 0.50f;
+            float logoCy = h * 0.27f;
+            float zScale = Math.min(w, h) * 0.145f;
+
+            // Glowing emerald hex behind Z
+            path.reset();
+            for (int i = 0; i < 6; i++) {
+                double a = Math.toRadians(60 * i - 90);
+                float x = logoCx + (float) (zScale * 1.15f * Math.cos(a));
+                float y = logoCy + zScale * 0.42f + (float) (zScale * 1.15f * Math.sin(a));
+                if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+            }
+            path.close();
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0x8806201a);
+            canvas.drawPath(path, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(2f, 2.2f * density));
+            paint.setColor(0xcc34d399);
+            canvas.drawPath(path, paint);
+
+            // Stylized bold crystalline Z emblem
+            float zTop = logoCy - zScale * 0.16f;
+            float zBot = logoCy + zScale * 1.02f;
+            float zLeft = logoCx - zScale * 0.64f;
+            float zRight = logoCx + zScale * 0.64f;
+            float bar = zScale * 0.23f;
+            path.reset();
+            path.moveTo(zLeft, zTop);
+            path.lineTo(zRight, zTop);
+            path.lineTo(zRight, zTop + bar);
+            path.lineTo(logoCx - zScale * 0.18f, zBot - bar);
+            path.lineTo(zRight, zBot - bar);
+            path.lineTo(zRight, zBot);
+            path.lineTo(zLeft, zBot);
+            path.lineTo(zLeft, zBot - bar);
+            path.lineTo(logoCx + zScale * 0.18f, zTop + bar);
+            path.lineTo(zLeft, zTop + bar);
+            path.close();
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(zLeft, zTop, zRight, zBot,
+                    new int[]{0xffbbf7d0, 0xff22c55e, 0xff06b6d4, 0xff16a34a}, null, Shader.TileMode.CLAMP));
+            canvas.drawPath(path, paint);
+            paint.setShader(null);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(2f, 2.5f * density));
+            paint.setColor(0xff0f172a);
+            canvas.drawPath(path, paint);
+            paint.setStrokeWidth(Math.max(1f, 1.2f * density));
+            paint.setColor(0xeeecfdf5);
+            canvas.drawPath(path, paint);
+
+            // Wordmark "POKÉMON" above the Z
+            paint.setStyle(Paint.Style.FILL_AND_STROKE);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC));
+            float textSize = Math.max(26f * density, Math.min(w, h) * 0.095f);
+            paint.setTextSize(textSize);
+            float titleY = logoCy - zScale * 0.34f;
+            // Royal navy outline + bright gold fill
+            paint.setColor(0xff1d4ed8);
+            paint.setStrokeWidth(textSize * 0.17f);
+            paint.setStyle(Paint.Style.STROKE);
+            canvas.drawText("Pokémon", logoCx, titleY, paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(logoCx, titleY - textSize, logoCx, titleY,
+                    new int[]{0xfffef08a, 0xfffacc15, 0xffeab308}, null, Shader.TileMode.CLAMP));
+            canvas.drawText("Pokémon", logoCx, titleY, paint);
+            paint.setShader(null);
+
+            // Subtle bottom vignette for crisp foreground cards
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(0, h * 0.55f, 0, h,
+                    new int[]{0x00040914, 0xc8040914}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(0, h * 0.55f, w, h, paint);
+            paint.setShader(null);
         }
 
         @Override public void setAlpha(int alpha) {}
