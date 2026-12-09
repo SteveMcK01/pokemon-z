@@ -9,6 +9,7 @@ static PENDING_RAW_BOTTOM: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_MENU: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_SUBMENU_LAUNCHED: AtomicBool = AtomicBool::new(false);
 static SHEET3_MODE: AtomicU8 = AtomicU8::new(0); // 0=None, 1=PssOffline, 2=Amie, 3=SuperTrainingHub
+static PENDING_SUBSCREEN_TAB_SYNC: AtomicU8 = AtomicU8::new(0);
 static AMIE_STITCHED: AtomicBool = AtomicBool::new(false);
 static ARENA_TOP_HUD: AtomicBool = AtomicBool::new(true);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
@@ -80,6 +81,62 @@ pub fn request_sheet3_mode(mode: u8) {
 
 pub fn sheet3_mode() -> u8 {
     SHEET3_MODE.load(Ordering::Acquire)
+}
+
+pub fn request_subscreen_tab_sync(mode: u8) {
+    PENDING_SUBSCREEN_TAB_SYNC.store(mode.min(3), Ordering::Release);
+}
+
+pub fn take_subscreen_tab_sync() -> u8 {
+    PENDING_SUBSCREEN_TAB_SYNC.swap(0, Ordering::AcqRel)
+}
+
+/// Samples an 8x6 grid across `x in [25%, 75%]`, `y in [28%, 68%]` of an RGBA8 3DS bottom-screen
+/// frame to identify which Overworld bottom tab is currently active: `1=PSS`, `2=Amie`, `3=Super Training`.
+pub fn classify_overworld_subscreen_rgba(pixels: &[u8], width: u32, height: u32) -> Option<u8> {
+    if width < 8 || height < 8 || pixels.len() < (width as usize * height as usize * 4) {
+        return None;
+    }
+    let mut votes = [0u32; 4]; // [unused, pss, amie, st]
+    for gy in 0..6u32 {
+        let py = ((height as f32) * (0.28 + (gy as f32 / 5.0) * 0.40))
+            .round()
+            .clamp(0.0, (height - 1) as f32) as u32;
+        for gx in 0..8u32 {
+            let px = ((width as f32) * (0.25 + (gx as f32 / 7.0) * 0.50))
+                .round()
+                .clamp(0.0, (width - 1) as f32) as u32;
+            let off = ((py * width + px) * 4) as usize;
+            let r = pixels[off] as i32;
+            let g = pixels[off + 1] as i32;
+            let b = pixels[off + 2] as i32;
+            if r > 165 && g > 125 && b < 115 && r > b + 45 {
+                votes[1] += 1; // PSS yellow/gold
+            } else if r > 150 && b > 90 && r > g + 18 && r >= b {
+                votes[2] += 1; // Amie pink/rose
+            } else if b > 145 && b > r + 35 && g > 65 {
+                votes[3] += 1; // Super Training blue/cyan
+            }
+        }
+    }
+    let mut ranked = [(1u8, votes[1]), (2u8, votes[2]), (3u8, votes[3])];
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    if ranked[0].1 >= 6 && ranked[0].1 > ranked[1].1 {
+        Some(ranked[0].0)
+    } else {
+        None
+    }
+}
+
+/// Chooses the shortest 3-tab carousel direction (`true = right`, `false = left`) from `current`
+/// to `desired`, where `1=PSS`, `2=Amie`, `3=Super Training` (XY order: Amie <-> ST <-> PSS).
+pub fn choose_subscreen_tab_arrow(current: u8, desired: u8) -> Option<bool> {
+    match (current, desired) {
+        (c, d) if c == d => None,
+        (2, 3) | (3, 1) | (1, 2) => Some(true),
+        (3, 2) | (1, 3) | (2, 1) => Some(false),
+        _ => None,
+    }
 }
 
 pub fn toggle_amie_stitched() -> bool {
@@ -158,6 +215,7 @@ pub fn publish_ui_state(
     macro_busy: bool,
     scene: SceneKind,
     fly_mode: bool,
+    raw_overworld: bool,
 ) {
     let bits = ((in_battle as u32) << 0)
         | ((x_menu_open as u32) << 1)
@@ -166,7 +224,8 @@ pub fn publish_ui_state(
         | ((scene.code() & 0xF) << 4)
         | ((fly_mode as u32) << 8)
         | ((amie_stitched() as u32) << 9)
-        | ((arena_top_hud() as u32) << 10);
+        | ((arena_top_hud() as u32) << 10)
+        | ((raw_overworld as u32) << 11);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -349,6 +408,7 @@ impl OneScreenState {
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
         SHEET3_MODE.store(0, Ordering::Release);
+        PENDING_SUBSCREEN_TAB_SYNC.store(0, Ordering::Release);
         AMIE_STITCHED.store(false, Ordering::Release);
         ARENA_TOP_HUD.store(true, Ordering::Release);
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
@@ -564,6 +624,7 @@ pub fn effective_display(
     sub_visible: bool,
     aspect_override: Option<f32>,
     scene: SceneKind,
+    raw_overworld: bool,
 ) -> Advanced {
     if !cfg.one_screen_mode {
         return base.clone();
@@ -579,25 +640,22 @@ pub fn effective_display(
             .clamp(32.0, 64.0)
             .round() as i32;
         out.bottom_x = 0;
-        out.bottom_y = 8;
+        out.bottom_y = if scene == SceneKind::TownMap || !raw_overworld {
+            8
+        } else {
+            2
+        };
         out.bottom_size = size_pct;
         return out;
     }
 
+    if let Some(target_aspect) = aspect_override {
+        out.top_width = (240.0 * target_aspect).clamp(200.0, 640.0);
+    }
+
     if scene == SceneKind::SuperTrainingArena && cfg.native_gen6_ui {
-        if arena_top_hud() {
-            out.layout = Layout::Custom;
-            out.swap_screens = true;
-            out.top_x = 0;
-            out.top_y = 0;
-            out.top_size = 100;
-            out.bottom_x = 30;
-            out.bottom_y = 0;
-            out.bottom_size = 40;
-        } else {
-            out.layout = Layout::BottomOnly;
-            out.swap_screens = false;
-        }
+        out.layout = Layout::TopOnly;
+        out.swap_screens = false;
         return out;
     }
 
@@ -614,9 +672,6 @@ pub fn effective_display(
     }
 
     let in_battle = scene == SceneKind::Battle || crate::pokexy_live::live_in_battle();
-    if let Some(target_aspect) = aspect_override {
-        out.top_width = (240.0 * target_aspect).clamp(200.0, 640.0);
-    }
 
     if !sub_visible {
         let w = ww.max(1) as f32;
@@ -886,32 +941,36 @@ mod tests {
 
         // Offline PSS & Super Training Hub use zero-overlap left-anchored 4:3 split
         for scene in [SceneKind::PssOffline, SceneKind::SuperTrainingHub] {
-            let d = effective_display(&base, 2208, 1768, &cfg, true, None, scene);
+            let d = effective_display(&base, 2208, 1768, &cfg, true, None, scene, true);
             assert_eq!(d.layout, Layout::Custom);
             assert_eq!(d.top_size, 0);
-            assert_eq!((d.bottom_x, d.bottom_y, d.bottom_size), (0, 8, 64));
+            assert_eq!((d.bottom_x, d.bottom_y, d.bottom_size), (0, 2, 64));
+
+            let sub = effective_display(&base, 2208, 1768, &cfg, true, None, scene, false);
+            assert_eq!((sub.bottom_x, sub.bottom_y, sub.bottom_size), (0, 8, 64));
         }
 
-        // Super Training Arena defaults to full-bleed swapped shooter + centered top-HUD
-        ARENA_TOP_HUD.store(true, Ordering::Release);
-        let arena = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::SuperTrainingArena);
-        assert_eq!(arena.layout, Layout::Custom);
-        assert!(arena.swap_screens);
-        assert_eq!((arena.top_size, arena.bottom_x, arena.bottom_y, arena.bottom_size), (100, 30, 0, 40));
-
-        // Toggling Arena Top HUD off gives pure BottomOnly
-        assert!(!toggle_arena_top_hud());
-        let arena_no_hud = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::SuperTrainingArena);
-        assert_eq!(arena_no_hud.layout, Layout::BottomOnly);
-        assert!(!arena_no_hud.swap_screens);
-        ARENA_TOP_HUD.store(true, Ordering::Release);
+        // Super Training Arena renders full-screen TopOnly (with optional camera aspect width)
+        let arena = effective_display(
+            &base,
+            2208,
+            1768,
+            &cfg,
+            true,
+            Some(2208.0 / 1768.0),
+            SceneKind::SuperTrainingArena,
+            false,
+        );
+        assert_eq!(arena.layout, Layout::TopOnly);
+        assert!(!arena.swap_screens);
+        assert!((arena.top_width - 240.0 * (2208.0 / 1768.0)).abs() < 0.1);
 
         // Amie defaults to BottomOnly (1:1 Playroom), and Stitched toggles Stacked(gap=0) for minigames
         AMIE_STITCHED.store(false, Ordering::Release);
-        let amie = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Amie);
+        let amie = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Amie, false);
         assert_eq!(amie.layout, Layout::BottomOnly);
         assert!(toggle_amie_stitched());
-        let amie_stitched = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Amie);
+        let amie_stitched = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Amie, false);
         assert_eq!(amie_stitched.layout, Layout::Stacked);
         assert_eq!(amie_stitched.screen_gap, 0);
         AMIE_STITCHED.store(false, Ordering::Release);
@@ -928,7 +987,37 @@ mod tests {
         st.update_cros(["DllSparring"], true);
         assert_eq!(st.effective_scene(), SceneKind::SuperTrainingArena);
         assert!(st.effective_touch_visible(&cfg));
+
+        // publish_ui_state encodes raw_overworld on bit 11
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true);
+        assert_ne!(ui_state_bits() & (1 << 11), 0);
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, false);
+        assert_eq!(ui_state_bits() & (1 << 11), 0);
         st.reset();
+    }
+
+    #[test]
+    fn classifies_overworld_subscreen_colors_and_chooses_shortest_arrow() {
+        let make_frame = |r: u8, g: u8, b: u8| {
+            let mut px = vec![0u8; 320 * 240 * 4];
+            for chunk in px.chunks_exact_mut(4) {
+                chunk[0] = r;
+                chunk[1] = g;
+                chunk[2] = b;
+                chunk[3] = 255;
+            }
+            px
+        };
+        assert_eq!(classify_overworld_subscreen_rgba(&make_frame(230, 190, 50), 320, 240), Some(1));
+        assert_eq!(classify_overworld_subscreen_rgba(&make_frame(220, 140, 165), 320, 240), Some(2));
+        assert_eq!(classify_overworld_subscreen_rgba(&make_frame(35, 130, 220), 320, 240), Some(3));
+        assert_eq!(classify_overworld_subscreen_rgba(&make_frame(0, 0, 0), 320, 240), None);
+
+        assert_eq!(choose_subscreen_tab_arrow(1, 1), None);
+        assert_eq!(choose_subscreen_tab_arrow(2, 3), Some(true));
+        assert_eq!(choose_subscreen_tab_arrow(3, 1), Some(true));
+        assert_eq!(choose_subscreen_tab_arrow(1, 3), Some(false));
+        assert_eq!(choose_subscreen_tab_arrow(2, 1), Some(false));
     }
 
     #[test]
@@ -1038,17 +1127,17 @@ mod tests {
         let mut cfg = PokeZConfig::default();
 
         // Hidden -> TopOnly with optional full-screen aspect width
-        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25), SceneKind::Overworld);
+        let hidden = effective_display(&base, 2160, 1848, &cfg, false, Some(1.25), SceneKind::Overworld, true);
         assert_eq!(hidden.layout, Layout::TopOnly);
         assert_eq!(hidden.top_width, 300.0);
         assert!(!hidden.swap_screens);
 
         // Overworld on Fold (5:3 top without vertical full-screen aspect) -> stays centered TopOnly
-        let overworld_fold = effective_display(&base, 2160, 1848, &cfg, false, None, SceneKind::Overworld);
+        let overworld_fold = effective_display(&base, 2160, 1848, &cfg, false, None, SceneKind::Overworld, true);
         assert_eq!(overworld_fold.layout, Layout::TopOnly);
 
         // Battle on Fold unfolded (2160x1848) -> top-aligned Custom with bottom hidden, clearing bottom bar for UI
-        let battle_fold = effective_display(&base, 2160, 1848, &cfg, false, None, SceneKind::Battle);
+        let battle_fold = effective_display(&base, 2160, 1848, &cfg, false, None, SceneKind::Battle, false);
         assert_eq!(battle_fold.layout, Layout::Custom);
         assert_eq!((battle_fold.top_x, battle_fold.top_y, battle_fold.top_size), (0, 0, 100));
         assert_eq!(battle_fold.bottom_size, 0);
@@ -1059,7 +1148,7 @@ mod tests {
         assert_eq!(crate::geometry::touch(&battle_fold, 2160, 1848, 1080.0, 1600.0), None);
 
         // Battle on wider Fold inner screen (2208x1768) keeps full-width edge-to-edge (no pillarboxes) flush at top
-        let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::Battle);
+        let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::Battle, false);
         assert_eq!(battle_wide_fold.layout, Layout::Custom);
         assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (0, 0, 100));
         let wide_fold_places = crate::geometry::places(&battle_wide_fold, 2208, 1768, false);
@@ -1068,46 +1157,46 @@ mod tests {
         assert!((wide_fold_places[0].0.width - 2208.0).abs() < 0.01);
 
         // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
-        let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, SceneKind::Battle);
+        let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, SceneKind::Battle, false);
         assert_eq!(battle_wide.layout, Layout::TopOnly);
 
         // Floating Sheet on Z Fold unfolded: clears bottom pill bar and side buttons
-        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0), SceneKind::Overworld);
+        let fold = effective_display(&base, 2160, 1848, &cfg, true, Some(2160.0 / 1848.0), SceneKind::Overworld, true);
         assert_eq!(fold.layout, Layout::Custom);
         assert_eq!((fold.top_x, fold.top_y, fold.top_size), (0, 0, 100));
         assert_eq!((fold.bottom_x, fold.bottom_size), (31, 38));
         assert!(fold.bottom_y <= 52);
 
         // Floating Sheet on 20:9 wide phone without aspect override centers top
-        let wide = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::Overworld);
+        let wide = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::Overworld, true);
         assert_eq!(wide.layout, Layout::Custom);
         assert!(wide.top_x > 0 && wide.bottom_size == 34 && wide.bottom_x == 33);
 
         // With aspect override on wide phone, top stretches edge-to-edge
-        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0), SceneKind::Overworld);
+        let wide_fs = effective_display(&base, 2400, 1080, &cfg, true, Some(2400.0 / 1080.0), SceneKind::Overworld, true);
         assert_eq!(wide_fs.top_x, 0);
 
         // Floating Sheet on Portrait
-        let port = effective_display(&base, 1080, 2400, &cfg, true, None, SceneKind::Overworld);
+        let port = effective_display(&base, 1080, 2400, &cfg, true, None, SceneKind::Overworld, true);
         assert_eq!(port.layout, Layout::Custom);
         assert_eq!((port.bottom_x, port.bottom_y, port.bottom_size), (9, 36, 82));
 
         // Large Top Split & Full Swap
         cfg.one_screen_sub_style = 1;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, SceneKind::Overworld).layout, Layout::LargeTop);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, SceneKind::Overworld, true).layout, Layout::LargeTop);
         cfg.one_screen_sub_style = 2;
-        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, SceneKind::Overworld).layout, Layout::BottomOnly);
+        assert_eq!(effective_display(&base, 2160, 1848, &cfg, true, None, SceneKind::Overworld, true).layout, Layout::BottomOnly);
 
         // Town Map Option 2 Fixed Split + Bottom Bar bounds (Fold unfolded & 20:9 wide phone)
         cfg.one_screen_sub_style = 0;
-        let tm_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::TownMap);
+        let tm_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::TownMap, false);
         assert_eq!(tm_fold.layout, Layout::Custom);
         assert_eq!(tm_fold.top_size, 0);
         assert_eq!((tm_fold.bottom_x, tm_fold.bottom_y, tm_fold.bottom_size), (0, 8, 64));
         let (rx, ry, rw, rh) = compute_custom_bottom_rect(&tm_fold, 2208, 1768);
         assert!(rx == 0 && ry > 100 && rw > 1380 && rx + rw <= 1450 && ry + rh < 1260);
 
-        let tm_phone = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::TownMap);
+        let tm_phone = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::TownMap, false);
         let (px, py, pw, ph) = compute_custom_bottom_rect(&tm_phone, 2400, 1080);
         assert!(px == 0 && py > 60 && pw > 850 && px + pw <= 1050 && py + ph < 850);
     }

@@ -99,11 +99,30 @@ pub fn orientation(settings: &Advanced) -> ScreenOrientation {
     }
 }
 pub fn touch(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Option<(u16, u16)> {
+    touch_in_screen(settings, width, height, x, y, |shown| shown == Shown::Bottom)
+}
+
+/// Maps touches landing on the rendered Top screen (including `Shown::Both`) directly to
+/// 3DS bottom-screen touch coordinates `(0..=319, 0..=239)` for full-screen Super Training aiming.
+pub fn touch_top_as_bottom(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Option<(u16, u16)> {
+    touch_in_screen(settings, width, height, x, y, |shown| {
+        matches!(shown, Shown::Top | Shown::Both)
+    })
+}
+
+fn touch_in_screen(
+    settings: &Advanced,
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+    matches_screen: impl Fn(Shown) -> bool,
+) -> Option<(u16, u16)> {
     let orientation = orientation(settings);
     places(settings, width, height, true)
         .into_iter()
         .find_map(|(v, shown)| {
-            (shown == Shown::Bottom)
+            matches_screen(shown)
                 .then(|| {
                     if orientation == ScreenOrientation::North {
                         return crate::transform::touch(x, y, [v.x, v.y, v.width, v.height]);
@@ -419,5 +438,26 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn touch_top_as_bottom_maps_top_only_viewport_into_bottom_touch_space() {
+        let settings = Advanced {
+            layout: Layout::TopOnly,
+            stretch: true,
+            ..Advanced::default()
+        };
+        assert_eq!(touch(&settings, 1280, 720, 640.0, 360.0), None);
+        assert_eq!(
+            touch_top_as_bottom(&settings, 1280, 720, 640.0, 360.0),
+            Some((160, 120))
+        );
+        assert_eq!(
+            touch_top_as_bottom(&settings, 1280, 720, 2.0, 2.0),
+            Some((0, 0))
+        );
+        assert_eq!(
+            touch_top_as_bottom(&settings, 1280, 720, 1278.0, 718.0),
+            Some((319, 239))
+        );
     }
 }

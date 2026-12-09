@@ -147,14 +147,24 @@ impl Surface {
             self.window.0.height().max(1) as u32,
         );
     }
-    fn touch(&self, x: f32, y: f32) -> Option<(u16, u16)> {
-        geometry::touch(
-            &self.settings,
-            self.window.0.width().max(1) as u32,
-            self.window.0.height().max(1) as u32,
-            x,
-            y,
-        )
+    fn touch(&self, x: f32, y: f32, top_as_bottom: bool) -> Option<(u16, u16)> {
+        if top_as_bottom {
+            geometry::touch_top_as_bottom(
+                &self.settings,
+                self.window.0.width().max(1) as u32,
+                self.window.0.height().max(1) as u32,
+                x,
+                y,
+            )
+        } else {
+            geometry::touch(
+                &self.settings,
+                self.window.0.width().max(1) as u32,
+                self.window.0.height().max(1) as u32,
+                x,
+                y,
+            )
+        }
     }
     fn present(
         &mut self,
@@ -348,6 +358,7 @@ impl Input {
         touch_ctrl: &mut TouchController,
         pz_cfg: &PokeZConfig,
         touch_vis: bool,
+        top_as_bottom: bool,
     ) {
         let Ok(mut events) = app.input_events_iter() else {
             return;
@@ -459,7 +470,7 @@ impl Input {
                         }
                         let pos = touch_ctrl
                             .stylus_window_pos()
-                            .and_then(|(x, y)| surface.and_then(|s| s.touch(x, y)));
+                            .and_then(|(x, y)| surface.and_then(|s| s.touch(x, y, top_as_bottom)));
                         self.finger = None;
                         self.state.touch = pos;
                         self.latched_touch = pos.or(self.latched_touch);
@@ -641,6 +652,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut last_display_key = None;
     let mut ff_active = false;
     let mut prev_open_battle_tap = false;
+    let mut subscreen_sync: Option<(u8, u8, u8)> = None;
     let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
     if !launch.rooms {
@@ -852,9 +864,26 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     audio = None;
                 }
                 MainEvent::InputAvailable => {
-                    touch_ctrl.set_rail_visible(!one_screen.x_menu_open());
+                    let eff_scene = one_screen.effective_scene();
+                    let arena_mode = eff_scene == one_screen::SceneKind::SuperTrainingArena
+                        && pz_cfg.one_screen_mode
+                        && pz_cfg.native_gen6_ui;
+                    touch_ctrl.set_rail_visible(
+                        !one_screen.x_menu_open()
+                            && eff_scene != one_screen::SceneKind::TownMap
+                            && !eff_scene.is_sheet3_scene(),
+                    );
+                    touch_ctrl.set_arena_stick_only(arena_mode);
                     let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
-                    input.read(app, surface.as_ref(), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis);
+                    input.read(
+                        app,
+                        surface.as_ref(),
+                        &settings,
+                        &mut touch_ctrl,
+                        &pz_cfg,
+                        eff_touch_vis,
+                        arena_mode,
+                    );
                     apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
                 }
                 MainEvent::RedrawNeeded { .. } => {
@@ -863,11 +892,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         let safe = bridge::safe_rect(ww, wh);
                         let sub_visible = one_screen.bottom_visible(&pz_cfg);
                         let eff_scene = one_screen.effective_scene();
+                        let raw_overworld = one_screen.scene() == one_screen::SceneKind::Overworld;
+                        let arena_mode = eff_scene == one_screen::SceneKind::SuperTrainingArena
+                            && pz_cfg.one_screen_mode
+                            && pz_cfg.native_gen6_ui;
                         touch_ctrl.set_rail_visible(
                             !one_screen.x_menu_open()
                                 && eff_scene != one_screen::SceneKind::TownMap
                                 && !eff_scene.is_sheet3_scene(),
                         );
+                        touch_ctrl.set_arena_stick_only(arena_mode);
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
                             let desired = one_screen::effective_display(
@@ -878,6 +912,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 sub_visible,
                                 active_aspect,
                                 eff_scene,
+                                raw_overworld,
                             );
                             if eff_scene.is_split_left_43() {
                                 let (rx, ry, rw, rh) = one_screen::compute_custom_bottom_rect(
@@ -893,6 +928,21 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                     ww as i32,
                                     wh as i32,
                                 );
+                            } else if eff_scene == one_screen::SceneKind::Amie {
+                                if let Some((v, _)) =
+                                    geometry::places(&desired, ww as u32, wh as u32, false)
+                                        .into_iter()
+                                        .find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom)
+                                {
+                                    one_screen::publish_town_map_rect(
+                                        v.x.round() as i32,
+                                        v.y.round() as i32,
+                                        v.width.round() as i32,
+                                        v.height.round() as i32,
+                                        ww as i32,
+                                        wh as i32,
+                                    );
+                                }
                             }
                             let key = display_key(&desired);
                             if last_display_key != Some(key) {
@@ -1056,6 +1106,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     active_aspect = None;
                     last_display_key = None;
                     prev_open_battle_tap = false;
+                    subscreen_sync = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                     next_frame = Instant::now();
@@ -1418,8 +1469,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
+        let arena_mode = one_screen.effective_scene() == one_screen::SceneKind::SuperTrainingArena
+            && pz_cfg.one_screen_mode
+            && pz_cfg.native_gen6_ui;
+        touch_ctrl.set_arena_stick_only(arena_mode);
         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
-        input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis);
+        input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis, arena_mode);
         apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
         let motion = if settings.motion_enabled {
             sensors.as_mut().and_then(|s| s.sample(rotation))
@@ -1519,6 +1574,38 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         ) {
             platform::message(app, &msg);
         }
+        let sync_req = one_screen::take_subscreen_tab_sync();
+        if sync_req != 0 {
+            subscreen_sync = Some((sync_req, 3, if field_ctrl.is_macro_busy() { 22 } else { 3 }));
+        }
+        if one_screen::sheet3_mode() == 0 || in_battle {
+            subscreen_sync = None;
+        } else if let Some((desired, retries, cooldown)) = subscreen_sync {
+            if one_screen.scene() == one_screen::SceneKind::Overworld && !field_ctrl.is_macro_busy() {
+                if cooldown > 0 {
+                    subscreen_sync = Some((desired, retries, cooldown - 1));
+                } else {
+                    let bottom = system.read_screen_scaled(Screen::Bottom);
+                    let detected =
+                        one_screen::classify_overworld_subscreen_rgba(&bottom.0, bottom.1, bottom.2);
+                    if detected == Some(desired) {
+                        subscreen_sync = None;
+                    } else if retries > 0 {
+                        let go_right = if retries == 1 {
+                            true
+                        } else {
+                            detected
+                                .and_then(|c| one_screen::choose_subscreen_tab_arrow(c, desired))
+                                .unwrap_or(true)
+                        };
+                        pokexy_field::request_ui_action(if go_right { 55 } else { 54 });
+                        subscreen_sync = Some((desired, retries - 1, 28));
+                    } else {
+                        subscreen_sync = None;
+                    }
+                }
+            }
+        }
         field_ctrl.apply_macro_input(&mut configured, user_active);
         if one_screen.scene() == one_screen::SceneKind::TownMap {
             if let Some((tx, ty)) = configured.touch {
@@ -1527,6 +1614,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         one_screen.drain_requests();
         let eff_scene = one_screen.effective_scene();
+        let raw_overworld = one_screen.scene() == one_screen::SceneKind::Overworld;
         one_screen::publish_ui_state(
             in_battle,
             one_screen.x_menu_open(),
@@ -1534,6 +1622,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             field_ctrl.is_macro_busy(),
             eff_scene,
             field_ctrl.is_fly_mode_active(),
+            raw_overworld,
         );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
@@ -1677,6 +1766,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let safe = bridge::safe_rect(ww, wh);
             let sub_visible = one_screen.bottom_visible(&pz_cfg);
             let eff_scene = one_screen.effective_scene();
+            let raw_overworld = one_screen.scene() == one_screen::SceneKind::Overworld;
             if second.is_none() {
                 let desired = one_screen::effective_display(
                     &geometry::display(&settings, false, false),
@@ -1686,11 +1776,26 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     sub_visible,
                     active_aspect,
                     eff_scene,
+                    raw_overworld,
                 );
                 if eff_scene.is_split_left_43() {
                     let (rx, ry, rw, rh) =
                         one_screen::compute_custom_bottom_rect(&desired, ww as u32, wh as u32);
                     one_screen::publish_town_map_rect(rx, ry, rw, rh, ww as i32, wh as i32);
+                } else if eff_scene == one_screen::SceneKind::Amie {
+                    if let Some((v, _)) = geometry::places(&desired, ww as u32, wh as u32, false)
+                        .into_iter()
+                        .find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom)
+                    {
+                        one_screen::publish_town_map_rect(
+                            v.x.round() as i32,
+                            v.y.round() as i32,
+                            v.width.round() as i32,
+                            v.height.round() as i32,
+                            ww as i32,
+                            wh as i32,
+                        );
+                    }
                 }
                 let key = display_key(&desired);
                 if last_display_key != Some(key) {
@@ -1702,6 +1807,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 !one_screen.x_menu_open()
                     && eff_scene != one_screen::SceneKind::TownMap
                     && !eff_scene.is_sheet3_scene(),
+            );
+            touch_ctrl.set_arena_stick_only(
+                eff_scene == one_screen::SceneKind::SuperTrainingArena
+                    && pz_cfg.one_screen_mode
+                    && pz_cfg.native_gen6_ui,
             );
             match s.present(
                 system,

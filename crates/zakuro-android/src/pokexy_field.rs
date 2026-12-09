@@ -859,18 +859,20 @@ impl FieldAndBattleController {
                 }
                 48..=50 => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
+                    let in_submenu = (crate::one_screen::ui_state_bits() & (1 << 11)) == 0;
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
                     let mode = (ui_act - 47) as u8; // 48->1 (PSS), 49->2 (Amie), 50->3 (SuperTrainingHub)
                     crate::one_screen::request_sheet3_mode(mode);
-                    if was_x_open {
+                    crate::one_screen::request_subscreen_tab_sync(mode);
+                    if was_x_open || in_submenu {
                         self.macro_queue.clear();
                         self.macro_queue.extend(build_button_tap_macro(PadState::B));
                     }
                     toast = Some(match ui_act {
-                        48 => "Opened Offline PSS · Tap L/R tabs to browse O-Powers & Holo Caster".to_owned(),
-                        49 => "Opened Pokémon-Amie · Tap top arrows if switching from PSS/ST".to_owned(),
-                        _ => "Opened Super Training Hub · Tap top arrows if switching from PSS/Amie".to_owned(),
+                        48 => "Opening Offline PSS…".to_owned(),
+                        49 => "Opening Pokémon-Amie…".to_owned(),
+                        _ => "Opening Super Training Hub…".to_owned(),
                     });
                 }
                 53 => {
@@ -904,8 +906,13 @@ impl FieldAndBattleController {
                 }
                 58 => {
                     self.macro_queue.clear();
-                    self.macro_queue.extend(build_touch_tap_macro((160, 220)));
-                    toast = Some("Selecting Regimen…".to_owned());
+                    self.macro_queue.extend(build_touch_tap_macro((28, 174)));
+                    toast = Some("Opening Super Training Regimens…".to_owned());
+                }
+                59 => {
+                    self.macro_queue.clear();
+                    self.macro_queue.extend(build_touch_tap_macro((288, 178)));
+                    toast = Some("Returning to Super Training…".to_owned());
                 }
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();

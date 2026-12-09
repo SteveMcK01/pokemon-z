@@ -237,6 +237,7 @@ pub struct TouchController {
     skates_mode: bool,
     dpad_mode: bool,
     rail_visible: bool,
+    arena_stick_only: bool,
     stylus_xy: Option<(f32, f32)>,
     pending_actions: TouchActions,
     layout: TouchLayout,
@@ -252,6 +253,7 @@ impl Default for TouchController {
             skates_mode: false,
             dpad_mode: false,
             rail_visible: true,
+            arena_stick_only: false,
             stylus_xy: None,
             pending_actions: TouchActions::default(),
             layout: TouchLayout::default(),
@@ -342,6 +344,10 @@ impl TouchController {
         self.rail_visible = visible;
     }
 
+    pub fn set_arena_stick_only(&mut self, only: bool) {
+        self.arena_stick_only = only;
+    }
+
     pub fn update_layout(&mut self, ww: f32, wh: f32, safe: [f32; 4], cfg: &PokeZConfig) {
         self.layout = TouchLayout::compute(ww, wh, safe, cfg.touch_scale);
     }
@@ -369,11 +375,12 @@ impl TouchController {
             if hit_circle(&l.dpad, x, y, 1.28) {
                 return FingerRole::Movement;
             }
-            if l.face.iter().any(|c| hit_circle(c, x, y, 1.20))
-                || hit_rect(&l.l_btn, x, y, 10.0)
-                || hit_rect(&l.r_btn, x, y, 10.0)
-                || hit_rect(&l.select_btn, x, y, 10.0)
-                || hit_rect(&l.start_btn, x, y, 10.0)
+            if !self.arena_stick_only
+                && (l.face.iter().any(|c| hit_circle(c, x, y, 1.20))
+                    || hit_rect(&l.l_btn, x, y, 10.0)
+                    || hit_rect(&l.r_btn, x, y, 10.0)
+                    || hit_rect(&l.select_btn, x, y, 10.0)
+                    || hit_rect(&l.start_btn, x, y, 10.0))
             {
                 return FingerRole::FaceOrShoulder;
             }
@@ -474,7 +481,11 @@ impl TouchController {
                     }
                 }
                 FingerRole::Movement if touch_visible => {
-                    if self.dpad_mode {
+                    if self.arena_stick_only {
+                        let v = eval_circle_pad(&l.cpad, f.x, f.y);
+                        joy_vis = v;
+                        circle = Some(v);
+                    } else if self.dpad_mode {
                         if hit_circle(&l.dpad, f.x, f.y, 1.45) {
                             mask |= eval_dpad(&l.dpad, f.x, f.y);
                         }
@@ -650,8 +661,9 @@ impl TouchController {
         }
 
         if touch_vis {
-            // 4-way D-Pad (shown only when toggled to D-Pad mode; otherwise Poké Ball Joystick renders below)
-            if self.dpad_mode {
+            let show_dpad = !self.arena_stick_only && self.dpad_mode;
+            // 4-way D-Pad (shown only when toggled to D-Pad mode outside Arena; otherwise Poké Ball Joystick renders below)
+            if show_dpad {
                 let cx = l.dpad.cx;
                 let cy = l.dpad.cy;
                 let r = l.dpad.r;
@@ -714,8 +726,8 @@ impl TouchController {
                 );
             }
 
-            // Face buttons: glossy translucent glass orbs A, B, X, Y (matches db3c56e0.jpg)
-            {
+            // Face buttons: glossy translucent glass orbs A, B, X, Y (hidden in Arena stick-only mode)
+            if !self.arena_stick_only {
                 const FACE_BITS: [u32; 4] = [bits::A, bits::B, bits::X, bits::Y];
                 const LABELS: [char; 4] = ['A', 'B', 'X', 'Y'];
                 const COLS: [[f32; 3]; 4] = [
@@ -748,7 +760,7 @@ impl TouchController {
             }
 
             // Clean 4-button bottom bar: translucent navy capsule + [L] [SELECT] [START] [R]
-            {
+            if !self.arena_stick_only {
                 b.push_pill(
                     &l.bottom_bar,
                     l.bottom_bar.hh * 0.82,
@@ -792,7 +804,7 @@ impl TouchController {
         }
 
         // Textured Poké Ball Joystick (Base + sliding white center button out of black socket)
-        if touch_vis && !self.dpad_mode {
+        if touch_vis && (!self.dpad_mode || self.arena_stick_only) {
             let tint = premul([1.0, 1.0, 1.0, op]);
             let r = l.dpad.r;
             let (cx, cy) = (l.dpad.cx, l.dpad.cy);
@@ -1473,5 +1485,24 @@ mod tests {
                 assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()));
             }
         }
+    }
+
+    #[test]
+    fn arena_stick_only_keeps_circle_dodge_and_routes_face_region_to_stylus() {
+        let mut ctrl = TouchController::default();
+        let cfg = PokeZConfig::default();
+        let (ww, wh) = (2160.0, 1848.0);
+        let safe = [0.0, 0.0, ww, wh];
+        let l = TouchLayout::compute(ww, wh, safe, cfg.touch_scale);
+
+        ctrl.set_rail_visible(false);
+        ctrl.set_arena_stick_only(true);
+        ctrl.pointer_down(1, l.dpad.cx + l.dpad.r * 0.6, l.dpad.cy, ww, wh, safe, &cfg, true);
+        ctrl.pointer_down(2, l.face[0].cx, l.face[0].cy, ww, wh, safe, &cfg, true);
+
+        let c = ctrl.circle().expect("Arena dodge stick must always emit analog circle");
+        assert!(c[0] > 0.4);
+        assert_eq!(ctrl.pad_bits(), 0);
+        assert_eq!(ctrl.stylus_window_pos(), Some((l.face[0].cx, l.face[0].cy)));
     }
 }
