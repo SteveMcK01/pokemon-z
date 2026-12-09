@@ -1033,6 +1033,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     pokexy_pc::clear();
                     pokexy_fashion::clear();
                     crate::pokexy_sprites::clear();
+                    crate::pokexy_model_render::clear();
                     active_aspect = None;
                     last_display_key = None;
                     prev_open_battle_tap = false;
@@ -1263,6 +1264,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     crate::pokexy_dex::build_and_cache_dex(title, dir, &pz_cfg, settings.language as u8);
                 }
                 crate::pokexy_sprites::attach_title(title);
+                crate::pokexy_model_render::attach_title(title);
                 follower.attach_title(title, files_dir.as_deref().or(data_dir));
             })
             .map_err(|e| e.to_string())?;

@@ -2684,6 +2684,7 @@ mod tests {
             slot,
             species,
             form: 0,
+            gender: 0,
             nickname: format!("Mon{slot}"),
             level: 6,
             exp: 200,

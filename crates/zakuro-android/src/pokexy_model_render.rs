@@ -1,0 +1,592 @@
+//! Zero-dependency CPU Z-buffered textured 3D Pokémon idle portrait renderer for UI screens.
+//!
+//! Shares the zero-copy `a/0/0/7` `PokemonModelLibrary` + `PokemonAnimator` idle clips so any
+//! species `#001..=#721` (including alternate forms & shinies) can render as an interactive 3D
+//! idle portrait inside Party, Summary, and Pokédex screens.
+
+use crate::pokexy_anim::PokemonAnimator;
+use crate::pokexy_models::PokemonModelLibrary;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use zakuro_fs::Title;
+use zakuro_gpu::scene3d::{Scene3DModel, Scene3DTexture};
+
+const MAX_ANIM_CACHE: usize = 16;
+
+struct UiModelState {
+    library: PokemonModelLibrary,
+    animators: HashMap<(u16, u8, bool), Option<PokemonAnimator>>,
+}
+
+static UI_MODELS: Mutex<Option<UiModelState>> = Mutex::new(None);
+
+/// Mounts the zero-copy `a/0/0/7` 3D model library when an X/Y title loads.
+pub fn attach_title(title: &Title) {
+    let mounted = PokemonModelLibrary::open(title).map(|library| UiModelState {
+        library,
+        animators: HashMap::new(),
+    });
+    let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = mounted;
+}
+
+/// Releases cached UI 3D models & animators when stopping or switching games.
+pub fn clear() {
+    let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+/// Evaluates `species` (`1..=721`, `form`, `shiny`) at idle animation frame `anim_tick` and
+/// rasterizes a centered `size_px x size_px` `ARGB_8888` 3D portrait rotated by `yaw_deg`.
+pub fn render_pokemon_model_argb(
+    species: u16,
+    form: u8,
+    shiny: bool,
+    size_px: u32,
+    yaw_deg: f32,
+    anim_tick: u32,
+) -> Option<(u32, u32, Vec<u32>)> {
+    if !(1..=721).contains(&species) {
+        return None;
+    }
+    let size = size_px.clamp(32, 320);
+
+    let model: Arc<Scene3DModel> = {
+        let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_mut()?;
+        let key = (species, form, shiny);
+        if !state.animators.contains_key(&key) {
+            if state.animators.len() >= MAX_ANIM_CACHE {
+                state.animators.clear();
+            }
+            let anim = state.library.load_animated(species, form, shiny);
+            state.animators.insert(key, anim);
+        }
+        if let Some(Some(anim)) = state.animators.get_mut(&key) {
+            anim.sample_idle_frame(anim_tick.wrapping_mul(2))
+        } else {
+            state.library.load(species, form, shiny)?
+        }
+    };
+
+    let (w, h, pixels) = render_scene3d_model_argb(&model, size, yaw_deg);
+    Some((w, h, pixels))
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let len = dot3(v, v).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+fn wrap_coord(coord: i32, size: u32, raw_wrap: u8) -> u32 {
+    let sz = size.max(1) as i32;
+    let w = match raw_wrap & 0x7 {
+        0 | 1 | 4 | 5 => coord.clamp(0, sz - 1),
+        3 => {
+            let period = coord.rem_euclid(sz * 2);
+            if period < sz {
+                period
+            } else {
+                sz * 2 - 1 - period
+            }
+        }
+        _ => coord.rem_euclid(sz),
+    };
+    w as u32
+}
+
+#[inline]
+fn sample_texture(tex: Option<&Scene3DTexture>, u: f32, v: f32, wrap_s: u8, wrap_t: u8) -> [f32; 4] {
+    let Some(t) = tex else {
+        return [1.0, 1.0, 1.0, 1.0];
+    };
+    if t.width == 0 || t.height == 0 || t.texels.is_empty() {
+        return [1.0, 1.0, 1.0, 1.0];
+    }
+    let w = t.width;
+    let h = t.height;
+    let fx = u * (w as f32) - 0.5;
+    let fy = (1.0 - v) * (h as f32) - 0.5;
+    let x0_f = fx.floor();
+    let y0_f = fy.floor();
+    let tx = fx - x0_f;
+    let ty = fy - y0_f;
+    let x0 = x0_f as i32;
+    let y0 = y0_f as i32;
+
+    let fetch = |cx: i32, cy: i32| -> [f32; 4] {
+        let sx = wrap_coord(cx, w, wrap_s);
+        let sy = wrap_coord(cy, h, wrap_t);
+        let idx = (sy * w + sx) as usize;
+        if let Some(p) = t.texels.get(idx) {
+            [
+                p[0] as f32 / 255.0,
+                p[1] as f32 / 255.0,
+                p[2] as f32 / 255.0,
+                p[3] as f32 / 255.0,
+            ]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        }
+    };
+
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x0 + 1, y0);
+    let c01 = fetch(x0, y0 + 1);
+    let c11 = fetch(x0 + 1, y0 + 1);
+    std::array::from_fn(|i| {
+        let top = c00[i] + (c10[i] - c00[i]) * tx;
+        let bot = c01[i] + (c11[i] - c01[i]) * tx;
+        top + (bot - top) * ty
+    })
+}
+
+#[inline]
+fn blend_over(dst: &mut [f32; 4], src_rgb: [f32; 3], src_a: f32) {
+    let sa = src_a.clamp(0.0, 1.0);
+    if sa <= 1e-4 {
+        return;
+    }
+    let da = dst[3];
+    let out_a = sa + da * (1.0 - sa);
+    if out_a > 1e-5 {
+        let inv_a = 1.0 / out_a;
+        let carry = da * (1.0 - sa);
+        dst[0] = ((src_rgb[0] * sa + dst[0] * carry) * inv_a).clamp(0.0, 1.0);
+        dst[1] = ((src_rgb[1] * sa + dst[1] * carry) * inv_a).clamp(0.0, 1.0);
+        dst[2] = ((src_rgb[2] * sa + dst[2] * carry) * inv_a).clamp(0.0, 1.0);
+        dst[3] = out_a.clamp(0.0, 1.0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProjVert {
+    sx: f32,
+    sy: f32,
+    inv_z: f32,
+    uv: [f32; 2],
+    normal: [f32; 3],
+    valid: bool,
+}
+
+/// Software-rasterizes `model` into a `size x size` straight-RGBA `ARGB_8888` buffer.
+pub fn render_scene3d_model_argb(
+    model: &Scene3DModel,
+    size: u32,
+    yaw_deg: f32,
+) -> (u32, u32, Vec<u32>) {
+    let sz = size.max(1) as usize;
+    let total = sz * sz;
+    let mut color_buf = vec![[0.0f32; 4]; total];
+    let mut depth_buf = vec![0.0f32; total];
+
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for sm in &model.submeshes {
+        for &p in &sm.positions {
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                for k in 0..3 {
+                    if p[k] < min_p[k] {
+                        min_p[k] = p[k];
+                    }
+                    if p[k] > max_p[k] {
+                        max_p[k] = p[k];
+                    }
+                }
+            }
+        }
+    }
+    if !min_p[0].is_finite() || !max_p[0].is_finite() {
+        return (size, size, vec![0u32; total]);
+    }
+
+    let center = [
+        (min_p[0] + max_p[0]) * 0.5,
+        (min_p[1] + max_p[1]) * 0.5,
+        (min_p[2] + max_p[2]) * 0.5,
+    ];
+    let hx = ((max_p[0] - min_p[0]) * 0.5).max(0.05);
+    let hy = ((max_p[1] - min_p[1]) * 0.5).max(0.05);
+    let hz = ((max_p[2] - min_p[2]) * 0.5).max(0.05);
+
+    let (sin_yaw, cos_yaw) = yaw_deg.to_radians().sin_cos();
+    let fov_half = 16.0f32.to_radians();
+    let tan_half = fov_half.tan();
+    let pitch = 10.0f32.to_radians();
+
+    let bound_x = (hx * hx + hz * hz).sqrt();
+    let diag = (hx * hx + hy * hy + hz * hz).sqrt();
+    let dist = (hy.max(bound_x * 0.92) / tan_half) * 1.24 + diag * 0.45;
+
+    let eye = [0.0f32, dist * pitch.sin(), dist * pitch.cos()];
+    let target = [0.0f32, -hy * 0.04, 0.0f32];
+    let cam_f = norm3(sub3(target, eye));
+    let cam_r = norm3(cross3(cam_f, [0.0, 1.0, 0.0]));
+    let cam_u = cross3(cam_r, cam_f);
+    let size_f = size as f32;
+
+    let project_point = |wp: [f32; 3]| -> (f32, f32, f32, bool) {
+        let rel = sub3(wp, eye);
+        let ez = dot3(rel, cam_f);
+        if !ez.is_finite() || ez <= 0.05 {
+            return (0.0, 0.0, 0.0, false);
+        }
+        let ex = dot3(rel, cam_r);
+        let ey = dot3(rel, cam_u);
+        let inv_z = 1.0 / ez;
+        let ndc_x = (ex * inv_z) / tan_half;
+        let ndc_y = (ey * inv_z) / tan_half;
+        let sx = (0.5 + 0.5 * ndc_x) * size_f;
+        let sy = (0.5 - 0.5 * ndc_y) * size_f;
+        (sx, sy, inv_z, sx.is_finite() && sy.is_finite())
+    };
+
+    // Subtle grounded contact shadow beneath feet
+    let (sh_cx, sh_cy, _, sh_ok) = project_point([0.0, min_p[1] - center[1], 0.0]);
+    if sh_ok {
+        let (rx_px, _, _, rx_ok) = project_point([bound_x * 0.72, min_p[1] - center[1], 0.0]);
+        let sh_rx = if rx_ok {
+            (rx_px - sh_cx).abs().clamp(size_f * 0.14, size_f * 0.40)
+        } else {
+            size_f * 0.24
+        };
+        let sh_ry = (sh_rx * 0.34).max(2.0);
+        let y0 = ((sh_cy - sh_ry).floor() as isize).max(0);
+        let y1 = ((sh_cy + sh_ry).ceil() as isize).min((sz as isize) - 1);
+        let x0 = ((sh_cx - sh_rx).floor() as isize).max(0);
+        let x1 = ((sh_cx + sh_rx).ceil() as isize).min((sz as isize) - 1);
+        for py in y0..=y1 {
+            let dy = ((py as f32) + 0.5 - sh_cy) / sh_ry;
+            for px in x0..=x1 {
+                let dx = ((px as f32) + 0.5 - sh_cx) / sh_rx;
+                let r2 = dx * dx + dy * dy;
+                if r2 < 1.0 {
+                    let falloff = (1.0 - r2) * (1.0 - r2);
+                    let dst = &mut color_buf[(py as usize) * sz + (px as usize)];
+                    blend_over(dst, [0.02, 0.05, 0.12], falloff * 0.34);
+                }
+            }
+        }
+    }
+
+    let key_light = norm3([0.36, 0.72, 0.59]);
+    let view_dir = norm3([0.0, pitch.sin(), pitch.cos()]);
+    let mut projected: Vec<ProjVert> = Vec::new();
+
+    for pass_alpha in [false, true] {
+        for sm in &model.submeshes {
+            if sm.alpha_blend != pass_alpha || sm.positions.is_empty() || sm.indices.len() < 3 {
+                continue;
+            }
+            let has_normals = sm.normals.len() == sm.positions.len();
+            projected.clear();
+            projected.reserve(sm.positions.len());
+
+            for (i, &pos) in sm.positions.iter().enumerate() {
+                if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+                    projected.push(ProjVert {
+                        sx: 0.0,
+                        sy: 0.0,
+                        inv_z: 0.0,
+                        uv: [0.0, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        valid: false,
+                    });
+                    continue;
+                }
+                let lx = pos[0] - center[0];
+                let ly = pos[1] - center[1];
+                let lz = pos[2] - center[2];
+                let wp = [
+                    lx * cos_yaw + lz * sin_yaw,
+                    ly,
+                    -lx * sin_yaw + lz * cos_yaw,
+                ];
+                let (sx, sy, inv_z, ok) = project_point(wp);
+                let normal = if has_normals {
+                    let n = sm.normals[i];
+                    norm3([
+                        n[0] * cos_yaw + n[2] * sin_yaw,
+                        n[1],
+                        -n[0] * sin_yaw + n[2] * cos_yaw,
+                    ])
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let uv = sm.uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+                projected.push(ProjVert {
+                    sx,
+                    sy,
+                    inv_z,
+                    uv,
+                    normal,
+                    valid: ok,
+                });
+            }
+
+            let tex_ref = sm.texture.as_ref();
+            for tri in sm.indices.chunks_exact(3) {
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let (Some(&a), Some(&b), Some(&c)) =
+                    (projected.get(ia), projected.get(ib), projected.get(ic))
+                else {
+                    continue;
+                };
+                if !a.valid || !b.valid || !c.valid {
+                    continue;
+                }
+                let area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
+                if area.abs() < 1e-4 {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+
+                let flat_n = if !has_normals {
+                    let pa = sm.positions[ia];
+                    let pb = sm.positions[ib];
+                    let pc = sm.positions[ic];
+                    let e1 = sub3(pb, pa);
+                    let e2 = sub3(pc, pa);
+                    let raw = norm3(cross3(e1, e2));
+                    let rn = norm3([
+                        raw[0] * cos_yaw + raw[2] * sin_yaw,
+                        raw[1],
+                        -raw[0] * sin_yaw + raw[2] * cos_yaw,
+                    ]);
+                    if dot3(rn, view_dir) < 0.0 {
+                        [-rn[0], -rn[1], -rn[2]]
+                    } else {
+                        rn
+                    }
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+
+                let min_x = (a.sx.min(b.sx).min(c.sx).floor() as isize).max(0);
+                let max_x = (a.sx.max(b.sx).max(c.sx).ceil() as isize).min((sz as isize) - 1);
+                let min_y = (a.sy.min(b.sy).min(c.sy).floor() as isize).max(0);
+                let max_y = (a.sy.max(b.sy).max(c.sy).ceil() as isize).min((sz as isize) - 1);
+                if min_x > max_x || min_y > max_y {
+                    continue;
+                }
+
+                for py in min_y..=max_y {
+                    let y = (py as f32) + 0.5;
+                    for px in min_x..=max_x {
+                        let x = (px as f32) + 0.5;
+                        let w0 = ((c.sx - b.sx) * (y - b.sy) - (c.sy - b.sy) * (x - b.sx)) * inv_area;
+                        let w1 = ((a.sx - c.sx) * (y - c.sy) - (a.sy - c.sy) * (x - c.sx)) * inv_area;
+                        let w2 = ((b.sx - a.sx) * (y - a.sy) - (b.sy - a.sy) * (x - a.sx)) * inv_area;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+
+                        let inv_z = w0 * a.inv_z + w1 * b.inv_z + w2 * c.inv_z;
+                        if !inv_z.is_finite() || inv_z <= 0.0 {
+                            continue;
+                        }
+                        let pix_idx = (py as usize) * sz + (px as usize);
+                        if inv_z <= depth_buf[pix_idx] {
+                            continue;
+                        }
+
+                        let z = 1.0 / inv_z;
+                        let u = (w0 * a.uv[0] * a.inv_z
+                            + w1 * b.uv[0] * b.inv_z
+                            + w2 * c.uv[0] * c.inv_z)
+                            * z;
+                        let v = (w0 * a.uv[1] * a.inv_z
+                            + w1 * b.uv[1] * b.inv_z
+                            + w2 * c.uv[1] * c.inv_z)
+                            * z;
+
+                        let texel = sample_texture(tex_ref, u, v, sm.wrap_s, sm.wrap_t);
+                        if !pass_alpha && texel[3] <= (24.0 / 255.0) {
+                            continue;
+                        }
+                        if pass_alpha && texel[3] <= (4.0 / 255.0) {
+                            continue;
+                        }
+
+                        let n = if has_normals {
+                            norm3([
+                                (w0 * a.normal[0] * a.inv_z
+                                    + w1 * b.normal[0] * b.inv_z
+                                    + w2 * c.normal[0] * c.inv_z)
+                                    * z,
+                                (w0 * a.normal[1] * a.inv_z
+                                    + w1 * b.normal[1] * b.inv_z
+                                    + w2 * c.normal[1] * c.inv_z)
+                                    * z,
+                                (w0 * a.normal[2] * a.inv_z
+                                    + w1 * b.normal[2] * b.inv_z
+                                    + w2 * c.normal[2] * c.inv_z)
+                                    * z,
+                            ])
+                        } else {
+                            flat_n
+                        };
+
+                        let ndl = dot3(n, key_light).max(0.0);
+                        let shade = (0.72 + 0.30 * ndl).min(1.06);
+                        let rim = (1.0 - dot3(n, view_dir).abs()).clamp(0.0, 1.0).powi(2) * 0.09;
+                        let lit_rgb = [
+                            (texel[0] * shade + rim * 0.35).clamp(0.0, 1.0),
+                            (texel[1] * shade + rim * 0.72).clamp(0.0, 1.0),
+                            (texel[2] * shade + rim).clamp(0.0, 1.0),
+                        ];
+
+                        if !pass_alpha {
+                            depth_buf[pix_idx] = inv_z;
+                            color_buf[pix_idx] = [lit_rgb[0], lit_rgb[1], lit_rgb[2], 1.0];
+                        } else {
+                            blend_over(&mut color_buf[pix_idx], lit_rgb, texel[3]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    for px in color_buf {
+        let r = (px[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let g = (px[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let b = (px[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let a = (px[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        out.push((a << 24) | (r << 16) | (g << 8) | b);
+    }
+    (size, size, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zakuro_gpu::scene3d::Scene3DSubMesh;
+
+    fn make_quad_model(tex: Scene3DTexture, z_a: f32, z_b: Option<(f32, [u8; 4])>) -> Scene3DModel {
+        let mut submeshes = vec![Scene3DSubMesh {
+            positions: vec![
+                [-1.0, -1.0, z_a],
+                [1.0, -1.0, z_a],
+                [1.0, 1.0, z_a],
+                [-1.0, 1.0, z_a],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: Some(tex),
+            alpha_blend: false,
+            wrap_s: 0,
+            wrap_t: 0,
+        }];
+        if let Some((zb, rgba)) = z_b {
+            let tex_b = Scene3DTexture {
+                width: 2,
+                height: 2,
+                texels: Arc::from(vec![rgba; 4]),
+            };
+            submeshes.push(Scene3DSubMesh {
+                positions: vec![
+                    [-0.6, -0.6, zb],
+                    [0.6, -0.6, zb],
+                    [0.6, 0.6, zb],
+                    [-0.6, 0.6, zb],
+                ],
+                normals: vec![[0.0, 0.0, 1.0]; 4],
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                texture: Some(tex_b),
+                alpha_blend: false,
+                wrap_s: 2,
+                wrap_t: 2,
+            });
+        }
+        Scene3DModel {
+            submeshes,
+            min_y: -1.0,
+            height: 2.0,
+            max_radius: 1.5,
+        }
+    }
+
+    #[test]
+    fn renders_textured_quad_with_pica_uv_v_flip_and_transparent_corners() {
+        // 2x2 texture top-down rows: row 0 (top, v=1) is RED; row 1 (bottom, v=0) is BLUE.
+        let tex = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![
+                [255, 0, 0, 255],
+                [255, 0, 0, 255],
+                [0, 0, 255, 255],
+                [0, 0, 255, 255],
+            ]),
+        };
+        let model = make_quad_model(tex, 0.0, None);
+        let (w, h, px) = render_scene3d_model_argb(&model, 96, 0.0);
+        assert_eq!((w, h), (96, 96));
+
+        // Top-left corner outside geometry must stay transparent.
+        assert_eq!((px[0] >> 24) & 0xFF, 0);
+
+        // Upper-center of quad should be reddish (row 0 / v near 1), lower-center should be bluish (row 1 / v near 0).
+        let top_sample = px[28 * 96 + 48];
+        let bot_sample = px[68 * 96 + 48];
+        assert_eq!((top_sample >> 24) & 0xFF, 255);
+        assert_eq!((bot_sample >> 24) & 0xFF, 255);
+        assert!(((top_sample >> 16) & 0xFF) > (top_sample & 0xFF));
+        assert!((bot_sample & 0xFF) > ((bot_sample >> 16) & 0xFF));
+    }
+
+    #[test]
+    fn nearer_quad_depth_occludes_farther_quad() {
+        let far_blue = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![[0, 40, 240, 255]; 4]),
+        };
+        // Camera is on +Z, so z_b = +0.5 is closer than z_a = -0.5.
+        let model = make_quad_model(far_blue, -0.5, Some((0.5, [20, 220, 40, 255])));
+        let (_, _, px) = render_scene3d_model_argb(&model, 80, 0.0);
+        let center = px[40 * 80 + 40];
+        let g = (center >> 8) & 0xFF;
+        let b = center & 0xFF;
+        assert!(g > b, "nearer green quad should occlude farther blue quad: g={g} b={b}");
+    }
+
+    #[test]
+    fn wrap_modes_handle_out_of_range_coords_safely() {
+        assert_eq!(wrap_coord(-3, 4, 0), 0); // ClampToEdge
+        assert_eq!(wrap_coord(9, 4, 0), 3);
+        assert_eq!(wrap_coord(-1, 4, 2), 3); // Repeat
+        assert_eq!(wrap_coord(5, 4, 2), 1);
+        assert_eq!(wrap_coord(4, 4, 3), 3); // MirroredRepeat
+        assert_eq!(wrap_coord(-1, 4, 3), 0);
+    }
+}

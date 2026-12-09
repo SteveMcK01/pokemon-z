@@ -332,6 +332,33 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemonModelArgb(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    species_id: jint,
+    form: jint,
+    shiny: jboolean,
+    size_px: jint,
+    yaw_deg: jint,
+    anim_tick: jint,
+) -> jintArray {
+    let decoded = u16::try_from(species_id).ok().and_then(|sp| {
+        let f = u8::try_from(form.max(0)).unwrap_or(0);
+        let sz = u32::try_from(size_px.max(32)).unwrap_or(160);
+        let tick = u32::try_from(anim_tick.max(0)).unwrap_or(0);
+        crate::pokexy_model_render::render_pokemon_model_argb(
+            sp,
+            f,
+            shiny != 0,
+            sz,
+            yaw_deg as f32,
+            tick,
+        )
+    });
+    return_sprite_argb(env, decoded)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeItemSpriteArgb(
     env: JNIEnv<'_>,
     _: JObject<'_>,

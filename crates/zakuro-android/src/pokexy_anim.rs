@@ -1154,6 +1154,26 @@ impl PokemonAnimator {
         Arc::clone(&self.last_snapshot)
     }
 
+    /// Evaluates an exact frame of the Pokémon's idle clip (no walk/run/cheer blend)
+    /// for 3D UI portrait & Party/Summary animated model rendering.
+    pub fn sample_idle_frame(&mut self, frame_index: u32) -> Arc<Scene3DModel> {
+        self.walk_blend = 0.0;
+        self.run_blend = 0.0;
+        self.cheer_blend = 0.0;
+        self.cheer_active = false;
+        if let Some(idle) = &self.idle_clip {
+            if idle.frames_count > 0.0 {
+                self.idle_frame = (frame_index as f32) % idle.frames_count;
+            } else {
+                self.idle_frame = 0.0;
+            }
+            self.skin_current_pose();
+            self.last_snapshot = Arc::new(self.working_model.clone());
+            return Arc::clone(&self.last_snapshot);
+        }
+        self.rest_snapshot()
+    }
+
     pub fn trigger_cheer(&mut self) {
         if self.cheer_clip.is_some() && !self.cheer_active {
             self.cheer_active = true;

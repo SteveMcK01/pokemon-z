@@ -47,6 +47,8 @@ mod pokexy_live;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_map;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_model_render;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_models;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_patches;

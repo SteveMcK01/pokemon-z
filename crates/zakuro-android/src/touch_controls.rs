@@ -771,7 +771,8 @@ impl TouchController {
                     };
                     b.push_pill(rc, rc.hh * 0.86, thick * 0.92, fill, rim);
                     let col = [0.95, 0.97, 1.0, (if down { 0.99 } else { 0.88 }) * op];
-                    let lh = (rc.hh * 0.82).min(rc.hw * 0.42);
+                    let char_scale = if label.len() > 2 { 0.28 } else { 0.42 };
+                    let lh = (rc.hh * 0.78).min(rc.hw * char_scale);
                     b.draw_label_shadowed(label, rc.cx, rc.cy, lh, thick * 0.82, col);
                 };
                 draw_bar_pill(&l.l_btn, bits::L, "L");

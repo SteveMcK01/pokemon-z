@@ -319,6 +319,7 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
     let psv = (((pid >> 16) as u16) ^ (pid as u16)) >> 4;
     let is_shiny = tsv == psv;
     let nature = buf[0x1C];
+    let gender = (buf[0x1D] >> 1) & 0x03;
     let form = buf[0x1D] >> 3;
     let evs = [buf[0x1E], buf[0x1F], buf[0x20], buf[0x21], buf[0x22], buf[0x23]];
     let nickname = read_utf16_string(&buf[0x40..0x5A]);
@@ -354,6 +355,7 @@ fn parse_decrypted_stored(slot: usize, buf: &[u8]) -> Option<PartyMonSummary> {
         slot,
         species,
         form,
+        gender,
         nickname,
         level: computed_level,
         exp,
@@ -801,6 +803,7 @@ pub struct PartyMonSummary {
     pub slot: usize,
     pub species: u16,
     pub form: u8,
+    pub gender: u8,
     pub nickname: String,
     pub level: u8,
     pub exp: u32,
@@ -900,6 +903,7 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
     let psv = (((pid >> 16) as u16) ^ (pid as u16)) >> 4;
     let is_shiny = tsv == psv;
     let nature = buf[0x1C];
+    let gender = (buf[0x1D] >> 1) & 0x03;
     let form = buf[0x1D] >> 3;
     let evs = [buf[0x1E], buf[0x1F], buf[0x20], buf[0x21], buf[0x22], buf[0x23]];
     let nickname = read_utf16_string(&buf[0x40..0x5A]);
@@ -939,6 +943,7 @@ pub(crate) fn parse_pk6_summary(slot: usize, raw_slice: &[u8], is_party: bool) -
         slot,
         species,
         form,
+        gender,
         nickname,
         level,
         exp,

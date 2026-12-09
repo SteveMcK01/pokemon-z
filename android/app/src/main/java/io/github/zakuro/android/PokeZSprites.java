@@ -28,12 +28,21 @@ import java.util.concurrent.Executors;
  */
 final class PokeZSprites {
     private static final int MAX_CACHE_ENTRIES = 256;
+    private static final int MAX_MODEL_CACHE_ENTRIES = 64;
     private static final LruCache<Integer, Bitmap> POKEMON_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
+    private static final LruCache<String, Bitmap> MODEL_CACHE = new LruCache<>(MAX_MODEL_CACHE_ENTRIES);
     private static final LruCache<Integer, Bitmap> ITEM_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
     private static final Set<Integer> MISSING_MONS = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<String> MISSING_MODELS = Collections.synchronizedSet(new HashSet<>());
     private static final Set<Integer> MISSING_ITEMS = Collections.synchronizedSet(new HashSet<>());
+    private static final java.util.WeakHashMap<ImageView, String> PENDING_MODEL_KEYS = new java.util.WeakHashMap<>();
     private static final ExecutorService LOADER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "pokez-sprite-decode");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService MODEL_LOADER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "pokez-model-render");
         t.setDaemon(true);
         return t;
     });
@@ -43,9 +52,52 @@ final class PokeZSprites {
 
     static void clearCache() {
         POKEMON_CACHE.evictAll();
+        MODEL_CACHE.evictAll();
         ITEM_CACHE.evictAll();
         MISSING_MONS.clear();
+        MISSING_MODELS.clear();
         MISSING_ITEMS.clear();
+        synchronized (PENDING_MODEL_KEYS) {
+            PENDING_MODEL_KEYS.clear();
+        }
+    }
+
+    static Bitmap pokemonModelBitmap(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick) {
+        if (speciesId <= 0) return null;
+        String key = speciesId + ":" + form + ":" + (shiny ? 1 : 0) + ":" + sizePx + ":" + yawDeg;
+        if (animTick == 0) {
+            Bitmap cached = MODEL_CACHE.get(key);
+            if (cached != null) return cached;
+            if (MISSING_MODELS.contains(key)) return null;
+        }
+        int[] packed;
+        try {
+            packed = PokeZCompanion.nativePokemonModelArgb(speciesId, form, shiny, sizePx, yawDeg, animTick);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
+        Bitmap bmp = decodePacked(packed);
+        if (animTick == 0) {
+            if (bmp != null) {
+                MODEL_CACHE.put(key, bmp);
+            } else {
+                MISSING_MODELS.add(key);
+            }
+        }
+        return bmp;
+    }
+
+    static void postModelTask(Runnable task) {
+        MODEL_LOADER.execute(task);
+    }
+
+    static void applyModelFrame(ImageView iv, Bitmap bmp) {
+        if (bmp == null) return;
+        synchronized (PENDING_MODEL_KEYS) {
+            PENDING_MODEL_KEYS.remove(iv);
+        }
+        iv.setTag(null);
+        applySmoothBitmap(iv, bmp);
     }
 
     static Bitmap pokemonBitmap(int speciesId) {
@@ -102,6 +154,64 @@ final class PokeZSprites {
         bd.setAntiAlias(false);
         iv.setImageDrawable(bd);
         iv.setBackground(null);
+    }
+
+    private static void applySmoothBitmap(ImageView iv, Bitmap bmp) {
+        BitmapDrawable bd = new BitmapDrawable(iv.getResources(), bmp);
+        bd.setFilterBitmap(true);
+        bd.setAntiAlias(true);
+        iv.setImageDrawable(bd);
+        iv.setBackground(null);
+    }
+
+    static ImageView pokemonModelView(
+            Context ctx, int speciesId, int form, boolean shiny, int sizeDp, int yawDeg, int fallbackTint) {
+        float d = ctx.getResources().getDisplayMetrics().density;
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int px = Math.round(sizeDp * d);
+        iv.setLayoutParams(new android.widget.LinearLayout.LayoutParams(px, px));
+        bindPokemonModel(iv, speciesId, form, shiny, px, yawDeg, fallbackTint);
+        return iv;
+    }
+
+    static void bindPokemonModel(
+            ImageView iv, int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int fallbackTint) {
+        int renderPx = Math.max(96, Math.min(224, sizePx));
+        if (speciesId <= 0) {
+            synchronized (PENDING_MODEL_KEYS) {
+                PENDING_MODEL_KEYS.remove(iv);
+            }
+            bindPokemonIcon(iv, 0, fallbackTint);
+            return;
+        }
+        String key = speciesId + ":" + form + ":" + (shiny ? 1 : 0) + ":" + renderPx + ":" + yawDeg;
+        synchronized (PENDING_MODEL_KEYS) {
+            PENDING_MODEL_KEYS.put(iv, key);
+        }
+        Bitmap cached = MODEL_CACHE.get(key);
+        if (cached != null) {
+            iv.setTag(null);
+            applySmoothBitmap(iv, cached);
+            return;
+        }
+        // Instant 2D sprite or circular placeholder while 3D idle pose renders off-thread
+        bindPokemonIcon(iv, speciesId, fallbackTint);
+        if (MISSING_MODELS.contains(key)) return;
+        MODEL_LOADER.execute(() -> {
+            Bitmap bmp = pokemonModelBitmap(speciesId, form, shiny, renderPx, yawDeg, 0);
+            if (bmp == null) return;
+            MAIN.post(() -> {
+                String activeKey;
+                synchronized (PENDING_MODEL_KEYS) {
+                    activeKey = PENDING_MODEL_KEYS.get(iv);
+                }
+                if (key.equals(activeKey)) {
+                    iv.setTag(null);
+                    applySmoothBitmap(iv, bmp);
+                }
+            });
+        });
     }
 
     static ImageView pokemonIconView(Context ctx, int speciesId, int sizeDp, int fallbackTint) {
