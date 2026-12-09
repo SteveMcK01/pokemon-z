@@ -147,6 +147,19 @@ final class PokeZTheme {
         return d;
     }
 
+    static GradientDrawable lightBevelButton(Context ctx, int topColor, int botColor, int strokeColor, int radiusDp) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{topColor, botColor});
+        d.setCornerRadius(dp(ctx, radiusDp));
+        d.setStroke(Math.max(2, Math.round(1.5f * ctx.getResources().getDisplayMetrics().density)), strokeColor);
+        return d;
+    }
+
+    static Drawable bagPocketTab(Context ctx, boolean selected) {
+        return new BagPocketTabDrawable(ctx.getResources().getDisplayMetrics().density, selected);
+    }
+
     static GradientDrawable classicMenuCard(Context ctx, int accentColor) {
         GradientDrawable d = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1765,6 +1778,90 @@ final class PokeZTheme {
                     c.drawPath(path, p);
                     break;
                 }
+            }
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    private static final class BagPocketTabDrawable extends Drawable {
+        private final float density;
+        private final boolean selected;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF cornerRf = new RectF();
+
+        BagPocketTabDrawable(float density, boolean selected) {
+            this.density = density;
+            this.selected = selected;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+
+            float pad = 1.0f * density;
+            float l = b.left + pad;
+            float t = b.top + pad;
+            float r = b.right - (selected ? 0.5f * density : pad);
+            float bot = b.bottom - pad;
+            float w = r - l;
+            float h = bot - t;
+            if (w <= 4f || h <= 4f) return;
+
+            path.reset();
+            if (selected) {
+                float rad = Math.min(10f * density, h * 0.42f);
+                float tipW = Math.min(11f * density, w * 0.16f);
+                float bodyRight = r - tipW;
+                float midY = (t + bot) * 0.5f;
+
+                path.moveTo(l + rad, t);
+                path.lineTo(bodyRight, t);
+                path.lineTo(r, midY);
+                path.lineTo(bodyRight, bot);
+                path.lineTo(l + rad, bot);
+                cornerRf.set(l, bot - 2f * rad, l + 2f * rad, bot);
+                path.arcTo(cornerRf, 90f, 90f, false);
+                path.lineTo(l, t + rad);
+                cornerRf.set(l, t, l + 2f * rad, t + 2f * rad);
+                path.arcTo(cornerRf, 180f, 90f, false);
+                path.close();
+
+                paint.setStyle(Paint.Style.FILL);
+                paint.setShader(new LinearGradient(0f, t, 0f, bot,
+                        new int[]{0xff3b9eff, 0xff2272e6, 0xff1b5fd1}, null, Shader.TileMode.CLAMP));
+                canvas.drawPath(path, paint);
+                paint.setShader(null);
+
+                // Subtle glossy top highlight
+                canvas.save();
+                canvas.clipPath(path);
+                paint.setColor(0x28ffffff);
+                canvas.drawRect(l, t, r, t + h * 0.42f, paint);
+                canvas.restore();
+
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1.2f, 1.3f * density));
+                paint.setColor(0xff7dd3fc);
+                canvas.drawPath(path, paint);
+            } else {
+                float rad = Math.min(9f * density, h * 0.40f);
+                cornerRf.set(l, t, r, bot);
+                path.addRoundRect(cornerRf, rad, rad, Path.Direction.CW);
+
+                paint.setStyle(Paint.Style.FILL);
+                paint.setShader(new LinearGradient(0f, t, 0f, bot, 0xff1b355e, 0xff122544, Shader.TileMode.CLAMP));
+                canvas.drawPath(path, paint);
+                paint.setShader(null);
+
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(Math.max(1f, 1.0f * density));
+                paint.setColor(0x4460a5fa);
+                canvas.drawPath(path, paint);
             }
         }
 
