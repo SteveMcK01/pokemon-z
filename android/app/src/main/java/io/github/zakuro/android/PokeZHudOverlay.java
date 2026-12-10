@@ -111,6 +111,7 @@ final class PokeZHudOverlay {
     private boolean uiArenaTopHud = true;
     private boolean uiRawOverworld = false;
     private boolean uiAmieSwitchScreen = false;
+    private boolean uiPssSubscreen = false;
     private boolean amieShowStats = false;
     private int sheet3PartySlot = 0;
     private int townMapFilter = KalosTownMapData.FILTER_ALL;
@@ -251,6 +252,7 @@ final class PokeZHudOverlay {
             uiArenaTopHud = (bits & (1 << 10)) != 0;
             uiRawOverworld = (bits & (1 << 11)) != 0;
             uiAmieSwitchScreen = (bits & (1 << 12)) != 0;
+            uiPssSubscreen = (bits & (1 << 13)) != 0;
             if (sceneCode != 8) {
                 amieShowStats = false;
             }
@@ -3424,7 +3426,7 @@ final class PokeZHudOverlay {
         exitBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(53));
         topBar.addView(exitBtn);
 
-        TextView titleTv = txt("OFFLINE PSS  ·  O-POWERS & HOLO CASTER", 14.5f, 0xfffef3c7, true);
+        TextView titleTv = txt("OFFLINE PSS  ·  KALOS NPC & LOCAL HUB", 14.5f, 0xfffef3c7, true);
         titleTv.setGravity(Gravity.CENTER);
         topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
 
@@ -3444,55 +3446,78 @@ final class PokeZHudOverlay {
         townMapTopRoot.addView(topBar, new LinearLayout.LayoutParams(-1, -1));
 
         LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setClickable(true);
         rightCol.setOrientation(LinearLayout.VERTICAL);
-        rightCol.setPadding(dp(12), dp(10), dp(12), dp(10));
-        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xff0d192d, 0xff081120, 0x88f59e0b, 1, 0));
+        rightCol.setPadding(dp(14), dp(12), dp(14), dp(12));
+        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xfff8de8b, 0xffedc35a, 0xffb45309, 1, 0));
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.addView(txt("KALOS OFFLINE MODULES", 13.5f, 0xfffef3c7, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView offTag = txt("OFFLINE-FIRST", 9.5f, 0xffbbf7d0, true);
-        offTag.setPadding(dp(7), dp(3), dp(7), dp(3));
-        offTag.setBackground(boxBg(0xff14532d, 0xff22c55e, 1, 8));
+        hdr.addView(txt("OFFLINE SHORTCUTS", 14, 0xff3b1d06, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView offTag = txt("OFFLINE", 9.5f, 0xffffffff, true);
+        offTag.setPadding(dp(8), dp(3), dp(8), dp(3));
+        offTag.setBackground(boxBg(0xff15803d, 0xff86efac, 1, 8));
         hdr.addView(offTag);
-        rightCol.addView(hdr);
+        LinearLayout.LayoutParams hdrLp = new LinearLayout.LayoutParams(-1, -2);
+        hdrLp.bottomMargin = dp(10);
+        rightCol.addView(hdr, hdrLp);
 
-        TextView pssMenuBtn = txt("✦  OPEN PSS MENU (O-POWERS / HOLO CASTER)", 12, 0xffffffff, true);
-        pssMenuBtn.setGravity(Gravity.CENTER);
-        pssMenuBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
-        pssMenuBtn.setBackground(PokeZTheme.glossButton(activity, 0xffd97706, 0xff92400e, 0xfffde68a, 10));
-        pssMenuBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(60));
-        LinearLayout.LayoutParams pmlp = new LinearLayout.LayoutParams(-1, -2);
-        pmlp.topMargin = dp(8);
-        pmlp.bottomMargin = dp(4);
-        rightCol.addView(pssMenuBtn, pmlp);
+        LinearLayout gridCol = new LinearLayout(activity);
+        gridCol.setOrientation(LinearLayout.VERTICAL);
 
-        String[][] cards = {
-            {"O-Powers (Single-Player)", "Tap O-Powers on the left PSS grid to activate Capture, Hatching, Exp. Point, Prize Money, or Bargain Powers."},
-            {"Holo Caster & Passersby", "Local Kalos NPC acquaintances (Shauna, Tierno, Trevor, Prof. Sycamore) & offlineHolo updates stay active."},
-            {"PR Video & Battle Institute", "Edit Trainer PR Videos and browse Battle Maison/Institute info directly on the left touch screen."},
-            {"Online Features Excluded", "GTS, Wonder Trade, and Game Sync are omitted in Pokémon Z Offline Complete Edition."}
-        };
-        ScrollView sc = new ScrollView(activity);
-        sc.setVerticalScrollBarEnabled(false);
-        LinearLayout listCol = new LinearLayout(activity);
-        listCol.setOrientation(LinearLayout.VERTICAL);
-        for (String[] item : cards) {
-            LinearLayout c = new LinearLayout(activity);
-            c.setOrientation(LinearLayout.VERTICAL);
-            c.setPadding(dp(10), dp(8), dp(10), dp(8));
-            c.setBackground(PokeZTheme.glassPanel(activity, PokeZTheme.BG_CARD_TOP, PokeZTheme.BG_CARD_BOT, PokeZTheme.STROKE_SUBTLE, 1, 10));
-            c.addView(txt(item[0], 12, 0xfffde68a, true));
-            TextView body = txt(item[1], 11, 0xffe2e8f0, false);
-            body.setPadding(0, dp(3), 0, 0);
-            c.addView(body);
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
-            clp.topMargin = dp(7);
-            listCol.addView(c, clp);
+        LinearLayout row1 = new LinearLayout(activity);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams t11 = new LinearLayout.LayoutParams(0, -1, 1f);
+        t11.setMarginEnd(dp(10));
+        row1.addView(pssShortcutTile("O-POWERS", "Self Buffs", "pss_icon_opowers", "⚡", 61), t11);
+        row1.addView(pssShortcutTile("HOLO CASTER", "Kalos News", "pss_icon_holocaster", "📡", 62),
+                new LinearLayout.LayoutParams(0, -1, 1f));
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        r1Lp.bottomMargin = dp(10);
+        gridCol.addView(row1, r1Lp);
+
+        LinearLayout row2 = new LinearLayout(activity);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams t21 = new LinearLayout.LayoutParams(0, -1, 1f);
+        t21.setMarginEnd(dp(10));
+        row2.addView(pssShortcutTile("PROFILE", "Avatar & PR Video", "pss_icon_profile", "🪪", 63), t21);
+        row2.addView(pssShortcutTile("PSS SETTINGS", "Privacy & Options", "pss_icon_settings", "⚙", 64),
+                new LinearLayout.LayoutParams(0, -1, 1f));
+        gridCol.addView(row2, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        rightCol.addView(gridCol, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        LinearLayout footerRow = new LinearLayout(activity);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(-1, -2);
+        fLp.topMargin = dp(10);
+        if (uiPssSubscreen || !uiRawOverworld) {
+            TextView backPssBtn = txt("↩ Return to PSS", 11.5f, 0xffffffff, true);
+            backPssBtn.setGravity(Gravity.CENTER);
+            backPssBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+            backPssBtn.setBackground(PokeZTheme.glossButton(activity, 0xff92400e, 0xff78350f, 0xfffde68a, 10));
+            backPssBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(65));
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            bLp.setMarginEnd(dp(8));
+            footerRow.addView(backPssBtn, bLp);
+
+            TextView fullMenuBtn = txt("✦ PSS Menu", 11.5f, 0xffffffff, true);
+            fullMenuBtn.setGravity(Gravity.CENTER);
+            fullMenuBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+            fullMenuBtn.setBackground(PokeZTheme.glossButton(activity, 0xffd97706, 0xffb45309, 0xfffef3c7, 10));
+            fullMenuBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(60));
+            footerRow.addView(fullMenuBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        } else {
+            TextView pssMenuBtn = txt("✦  OPEN FULL PSS MENU", 12, 0xffffffff, true);
+            pssMenuBtn.setGravity(Gravity.CENTER);
+            pssMenuBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+            pssMenuBtn.setBackground(PokeZTheme.glossButton(activity, 0xffd97706, 0xff92400e, 0xfffef3c7, 10));
+            pssMenuBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(60));
+            footerRow.addView(pssMenuBtn, new LinearLayout.LayoutParams(-1, -2));
         }
-        sc.addView(listCol);
-        rightCol.addView(sc, new LinearLayout.LayoutParams(-1, 0, 1f));
+        rightCol.addView(footerRow, fLp);
         townMapRightRoot.addView(rightCol, new LinearLayout.LayoutParams(-1, -1));
 
         LinearLayout bottomRow = new LinearLayout(activity);
@@ -3519,7 +3544,9 @@ final class PokeZHudOverlay {
         bottomRow.addView(stBtn, stlp);
         townMapBottomRoot.addView(bottomRow, new LinearLayout.LayoutParams(-1, -1));
 
-        Bitmap pssFrame = uiRawOverworld ? PokeZTheme.optionalResBitmap(activity, "frame_pss") : null;
+        Bitmap pssFrame = (uiRawOverworld && !uiPssSubscreen)
+                ? PokeZTheme.optionalResBitmap(activity, "frame_pss")
+                : null;
         townMapTopRoot.setVisibility(View.VISIBLE);
         townMapRightRoot.setVisibility(View.VISIBLE);
         townMapBottomRoot.setVisibility(View.VISIBLE);
@@ -3535,6 +3562,46 @@ final class PokeZHudOverlay {
         syncWindowBounds(townMapTopRoot, 0, 0, screenW, topH, true);
         syncWindowBounds(townMapRightRoot, rightX, topH, rightW, rightH, true);
         syncWindowBounds(townMapBottomRoot, 0, bottomY, bottomW, bottomH, true);
+    }
+
+    private LinearLayout pssShortcutTile(
+            String title, String subtitle, String iconRes, String fallbackEmoji, int actionCode) {
+        LinearLayout card = new LinearLayout(activity);
+        card.setClickable(true);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(dp(8), dp(10), dp(8), dp(10));
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xfffffdf7, 0xfffef3c7, 0xffd97706, 2, 14));
+        card.setOnClickListener(v -> PokeZCompanion.nativeUiAction(actionCode));
+
+        Bitmap bmp = PokeZTheme.optionalResBitmap(activity, iconRes);
+        if (bmp != null) {
+            ImageView iv = new ImageView(activity);
+            iv.setImageBitmap(bmp);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+            ivLp.bottomMargin = dp(6);
+            card.addView(iv, ivLp);
+        } else {
+            TextView em = txt(fallbackEmoji, 26, 0xffb45309, true);
+            em.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(-1, 0, 1f);
+            emLp.bottomMargin = dp(4);
+            card.addView(em, emLp);
+        }
+
+        TextView titleTv = txt(title, 13, 0xff291807, true);
+        titleTv.setGravity(Gravity.CENTER);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(titleTv);
+
+        TextView subTv = txt(subtitle, 9.5f, 0xff78350f, false);
+        subTv.setGravity(Gravity.CENTER);
+        subTv.setSingleLine(true);
+        subTv.setPadding(0, dp(2), 0, 0);
+        card.addView(subTv);
+        return card;
     }
 
     private static final class TownMapRingView extends View {

@@ -493,6 +493,16 @@ impl FieldAndBattleController {
         publish_borrow_summary(None);
     }
 
+    pub fn enqueue_touch_tap(&mut self, x: u16, y: u16) {
+        self.macro_queue.clear();
+        self.macro_queue.extend(build_touch_tap_macro((x, y)));
+    }
+
+    pub fn enqueue_button_tap(&mut self, button: PadState) {
+        self.macro_queue.clear();
+        self.macro_queue.extend(build_button_tap_macro(button));
+    }
+
     pub fn restore_y_item_borrow(&mut self, mem: &mut Memory) {
         let Some(borrow) = self.active_y_borrow.take() else {
             return;
@@ -915,9 +925,28 @@ impl FieldAndBattleController {
                     toast = Some("Returning to Super Training…".to_owned());
                 }
                 60 => {
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_touch_tap_macro((160, 14)));
+                    self.enqueue_touch_tap(160, 14);
                     toast = Some("Opening PSS Menu…".to_owned());
+                }
+                61 => {
+                    crate::one_screen::request_pss_shortcut(1);
+                    toast = Some("Opening O-Powers…".to_owned());
+                }
+                62 => {
+                    crate::one_screen::request_pss_shortcut(2);
+                    toast = Some("Opening Holo Caster…".to_owned());
+                }
+                63 => {
+                    crate::one_screen::request_pss_shortcut(3);
+                    toast = Some("Opening PSS Profile…".to_owned());
+                }
+                64 => {
+                    crate::one_screen::request_pss_shortcut(4);
+                    toast = Some("Opening PSS Settings…".to_owned());
+                }
+                65 => {
+                    self.enqueue_button_tap(PadState::B);
+                    toast = Some("Returning to PSS Hub…".to_owned());
                 }
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();

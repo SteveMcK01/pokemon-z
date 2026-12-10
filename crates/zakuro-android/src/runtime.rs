@@ -655,6 +655,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut subscreen_sync: Option<(u8, u8, u8)> = None;
     let mut amie_switch_screen = false;
     let mut amie_switch_poll_div: u8 = 0;
+    let mut pss_subscreen = false;
+    let mut pss_poll_div: u8 = 0;
+    let mut pss_shortcut: Option<(u8, u8, u8)> = None;
     let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
     if !launch.rooms {
@@ -1111,6 +1114,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     subscreen_sync = None;
                     amie_switch_screen = false;
                     amie_switch_poll_div = 0;
+                    pss_subscreen = false;
+                    pss_poll_div = 0;
+                    pss_shortcut = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                     next_frame = Instant::now();
@@ -1610,6 +1616,80 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
+        let sc_req = one_screen::take_pss_shortcut();
+        if sc_req != 0 {
+            pss_shortcut = Some((sc_req, 8, 2));
+        }
+        if one_screen::sheet3_mode() != 1 || in_battle {
+            pss_shortcut = None;
+        } else if let Some((target, steps_left, cooldown)) = pss_shortcut {
+            if subscreen_sync.is_none() && !field_ctrl.is_macro_busy() {
+                if cooldown > 0 {
+                    pss_shortcut = Some((target, steps_left, cooldown - 1));
+                } else if steps_left == 0 {
+                    pss_shortcut = None;
+                } else if one_screen.scene() != one_screen::SceneKind::Overworld {
+                    field_ctrl.enqueue_button_tap(PadState::B);
+                    pss_shortcut = Some((target, steps_left - 1, 24));
+                } else if one_screen.effective_scene() == one_screen::SceneKind::PssOffline {
+                    let bottom = system.read_screen_scaled(Screen::Bottom);
+                    let state = one_screen::classify_pss_screen_rgba(&bottom.0, bottom.1, bottom.2);
+                    pss_subscreen = state != one_screen::PssScreenState::MainHub;
+                    match state {
+                        one_screen::PssScreenState::MainHub => {
+                            field_ctrl.enqueue_touch_tap(160, 14);
+                            pss_shortcut = Some((target, steps_left - 1, 24));
+                        }
+                        one_screen::PssScreenState::MenuPage1 => {
+                            if target == 2 {
+                                field_ctrl.enqueue_touch_tap(229, 194);
+                                pss_shortcut = None;
+                            } else {
+                                field_ctrl.enqueue_touch_tap(308, 116);
+                                pss_shortcut = Some((target, steps_left - 1, 22));
+                            }
+                        }
+                        one_screen::PssScreenState::MenuPage2 => {
+                            let pt = match target {
+                                1 => Some((89, 123)),
+                                3 => Some((89, 194)),
+                                4 => Some((229, 194)),
+                                _ => None,
+                            };
+                            if let Some((tx, ty)) = pt {
+                                field_ctrl.enqueue_touch_tap(tx, ty);
+                                pss_shortcut = None;
+                            } else {
+                                field_ctrl.enqueue_touch_tap(12, 116);
+                                pss_shortcut = Some((target, steps_left - 1, 22));
+                            }
+                        }
+                        one_screen::PssScreenState::Subscreen => {
+                            field_ctrl.enqueue_button_tap(PadState::B);
+                            pss_shortcut = Some((target, steps_left - 1, 22));
+                        }
+                    }
+                }
+            }
+        }
+        if one_screen.scene() == one_screen::SceneKind::Overworld
+            && one_screen.effective_scene() == one_screen::SceneKind::PssOffline
+            && !field_ctrl.is_macro_busy()
+            && subscreen_sync.is_none()
+            && pss_shortcut.is_none()
+        {
+            if pss_poll_div == 0 {
+                let bottom = system.read_screen_scaled(Screen::Bottom);
+                pss_subscreen = one_screen::classify_pss_screen_rgba(&bottom.0, bottom.1, bottom.2)
+                    != one_screen::PssScreenState::MainHub;
+                pss_poll_div = 8;
+            } else {
+                pss_poll_div -= 1;
+            }
+        } else if pss_shortcut.is_none() {
+            pss_subscreen = false;
+            pss_poll_div = 0;
+        }
         if one_screen.scene() == one_screen::SceneKind::Overworld
             && one_screen.effective_scene() == one_screen::SceneKind::Amie
             && !field_ctrl.is_macro_busy()
@@ -1632,6 +1712,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             one_screen.scene() == one_screen::SceneKind::Overworld,
             one_screen.effective_scene(),
             amie_switch_screen,
+            pss_subscreen,
         );
         field_ctrl.apply_macro_input(&mut configured, user_active);
         if one_screen.scene() == one_screen::SceneKind::TownMap {
@@ -1651,6 +1732,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             field_ctrl.is_fly_mode_active(),
             raw_overworld,
             amie_switch_screen,
+            pss_subscreen,
         );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,

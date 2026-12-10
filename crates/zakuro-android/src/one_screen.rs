@@ -10,6 +10,7 @@ static PENDING_X_MENU: AtomicI8 = AtomicI8::new(-1);
 static PENDING_X_SUBMENU_LAUNCHED: AtomicBool = AtomicBool::new(false);
 static SHEET3_MODE: AtomicU8 = AtomicU8::new(0); // 0=None, 1=PssOffline, 2=Amie, 3=SuperTrainingHub
 static PENDING_SUBSCREEN_TAB_SYNC: AtomicU8 = AtomicU8::new(0);
+static PENDING_PSS_SHORTCUT: AtomicU8 = AtomicU8::new(0); // 1=O-Powers, 2=HoloCaster, 3=Profile, 4=Settings
 static AMIE_STITCHED: AtomicBool = AtomicBool::new(false);
 static ARENA_TOP_HUD: AtomicBool = AtomicBool::new(true);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
@@ -89,6 +90,14 @@ pub fn request_subscreen_tab_sync(mode: u8) {
 
 pub fn take_subscreen_tab_sync() -> u8 {
     PENDING_SUBSCREEN_TAB_SYNC.swap(0, Ordering::AcqRel)
+}
+
+pub fn request_pss_shortcut(code: u8) {
+    PENDING_PSS_SHORTCUT.store(code.min(4), Ordering::Release);
+}
+
+pub fn take_pss_shortcut() -> u8 {
+    PENDING_PSS_SHORTCUT.swap(0, Ordering::AcqRel)
 }
 
 /// Samples an 8x6 grid across `x in [25%, 75%]`, `y in [28%, 68%]` of an RGBA8 3DS bottom-screen
@@ -217,6 +226,7 @@ pub fn publish_ui_state(
     fly_mode: bool,
     raw_overworld: bool,
     amie_switch_screen: bool,
+    pss_subscreen: bool,
 ) {
     let bits = ((in_battle as u32) << 0)
         | ((x_menu_open as u32) << 1)
@@ -227,7 +237,8 @@ pub fn publish_ui_state(
         | ((amie_stitched() as u32) << 9)
         | ((arena_top_hud() as u32) << 10)
         | ((raw_overworld as u32) << 11)
-        | ((amie_switch_screen as u32) << 12);
+        | ((amie_switch_screen as u32) << 12)
+        | ((pss_subscreen as u32) << 13);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -789,6 +800,97 @@ pub fn detect_amie_switch_screen_rgba(pixels: &[u8], width: u32, height: u32) ->
     cream_mid >= 4
 }
 
+/// Identified 3DS bottom-screen state while the Overworld PSS module is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PssScreenState {
+    MainHub,
+    MenuPage1,
+    MenuPage2,
+    Subscreen,
+}
+
+fn is_pss_dark_navy(r: u8, g: u8, b: u8) -> bool {
+    b > r.saturating_add(20) && r < 60 && g < 85 && b > 55
+}
+
+fn count_pss_arrow_white(pixels: &[u8], width: u32, height: u32, x0: u32, x1: u32) -> u32 {
+    let mut cnt = 0u32;
+    let mut y = 104u32;
+    while y <= 132 {
+        let py = (y * height / 240).min(height - 1);
+        let mut x = x0;
+        while x <= x1 {
+            let px = (x * width / 320).min(width - 1);
+            let off = ((py * width + px) * 4) as usize;
+            if pixels[off] > 205 && pixels[off + 1] > 205 && pixels[off + 2] > 205 {
+                cnt += 1;
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    cnt
+}
+
+/// Classifies an RGBA8 3DS bottom-screen frame while PSS is active so direct-launch
+/// macros can navigate reliably without blind sleeps and `frame_pss` auto-hides inside subscreens.
+pub fn classify_pss_screen_rgba(pixels: &[u8], width: u32, height: u32) -> PssScreenState {
+    if width < 8 || height < 8 || pixels.len() < (width as usize * height as usize * 4) {
+        return PssScreenState::MainHub;
+    }
+    let mut top_navy = 0u32;
+    let mut top_tot = 0u32;
+    let mut y = 4u32;
+    while y <= 18 {
+        let py = (y * height / 240).min(height - 1);
+        let mut x = 50u32;
+        while x <= 120 {
+            let px = (x * width / 320).min(width - 1);
+            let off = ((py * width + px) * 4) as usize;
+            top_tot += 1;
+            if is_pss_dark_navy(pixels[off], pixels[off + 1], pixels[off + 2]) {
+                top_navy += 1;
+            }
+            x += 4;
+        }
+        y += 2;
+    }
+
+    let mut bot_navy_mid = 0u32;
+    let mut bot_tot = 0u32;
+    let mut by = 218u32;
+    while by <= 236 {
+        let py = (by * height / 240).min(height - 1);
+        let mut bx = 152u32;
+        while bx <= 168 {
+            let px = (bx * width / 320).min(width - 1);
+            let off = ((py * width + px) * 4) as usize;
+            bot_tot += 1;
+            if is_pss_dark_navy(pixels[off], pixels[off + 1], pixels[off + 2]) {
+                bot_navy_mid += 1;
+            }
+            bx += 2;
+        }
+        by += 2;
+    }
+
+    let has_top_navy = top_navy * 100 >= top_tot * 65;
+    if has_top_navy && bot_navy_mid * 100 >= bot_tot * 65 {
+        return PssScreenState::MainHub;
+    }
+    if has_top_navy && bot_navy_mid * 100 < bot_tot * 25 {
+        let right_white = count_pss_arrow_white(pixels, width, height, 300, 317);
+        let left_white = count_pss_arrow_white(pixels, width, height, 3, 20);
+        if right_white > left_white && right_white >= 6 {
+            return PssScreenState::MenuPage1;
+        }
+        if left_white >= 6 {
+            return PssScreenState::MenuPage2;
+        }
+    }
+    PssScreenState::Subscreen
+}
+
 /// Drops accidental user touches inside the masked top `◀ ▶` strip and masked bottom
 /// 6-icon X-Menu bar when on Overworld Sheet 3 tabs while keeping custom UI cutouts
 /// (Super Training green Regimens/Bags cradles and Amie's Main `PLAY` divet / Switch Back cutout) active.
@@ -797,6 +899,7 @@ pub fn filter_sheet3_overworld_touch(
     raw_overworld: bool,
     eff_scene: SceneKind,
     amie_switch_screen: bool,
+    pss_subscreen: bool,
 ) -> Option<(u16, u16)> {
     let (tx, ty) = touch?;
     if !raw_overworld {
@@ -813,7 +916,13 @@ pub fn filter_sheet3_overworld_touch(
                 ty < 26 || ty >= 204
             }
         }
-        SceneKind::PssOffline => ty < 26 || ty >= 200,
+        SceneKind::PssOffline => {
+            if pss_subscreen {
+                false
+            } else {
+                ty < 26 || ty >= 200
+            }
+        }
         _ => false,
     };
     if blocked {
@@ -1065,14 +1174,18 @@ mod tests {
         assert_eq!(st.effective_scene(), SceneKind::SuperTrainingArena);
         assert!(st.effective_touch_visible(&cfg));
 
-        // publish_ui_state encodes raw_overworld on bit 11 and amie_switch_screen on bit 12
-        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true, false);
+        // publish_ui_state encodes raw_overworld (bit 11), amie_switch_screen (bit 12), and pss_subscreen (bit 13)
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true, false, false);
         assert_ne!(ui_state_bits() & (1 << 11), 0);
         assert_eq!(ui_state_bits() & (1 << 12), 0);
-        publish_ui_state(false, false, true, false, SceneKind::Amie, false, true, true);
+        assert_eq!(ui_state_bits() & (1 << 13), 0);
+        publish_ui_state(false, false, true, false, SceneKind::Amie, false, true, true, false);
         assert_ne!(ui_state_bits() & (1 << 12), 0);
-        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, false, false);
+        publish_ui_state(false, false, true, false, SceneKind::PssOffline, false, true, false, true);
+        assert_ne!(ui_state_bits() & (1 << 13), 0);
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, false, false, false);
         assert_eq!(ui_state_bits() & (1 << 11), 0);
+        assert_eq!(ui_state_bits() & (1 << 13), 0);
         st.reset();
     }
 
@@ -1134,59 +1247,113 @@ mod tests {
     #[test]
     fn filters_hidden_sheet3_overworld_top_and_bottom_strip_touches() {
         // Super Training: top bar & middle X-menu icons blocked, green left/right cradles preserved
-        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub, false, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub, false, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub, false),
+            filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub, false, false),
             Some((28, 174))
         );
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((36, 206)), true, SceneKind::SuperTrainingHub, false),
+            filter_sheet3_overworld_touch(Some((36, 206)), true, SceneKind::SuperTrainingHub, false, false),
             Some((36, 206))
         );
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((286, 204)), true, SceneKind::SuperTrainingHub, false),
+            filter_sheet3_overworld_touch(Some((286, 204)), true, SceneKind::SuperTrainingHub, false, false),
             Some((286, 204))
         );
 
         // Amie Main Cushion: top strip & all 6 bottom X-menu icons blocked; PLAY bottom edge stays tappable
-        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::Amie, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::Amie, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((290, 220)), true, SceneKind::Amie, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::Amie, false, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::Amie, false, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((290, 220)), true, SceneKind::Amie, false, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((160, 198)), true, SceneKind::Amie, false),
+            filter_sheet3_overworld_touch(Some((160, 198)), true, SceneKind::Amie, false, false),
             Some((160, 198))
         );
 
         // Amie Switch Pokémon: top coin row & bottom-right Back cutout preserved, bottom-left X-menu blocked
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((60, 16)), true, SceneKind::Amie, true),
+            filter_sheet3_overworld_touch(Some((60, 16)), true, SceneKind::Amie, true, false),
             Some((60, 16))
         );
-        assert_eq!(filter_sheet3_overworld_touch(Some((120, 220)), true, SceneKind::Amie, true), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((120, 220)), true, SceneKind::Amie, true, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((230, 220)), true, SceneKind::Amie, true),
+            filter_sheet3_overworld_touch(Some((230, 220)), true, SceneKind::Amie, true, false),
             Some((230, 220))
         );
 
-        // Offline PSS: top bar & bottom X-menu strip blocked, Friends bar below top bar preserved
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 14)), true, SceneKind::PssOffline, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::PssOffline, false), None);
+        // Offline PSS Main Hub: top bar & bottom X-menu strip blocked, Friends bar below top bar preserved
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 14)), true, SceneKind::PssOffline, false, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::PssOffline, false, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((60, 32)), true, SceneKind::PssOffline, false),
+            filter_sheet3_overworld_touch(Some((60, 32)), true, SceneKind::PssOffline, false, false),
             Some((60, 32))
+        );
+
+        // Offline PSS Subscreen (PSS Menu / Profile / Settings): all touches pass through unblocked
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((160, 14)), true, SceneKind::PssOffline, false, true),
+            Some((160, 14))
+        );
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((304, 224)), true, SceneKind::PssOffline, false, true),
+            Some((304, 224))
         );
 
         // Submenus (!raw_overworld) & normal Overworld pass through untouched
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((300, 220)), false, SceneKind::Amie, false),
+            filter_sheet3_overworld_touch(Some((300, 220)), false, SceneKind::Amie, false, false),
             Some((300, 220))
         );
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Overworld, false),
+            filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Overworld, false, false),
             Some((160, 220))
         );
+    }
+
+    #[test]
+    fn classifies_pss_screens_and_shortcut_requests() {
+        let fill_rect = |buf: &mut [u8], x0: usize, x1: usize, y0: usize, y1: usize, rgba: [u8; 4]| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = (y * 320 + x) * 4;
+                    buf[off..off + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+
+        // MainHub: dark navy top bar + dark navy bottom bar + gold center
+        let mut main_px = vec![0u8; 320 * 240 * 4];
+        fill_rect(&mut main_px, 0, 320, 0, 240, [242, 200, 70, 255]);
+        fill_rect(&mut main_px, 0, 320, 0, 22, [18, 35, 95, 255]);
+        fill_rect(&mut main_px, 0, 320, 214, 240, [18, 35, 95, 255]);
+        assert_eq!(classify_pss_screen_rgba(&main_px, 320, 240), PssScreenState::MainHub);
+
+        // MenuPage1: dark navy top bar, gold bottom, white '>' arrow on right
+        let mut p1_px = vec![0u8; 320 * 240 * 4];
+        fill_rect(&mut p1_px, 0, 320, 0, 240, [242, 200, 70, 255]);
+        fill_rect(&mut p1_px, 0, 320, 0, 22, [18, 35, 95, 255]);
+        fill_rect(&mut p1_px, 302, 316, 106, 130, [240, 240, 240, 255]);
+        assert_eq!(classify_pss_screen_rgba(&p1_px, 320, 240), PssScreenState::MenuPage1);
+
+        // MenuPage2: dark navy top bar, gold bottom, white '<' arrow on left
+        let mut p2_px = vec![0u8; 320 * 240 * 4];
+        fill_rect(&mut p2_px, 0, 320, 0, 240, [242, 200, 70, 255]);
+        fill_rect(&mut p2_px, 0, 320, 0, 22, [18, 35, 95, 255]);
+        fill_rect(&mut p2_px, 4, 18, 106, 130, [240, 240, 240, 255]);
+        assert_eq!(classify_pss_screen_rgba(&p2_px, 320, 240), PssScreenState::MenuPage2);
+
+        // Subscreen (e.g. Profile / Settings / O-Powers): light top bar, non-menu layout
+        let mut sub_px = vec![0u8; 320 * 240 * 4];
+        fill_rect(&mut sub_px, 0, 320, 0, 240, [242, 200, 70, 255]);
+        fill_rect(&mut sub_px, 0, 320, 0, 26, [215, 210, 205, 255]);
+        fill_rect(&mut sub_px, 0, 320, 216, 240, [18, 35, 95, 255]);
+        assert_eq!(classify_pss_screen_rgba(&sub_px, 320, 240), PssScreenState::Subscreen);
+
+        request_pss_shortcut(3);
+        assert_eq!(take_pss_shortcut(), 3);
+        assert_eq!(take_pss_shortcut(), 0);
     }
 
     #[test]
