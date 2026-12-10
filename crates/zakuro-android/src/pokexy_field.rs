@@ -8,6 +8,7 @@
 //!   battle entry, countdown expiry, pause/save-state/restart/exit, PC Anywhere edits, or tap.
 
 use crate::one_screen::{live_cro_flags, CRO_FLAG_TOWN_MAP};
+use crate::pokexy_battle_hook::{BattleHook, DirectResult};
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{
     species_field_hm_mask, FIELD_BIT_CUT, FIELD_BIT_DIG, FIELD_BIT_FLASH, FIELD_BIT_FLY,
@@ -571,6 +572,7 @@ impl FieldAndBattleController {
     pub fn sync_before_frame(
         &mut self,
         mem: &mut Memory,
+        battle_hook: &mut BattleHook,
         cfg: &PokeZConfig,
         in_battle: bool,
         raw_bottom_visible: bool,
@@ -773,13 +775,27 @@ impl FieldAndBattleController {
                 toast = Some("Poké Ball Quick-Throw works during wild battles".to_owned());
             } else if self.is_macro_busy() {
                 // Ignore duplicate tap while an action macro is still in flight
-            } else if let Some(qty) = pin_pokeball_in_live_ram(mem, req_ball) {
-                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
-                self.macro_queue.clear();
-                self.macro_queue.extend(build_quick_throw_macro(reset_b));
-                toast = Some(format!("Throwing Poké Ball (×{qty} in Bag)…"));
             } else {
-                toast = Some("Selected Poké Ball not in Bag".to_owned());
+                match battle_hook.try_throw_pokeball(mem, req_ball) {
+                    DirectResult::Handled(msg) => {
+                        self.battle_needs_b_reset = false;
+                        toast = msg.map(str::to_owned);
+                    }
+                    DirectResult::HandledMsg(msg) => {
+                        self.battle_needs_b_reset = false;
+                        toast = Some(msg);
+                    }
+                    DirectResult::Fallback => {
+                        if let Some(qty) = pin_pokeball_in_live_ram(mem, req_ball) {
+                            let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_quick_throw_macro(reset_b));
+                            toast = Some(format!("Throwing Poké Ball (×{qty} in Bag)…"));
+                        } else {
+                            toast = Some("Selected Poké Ball not in Bag".to_owned());
+                        }
+                    }
+                }
             }
         }
 
@@ -796,44 +812,132 @@ impl FieldAndBattleController {
             match ui_act {
                 1..=4 if in_battle => {
                     if !self.is_macro_busy() {
-                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
-                        self.macro_queue.clear();
-                        self.macro_queue
-                            .extend(build_battle_move_macro((ui_act - 1) as u8, false, reset_b));
+                        match battle_hook.try_battle_move(mem, (ui_act - 1) as u8, false) {
+                            DirectResult::Handled(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                                self.macro_queue.clear();
+                                self.macro_queue.extend(build_battle_move_macro(
+                                    (ui_act - 1) as u8,
+                                    false,
+                                    reset_b,
+                                ));
+                            }
+                        }
                     }
                 }
                 11..=14 if in_battle => {
                     if !self.is_macro_busy() {
-                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
-                        self.macro_queue.clear();
-                        self.macro_queue
-                            .extend(build_battle_move_macro((ui_act - 11) as u8, true, reset_b));
+                        match battle_hook.try_battle_move(mem, (ui_act - 11) as u8, true) {
+                            DirectResult::Handled(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                                self.macro_queue.clear();
+                                self.macro_queue.extend(build_battle_move_macro(
+                                    (ui_act - 11) as u8,
+                                    true,
+                                    reset_b,
+                                ));
+                            }
+                        }
                     }
                 }
                 20 if in_battle => {
                     if !self.is_macro_busy() {
-                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
                         crate::one_screen::request_raw_bottom(true);
-                        self.macro_queue.clear();
-                        self.macro_queue
-                            .extend(build_battle_main_tap_macro((48, 212), reset_b));
+                        match battle_hook.try_battle_menu_action(mem, 4) {
+                            DirectResult::Handled(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                                self.macro_queue.clear();
+                                self.macro_queue
+                                    .extend(build_battle_main_tap_macro((48, 212), reset_b));
+                            }
+                        }
                     }
                 }
                 21 if in_battle => {
                     if !self.is_macro_busy() {
-                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
                         crate::one_screen::request_raw_bottom(true);
-                        self.macro_queue.clear();
-                        self.macro_queue
-                            .extend(build_battle_main_tap_macro((272, 212), reset_b));
+                        match battle_hook.try_battle_menu_action(mem, 5) {
+                            DirectResult::Handled(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                                self.macro_queue.clear();
+                                self.macro_queue
+                                    .extend(build_battle_main_tap_macro((272, 212), reset_b));
+                            }
+                        }
                     }
                 }
                 22 if in_battle => {
                     if !self.is_macro_busy() {
-                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
-                        self.macro_queue.clear();
-                        self.macro_queue
-                            .extend(build_battle_main_tap_macro((160, 214), reset_b));
+                        match battle_hook.try_battle_menu_action(mem, 2) {
+                            DirectResult::Handled(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                                self.macro_queue.clear();
+                                self.macro_queue
+                                    .extend(build_battle_main_tap_macro((160, 214), reset_b));
+                            }
+                        }
+                    }
+                }
+                71..=76 if in_battle => {
+                    if !self.is_macro_busy() {
+                        let target_slot = (ui_act - 71) as u8;
+                        match battle_hook.try_battle_switch(mem, target_slot) {
+                            DirectResult::Handled(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                self.battle_needs_b_reset = false;
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                                crate::one_screen::request_raw_bottom(true);
+                                self.macro_queue.clear();
+                                self.macro_queue
+                                    .extend(build_battle_main_tap_macro((272, 212), reset_b));
+                            }
+                        }
                     }
                 }
                 30 => {
@@ -1128,15 +1232,16 @@ mod tests {
         let mut mem = Memory::new(false, 0);
         let mut ctrl = FieldAndBattleController::default();
 
+        let mut hook = BattleHook::default();
         request_ui_action(1);
-        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
         assert!(ctrl.is_macro_busy());
         let first_len = ctrl.macro_queue.len();
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
 
         // A second battle command while the first macro is still running is ignored
         request_ui_action(22);
-        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.len(), first_len);
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
     }
@@ -1146,25 +1251,26 @@ mod tests {
         let cfg = PokeZConfig::default();
         let mut mem = Memory::new(false, 0);
         let mut ctrl = FieldAndBattleController::default();
+        let mut hook = BattleHook::default();
 
         // Standard Corner Cluster move without prior raw bottom screen -> no B reset
         request_ui_action(1);
-        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
         assert!(ctrl.macro_queue.front().unwrap().buttons.is_empty());
         ctrl.macro_queue.clear();
 
         // User reveals raw 3DS screen in battle, then returns to Corner Cluster
-        ctrl.sync_before_frame(&mut mem, &cfg, true, true);
-        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, true);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
         request_ui_action(22);
-        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.front().unwrap().buttons, PadState::B);
 
         // Next battle action after reset is consumed does not prepend B again
         ctrl.macro_queue.clear();
         request_ui_action(2);
-        ctrl.sync_before_frame(&mut mem, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
         assert!(ctrl.macro_queue.front().unwrap().buttons.is_empty());
     }

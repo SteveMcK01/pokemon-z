@@ -666,6 +666,30 @@ pub fn pin_pokeball_in_live_ram(
     Some(qty)
 }
 
+/// Read-only lookup returning owned quantity of `item_id` in the live `Items` pouch without modifying RAM.
+pub fn count_item_in_items_pouch(
+    mem: &mut zakuro_core::memory::Memory,
+    item_id: u16,
+) -> u16 {
+    if item_id == 0 {
+        return 0;
+    }
+    let pouch_addr = addr_with_delta(ITEMS_POUCH_ADDR, live_ram_delta());
+    if !mem.is_readable(pouch_addr, ITEMS_POUCH_LEN as u32) {
+        return 0;
+    }
+    let mut raw = vec![0u8; ITEMS_POUCH_LEN];
+    mem.read_bytes(pouch_addr, &mut raw);
+    let Some(items) = parse_items_pouch(&raw) else {
+        return 0;
+    };
+    items
+        .into_iter()
+        .find(|e| e.0 == item_id)
+        .map(|e| e.1)
+        .unwrap_or(0)
+}
+
 pub fn live_hud_json() -> String {
     let cached = LIVE_HUD_JSON.read().unwrap_or_else(|e| e.into_inner());
     if !cached.is_empty() {

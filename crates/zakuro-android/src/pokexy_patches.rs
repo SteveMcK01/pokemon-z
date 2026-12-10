@@ -398,11 +398,20 @@ pub struct PokeZPatcher {
     was_in_battle: bool,
     pre_battle_levels: [u8; 6],
     frame_counter: u32,
+    battle_hook: crate::pokexy_battle_hook::BattleHook,
 }
 
 impl PokeZPatcher {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn battle_hook_mut(&mut self) -> &mut crate::pokexy_battle_hook::BattleHook {
+        &mut self.battle_hook
+    }
+
+    pub fn poll_battle_hook_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
+        self.battle_hook.sync_after_frame(mem)
     }
 
     pub fn wild_hook_status(&self) -> &'static str {
@@ -857,6 +866,15 @@ impl PokeZPatcher {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some(dirty) = self.battle_hook.sync_before_frame(system, in_battle) {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
             }
         }
 

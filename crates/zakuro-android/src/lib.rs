@@ -29,6 +29,8 @@ mod platform;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_anim;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_battle_hook;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_bch;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_config;

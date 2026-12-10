@@ -1346,10 +1346,11 @@ final class PokeZHudOverlay {
                                 hp == 0 && !isEgg ? 0xff261218 : 0xff16294b,
                                 hp == 0 && !isEgg ? 0xff140a0e : 0xff0c182f,
                                 hp == 0 && !isEgg ? 0xffef4444 : typeC, 1, 8));
-                        if (!isEgg && hp > 0) {
+                        if (!isEgg && hp > 0 && mon != null) {
+                            final int targetSlot = Math.max(0, Math.min(5, mon.optInt("slot", idx + 1) - 1));
                             card.setOnClickListener(v -> {
                                 battlePartyOpen = false;
-                                PokeZCompanion.nativeUiAction(21);
+                                PokeZCompanion.nativeUiAction(71 + targetSlot);
                                 renderBattleDock();
                             });
                         }

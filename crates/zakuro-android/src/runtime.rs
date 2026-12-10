@@ -1551,6 +1551,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let raw_bottom_visible = one_screen.bottom_visible(&pz_cfg);
         if let Some(msg) = field_ctrl.sync_before_frame(
             &mut system.memory,
+            patcher.battle_hook_mut(),
             &pz_cfg,
             in_battle,
             raw_bottom_visible,
@@ -1792,6 +1793,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let cycles_before = system.cpu.cycles;
         let outcome = system.run_frame();
         patcher.sync_after_frame(system, &pz_cfg, in_battle);
+        if let Some(msg) = patcher.poll_battle_hook_after_frame(&mut system.memory) {
+            platform::message(app, &msg);
+        }
         let cycles = system.cpu.cycles.saturating_sub(cycles_before);
         stats_cycles += cycles;
         benchmark_cycles += cycles;
