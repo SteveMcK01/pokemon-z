@@ -216,6 +216,7 @@ pub fn publish_ui_state(
     scene: SceneKind,
     fly_mode: bool,
     raw_overworld: bool,
+    amie_switch_screen: bool,
 ) {
     let bits = ((in_battle as u32) << 0)
         | ((x_menu_open as u32) << 1)
@@ -225,7 +226,8 @@ pub fn publish_ui_state(
         | ((fly_mode as u32) << 8)
         | ((amie_stitched() as u32) << 9)
         | ((arena_top_hud() as u32) << 10)
-        | ((raw_overworld as u32) << 11);
+        | ((raw_overworld as u32) << 11)
+        | ((amie_switch_screen as u32) << 12);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -742,13 +744,59 @@ pub fn effective_display(
     out
 }
 
+/// Detects whether the 3DS Overworld Amie bottom screen is currently showing the
+/// Switch Pokémon parchment picker rather than the main Poké Ball Cushion view.
+pub fn detect_amie_switch_screen_rgba(pixels: &[u8], width: u32, height: u32) -> bool {
+    if width < 8 || height < 8 || pixels.len() < (width as usize * height as usize * 4) {
+        return false;
+    }
+    let py_top = ((height as f32) * 0.05)
+        .round()
+        .clamp(0.0, (height - 1) as f32) as u32;
+    let mut dark_top = 0u32;
+    for i in 0..10u32 {
+        let px = ((width as f32) * (0.18 + (i as f32 / 9.0) * 0.64))
+            .round()
+            .clamp(0.0, (width - 1) as f32) as u32;
+        let off = ((py_top * width + px) * 4) as usize;
+        let r = pixels[off];
+        let g = pixels[off + 1];
+        if r < 95 && g < 105 {
+            dark_top += 1;
+        }
+    }
+    if dark_top > 2 {
+        return false;
+    }
+    let mut cream_mid = 0u32;
+    for gy in 0..3u32 {
+        let py = ((height as f32) * (0.42 + (gy as f32) * 0.06))
+            .round()
+            .clamp(0.0, (height - 1) as f32) as u32;
+        for gx in 0..4u32 {
+            let px = ((width as f32) * (0.22 + (gx as f32 / 3.0) * 0.56))
+                .round()
+                .clamp(0.0, (width - 1) as f32) as u32;
+            let off = ((py * width + px) * 4) as usize;
+            let r = pixels[off];
+            let g = pixels[off + 1];
+            let b = pixels[off + 2];
+            if r > 220 && g > 210 && b > 165 {
+                cream_mid += 1;
+            }
+        }
+    }
+    cream_mid >= 4
+}
+
 /// Drops accidental user touches inside the masked top `◀ ▶` strip and masked bottom
 /// 6-icon X-Menu bar when on Overworld Sheet 3 tabs while keeping custom UI cutouts
-/// (Super Training green Regimens/Bags cradles and Amie's bottom-right Back cutout) active.
+/// (Super Training green Regimens/Bags cradles and Amie's Main `PLAY` divet / Switch Back cutout) active.
 pub fn filter_sheet3_overworld_touch(
     touch: Option<(u16, u16)>,
     raw_overworld: bool,
     eff_scene: SceneKind,
+    amie_switch_screen: bool,
 ) -> Option<(u16, u16)> {
     let (tx, ty) = touch?;
     if !raw_overworld {
@@ -758,7 +806,13 @@ pub fn filter_sheet3_overworld_touch(
         SceneKind::SuperTrainingHub => {
             ty < 28 || ty >= 216 || (ty >= 200 && tx > 68 && tx < 252)
         }
-        SceneKind::Amie => ty < 26 || (ty >= 202 && tx < 234),
+        SceneKind::Amie => {
+            if amie_switch_screen {
+                ty >= 202 && tx < 220
+            } else {
+                ty < 26 || ty >= 204
+            }
+        }
         SceneKind::PssOffline => ty < 26 || ty >= 200,
         _ => false,
     };
@@ -1011,10 +1065,13 @@ mod tests {
         assert_eq!(st.effective_scene(), SceneKind::SuperTrainingArena);
         assert!(st.effective_touch_visible(&cfg));
 
-        // publish_ui_state encodes raw_overworld on bit 11
-        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true);
+        // publish_ui_state encodes raw_overworld on bit 11 and amie_switch_screen on bit 12
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true, false);
         assert_ne!(ui_state_bits() & (1 << 11), 0);
-        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, false);
+        assert_eq!(ui_state_bits() & (1 << 12), 0);
+        publish_ui_state(false, false, true, false, SceneKind::Amie, false, true, true);
+        assert_ne!(ui_state_bits() & (1 << 12), 0);
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, false, false);
         assert_eq!(ui_state_bits() & (1 << 11), 0);
         st.reset();
     }
@@ -1044,47 +1101,90 @@ mod tests {
     }
 
     #[test]
+    fn detects_amie_switch_pokemon_screen_and_filters_amie_cutouts() {
+        // Synthetic Switch Pokémon frame: pastel top coin strip + cream parchment mid
+        let mut switch_px = vec![0u8; 320 * 240 * 4];
+        for y in 0..240usize {
+            for x in 0..320usize {
+                let off = (y * 320 + x) * 4;
+                if y < 60 {
+                    switch_px[off..off + 4].copy_from_slice(&[238, 198, 190, 255]);
+                } else {
+                    switch_px[off..off + 4].copy_from_slice(&[249, 251, 211, 255]);
+                }
+            }
+        }
+        assert!(detect_amie_switch_screen_rgba(&switch_px, 320, 240));
+
+        // Synthetic Main Amie Cushion: dark navy top bar + dark cushion mid
+        let mut main_px = vec![0u8; 320 * 240 * 4];
+        for y in 0..240usize {
+            for x in 0..320usize {
+                let off = (y * 320 + x) * 4;
+                if y < 30 {
+                    main_px[off..off + 4].copy_from_slice(&[24, 34, 62, 255]);
+                } else {
+                    main_px[off..off + 4].copy_from_slice(&[105, 52, 60, 255]);
+                }
+            }
+        }
+        assert!(!detect_amie_switch_screen_rgba(&main_px, 320, 240));
+    }
+
+    #[test]
     fn filters_hidden_sheet3_overworld_top_and_bottom_strip_touches() {
         // Super Training: top bar & middle X-menu icons blocked, green left/right cradles preserved
-        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub),
+            filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub, false),
             Some((28, 174))
         );
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((36, 206)), true, SceneKind::SuperTrainingHub),
+            filter_sheet3_overworld_touch(Some((36, 206)), true, SceneKind::SuperTrainingHub, false),
             Some((36, 206))
         );
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((286, 204)), true, SceneKind::SuperTrainingHub),
+            filter_sheet3_overworld_touch(Some((286, 204)), true, SceneKind::SuperTrainingHub, false),
             Some((286, 204))
         );
 
-        // Amie: top bar & left/center bottom X-menu blocked, bottom-right Back cutout preserved
-        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::Amie), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Amie), None);
+        // Amie Main Cushion: top strip & all 6 bottom X-menu icons blocked; PLAY bottom edge stays tappable
+        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::Amie, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::Amie, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((290, 220)), true, SceneKind::Amie, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((286, 222)), true, SceneKind::Amie),
-            Some((286, 222))
+            filter_sheet3_overworld_touch(Some((160, 198)), true, SceneKind::Amie, false),
+            Some((160, 198))
+        );
+
+        // Amie Switch Pokémon: top coin row & bottom-right Back cutout preserved, bottom-left X-menu blocked
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((60, 16)), true, SceneKind::Amie, true),
+            Some((60, 16))
+        );
+        assert_eq!(filter_sheet3_overworld_touch(Some((120, 220)), true, SceneKind::Amie, true), None);
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((230, 220)), true, SceneKind::Amie, true),
+            Some((230, 220))
         );
 
         // Offline PSS: top bar & bottom X-menu strip blocked, Friends bar below top bar preserved
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 14)), true, SceneKind::PssOffline), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::PssOffline), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 14)), true, SceneKind::PssOffline, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::PssOffline, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((60, 32)), true, SceneKind::PssOffline),
+            filter_sheet3_overworld_touch(Some((60, 32)), true, SceneKind::PssOffline, false),
             Some((60, 32))
         );
 
         // Submenus (!raw_overworld) & normal Overworld pass through untouched
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((300, 220)), false, SceneKind::Amie),
+            filter_sheet3_overworld_touch(Some((300, 220)), false, SceneKind::Amie, false),
             Some((300, 220))
         );
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Overworld),
+            filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Overworld, false),
             Some((160, 220))
         );
     }

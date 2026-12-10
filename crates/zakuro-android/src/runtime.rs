@@ -653,6 +653,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut ff_active = false;
     let mut prev_open_battle_tap = false;
     let mut subscreen_sync: Option<(u8, u8, u8)> = None;
+    let mut amie_switch_screen = false;
+    let mut amie_switch_poll_div: u8 = 0;
     let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
     if !launch.rooms {
@@ -1107,6 +1109,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     last_display_key = None;
                     prev_open_battle_tap = false;
                     subscreen_sync = None;
+                    amie_switch_screen = false;
+                    amie_switch_poll_div = 0;
                     touch_ctrl.clear();
                     bridge::clear_input();
                     next_frame = Instant::now();
@@ -1606,10 +1610,28 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
+        if one_screen.scene() == one_screen::SceneKind::Overworld
+            && one_screen.effective_scene() == one_screen::SceneKind::Amie
+            && !field_ctrl.is_macro_busy()
+            && subscreen_sync.is_none()
+        {
+            if amie_switch_poll_div == 0 {
+                let bottom = system.read_screen_scaled(Screen::Bottom);
+                amie_switch_screen =
+                    one_screen::detect_amie_switch_screen_rgba(&bottom.0, bottom.1, bottom.2);
+                amie_switch_poll_div = 10;
+            } else {
+                amie_switch_poll_div -= 1;
+            }
+        } else {
+            amie_switch_screen = false;
+            amie_switch_poll_div = 0;
+        }
         configured.touch = one_screen::filter_sheet3_overworld_touch(
             configured.touch,
             one_screen.scene() == one_screen::SceneKind::Overworld,
             one_screen.effective_scene(),
+            amie_switch_screen,
         );
         field_ctrl.apply_macro_input(&mut configured, user_active);
         if one_screen.scene() == one_screen::SceneKind::TownMap {
@@ -1628,6 +1650,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             eff_scene,
             field_ctrl.is_fly_mode_active(),
             raw_overworld,
+            amie_switch_screen,
         );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
