@@ -742,22 +742,27 @@ pub fn effective_display(
     out
 }
 
-/// Drops accidental user touches inside the hidden top `◀ ▶` strip (`y < 30`) or
-/// hidden bottom 6-icon X-Menu bar (`y >= 198`) when on an Overworld Sheet 3 tab
-/// (Super Training Hub, Pokémon-Amie preview, or Offline PSS).
+/// Drops accidental user touches inside the masked top `◀ ▶` strip and masked bottom
+/// 6-icon X-Menu bar when on Overworld Sheet 3 tabs while keeping custom UI cutouts
+/// (Super Training green Regimens/Bags cradles and Amie's bottom-right Back cutout) active.
 pub fn filter_sheet3_overworld_touch(
     touch: Option<(u16, u16)>,
     raw_overworld: bool,
     eff_scene: SceneKind,
 ) -> Option<(u16, u16)> {
     let (tx, ty) = touch?;
-    if raw_overworld
-        && matches!(
-            eff_scene,
-            SceneKind::SuperTrainingHub | SceneKind::Amie | SceneKind::PssOffline
-        )
-        && (ty < 30 || ty >= 198)
-    {
+    if !raw_overworld {
+        return Some((tx, ty));
+    }
+    let blocked = match eff_scene {
+        SceneKind::SuperTrainingHub => {
+            ty < 28 || ty >= 216 || (ty >= 200 && tx > 68 && tx < 252)
+        }
+        SceneKind::Amie => ty < 26 || (ty >= 202 && tx < 234),
+        SceneKind::PssOffline => ty < 26 || ty >= 200,
+        _ => false,
+    };
+    if blocked {
         None
     } else {
         Some((tx, ty))
@@ -1040,24 +1045,44 @@ mod tests {
 
     #[test]
     fn filters_hidden_sheet3_overworld_top_and_bottom_strip_touches() {
-        for scene in [
-            SceneKind::SuperTrainingHub,
-            SceneKind::Amie,
-            SceneKind::PssOffline,
-        ] {
-            assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, scene), None);
-            assert_eq!(filter_sheet3_overworld_touch(Some((160, 29)), true, scene), None);
-            assert_eq!(filter_sheet3_overworld_touch(Some((160, 198)), true, scene), None);
-            assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, scene), None);
-            assert_eq!(
-                filter_sheet3_overworld_touch(Some((28, 174)), true, scene),
-                Some((28, 174))
-            );
-            assert_eq!(
-                filter_sheet3_overworld_touch(Some((300, 220)), false, scene),
-                Some((300, 220))
-            );
-        }
+        // Super Training: top bar & middle X-menu icons blocked, green left/right cradles preserved
+        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub), None);
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub),
+            Some((28, 174))
+        );
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((36, 206)), true, SceneKind::SuperTrainingHub),
+            Some((36, 206))
+        );
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((286, 204)), true, SceneKind::SuperTrainingHub),
+            Some((286, 204))
+        );
+
+        // Amie: top bar & left/center bottom X-menu blocked, bottom-right Back cutout preserved
+        assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::Amie), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Amie), None);
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((286, 222)), true, SceneKind::Amie),
+            Some((286, 222))
+        );
+
+        // Offline PSS: top bar & bottom X-menu strip blocked, Friends bar below top bar preserved
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 14)), true, SceneKind::PssOffline), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::PssOffline), None);
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((60, 32)), true, SceneKind::PssOffline),
+            Some((60, 32))
+        );
+
+        // Submenus (!raw_overworld) & normal Overworld pass through untouched
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((300, 220)), false, SceneKind::Amie),
+            Some((300, 220))
+        );
         assert_eq!(
             filter_sheet3_overworld_touch(Some((160, 220)), true, SceneKind::Overworld),
             Some((160, 220))
