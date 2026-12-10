@@ -3156,15 +3156,25 @@ final class PokeZHudOverlay {
         }
 
         if (uiRawOverworld && mapW > 0 && mapH > 0) {
-            Bitmap amieFrame = PokeZTheme.optionalResBitmap(
-                    activity, uiAmieSwitchScreen ? "frame_amie_switch" : "frame_amie");
             townMapRightRoot.setVisibility(View.GONE);
             syncWindowBounds(townMapRightRoot, 0, 0, 1, 1, false);
 
+            if (uiAmieSwitchScreen) {
+                townMapRingView.setFrameOverlay(null, 1.0f, 0, null);
+                townMapRingView.setVisibility(View.GONE);
+                syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
+                townMapTopRoot.setVisibility(View.GONE);
+                syncWindowBounds(townMapTopRoot, 0, 0, 1, 1, false);
+                townMapBottomRoot.setVisibility(View.GONE);
+                syncWindowBounds(townMapBottomRoot, 0, 0, 1, 1, false);
+                return;
+            }
+
+            Bitmap amieFrame = PokeZTheme.optionalResBitmap(activity, "frame_amie");
             if (amieFrame != null) {
                 townMapRingView.setFrameOverlay(
                         amieFrame,
-                        uiAmieSwitchScreen ? 1.0f : 1.028f,
+                        1.028f,
                         0xfffdf2f8,
                         new RectF(mapX, mapY, mapX + mapW, mapY + mapH));
                 townMapRingView.setVisibility(View.VISIBLE);
@@ -3173,60 +3183,6 @@ final class PokeZHudOverlay {
                 townMapRingView.setFrameOverlay(null, 1.0f, 0, null);
                 townMapRingView.setVisibility(View.GONE);
                 syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
-            }
-
-            if (uiAmieSwitchScreen) {
-                // Keep entire top Pokémon picker row and bottom-right circular Back cutout 100% clear
-                int bottomY = Math.min(screenH - dp(44), mapY + Math.round(mapH * 0.835f));
-                int bottomW = Math.max(dp(180), mapX + Math.round(mapW * 0.84f));
-                int bottomH = Math.max(1, screenH - bottomY);
-
-                LinearLayout bottomRow = new LinearLayout(activity);
-                bottomRow.setClickable(true);
-                bottomRow.setOrientation(LinearLayout.HORIZONTAL);
-                bottomRow.setGravity(Gravity.CENTER_VERTICAL);
-                bottomRow.setPadding(dp(10), dp(6), dp(10), dp(6));
-                bottomRow.setBackgroundColor(amieFrame != null ? Color.TRANSPARENT : 0xfffdf2f8);
-
-                TextView exitBtn = txt("← Exit", 11, 0xffffffff, true);
-                exitBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-                exitBtn.setBackground(PokeZTheme.glossButton(activity, 0xff9f1239, 0xff881337, 0xfffda4af, 9));
-                exitBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(53));
-                bottomRow.addView(exitBtn);
-
-                TextView switchHint = txt("Tap Pokémon above to switch · Tap ↪ at right to go back", 10.5f, 0xff831843, true);
-                switchHint.setSingleLine(true);
-                switchHint.setEllipsize(TextUtils.TruncateAt.END);
-                switchHint.setPadding(dp(10), dp(6), dp(10), dp(6));
-                switchHint.setBackground(boxBg(0xeefff1f7, 0xfff472b6, 1, 10));
-                LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, -2, 1f);
-                hlp.setMarginStart(dp(8));
-                bottomRow.addView(switchHint, hlp);
-
-                TextView pssJump = txt("PSS", 11, 0xffffffff, true);
-                pssJump.setGravity(Gravity.CENTER);
-                pssJump.setPadding(dp(10), dp(8), dp(10), dp(8));
-                pssJump.setBackground(PokeZTheme.glossButton(activity, 0xffd97706, 0xff92400e, 0xfffde68a, 10));
-                pssJump.setOnClickListener(v -> PokeZCompanion.nativeUiAction(48));
-                LinearLayout.LayoutParams pjp = new LinearLayout.LayoutParams(-2, -2);
-                pjp.setMarginStart(dp(8));
-                bottomRow.addView(pssJump, pjp);
-
-                TextView stJump = txt("⚽ ST", 11, 0xffffffff, true);
-                stJump.setGravity(Gravity.CENTER);
-                stJump.setPadding(dp(10), dp(8), dp(10), dp(8));
-                stJump.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff93c5fd, 10));
-                stJump.setOnClickListener(v -> PokeZCompanion.nativeUiAction(50));
-                LinearLayout.LayoutParams sjp = new LinearLayout.LayoutParams(-2, -2);
-                sjp.setMarginStart(dp(6));
-                bottomRow.addView(stJump, sjp);
-                townMapBottomRoot.addView(bottomRow, new LinearLayout.LayoutParams(-1, -1));
-
-                townMapTopRoot.setVisibility(View.GONE);
-                syncWindowBounds(townMapTopRoot, 0, 0, 1, 1, false);
-                townMapBottomRoot.setVisibility(View.VISIBLE);
-                syncWindowBounds(townMapBottomRoot, 0, bottomY, bottomW, bottomH, true);
-                return;
             }
 
             int topH = Math.max(dp(40), mapY + Math.round(mapH * 0.105f));

@@ -907,11 +907,11 @@ pub fn filter_sheet3_overworld_touch(
     }
     let blocked = match eff_scene {
         SceneKind::SuperTrainingHub => {
-            ty < 25 || ty >= 228 || (ty >= 198 && tx > 58 && tx < 268)
+            ty < 25 || ty >= 214 || (ty >= 207 && tx > 60 && tx < 260)
         }
         SceneKind::Amie => {
             if amie_switch_screen {
-                ty >= 202 && tx < 275
+                false
             } else {
                 ty < 26 || ty >= 204
             }
@@ -920,7 +920,7 @@ pub fn filter_sheet3_overworld_touch(
             if pss_subscreen {
                 false
             } else {
-                ty < 26 || ty >= 200
+                ty < 26 || ty >= 204
             }
         }
         _ => false,
@@ -1246,18 +1246,10 @@ mod tests {
 
     #[test]
     fn filters_hidden_sheet3_overworld_top_and_bottom_strip_touches() {
-        // Super Training: top bar & middle X-menu icons blocked, green left wedge & right circular Bags cutouts preserved
+        // Super Training: top bar & curved bottom X-menu icons blocked, green left/right buttons preserved
         assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub, false, false), None);
         assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub, false, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((30, 232)), true, SceneKind::SuperTrainingHub, false, false), None);
-        assert_eq!(
-            filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false, false),
-            Some((30, 222))
-        );
-        assert_eq!(
-            filter_sheet3_overworld_touch(Some((290, 220)), true, SceneKind::SuperTrainingHub, false, false),
-            Some((290, 220))
-        );
+        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false, false), None);
         assert_eq!(
             filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub, false, false),
             Some((28, 174))
@@ -1280,13 +1272,15 @@ mod tests {
             Some((160, 198))
         );
 
-        // Amie Switch Pokémon: top coin row & bottom-right circular Back cutout preserved, bottom-left pink trim blocked
+        // Amie Switch Pokémon: borderless mode passes all touches through cleanly
         assert_eq!(
             filter_sheet3_overworld_touch(Some((60, 16)), true, SceneKind::Amie, true, false),
             Some((60, 16))
         );
-        assert_eq!(filter_sheet3_overworld_touch(Some((120, 220)), true, SceneKind::Amie, true, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((230, 220)), true, SceneKind::Amie, true, false), None);
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((120, 220)), true, SceneKind::Amie, true, false),
+            Some((120, 220))
+        );
         assert_eq!(
             filter_sheet3_overworld_touch(Some((296, 220)), true, SceneKind::Amie, true, false),
             Some((296, 220))
