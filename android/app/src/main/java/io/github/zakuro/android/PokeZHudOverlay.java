@@ -112,11 +112,13 @@ final class PokeZHudOverlay {
     private boolean uiRawOverworld = false;
     private boolean uiAmieSwitchScreen = false;
     private boolean uiPssSubscreen = false;
+    private boolean uiDualPreviewExpanded = false;
     private boolean amieShowStats = false;
     private int sheet3PartySlot = 0;
     private int townMapFilter = KalosTownMapData.FILTER_ALL;
     private KalosTownMapData.KalosNode selectedTownNode = null;
     private final int[] lastTownMapRect = new int[]{-1, -1, -1, -1, -1, -1};
+    private final int[] lastTopRect = new int[]{-1, -1, -1, -1};
     private int lastTownTouchSeq = -1;
     private boolean megaArmed = false;
     private boolean battlePartyOpen = false;
@@ -253,6 +255,7 @@ final class PokeZHudOverlay {
             uiRawOverworld = (bits & (1 << 11)) != 0;
             uiAmieSwitchScreen = (bits & (1 << 12)) != 0;
             uiPssSubscreen = (bits & (1 << 13)) != 0;
+            uiDualPreviewExpanded = (bits & (1 << 14)) != 0;
             if (sceneCode != 8) {
                 amieShowStats = false;
             }
@@ -289,7 +292,8 @@ final class PokeZHudOverlay {
             pollTownMapAndSync(true);
         } else if (uiSceneCode >= 5) {
             boolean liveChanged = false;
-            if ((uiSceneCode == 7 || uiSceneCode == 8) && (++battleTickCount % 2 == 0)) {
+            if ((uiSceneCode == 7 || uiSceneCode == 8 || uiSceneCode == 10 || uiSceneCode == 11)
+                    && (++battleTickCount % 2 == 0)) {
                 String raw = PokeZCompanion.nativeLiveHudJson();
                 if (raw != null && !raw.equals(lastLiveJson)) {
                     lastLiveJson = raw;
@@ -2350,7 +2354,8 @@ final class PokeZHudOverlay {
         }
         boolean rectChanged = false;
         boolean touchChanged = false;
-        if (uiSceneCode == 5 || uiSceneCode == 7 || uiSceneCode == 8 || uiSceneCode == 9) {
+        if (uiSceneCode == 5 || uiSceneCode == 7 || uiSceneCode == 8
+                || uiSceneCode == 9 || uiSceneCode == 10 || uiSceneCode == 11) {
             int[] st = PokeZCompanion.nativeTownMapState();
             if (st == null || st.length < 9) {
                 if (forceRender) renderTownMapOverlay();
@@ -2360,6 +2365,14 @@ final class PokeZHudOverlay {
                 if (lastTownMapRect[i] != st[i]) {
                     lastTownMapRect[i] = st[i];
                     rectChanged = true;
+                }
+            }
+            if ((uiSceneCode == 10 || uiSceneCode == 11) && st.length >= 13) {
+                for (int i = 0; i < 4; i++) {
+                    if (lastTopRect[i] != st[9 + i]) {
+                        lastTopRect[i] = st[9 + i];
+                        rectChanged = true;
+                    }
                 }
             }
             if (uiSceneCode == 5) {
@@ -2459,6 +2472,10 @@ final class PokeZHudOverlay {
         int mapY = Math.max(0, lastTownMapRect[1]);
         int mapW = lastTownMapRect[2];
         int mapH = lastTownMapRect[3];
+        if (uiSceneCode == 10 || uiSceneCode == 11) {
+            renderDualBottomPrimaryOverlay(uiSceneCode == 11, mapX, mapY, mapW, mapH, screenW, screenH);
+            return;
+        }
         if (uiSceneCode == 8) {
             renderAmieOverlay(mapX, mapY, mapW, mapH, screenW, screenH);
             return;
@@ -3560,6 +3577,230 @@ final class PokeZHudOverlay {
         return card;
     }
 
+    /** Enlarged Interactive Bottom + Nested Top Preview for Poké Mart Sell Item & Boutique Wardrobe. */
+    private void renderDualBottomPrimaryOverlay(
+            boolean isWardrobe, int mapX, int mapY, int mapW, int mapH, int screenW, int screenH) {
+        int bgColor = isWardrobe ? 0xff1f1320 : 0xff0b1528;
+        int panelTop = isWardrobe ? 0xff2b192b : 0xff162642;
+        int panelBot = isWardrobe ? 0xff1a0f1c : 0xff0c1629;
+        int accentColor = isWardrobe ? 0xfff472b6 : 0xff38bdf8;
+        String screenTitle = isWardrobe ? "BOUTIQUE  ·  WARDROBE & FITTING" : "POKÉ MART  ·  SELL ITEM";
+        String topFrameTitle = isWardrobe ? "FITTING PREVIEW (TOP SCREEN)" : "TOP SCREEN INFO";
+        int money = lastLiveObj != null ? Math.max(0, lastLiveObj.optInt("money", 0)) : 0;
+        String moneyText = (isWardrobe ? "Money: ₽" : "Wallet: ₽") + String.format(Locale.US, "%,d", money);
+
+        if (uiDualPreviewExpanded) {
+            LinearLayout topBar = new LinearLayout(activity);
+            topBar.setClickable(true);
+            topBar.setOrientation(LinearLayout.HORIZONTAL);
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
+            topBar.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 0));
+
+            TextView backSplit = txt("← Back to Controls", 11, 0xffffffff, true);
+            backSplit.setPadding(dp(11), dp(6), dp(11), dp(6));
+            backSplit.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff93c5fd, 9));
+            backSplit.setOnClickListener(v -> PokeZCompanion.nativeUiAction(70));
+            topBar.addView(backSplit);
+
+            TextView titleTv = txt(screenTitle, 13.5f, 0xfff8fafc, true);
+            titleTv.setGravity(Gravity.CENTER);
+            topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView moneyPill = txt(moneyText, 11.5f, 0xfffef08a, true);
+            moneyPill.setPadding(dp(10), dp(5), dp(10), dp(5));
+            moneyPill.setBackground(boxBg(0xff451a03, 0xfff59e0b, 1, 9));
+            topBar.addView(moneyPill);
+
+            TextView okBtn = txt("Confirm (A)", 11, 0xffffffff, true);
+            okBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            okBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0284c7, 0xff0369a1, 0xff7dd3fc, 9));
+            okBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
+            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-2, -2);
+            olp.setMarginStart(dp(8));
+            topBar.addView(okBtn, olp);
+
+            TextView cancelBtn = txt("Back (B)", 11, 0xffe2e8f0, true);
+            cancelBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            cancelBtn.setBackground(boxBg(0xff1e293b, 0xff64748b, 1, 9));
+            cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+            clp.setMarginStart(dp(6));
+            topBar.addView(cancelBtn, clp);
+
+            townMapTopRoot.addView(topBar, new LinearLayout.LayoutParams(-1, -1));
+            townMapTopRoot.setVisibility(View.VISIBLE);
+            townMapRightRoot.setVisibility(View.GONE);
+            townMapBottomRoot.setVisibility(View.GONE);
+            townMapRingView.setDualWindowFrame(null, null, 0, 0, 0, null);
+            townMapRingView.setVisibility(View.GONE);
+            syncWindowBounds(townMapTopRoot, 0, 0, screenW, dp(42), true);
+            syncWindowBounds(townMapRightRoot, 0, 0, 1, 1, false);
+            syncWindowBounds(townMapBottomRoot, 0, 0, 1, 1, false);
+            syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
+            return;
+        }
+
+        if (mapW <= 0 || mapH <= 0) {
+            hideAllSheet3Panels();
+            return;
+        }
+
+        int topH = Math.max(dp(42), mapY - dp(4));
+        int rightStart = mapX + mapW + dp(10);
+        int rightW = Math.max(1, screenW - rightStart - dp(8));
+
+        LinearLayout topBar = new LinearLayout(activity);
+        topBar.setClickable(true);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
+        topBar.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 0));
+
+        TextView backBtn = txt("← Back (B)", 11, 0xffe2e8f0, true);
+        backBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
+        backBtn.setBackground(boxBg(0xff1e293b, 0xff64748b, 1, 9));
+        backBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+        topBar.addView(backBtn);
+
+        TextView titleTv = txt(screenTitle, 14, 0xfff8fafc, true);
+        titleTv.setGravity(Gravity.CENTER);
+        topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView moneyPill = txt(moneyText, 11.5f, 0xfffef08a, true);
+        moneyPill.setPadding(dp(10), dp(5), dp(10), dp(5));
+        moneyPill.setBackground(boxBg(0xff451a03, 0xfff59e0b, 1, 9));
+        topBar.addView(moneyPill);
+
+        TextView expandBtn = txt(isWardrobe ? "⤢ Zoom Mirror" : "⤢ Expand Top", 11, 0xffffffff, true);
+        expandBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
+        expandBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0284c7, 0xff0369a1, 0xff7dd3fc, 9));
+        expandBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(70));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-2, -2);
+        elp.setMarginStart(dp(8));
+        topBar.addView(expandBtn, elp);
+        townMapTopRoot.addView(topBar, new LinearLayout.LayoutParams(-1, -1));
+
+        RectF botRect = new RectF(mapX, mapY, mapX + mapW, mapY + mapH);
+        RectF topRect;
+        if (lastTopRect[2] > 0 && lastTopRect[3] > 0) {
+            topRect = new RectF(lastTopRect[0], lastTopRect[1],
+                    lastTopRect[0] + lastTopRect[2], lastTopRect[1] + lastTopRect[3]);
+        } else {
+            int fbW = Math.max(dp(140), rightW - dp(8));
+            int fbH = Math.round(fbW * 0.60f);
+            int fbY = topH + dp(28);
+            topRect = new RectF(rightStart, fbY, rightStart + fbW, fbY + fbH);
+        }
+
+        int dockY = Math.min(screenH - dp(96), Math.round(topRect.bottom) + dp(8));
+        int dockH = Math.max(1, screenH - dockY - dp(8));
+
+        LinearLayout rightDock = new LinearLayout(activity);
+        rightDock.setClickable(true);
+        rightDock.setOrientation(LinearLayout.VERTICAL);
+        rightDock.setGravity(Gravity.CENTER_VERTICAL);
+        rightDock.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rightDock.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 14));
+
+        if (!isWardrobe) {
+            TextView qHdr = txt("How many to sell?", 12.5f, 0xfff8fafc, true);
+            qHdr.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(-1, -2);
+            qLp.bottomMargin = dp(8);
+            rightDock.addView(qHdr, qLp);
+
+            LinearLayout stepRow = new LinearLayout(activity);
+            stepRow.setOrientation(LinearLayout.HORIZONTAL);
+            stepRow.setGravity(Gravity.CENTER_VERTICAL);
+            String[] sLabels = {"-10", "-1", "+1", "+10"};
+            int[] sActs = {68, 67, 66, 69};
+            for (int i = 0; i < 4; i++) {
+                final int act = sActs[i];
+                TextView sb = txt(sLabels[i], 12.5f, 0xffffffff, true);
+                sb.setGravity(Gravity.CENTER);
+                sb.setPadding(dp(4), dp(9), dp(4), dp(9));
+                sb.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a5f, 0xff132743, 0xff38bdf8, 9));
+                sb.setOnClickListener(v -> PokeZCompanion.nativeUiAction(act));
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (i > 0) slp.setMarginStart(dp(6));
+                stepRow.addView(sb, slp);
+            }
+            LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(-1, -2);
+            srLp.bottomMargin = dp(10);
+            rightDock.addView(stepRow, srLp);
+        } else {
+            LinearLayout navRow = new LinearLayout(activity);
+            navRow.setOrientation(LinearLayout.HORIZONTAL);
+            navRow.setGravity(Gravity.CENTER_VERTICAL);
+            String[] wLabels = {"▲ Prev", "▼ Next", "⤢ Zoom"};
+            int[] wActs = {66, 67, 70};
+            for (int i = 0; i < 3; i++) {
+                final int act = wActs[i];
+                TextView wb = txt(wLabels[i], 11.5f, 0xffffffff, true);
+                wb.setGravity(Gravity.CENTER);
+                wb.setPadding(dp(4), dp(8), dp(4), dp(8));
+                wb.setBackground(PokeZTheme.glossButton(activity, 0xff4a2545, 0xff2f162c, 0xfff472b6, 9));
+                wb.setOnClickListener(v -> PokeZCompanion.nativeUiAction(act));
+                LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (i > 0) wlp.setMarginStart(dp(6));
+                navRow.addView(wb, wlp);
+            }
+            LinearLayout.LayoutParams nrLp = new LinearLayout.LayoutParams(-1, -2);
+            nrLp.bottomMargin = dp(10);
+            rightDock.addView(navRow, nrLp);
+        }
+
+        TextView primaryBtn = txt(isWardrobe ? "TRY ON / EQUIP  (A)" : "SELL / CONFIRM  (A)", 13, 0xffffffff, true);
+        primaryBtn.setGravity(Gravity.CENTER);
+        primaryBtn.setPadding(dp(10), dp(11), dp(10), dp(11));
+        primaryBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0284c7, 0xff0369a1, 0xff7dd3fc, 10));
+        primaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
+        pLp.bottomMargin = dp(8);
+        rightDock.addView(primaryBtn, pLp);
+
+        TextView cancelBtn = txt(isWardrobe ? "BACK  (B)" : "CANCEL  (B)", 12, 0xffe2e8f0, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
+        cancelBtn.setBackground(PokeZTheme.glossButton(activity, 0xff334155, 0xff1e293b, 0xff64748b, 10));
+        cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+        rightDock.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        townMapRightRoot.addView(rightDock, new LinearLayout.LayoutParams(-1, -1));
+
+        int botY = Math.min(screenH - dp(38), mapY + mapH + dp(6));
+        int botW = Math.max(1, mapX + mapW);
+        int botH = Math.max(1, screenH - botY);
+        LinearLayout bottomRow = new LinearLayout(activity);
+        bottomRow.setClickable(true);
+        bottomRow.setOrientation(LinearLayout.HORIZONTAL);
+        bottomRow.setGravity(Gravity.CENTER_VERTICAL);
+        bottomRow.setPadding(dp(12), dp(6), dp(12), dp(6));
+        bottomRow.setBackgroundColor(bgColor);
+
+        TextView hintTv = txt(
+                isWardrobe
+                        ? "Tap categories & outfits above · Live 3D fitting preview at top-right"
+                        : "Tap pockets & items above · Adjust sell quantity at right",
+                11, 0xffcbd5e1, false);
+        hintTv.setGravity(Gravity.CENTER);
+        hintTv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        hintTv.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 10));
+        bottomRow.addView(hintTv, new LinearLayout.LayoutParams(-1, -2));
+        townMapBottomRoot.addView(bottomRow, new LinearLayout.LayoutParams(-1, -1));
+
+        townMapRingView.setDualWindowFrame(botRect, topRect, bgColor, accentColor, panelTop, topFrameTitle);
+        townMapRingView.setVisibility(View.VISIBLE);
+        townMapTopRoot.setVisibility(View.VISIBLE);
+        townMapRightRoot.setVisibility(View.VISIBLE);
+        townMapBottomRoot.setVisibility(View.VISIBLE);
+        syncWindowBounds(townMapRingView, 0, 0, screenW, screenH, false);
+        syncWindowBounds(townMapTopRoot, 0, 0, screenW, topH, true);
+        syncWindowBounds(townMapRightRoot, rightStart, dockY, rightW, dockH, true);
+        syncWindowBounds(townMapBottomRoot, 0, botY, botW, botH, true);
+    }
+
     private static final class TownMapRingView extends View {
         private int filterMode = KalosTownMapData.FILTER_ALL;
         private KalosTownMapData.KalosNode selectedNode = null;
@@ -3567,6 +3808,12 @@ final class PokeZHudOverlay {
         private float frameBottomScale = 1.0f;
         private int frameOuterFillColor = 0;
         private RectF frameInnerRect = null;
+        private RectF dualBotRect = null;
+        private RectF dualTopRect = null;
+        private int dualBgColor = 0;
+        private int dualAccentColor = 0xff38bdf8;
+        private int dualCardBgColor = 0xff162642;
+        private String dualTopTitle = null;
         private final Paint framePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -3574,6 +3821,7 @@ final class PokeZHudOverlay {
         private final Paint selInnerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final Paint solidFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint dualTitlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF frameRect = new RectF();
         private final Rect srcRect = new Rect();
         private final RectF dstRect = new RectF();
@@ -3597,6 +3845,11 @@ final class PokeZHudOverlay {
             selInnerPaint.setStyle(Paint.Style.STROKE);
             selInnerPaint.setStrokeWidth(ctx.getResources().getDisplayMetrics().density * 1.5f);
             selInnerPaint.setColor(0xffffffff);
+
+            dualTitlePaint.setColor(0xfff8fafc);
+            dualTitlePaint.setTypeface(Typeface.DEFAULT_BOLD);
+            dualTitlePaint.setTextSize(ctx.getResources().getDisplayMetrics().density * 10.5f);
+            dualTitlePaint.setTextAlign(Paint.Align.CENTER);
         }
 
         void setState(int filterMode, KalosTownMapData.KalosNode selectedNode) {
@@ -3604,6 +3857,9 @@ final class PokeZHudOverlay {
             this.frameBottomScale = 1.0f;
             this.frameOuterFillColor = 0;
             this.frameInnerRect = null;
+            this.dualBotRect = null;
+            this.dualTopRect = null;
+            this.dualTopTitle = null;
             this.filterMode = filterMode;
             this.selectedNode = selectedNode;
             invalidate();
@@ -3614,6 +3870,24 @@ final class PokeZHudOverlay {
             this.frameBottomScale = bottomScale;
             this.frameOuterFillColor = outerFillColor;
             this.frameInnerRect = innerRect;
+            this.dualBotRect = null;
+            this.dualTopRect = null;
+            this.dualTopTitle = null;
+            invalidate();
+        }
+
+        void setDualWindowFrame(
+                RectF botRect, RectF topRect, int bgColor, int accentColor, int cardBgColor, String topTitle) {
+            this.frameBitmap = null;
+            this.frameBottomScale = 1.0f;
+            this.frameOuterFillColor = 0;
+            this.frameInnerRect = null;
+            this.dualBotRect = botRect;
+            this.dualTopRect = topRect;
+            this.dualBgColor = bgColor;
+            this.dualAccentColor = accentColor;
+            this.dualCardBgColor = cardBgColor;
+            this.dualTopTitle = topTitle;
             invalidate();
         }
 
@@ -3623,6 +3897,43 @@ final class PokeZHudOverlay {
             float w = getWidth();
             float h = getHeight();
             if (w <= 0f || h <= 0f) return;
+
+            if (dualBotRect != null || dualTopRect != null) {
+                float dens = getResources().getDisplayMetrics().density;
+                canvas.save();
+                if (dualBotRect != null && dualBotRect.width() > 1f && dualBotRect.height() > 1f) {
+                    canvas.clipOutRect(dualBotRect);
+                }
+                if (dualTopRect != null && dualTopRect.width() > 1f && dualTopRect.height() > 1f) {
+                    canvas.clipOutRect(dualTopRect);
+                }
+                solidFillPaint.setColor(dualBgColor);
+                canvas.drawRect(0f, 0f, w, h, solidFillPaint);
+                canvas.restore();
+
+                framePaint.setColor(dualAccentColor);
+                framePaint.setStrokeWidth(dens * 2f);
+                if (dualBotRect != null && dualBotRect.width() > 1f && dualBotRect.height() > 1f) {
+                    canvas.drawRoundRect(dualBotRect, dens * 8f, dens * 8f, framePaint);
+                }
+                if (dualTopRect != null && dualTopRect.width() > 1f && dualTopRect.height() > 1f) {
+                    if (dualTopTitle != null && !dualTopTitle.isEmpty()) {
+                        float hdrH = dens * 22f;
+                        float hdrTop = Math.max(0f, dualTopRect.top - hdrH - dens * 2f);
+                        frameRect.set(dualTopRect.left, hdrTop, dualTopRect.right, hdrTop + hdrH);
+                        solidFillPaint.setColor(dualCardBgColor);
+                        canvas.drawRoundRect(frameRect, dens * 8f, dens * 8f, solidFillPaint);
+                        framePaint.setStrokeWidth(dens * 1.4f);
+                        canvas.drawRoundRect(frameRect, dens * 8f, dens * 8f, framePaint);
+                        Paint.FontMetrics fm = dualTitlePaint.getFontMetrics();
+                        float ty = frameRect.centerY() - (fm.ascent + fm.descent) * 0.5f;
+                        canvas.drawText(dualTopTitle, frameRect.centerX(), ty, dualTitlePaint);
+                    }
+                    framePaint.setStrokeWidth(dens * 2f);
+                    canvas.drawRoundRect(dualTopRect, dens * 8f, dens * 8f, framePaint);
+                }
+                return;
+            }
 
             if (frameBitmap != null && !frameBitmap.isRecycled()) {
                 float vx = frameInnerRect != null ? frameInnerRect.left : 0f;

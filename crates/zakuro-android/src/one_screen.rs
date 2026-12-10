@@ -13,6 +13,7 @@ static PENDING_SUBSCREEN_TAB_SYNC: AtomicU8 = AtomicU8::new(0);
 static PENDING_PSS_SHORTCUT: AtomicU8 = AtomicU8::new(0); // 1=O-Powers, 2=HoloCaster, 3=Profile, 4=Settings
 static AMIE_STITCHED: AtomicBool = AtomicBool::new(false);
 static ARENA_TOP_HUD: AtomicBool = AtomicBool::new(true);
+static DUAL_PREVIEW_EXPANDED: AtomicBool = AtomicBool::new(false);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
 static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
@@ -33,6 +34,10 @@ static TOWN_MAP_WIN_H: AtomicI32 = AtomicI32::new(0);
 static TOWN_MAP_TOUCH_X: AtomicI32 = AtomicI32::new(-1);
 static TOWN_MAP_TOUCH_Y: AtomicI32 = AtomicI32::new(-1);
 static TOWN_MAP_TOUCH_SEQ: AtomicU32 = AtomicU32::new(0);
+static DUAL_TOP_RECT_X: AtomicI32 = AtomicI32::new(0);
+static DUAL_TOP_RECT_Y: AtomicI32 = AtomicI32::new(0);
+static DUAL_TOP_RECT_W: AtomicI32 = AtomicI32::new(0);
+static DUAL_TOP_RECT_H: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneKind {
@@ -46,6 +51,8 @@ pub enum SceneKind {
     SuperTrainingHub,
     Amie,
     PssOffline,
+    ShopSell,
+    Wardrobe,
 }
 
 impl SceneKind {
@@ -61,6 +68,8 @@ impl SceneKind {
             Self::SuperTrainingHub => 7,
             Self::Amie => 8,
             Self::PssOffline => 9,
+            Self::ShopSell => 10,
+            Self::Wardrobe => 11,
         }
     }
 
@@ -73,6 +82,10 @@ impl SceneKind {
             self,
             Self::SuperTrainingArena | Self::SuperTrainingHub | Self::Amie | Self::PssOffline
         )
+    }
+
+    pub fn is_dual_bottom_primary(self) -> bool {
+        matches!(self, Self::ShopSell | Self::Wardrobe)
     }
 }
 
@@ -168,6 +181,16 @@ pub fn arena_top_hud() -> bool {
     ARENA_TOP_HUD.load(Ordering::Acquire)
 }
 
+pub fn toggle_dual_preview_expanded() -> bool {
+    let next = !DUAL_PREVIEW_EXPANDED.load(Ordering::Acquire);
+    DUAL_PREVIEW_EXPANDED.store(next, Ordering::Release);
+    next
+}
+
+pub fn dual_preview_expanded() -> bool {
+    DUAL_PREVIEW_EXPANDED.load(Ordering::Acquire)
+}
+
 pub fn publish_town_map_rect(x: i32, y: i32, w: i32, h: i32, ww: i32, wh: i32) {
     TOWN_MAP_RECT_X.store(x, Ordering::Release);
     TOWN_MAP_RECT_Y.store(y, Ordering::Release);
@@ -177,13 +200,56 @@ pub fn publish_town_map_rect(x: i32, y: i32, w: i32, h: i32, ww: i32, wh: i32) {
     TOWN_MAP_WIN_H.store(wh, Ordering::Release);
 }
 
+pub fn publish_dual_top_rect(x: i32, y: i32, w: i32, h: i32) {
+    DUAL_TOP_RECT_X.store(x, Ordering::Release);
+    DUAL_TOP_RECT_Y.store(y, Ordering::Release);
+    DUAL_TOP_RECT_W.store(w, Ordering::Release);
+    DUAL_TOP_RECT_H.store(h, Ordering::Release);
+}
+
+pub fn sync_scene_rects(desired: &Advanced, ww: u32, wh: u32, eff_scene: SceneKind) {
+    if eff_scene.is_split_left_43() {
+        let (rx, ry, rw, rh) = compute_custom_bottom_rect(desired, ww, wh);
+        publish_town_map_rect(rx, ry, rw, rh, ww as i32, wh as i32);
+    } else if eff_scene == SceneKind::Amie || eff_scene.is_dual_bottom_primary() {
+        let places = crate::geometry::places(desired, ww, wh, false);
+        if let Some((v, _)) = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom) {
+            publish_town_map_rect(
+                v.x.round() as i32,
+                v.y.round() as i32,
+                v.width.round() as i32,
+                v.height.round() as i32,
+                ww as i32,
+                wh as i32,
+            );
+        } else if eff_scene.is_dual_bottom_primary() {
+            publish_town_map_rect(0, 0, 0, 0, ww as i32, wh as i32);
+        }
+        if eff_scene.is_dual_bottom_primary() {
+            if let Some((v, _)) = places
+                .iter()
+                .find(|(_, sh)| matches!(*sh, zakuro_gpu::Shown::Top | zakuro_gpu::Shown::Both))
+            {
+                publish_dual_top_rect(
+                    v.x.round() as i32,
+                    v.y.round() as i32,
+                    v.width.round() as i32,
+                    v.height.round() as i32,
+                );
+            } else {
+                publish_dual_top_rect(0, 0, 0, 0);
+            }
+        }
+    }
+}
+
 pub fn publish_town_map_touch(tx: u16, ty: u16) {
     TOWN_MAP_TOUCH_X.store(tx as i32, Ordering::Release);
     TOWN_MAP_TOUCH_Y.store(ty as i32, Ordering::Release);
     TOWN_MAP_TOUCH_SEQ.fetch_add(1, Ordering::AcqRel);
 }
 
-pub fn town_map_state() -> [i32; 9] {
+pub fn town_map_state() -> [i32; 13] {
     [
         TOWN_MAP_RECT_X.load(Ordering::Acquire),
         TOWN_MAP_RECT_Y.load(Ordering::Acquire),
@@ -194,6 +260,10 @@ pub fn town_map_state() -> [i32; 9] {
         TOWN_MAP_TOUCH_X.load(Ordering::Acquire),
         TOWN_MAP_TOUCH_Y.load(Ordering::Acquire),
         TOWN_MAP_TOUCH_SEQ.load(Ordering::Acquire) as i32,
+        DUAL_TOP_RECT_X.load(Ordering::Acquire),
+        DUAL_TOP_RECT_Y.load(Ordering::Acquire),
+        DUAL_TOP_RECT_W.load(Ordering::Acquire),
+        DUAL_TOP_RECT_H.load(Ordering::Acquire),
     ]
 }
 
@@ -238,7 +308,8 @@ pub fn publish_ui_state(
         | ((arena_top_hud() as u32) << 10)
         | ((raw_overworld as u32) << 11)
         | ((amie_switch_screen as u32) << 12)
-        | ((pss_subscreen as u32) << 13);
+        | ((pss_subscreen as u32) << 13)
+        | ((dual_preview_expanded() as u32) << 14);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -254,6 +325,8 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
     let mut has_st_hub = false;
     let mut has_amie = false;
     let mut has_pss = false;
+    let mut has_wardrobe = false;
+    let mut has_shop_sell = false;
     let mut has_zukan = false;
     let mut has_field = false;
     let mut has_cutscene = false;
@@ -298,6 +371,14 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         ) || name.starts_with("dllpss")
         {
             has_pss = true;
+        } else if matches!(name.as_str(), "dllkisekae" | "dllsalon")
+            || name.starts_with("dllkisekae")
+            || name.starts_with("dllsalon")
+            || name.starts_with("dllboutique")
+        {
+            has_wardrobe = true;
+        } else if name == "dllbag" {
+            has_shop_sell = true;
         } else if name == "dllfield" || name.starts_with("dllfieldevent") {
             has_field = true;
             flags |= CRO_FLAG_FIELD;
@@ -308,8 +389,7 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             has_cutscene = true;
         } else if matches!(
             name.as_str(),
-            "dllbag"
-                | "dllpokelist"
+            "dllpokelist"
                 | "dllbox"
                 | "dllboxsearch"
                 | "dllpcmenu"
@@ -322,8 +402,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllnumberinput"
                 | "dlldialogcommon"
                 | "dllpoke3select"
-                | "dllkisekae"
-                | "dllsalon"
                 | "dllnuts"
                 | "dllphotoviewer"
                 | "dllpokeviewer"
@@ -368,6 +446,10 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::Amie
     } else if has_pss {
         SceneKind::PssOffline
+    } else if has_wardrobe {
+        SceneKind::Wardrobe
+    } else if has_shop_sell && !has_menu {
+        SceneKind::ShopSell
     } else if has_menu {
         SceneKind::Menu
     } else if has_field {
@@ -424,8 +506,13 @@ impl OneScreenState {
         PENDING_SUBSCREEN_TAB_SYNC.store(0, Ordering::Release);
         AMIE_STITCHED.store(false, Ordering::Release);
         ARENA_TOP_HUD.store(true, Ordering::Release);
+        DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
         LIVE_CRO_FLAGS.store(0, Ordering::Release);
+        DUAL_TOP_RECT_X.store(0, Ordering::Release);
+        DUAL_TOP_RECT_Y.store(0, Ordering::Release);
+        DUAL_TOP_RECT_W.store(0, Ordering::Release);
+        DUAL_TOP_RECT_H.store(0, Ordering::Release);
     }
 
     pub fn scene(&self) -> SceneKind {
@@ -502,12 +589,15 @@ impl OneScreenState {
             if matches!(new_scene, SceneKind::Battle | SceneKind::TownMap) {
                 SHEET3_MODE.store(0, Ordering::Release);
             }
+            if !new_scene.is_dual_bottom_primary() {
+                DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+            }
             self.manual_override = None;
             self.battle_pad_override = None;
             self.x_peek = false;
             self.x_menu_open = resync_x;
             self.scene = new_scene;
-            if new_scene != SceneKind::Menu {
+            if new_scene != SceneKind::Menu && !new_scene.is_dual_bottom_primary() {
                 self.x_menu_launched_submenu = false;
                 self.menu_exited_to_overworld = false;
             }
@@ -518,7 +608,12 @@ impl OneScreenState {
         let eff = self.effective_scene();
         if matches!(
             eff,
-            SceneKind::TownMap | SceneKind::SuperTrainingHub | SceneKind::Amie | SceneKind::PssOffline
+            SceneKind::TownMap
+                | SceneKind::SuperTrainingHub
+                | SceneKind::Amie
+                | SceneKind::PssOffline
+                | SceneKind::ShopSell
+                | SceneKind::Wardrobe
         ) && cfg.one_screen_mode
             && cfg.native_gen6_ui
         {
@@ -568,7 +663,7 @@ impl OneScreenState {
                 self.x_peek = false;
                 self.x_menu_open = false;
             }
-        } else if self.scene == SceneKind::Menu {
+        } else if self.scene == SceneKind::Menu || self.scene.is_dual_bottom_primary() {
             // Bottom-right 3DS menu bar has X-close (left of return) and B-back (far right)
             if x_pressed || matches!(touch, Some((x, y)) if (240..=278).contains(&x) && y >= 204) {
                 self.menu_exited_to_overworld = true;
@@ -603,7 +698,9 @@ impl OneScreenState {
             | SceneKind::SuperTrainingArena
             | SceneKind::SuperTrainingHub
             | SceneKind::Amie
-            | SceneKind::PssOffline => true,
+            | SceneKind::PssOffline
+            | SceneKind::ShopSell
+            | SceneKind::Wardrobe => true,
         }
     }
 }
@@ -655,6 +752,32 @@ pub fn effective_display(
         out.bottom_x = 0;
         out.bottom_y = 8;
         out.bottom_size = size_pct;
+        return out;
+    }
+
+    if scene.is_dual_bottom_primary() && cfg.native_gen6_ui {
+        if dual_preview_expanded() {
+            out.layout = Layout::TopOnly;
+            out.swap_screens = false;
+            return out;
+        }
+        out.layout = Layout::Custom;
+        out.swap_screens = false;
+        let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
+        let bot_size = ((0.80 / (0.75 * aspect)) * 100.0)
+            .min(62.0)
+            .clamp(36.0, 62.0)
+            .round() as i32;
+        out.bottom_x = 0;
+        out.bottom_y = 9;
+        out.bottom_size = bot_size;
+        let right_x = (bot_size + 2).min(66);
+        let avail_w = (100 - right_x - 2).max(24);
+        let top_size = avail_w.min(36);
+        let top_x = right_x + (avail_w - top_size) / 2;
+        out.top_x = top_x;
+        out.top_y = 14;
+        out.top_size = top_size;
         return out;
     }
 
@@ -1072,7 +1195,23 @@ mod tests {
         );
         assert_eq!(
             classify_scene(["DllField", "DllBag"]),
+            SceneKind::ShopSell
+        );
+        assert_eq!(
+            classify_scene(["DllBattle", "DllBag"]),
+            SceneKind::Battle
+        );
+        assert_eq!(
+            classify_scene(["DllBag", "DllPokeList"]),
             SceneKind::Menu
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllKisekae.cro"]),
+            SceneKind::Wardrobe
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllSalon.cro"]),
+            SceneKind::Wardrobe
         );
         assert_eq!(
             classify_scene(["DllField", "DllZukan.cro"]),
@@ -1183,9 +1322,38 @@ mod tests {
         assert_ne!(ui_state_bits() & (1 << 12), 0);
         publish_ui_state(false, false, true, false, SceneKind::PssOffline, false, true, false, true);
         assert_ne!(ui_state_bits() & (1 << 13), 0);
+        DUAL_PREVIEW_EXPANDED.store(true, Ordering::Release);
+        publish_ui_state(false, false, true, false, SceneKind::Wardrobe, false, false, false, false);
+        assert_ne!(ui_state_bits() & (1 << 14), 0);
+        DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
         publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, false, false, false);
         assert_eq!(ui_state_bits() & (1 << 11), 0);
         assert_eq!(ui_state_bits() & (1 << 13), 0);
+        assert_eq!(ui_state_bits() & (1 << 14), 0);
+
+        // ShopSell & Wardrobe enlarged dual split + expanded TopOnly + zero touch controls
+        for scene in [SceneKind::ShopSell, SceneKind::Wardrobe] {
+            DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+            for (ww, wh) in [(2208u32, 1768u32), (2400u32, 1080u32)] {
+                let d = effective_display(&base, ww, wh, &cfg, true, None, scene, false);
+                assert_eq!(d.layout, Layout::Custom);
+                assert!(!d.swap_screens);
+                let places = crate::geometry::places(&d, ww, wh, false);
+                let top_v = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Top).unwrap().0;
+                let bot_v = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom).unwrap().0;
+                assert!(bot_v.x + bot_v.width <= top_v.x + 1.0, "bottom must sit cleanly left of top preview");
+            }
+            assert!(toggle_dual_preview_expanded());
+            let exp = effective_display(&base, 2208, 1768, &cfg, true, None, scene, false);
+            assert_eq!(exp.layout, Layout::TopOnly);
+            DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+        }
+        st.update_cros(["DllField", "DllKisekae"], true);
+        assert_eq!(st.effective_scene(), SceneKind::Wardrobe);
+        assert!(!st.effective_touch_visible(&cfg));
+        st.update_cros(["DllField", "DllBag"], true);
+        assert_eq!(st.effective_scene(), SceneKind::ShopSell);
+        assert!(!st.effective_touch_visible(&cfg));
         st.reset();
     }
 

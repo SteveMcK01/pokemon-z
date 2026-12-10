@@ -876,7 +876,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     touch_ctrl.set_rail_visible(
                         !one_screen.x_menu_open()
                             && eff_scene != one_screen::SceneKind::TownMap
-                            && !eff_scene.is_sheet3_scene(),
+                            && !eff_scene.is_sheet3_scene()
+                            && !eff_scene.is_dual_bottom_primary(),
                     );
                     touch_ctrl.set_arena_stick_only(arena_mode);
                     let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
@@ -904,7 +905,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         touch_ctrl.set_rail_visible(
                             !one_screen.x_menu_open()
                                 && eff_scene != one_screen::SceneKind::TownMap
-                                && !eff_scene.is_sheet3_scene(),
+                                && !eff_scene.is_sheet3_scene()
+                                && !eff_scene.is_dual_bottom_primary(),
                         );
                         touch_ctrl.set_arena_stick_only(arena_mode);
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
@@ -919,36 +921,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 eff_scene,
                                 raw_overworld,
                             );
-                            if eff_scene.is_split_left_43() {
-                                let (rx, ry, rw, rh) = one_screen::compute_custom_bottom_rect(
-                                    &desired,
-                                    ww as u32,
-                                    wh as u32,
-                                );
-                                one_screen::publish_town_map_rect(
-                                    rx,
-                                    ry,
-                                    rw,
-                                    rh,
-                                    ww as i32,
-                                    wh as i32,
-                                );
-                            } else if eff_scene == one_screen::SceneKind::Amie {
-                                if let Some((v, _)) =
-                                    geometry::places(&desired, ww as u32, wh as u32, false)
-                                        .into_iter()
-                                        .find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom)
-                                {
-                                    one_screen::publish_town_map_rect(
-                                        v.x.round() as i32,
-                                        v.y.round() as i32,
-                                        v.width.round() as i32,
-                                        v.height.round() as i32,
-                                        ww as i32,
-                                        wh as i32,
-                                    );
-                                }
-                            }
+                            one_screen::sync_scene_rects(&desired, ww as u32, wh as u32, eff_scene);
                             let key = display_key(&desired);
                             if last_display_key != Some(key) {
                                 s.configure(&desired);
@@ -1888,25 +1861,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     eff_scene,
                     raw_overworld,
                 );
-                if eff_scene.is_split_left_43() {
-                    let (rx, ry, rw, rh) =
-                        one_screen::compute_custom_bottom_rect(&desired, ww as u32, wh as u32);
-                    one_screen::publish_town_map_rect(rx, ry, rw, rh, ww as i32, wh as i32);
-                } else if eff_scene == one_screen::SceneKind::Amie {
-                    if let Some((v, _)) = geometry::places(&desired, ww as u32, wh as u32, false)
-                        .into_iter()
-                        .find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom)
-                    {
-                        one_screen::publish_town_map_rect(
-                            v.x.round() as i32,
-                            v.y.round() as i32,
-                            v.width.round() as i32,
-                            v.height.round() as i32,
-                            ww as i32,
-                            wh as i32,
-                        );
-                    }
-                }
+                one_screen::sync_scene_rects(&desired, ww as u32, wh as u32, eff_scene);
                 let key = display_key(&desired);
                 if last_display_key != Some(key) {
                     s.configure(&desired);
@@ -1916,7 +1871,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             touch_ctrl.set_rail_visible(
                 !one_screen.x_menu_open()
                     && eff_scene != one_screen::SceneKind::TownMap
-                    && !eff_scene.is_sheet3_scene(),
+                    && !eff_scene.is_sheet3_scene()
+                    && !eff_scene.is_dual_bottom_primary(),
             );
             touch_ctrl.set_arena_stick_only(
                 eff_scene == one_screen::SceneKind::SuperTrainingArena

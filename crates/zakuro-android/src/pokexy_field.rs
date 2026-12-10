@@ -948,6 +948,26 @@ impl FieldAndBattleController {
                     self.enqueue_button_tap(PadState::B);
                     toast = Some("Returning to PSS Hub…".to_owned());
                 }
+                66 => {
+                    self.enqueue_button_tap(PadState::UP);
+                }
+                67 => {
+                    self.enqueue_button_tap(PadState::DOWN);
+                }
+                68 => {
+                    self.enqueue_button_tap(PadState::LEFT);
+                }
+                69 => {
+                    self.enqueue_button_tap(PadState::RIGHT);
+                }
+                70 => {
+                    let exp = crate::one_screen::toggle_dual_preview_expanded();
+                    toast = Some(if exp {
+                        "Expanded Top Preview".to_owned()
+                    } else {
+                        "Returned to Interactive Split View".to_owned()
+                    });
+                }
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);
