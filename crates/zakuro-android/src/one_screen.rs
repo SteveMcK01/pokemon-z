@@ -907,11 +907,11 @@ pub fn filter_sheet3_overworld_touch(
     }
     let blocked = match eff_scene {
         SceneKind::SuperTrainingHub => {
-            ty < 28 || ty >= 216 || (ty >= 200 && tx > 68 && tx < 252)
+            ty < 25 || ty >= 228 || (ty >= 198 && tx > 58 && tx < 268)
         }
         SceneKind::Amie => {
             if amie_switch_screen {
-                ty >= 202 && tx < 220
+                ty >= 202 && tx < 275
             } else {
                 ty < 26 || ty >= 204
             }
@@ -1246,10 +1246,18 @@ mod tests {
 
     #[test]
     fn filters_hidden_sheet3_overworld_top_and_bottom_strip_touches() {
-        // Super Training: top bar & middle X-menu icons blocked, green left/right cradles preserved
+        // Super Training: top bar & middle X-menu icons blocked, green left wedge & right circular Bags cutouts preserved
         assert_eq!(filter_sheet3_overworld_touch(Some((18, 14)), true, SceneKind::SuperTrainingHub, false, false), None);
         assert_eq!(filter_sheet3_overworld_touch(Some((160, 210)), true, SceneKind::SuperTrainingHub, false, false), None);
-        assert_eq!(filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((30, 232)), true, SceneKind::SuperTrainingHub, false, false), None);
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((30, 222)), true, SceneKind::SuperTrainingHub, false, false),
+            Some((30, 222))
+        );
+        assert_eq!(
+            filter_sheet3_overworld_touch(Some((290, 220)), true, SceneKind::SuperTrainingHub, false, false),
+            Some((290, 220))
+        );
         assert_eq!(
             filter_sheet3_overworld_touch(Some((28, 174)), true, SceneKind::SuperTrainingHub, false, false),
             Some((28, 174))
@@ -1272,15 +1280,16 @@ mod tests {
             Some((160, 198))
         );
 
-        // Amie Switch Pokémon: top coin row & bottom-right Back cutout preserved, bottom-left X-menu blocked
+        // Amie Switch Pokémon: top coin row & bottom-right circular Back cutout preserved, bottom-left pink trim blocked
         assert_eq!(
             filter_sheet3_overworld_touch(Some((60, 16)), true, SceneKind::Amie, true, false),
             Some((60, 16))
         );
         assert_eq!(filter_sheet3_overworld_touch(Some((120, 220)), true, SceneKind::Amie, true, false), None);
+        assert_eq!(filter_sheet3_overworld_touch(Some((230, 220)), true, SceneKind::Amie, true, false), None);
         assert_eq!(
-            filter_sheet3_overworld_touch(Some((230, 220)), true, SceneKind::Amie, true, false),
-            Some((230, 220))
+            filter_sheet3_overworld_touch(Some((296, 220)), true, SceneKind::Amie, true, false),
+            Some((296, 220))
         );
 
         // Offline PSS Main Hub: top bar & bottom X-menu strip blocked, Friends bar below top bar preserved

@@ -2966,7 +2966,7 @@ final class PokeZHudOverlay {
         townMapRightRoot.setVisibility(View.VISIBLE);
         townMapBottomRoot.setVisibility(View.VISIBLE);
         if (stFrame != null) {
-            townMapRingView.setFrameOverlay(stFrame, 0.945f, 0, null);
+            townMapRingView.setFrameOverlay(stFrame, 1.0f, 0, null);
             townMapRingView.setVisibility(View.VISIBLE);
             syncWindowBounds(townMapRingView, mapX, mapY, mapW, mapH, false);
         } else {
@@ -3176,9 +3176,9 @@ final class PokeZHudOverlay {
             }
 
             if (uiAmieSwitchScreen) {
-                // Keep entire top Pokémon picker row and bottom-right Back cutout 100% clear
+                // Keep entire top Pokémon picker row and bottom-right circular Back cutout 100% clear
                 int bottomY = Math.min(screenH - dp(44), mapY + Math.round(mapH * 0.835f));
-                int bottomW = Math.max(dp(180), mapX + Math.round(mapW * 0.68f));
+                int bottomW = Math.max(dp(180), mapX + Math.round(mapW * 0.84f));
                 int bottomH = Math.max(1, screenH - bottomY);
 
                 LinearLayout bottomRow = new LinearLayout(activity);
