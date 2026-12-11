@@ -790,7 +790,10 @@ impl FieldAndBattleController {
                             let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
                             self.macro_queue.clear();
                             self.macro_queue.extend(build_quick_throw_macro(reset_b));
-                            toast = Some(format!("Throwing Poké Ball (×{qty} in Bag)…"));
+                            toast = Some(format!(
+                                "[MACRO: {}] Throwing Poké Ball (×{qty})…",
+                                battle_hook.last_fallback_reason()
+                            ));
                         } else {
                             toast = Some("Selected Poké Ball not in Bag".to_owned());
                         }
@@ -805,10 +808,14 @@ impl FieldAndBattleController {
             let y = (req_tap & 0xFF) as u16;
             self.macro_queue.clear();
             self.macro_queue.extend(build_touch_tap_macro((x, y)));
+            if toast.is_none() {
+                toast = Some("[MACRO] Running touch/button macro…".to_owned());
+            }
         }
 
         let ui_act = PENDING_UI_ACTION.swap(0, Ordering::AcqRel);
         if ui_act != 0 {
+            let macro_len_before = self.macro_queue.len();
             match ui_act {
                 1..=4 if in_battle => {
                     if !self.is_macro_busy() {
@@ -828,6 +835,11 @@ impl FieldAndBattleController {
                                     (ui_act - 1) as u8,
                                     false,
                                     reset_b,
+                                ));
+                                toast = Some(format!(
+                                    "[MACRO: {}] Tapping Move #{}…",
+                                    battle_hook.last_fallback_reason(),
+                                    ui_act
                                 ));
                             }
                         }
@@ -852,6 +864,11 @@ impl FieldAndBattleController {
                                     true,
                                     reset_b,
                                 ));
+                                toast = Some(format!(
+                                    "[MACRO: {}] Tapping Mega Move #{}…",
+                                    battle_hook.last_fallback_reason(),
+                                    ui_act - 10
+                                ));
                             }
                         }
                     }
@@ -873,6 +890,10 @@ impl FieldAndBattleController {
                                 self.macro_queue.clear();
                                 self.macro_queue
                                     .extend(build_battle_main_tap_macro((48, 212), reset_b));
+                                toast = Some(format!(
+                                    "[MACRO: {}] Tapping Bag…",
+                                    battle_hook.last_fallback_reason()
+                                ));
                             }
                         }
                     }
@@ -894,6 +915,10 @@ impl FieldAndBattleController {
                                 self.macro_queue.clear();
                                 self.macro_queue
                                     .extend(build_battle_main_tap_macro((272, 212), reset_b));
+                                toast = Some(format!(
+                                    "[MACRO: {}] Tapping Pokémon…",
+                                    battle_hook.last_fallback_reason()
+                                ));
                             }
                         }
                     }
@@ -914,6 +939,10 @@ impl FieldAndBattleController {
                                 self.macro_queue.clear();
                                 self.macro_queue
                                     .extend(build_battle_main_tap_macro((160, 214), reset_b));
+                                toast = Some(format!(
+                                    "[MACRO: {}] Tapping Run…",
+                                    battle_hook.last_fallback_reason()
+                                ));
                             }
                         }
                     }
@@ -936,6 +965,10 @@ impl FieldAndBattleController {
                                 self.macro_queue.clear();
                                 self.macro_queue
                                     .extend(build_battle_main_tap_macro((272, 212), reset_b));
+                                toast = Some(format!(
+                                    "[MACRO: {}] Opening 3DS Switch…",
+                                    battle_hook.last_fallback_reason()
+                                ));
                             }
                         }
                     }
@@ -1123,6 +1156,15 @@ impl FieldAndBattleController {
                     }
                 }
                 _ => {}
+            }
+            if toast.is_none()
+                && self.macro_queue.len() > macro_len_before
+                && matches!(
+                    ui_act,
+                    30..=32 | 40..=47 | 54..=55 | 58..=60 | 65..=69
+                )
+            {
+                toast = Some("[MACRO] Running touch/button macro…".to_owned());
             }
         }
 
