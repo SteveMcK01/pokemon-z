@@ -469,6 +469,7 @@ pub struct FieldAndBattleController {
     macro_queue: VecDeque<MacroStep>,
     prev_raw_bottom_in_battle: bool,
     battle_needs_b_reset: bool,
+    save_dialog_watch: Option<(bool, u16)>,
 }
 
 impl FieldAndBattleController {
@@ -489,6 +490,8 @@ impl FieldAndBattleController {
         self.macro_queue.clear();
         self.prev_raw_bottom_in_battle = false;
         self.battle_needs_b_reset = false;
+        self.save_dialog_watch = None;
+        crate::one_screen::set_save_dialog_active(false);
         PENDING_UI_ACTION.store(0, Ordering::Release);
         PENDING_BOTTOM_TAP_XY.store(0, Ordering::Release);
         TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
@@ -593,6 +596,26 @@ impl FieldAndBattleController {
 
         if in_battle && self.active_borrow.is_some() {
             toast = self.restore_active_borrow(mem, true);
+        }
+
+        if let Some((mut saw_st52, frames)) = self.save_dialog_watch {
+            if in_battle || !crate::one_screen::is_save_dialog_active() {
+                crate::one_screen::set_save_dialog_active(false);
+                self.save_dialog_watch = None;
+            } else {
+                let st = field_hook.last_cur_state();
+                if st == 52 {
+                    saw_st52 = true;
+                }
+                if (saw_st52 && field_hook.is_field_menu_live() && matches!(st, 1 | 39 | 41))
+                    || (!saw_st52 && frames >= 60)
+                {
+                    crate::one_screen::set_save_dialog_active(false);
+                    self.save_dialog_watch = None;
+                } else {
+                    self.save_dialog_watch = Some((saw_st52, frames.saturating_add(1)));
+                }
+            }
         }
 
         if let Some(yb) = self.active_y_borrow.as_mut() {
@@ -1060,9 +1083,27 @@ impl FieldAndBattleController {
                     }
                 }
                 53 => {
+                    crate::one_screen::set_save_dialog_active(false);
+                    self.save_dialog_watch = None;
                     crate::one_screen::request_sheet3_mode(0);
                     crate::one_screen::request_raw_bottom(false);
-                    toast = Some("Returned to Overworld".to_owned());
+                    if !in_battle && field_hook.is_in_pss_subscreen() {
+                        if field_hook.last_cur_state() == 3 {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                            self.macro_queue.push_back(MacroStep {
+                                touch: None,
+                                buttons: PadState::empty(),
+                                frames: 20,
+                            });
+                            self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                        } else {
+                            self.enqueue_button_tap(PadState::B);
+                        }
+                        toast = Some("Closing PSS & returning to Overworld…".to_owned());
+                    } else {
+                        toast = Some("Returned to Overworld".to_owned());
+                    }
                 }
                 54 => {
                     self.macro_queue.clear();
@@ -1167,17 +1208,25 @@ impl FieldAndBattleController {
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);
-                    crate::one_screen::request_raw_bottom(true);
                     match field_hook.try_open_save(mem, true) {
                         DirectResult::Handled(msg) => {
+                            crate::one_screen::request_raw_bottom(false);
+                            crate::one_screen::set_save_dialog_active(true);
+                            self.save_dialog_watch = Some((false, 0));
                             self.macro_queue.clear();
                             toast = msg.map(str::to_owned);
                         }
                         DirectResult::HandledMsg(msg) => {
+                            crate::one_screen::request_raw_bottom(false);
+                            crate::one_screen::set_save_dialog_active(true);
+                            self.save_dialog_watch = Some((false, 0));
                             self.macro_queue.clear();
                             toast = Some(msg);
                         }
                         DirectResult::Fallback => {
+                            crate::one_screen::set_save_dialog_active(false);
+                            self.save_dialog_watch = None;
+                            crate::one_screen::request_raw_bottom(true);
                             if !was_x_open {
                                 self.macro_queue.clear();
                                 self.macro_queue.extend(build_button_tap_macro(PadState::X));

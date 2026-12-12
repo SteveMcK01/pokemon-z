@@ -16,12 +16,22 @@ static ARENA_TOP_HUD: AtomicBool = AtomicBool::new(true);
 static DUAL_PREVIEW_EXPANDED: AtomicBool = AtomicBool::new(false);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
+static SAVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
 
 pub const CRO_FLAG_BAG: u32 = 1 << 0;
 pub const CRO_FLAG_TOWN_MAP: u32 = 1 << 1;
 pub const CRO_FLAG_OTHER_SUBMENU: u32 = 1 << 2;
 pub const CRO_FLAG_FIELD: u32 = 1 << 3;
+pub const CRO_FLAG_DUAL_FULLSCREEN: u32 = 1 << 4;
+
+pub fn set_save_dialog_active(active: bool) {
+    SAVE_DIALOG_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn is_save_dialog_active() -> bool {
+    SAVE_DIALOG_ACTIVE.load(Ordering::Acquire)
+}
 
 pub fn live_cro_flags() -> u32 {
     LIVE_CRO_FLAGS.load(Ordering::Acquire)
@@ -365,9 +375,12 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             || name.starts_with("dllkawaigari")
         {
             has_amie = true;
+        } else if matches!(name.as_str(), "dllhologrammail" | "dllpssiconselect") {
+            flags |= CRO_FLAG_DUAL_FULLSCREEN;
+            has_menu = true;
         } else if matches!(
             name.as_str(),
-            "dllpssassistpower" | "dllhologrammail" | "dllpromotion"
+            "dllpssassistpower" | "dllpromotion"
         ) || name.starts_with("dllpss")
         {
             has_pss = true;
@@ -509,6 +522,7 @@ impl OneScreenState {
         DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
         LIVE_CRO_FLAGS.store(0, Ordering::Release);
+        SAVE_DIALOG_ACTIVE.store(false, Ordering::Release);
         DUAL_TOP_RECT_X.store(0, Ordering::Release);
         DUAL_TOP_RECT_Y.store(0, Ordering::Release);
         DUAL_TOP_RECT_W.store(0, Ordering::Release);
@@ -589,6 +603,9 @@ impl OneScreenState {
             if matches!(new_scene, SceneKind::Battle | SceneKind::TownMap) {
                 SHEET3_MODE.store(0, Ordering::Release);
             }
+            if new_scene != SceneKind::Overworld {
+                SAVE_DIALOG_ACTIVE.store(false, Ordering::Release);
+            }
             if !new_scene.is_dual_bottom_primary() {
                 DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
             }
@@ -621,6 +638,13 @@ impl OneScreenState {
         }
         if eff == SceneKind::SuperTrainingArena && cfg.one_screen_mode && cfg.native_gen6_ui {
             return true;
+        }
+        if eff == SceneKind::Overworld
+            && is_save_dialog_active()
+            && cfg.one_screen_mode
+            && cfg.native_gen6_ui
+        {
+            return false;
         }
         if cfg.battle_auto_hide && eff == SceneKind::Battle {
             self.battle_pad_override.unwrap_or(false)
@@ -690,7 +714,9 @@ impl OneScreenState {
             return true;
         }
         match eff {
-            SceneKind::Overworld | SceneKind::Cutscene => self.x_peek,
+            SceneKind::Overworld | SceneKind::Cutscene => {
+                self.x_peek || (eff == SceneKind::Overworld && is_save_dialog_active())
+            }
             SceneKind::Battle => !(cfg.one_screen_mode && cfg.native_gen6_ui),
             SceneKind::BootOrTitle
             | SceneKind::Menu
@@ -799,6 +825,33 @@ pub fn effective_display(
         } else {
             out.layout = Layout::BottomOnly;
             out.swap_screens = false;
+        }
+        return out;
+    }
+
+    if scene == SceneKind::Overworld && is_save_dialog_active() && cfg.native_gen6_ui {
+        out.layout = Layout::BottomOnly;
+        out.swap_screens = false;
+        return out;
+    }
+
+    if scene == SceneKind::Menu
+        && (live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN) != 0
+        && cfg.native_gen6_ui
+    {
+        let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
+        out.swap_screens = false;
+        if aspect < 1.45 {
+            out.layout = Layout::Stacked;
+            out.screen_gap = 0;
+        } else {
+            out.layout = Layout::Custom;
+            out.top_x = 1;
+            out.top_y = 12;
+            out.top_size = 55;
+            out.bottom_x = 57;
+            out.bottom_y = 12;
+            out.bottom_size = 42;
         }
         return out;
     }
@@ -1249,10 +1302,11 @@ mod tests {
             classify_scene(["DllField", "DllPssAssistPower.cro"]),
             SceneKind::PssOffline
         );
-        assert_eq!(
-            classify_scene(["DllField", "DllHologramMail.cro"]),
-            SceneKind::PssOffline
-        );
+        for module in ["DllHologramMail.cro", "DllPssIconSelect.cro"] {
+            let (scene, flags) = inspect_cros(["DllField", module]);
+            assert_eq!(scene, SceneKind::Menu);
+            assert_ne!(flags & CRO_FLAG_DUAL_FULLSCREEN, 0);
+        }
         assert_eq!(
             classify_scene(["DllShinkaDemo"]),
             SceneKind::Cutscene
@@ -1706,5 +1760,31 @@ mod tests {
         let tm_phone = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::TownMap, false);
         let (px, py, pw, ph) = compute_custom_bottom_rect(&tm_phone, 2400, 1080);
         assert!(px == 0 && py > 60 && pw > 850 && px + pw <= 1050 && py + ph < 850);
+
+        // Holo Caster (DllHologramMail) & Profile (DllPssIconSelect): Stacked on Fold, side-by-side on wide phone
+        let mut dual_st = OneScreenState::default();
+        dual_st.update_cros(["DllField", "DllHologramMail.cro"], true);
+        assert_eq!(dual_st.scene(), SceneKind::Menu);
+        assert_ne!(live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN, 0);
+        let dual_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Menu, false);
+        assert_eq!(dual_fold.layout, Layout::Stacked);
+        assert_eq!(dual_fold.screen_gap, 0);
+        let dual_wide = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::Menu, false);
+        assert_eq!(dual_wide.layout, Layout::Custom);
+        assert_eq!((dual_wide.top_x, dual_wide.top_size, dual_wide.bottom_x, dual_wide.bottom_size), (1, 55, 57, 42));
+        dual_st.reset();
+
+        // Save dialog in Overworld: full-screen BottomOnly with touch controls hidden, reverts cleanly
+        let mut save_st = OneScreenState::default();
+        save_st.update_cros(["DllField"], true);
+        set_save_dialog_active(true);
+        assert!(save_st.bottom_visible(&cfg));
+        assert!(!save_st.effective_touch_visible(&cfg));
+        let save_disp = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Overworld, false);
+        assert_eq!(save_disp.layout, Layout::BottomOnly);
+        set_save_dialog_active(false);
+        assert!(!save_st.bottom_visible(&cfg));
+        assert!(save_st.effective_touch_visible(&cfg));
+        save_st.reset();
     }
 }

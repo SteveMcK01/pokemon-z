@@ -11,9 +11,9 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x240;
+const CAVE_SIZE: usize = 0x340;
 const MAILBOX_SIZE: usize = 0x20;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x260
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x360
 
 // Mailbox offsets (bytes relative to `mailbox_addr`):
 const MB_HEARTBEAT: u32 = 0x00;
@@ -32,6 +32,8 @@ const CMD_PSS_VIA_MENU: u32 = 3;
 const CMD_OPEN_SAVE: u32 = 4;
 
 const FM_UPDATE_HOOK_OFFSET: usize = 0x3C; // offset of `ldrb r1, [r4, #0xbc]` inside FM_UPDATE_SIG
+const FM_CHECK_TRIGGER_HOOK_OFFSET: usize = 0x18; // offset of `str r5, [r4, #0xa4]` inside FM_CHECK_TRIGGER_SIG
+const FM_CHECK_TRIGGER_RET1_OFFSET: usize = 0x40; // offset of `mov r0, #1; pop {r3..r7, pc}` inside CheckEventTrigger
 
 // Masked ARM32 signatures verified against Pokémon X `DllField.cro`, `DllTitle.cro`, `DllStartMenu.cro`:
 const FM_UPDATE_SIG: [(u32, u32); 16] = [
@@ -82,6 +84,19 @@ const FM_STATE2_CONFIG_SIG: [(u32, u32); 12] = [
     (0xE8BD_81F0, 0xFFFF_FFFF), // pop {r4..r8, pc}
 ];
 const FM_STATE2_CONFIG_BL_OFFSET: usize = 0x1C;
+
+const FM_CHECK_TRIGGER_SIG: [(u32, u32); 10] = [
+    (0xE92D_40F8, 0xFFFF_FFFF), // push {r3, r4, r5, r6, r7, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (0xE5D0_0091, 0xFFFF_FFFF), // ldrb r0, [r0, #0x91]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x0A00_0000, 0xFF00_0000), // beq <ret0>
+    (0xE3A0_5000, 0xFFFF_FFFF), // mov r5, #0
+    (0xE584_50A4, 0xFFFF_FFFF), // str r5, [r4, #0xa4] (hook site #2)
+    (0xE1A0_100D, 0xFFFF_FFFF), // mov r1, sp
+    (0xE1A0_0004, 0xFFFF_FFFF), // mov r0, r4
+    (0xE584_50A8, 0xFFFF_FFFF), // str r5, [r4, #0xa8]
+];
 
 fn decode_arm_bl_target(bl_addr: u32, insn: u32) -> Option<u32> {
     if (insn & 0x0F00_0000) != 0x0B00_0000 {
@@ -229,6 +244,9 @@ fn cro_text_bounds(cro_base: u32, cro_buf: &[u8], seg1_addr: Option<u32>) -> Res
 pub struct FieldHookSites {
     pub hook_addr: u32,
     pub resume_addr: u32,
+    pub trigger_hook_addr: u32,
+    pub trigger_resume_addr: u32,
+    pub trigger_ret1_addr: u32,
     pub req_change_tab_addr: u32,
     pub pss_config_menu_addr: Option<u32>,
     pub cave_addr: u32,
@@ -236,7 +254,8 @@ pub struct FieldHookSites {
 }
 
 /// Scans a mapped `DllField.cro` prefix starting at `cro_base` for `FieldMenu::UpdateFunc`,
-/// `FieldMenu::RequestChangeTab`, `PssSubProcConfigMenu`, and an empty `.text` tail cave before `seg[1]`.
+/// `FieldMenu::CheckEventTrigger`, `FieldMenu::RequestChangeTab`, `PssSubProcConfigMenu`,
+/// and an empty `.text` tail cave before `seg[1]`.
 pub fn scan_dllfield_hook_diag(
     cro_base: u32,
     cro_buf: &[u8],
@@ -246,6 +265,13 @@ pub fn scan_dllfield_hook_diag(
 
     let upd_rel = find_masked_sig(cro_buf, code_rel, text_limit, &FM_UPDATE_SIG)
         .ok_or("sig-fm-upd")?;
+    let trig_rel = find_masked_sig(cro_buf, code_rel, text_limit, &FM_CHECK_TRIGGER_SIG)
+        .ok_or("sig-fm-trig")?;
+    if read_u32_le(cro_buf, trig_rel + FM_CHECK_TRIGGER_RET1_OFFSET) != Some(0xE3A0_0001)
+        || read_u32_le(cro_buf, trig_rel + FM_CHECK_TRIGGER_RET1_OFFSET + 4) != Some(0xE8BD_80F8)
+    {
+        return Err("sig-fm-trig-ret");
+    }
     let req_tab_rel = find_masked_sig(cro_buf, code_rel, text_limit, &FM_REQ_TAB_SIG)
         .ok_or("sig-fm-tab")?;
 
@@ -271,11 +297,18 @@ pub fn scan_dllfield_hook_diag(
     let hook_rel = upd_rel + FM_UPDATE_HOOK_OFFSET;
     let hook_addr = cro_base.wrapping_add(hook_rel as u32);
     let resume_addr = hook_addr.wrapping_add(4);
+    let trigger_hook_rel = trig_rel + FM_CHECK_TRIGGER_HOOK_OFFSET;
+    let trigger_hook_addr = cro_base.wrapping_add(trigger_hook_rel as u32);
+    let trigger_resume_addr = trigger_hook_addr.wrapping_add(4);
+    let trigger_ret1_addr = cro_base.wrapping_add((trig_rel + FM_CHECK_TRIGGER_RET1_OFFSET) as u32);
     let req_change_tab_addr = cro_base.wrapping_add(req_tab_rel as u32);
     let cave_addr = cro_base.wrapping_add(cave_rel as u32);
     let mailbox_addr = cave_addr.wrapping_add(CAVE_SIZE as u32);
 
     encode_arm_branch(hook_addr, cave_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(trigger_hook_addr, cave_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, trigger_ret1_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, trigger_resume_addr, false).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, req_change_tab_addr, true).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, resume_addr, false).ok_or("branch-range")?;
 
@@ -292,6 +325,9 @@ pub fn scan_dllfield_hook_diag(
     Ok(FieldHookSites {
         hook_addr,
         resume_addr,
+        trigger_hook_addr,
+        trigger_resume_addr,
+        trigger_ret1_addr,
         req_change_tab_addr,
         pss_config_menu_addr,
         cave_addr,
@@ -314,21 +350,26 @@ enum FixupKind {
     LdrLiteral(u32, usize),
 }
 
-/// Assembles the ARM32 `FieldMenu` trampoline placed at `sites.cave_addr`.
-pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
+/// Assembles the dual ARM32 `FieldMenu` trampolines placed at `sites.cave_addr`,
+/// returning `(words, trigger_entry_addr)`.
+pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)> {
     const L_CHK_SUBPROC: usize = 0;
     const L_CHK_VIA_MENU: usize = 1;
     const L_VIA_MENU_ST2: usize = 2;
-    const L_VIA_MENU_CFG: usize = 3;
-    const L_CHK_SAVE: usize = 4;
-    const L_SUBPROC_NEED_PSS: usize = 5;
-    const L_CLEAR_BAD: usize = 6;
-    const L_DONE: usize = 7;
-    const L_LIT_MAILBOX: usize = 8;
+    const L_VIA_MENU_SKIP_DTOR: usize = 3;
+    const L_VIA_MENU_CFG: usize = 4;
+    const L_CHK_SAVE: usize = 5;
+    const L_SUBPROC_NEED_PSS: usize = 6;
+    const L_CLEAR_BAD: usize = 7;
+    const L_DONE: usize = 8;
+    const L_TRIG_CHK_VIA: usize = 9;
+    const L_TRIG_CHK_SAVE: usize = 10;
+    const L_TRIG_ORIG: usize = 11;
+    const L_LIT_MAILBOX: usize = 12;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(140);
-    let mut labels = [0usize; 9];
-    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(24);
+    let mut insns: Vec<u32> = Vec::with_capacity(200);
+    let mut labels = [0usize; 13];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(32);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
         fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
@@ -339,6 +380,7 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
         insns.push(0);
     };
 
+    // === Entry #1: FieldMenu::UpdateFunc (cave_addr) ===
     // r1 = mailbox_addr
     emit_ldr_lit(&mut insns, &mut fixups, 1, L_LIT_MAILBOX);
     // heartbeat++ and field_menu_ptr = r4
@@ -382,62 +424,48 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
     insns.push(0xE8BD_000A); // pop {r1, r3}
     emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
 
-    // cmd == 2: CMD_PSS_SUBPROC
+    // cmd == 2: CMD_PSS_SUBPROC (switch to tab 2 here if needed; state 1 handled by CheckEventTrigger)
     labels[L_CHK_SUBPROC] = insns.len();
     insns.push(0xE353_0002); // cmp r3, #2
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CHK_VIA_MENU);
     insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74] (cur_tab)
     insns.push(0xE350_0002); // cmp r0, #2 (PSS?)
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SUBPROC_NEED_PSS);
-    // Require cur_state (r2) == 1 (PSS idle)
-    insns.push(0xE352_0001); // cmp r2, #1
-    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
-    // Consume cmd and ack_seq++
-    insns.push(0xE3A0_0000); // mov r0, #0
-    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
-    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
-    insns.push(0xE280_0001); // add r0, r0, #1
-    insns.push(0xE581_001C); // str r0, [r1, #0x1c]
-    // Apply arg0 (-> [r4+0xA4], optional [r4+0xAC]=arg2 if bit 0x8000 set) & arg1 (-> [r4+0xA8])
-    insns.push(0xE591_2010); // ldr r2, [r1, #0x10]
-    insns.push(0xE312_0902); // tst r2, #0x8000
-    insns.push(0x1591_0018); // ldrne r0, [r1, #0x18]
-    insns.push(0x1584_00AC); // strne r0, [r4, #0xac]
-    insns.push(0xE594_00A4); // ldr r0, [r4, #0xa4]
-    insns.push(0xE180_0002); // orr r0, r0, r2
-    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
-    insns.push(0xE591_2014); // ldr r2, [r1, #0x14]
-    insns.push(0xE594_00A8); // ldr r0, [r4, #0xa8]
-    insns.push(0xE180_0002); // orr r0, r0, r2
-    insns.push(0xE584_00A8); // str r0, [r4, #0xa8]
     emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
 
-    // cmd == 3: CMD_PSS_VIA_MENU (Holo Caster / PSS Settings launched via State 2 UI lock)
+    // cmd == 3: CMD_PSS_VIA_MENU (State 2 -> Holo Caster / PSS Settings; State 1 handled by CheckEventTrigger)
     labels[L_CHK_VIA_MENU] = insns.len();
     insns.push(0xE353_0003); // cmp r3, #3
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CHK_SAVE);
     insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74] (cur_tab)
     insns.push(0xE350_0002); // cmp r0, #2 (PSS?)
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SUBPROC_NEED_PSS);
-    // If cur_state (r2) == 1: request PssSubProcMainMenu (ac=14) while keeping cmd=3 pending
-    insns.push(0xE352_0001); // cmp r2, #1
-    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_VIA_MENU_ST2);
-    insns.push(0xE3A0_000E); // mov r0, #14
-    insns.push(0xE584_00AC); // str r0, [r4, #0xac]
-    insns.push(0xE594_00A4); // ldr r0, [r4, #0xa4]
-    insns.push(0xE380_0902); // orr r0, r0, #0x8000
-    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
-    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
-
-    labels[L_VIA_MENU_ST2] = insns.len();
     insns.push(0xE352_0002); // cmp r2, #2 (State 2: PssSubProcMainMenu active)
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    labels[L_VIA_MENU_ST2] = insns.len();
     // Consume cmd and ack_seq++
     insns.push(0xE3A0_0000); // mov r0, #0
     insns.push(0xE581_000C); // str r0, [r1, #0x0c]
     insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
     insns.push(0xE280_0001); // add r0, r0, #1
     insns.push(0xE581_001C); // str r0, [r1, #0x1c]
+    // Destroy active PssSubProcMainMenu at [fm_pss + 0xB8 + 0x430] before replacing it (mirrors 0x69770..0x6978C)
+    insns.push(0xE594_0044); // ldr r0, [r4, #0x44]
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_VIA_MENU_SKIP_DTOR);
+    insns.push(0xE280_00B8); // add r0, r0, #0xb8 (PssSubProcManager*)
+    insns.push(0xE590_2430); // ldr r2, [r0, #0x430] (active subproc ptr)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_VIA_MENU_SKIP_DTOR);
+    insns.push(0xE92D_0003); // push {r0, r1} (save mgr + mailbox, 8-byte aligned)
+    insns.push(0xE1A0_0002); // mov r0, r2 (this = subproc)
+    insns.push(0xE592_3000); // ldr r3, [r2] (vtable)
+    insns.push(0xE593_3004); // ldr r3, [r3, #4] (vt[1] deleting destructor)
+    insns.push(0xE12F_FF33); // blx r3
+    insns.push(0xE8BD_0003); // pop {r0, r1}
+    insns.push(0xE3A0_2000); // mov r2, #0
+    insns.push(0xE580_2430); // str r2, [r0, #0x430] (clear active subproc slot)
+    labels[L_VIA_MENU_SKIP_DTOR] = insns.len();
     // arg0 == 0 -> external [r4+0xA8] app + target state arg2
     insns.push(0xE591_0010); // ldr r0, [r1, #0x10]
     insns.push(0xE350_0000); // cmp r0, #0
@@ -467,15 +495,12 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
         emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
     }
 
-    // cmd == 4: CMD_OPEN_SAVE (Direct X-Menu Save -> EventReport via State 52)
+    // cmd == 4: CMD_OPEN_SAVE (in UpdateFunc ONLY when cur_state == 44 X-Menu is already active;
+    // overworld idle states {1, 39, 41} are handled by Entry #2 CheckEventTrigger)
     labels[L_CHK_SAVE] = insns.len();
     insns.push(0xE353_0004); // cmp r3, #4
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CLEAR_BAD);
-    // Require cur_state (r2) in {1, 39, 41, 44}
-    insns.push(0xE352_0001); // cmp r2, #1
-    insns.push(0x1352_0027); // cmpne r2, #39
-    insns.push(0x1352_0029); // cmpne r2, #41
-    insns.push(0x1352_002C); // cmpne r2, #44
+    insns.push(0xE352_002C); // cmp r2, #44
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
     // Consume cmd and ack_seq++
     insns.push(0xE3A0_0000); // mov r0, #0
@@ -516,6 +541,82 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
     fixups.push((insns.len(), FixupKind::AbsBranch(sites.resume_addr, false)));
     insns.push(0);
 
+    // === Entry #2: FieldMenu::CheckEventTrigger (trigger_entry_addr) ===
+    // r4 = FieldMenu*, r5 = 0 (MUST preserve both r4 and r5!)
+    let trigger_entry_addr = sites.cave_addr.wrapping_add((insns.len() * 4) as u32);
+    emit_ldr_lit(&mut insns, &mut fixups, 1, L_LIT_MAILBOX);
+    insns.push(0xE591_300C); // ldr r3, [r1, #0x0c] (cmd)
+    insns.push(0xE353_0000); // cmp r3, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_TRIG_ORIG);
+    insns.push(0xE5D4_20BC); // ldrb r2, [r4, #0xbc] (cur_state)
+
+    // cmd == 2: CMD_PSS_SUBPROC (PSS Menu ac=14, O-Powers ac=16, Profile ac=13)
+    insns.push(0xE353_0002); // cmp r3, #2
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_CHK_VIA);
+    insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74] (cur_tab)
+    insns.push(0xE350_0002); // cmp r0, #2 (PSS?)
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
+    insns.push(0xE352_0001); // cmp r2, #1 (PSS idle)
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
+    insns.push(0xE581_500C); // str r5, [r1, #0x0c] (consume cmd = 0)
+    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE581_001C); // str r0, [r1, #0x1c] (ack_seq++)
+    insns.push(0xE591_2010); // ldr r2, [r1, #0x10] (arg0)
+    insns.push(0xE312_0902); // tst r2, #0x8000
+    insns.push(0x1591_0018); // ldrne r0, [r1, #0x18] (arg2)
+    insns.push(0x1584_00AC); // strne r0, [r4, #0xac]
+    insns.push(0xE584_20A4); // str r2, [r4, #0xa4]
+    insns.push(0xE591_2014); // ldr r2, [r1, #0x14] (arg1)
+    insns.push(0xE584_20A8); // str r2, [r4, #0xa8]
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.trigger_ret1_addr, false)));
+    insns.push(0);
+
+    // cmd == 3: CMD_PSS_VIA_MENU step 1 (leave cmd=3 pending for State 2 in UpdateFunc)
+    labels[L_TRIG_CHK_VIA] = insns.len();
+    insns.push(0xE353_0003); // cmp r3, #3
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_CHK_SAVE);
+    insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74]
+    insns.push(0xE350_0002); // cmp r0, #2
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
+    insns.push(0xE352_0001); // cmp r2, #1
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
+    insns.push(0xE3A0_000E); // mov r0, #14
+    insns.push(0xE584_00AC); // str r0, [r4, #0xac]
+    insns.push(0xE3A0_0902); // mov r0, #0x8000
+    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
+    insns.push(0xE584_50A8); // str r5, [r4, #0xa8]
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.trigger_ret1_addr, false)));
+    insns.push(0);
+
+    // cmd == 4: CMD_OPEN_SAVE from overworld idle {1, 39, 41}
+    labels[L_TRIG_CHK_SAVE] = insns.len();
+    insns.push(0xE353_0004); // cmp r3, #4
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
+    insns.push(0xE352_0001); // cmp r2, #1
+    insns.push(0x1352_0027); // cmpne r2, #39
+    insns.push(0x1352_0029); // cmpne r2, #41
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
+    insns.push(0xE581_500C); // str r5, [r1, #0x0c] (consume cmd = 0)
+    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE581_001C); // str r0, [r1, #0x1c] (ack_seq++)
+    insns.push(0xE3A0_0004); // mov r0, #4
+    insns.push(0xE5C4_0076); // strb r0, [r4, #0x76]
+    insns.push(0xE3A0_0C02); // mov r0, #0x200
+    insns.push(0xE380_0010); // orr r0, r0, #0x10
+    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
+    insns.push(0xE584_50A8); // str r5, [r4, #0xa8]
+    insns.push(0xE3A0_0034); // mov r0, #52
+    insns.push(0xE5C4_00BC); // strb r0, [r4, #0xbc]
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.trigger_ret1_addr, false)));
+    insns.push(0);
+
+    labels[L_TRIG_ORIG] = insns.len();
+    insns.push(0xE584_50A4); // str r5, [r4, #0xa4] (replaced instruction at trigger_hook_addr)
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.trigger_resume_addr, false)));
+    insns.push(0);
+
     labels[L_LIT_MAILBOX] = insns.len();
     insns.push(sites.mailbox_addr);
 
@@ -544,7 +645,7 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
         }
     }
 
-    Some(insns)
+    Some((insns, trigger_entry_addr))
 }
 
 pub struct FieldHook {
@@ -608,6 +709,14 @@ impl FieldHook {
                 self.last_heartbeat
             )
         }
+    }
+
+    pub fn last_cur_state(&self) -> u8 {
+        self.last_cur_state
+    }
+
+    pub fn is_in_pss_subscreen(&self) -> bool {
+        self.installed && self.last_cur_tab == 2 && matches!(self.last_cur_state, 2 | 3 | 12 | 33)
     }
 
     pub fn is_field_menu_live(&self) -> bool {
@@ -721,11 +830,17 @@ impl FieldHook {
                 return None;
             }
         };
-        let Some(trampoline) = build_field_trampoline(&sites) else {
+        let Some((trampoline, trigger_entry_addr)) = build_field_trampoline(&sites) else {
             self.install_status = "bad-trampoline";
             return None;
         };
         let Some(branch_word) = encode_arm_branch(sites.hook_addr, sites.cave_addr, false) else {
+            self.install_status = "bad-branch";
+            return None;
+        };
+        let Some(trig_branch_word) =
+            encode_arm_branch(sites.trigger_hook_addr, trigger_entry_addr, false)
+        else {
             self.install_status = "bad-branch";
             return None;
         };
@@ -739,6 +854,9 @@ impl FieldHook {
         if !system.memory.is_readable(sites.hook_addr, 4)
             || Self::read_u32(&mut system.memory, sites.hook_addr)
                 != Some(FM_UPDATE_SIG[FM_UPDATE_HOOK_OFFSET / 4].0)
+            || !system.memory.is_readable(sites.trigger_hook_addr, 4)
+            || Self::read_u32(&mut system.memory, sites.trigger_hook_addr)
+                != Some(FM_CHECK_TRIGGER_SIG[FM_CHECK_TRIGGER_HOOK_OFFSET / 4].0)
         {
             self.install_status = "hook-mismatch";
             return None;
@@ -756,6 +874,9 @@ impl FieldHook {
                 .write32_privileged(sites.mailbox_addr.wrapping_add((i * 4) as u32), 0);
         }
         ok &= system.memory.write32_privileged(sites.hook_addr, branch_word);
+        ok &= system
+            .memory
+            .write32_privileged(sites.trigger_hook_addr, trig_branch_word);
 
         if !ok {
             self.install_status = "write-fail";
@@ -766,8 +887,9 @@ impl FieldHook {
         self.installed = true;
         self.install_status = "installed";
         log::info!(
-            "PokeZPatcher: installed DllField FieldMenu hook at 0x{:08X} (req_tab=0x{:08X}, cave=0x{:08X})",
+            "PokeZPatcher: installed DllField FieldMenu hooks upd=0x{:08X} trig=0x{:08X} (req_tab=0x{:08X}, cave=0x{:08X})",
             sites.hook_addr,
+            sites.trigger_hook_addr,
             sites.req_change_tab_addr,
             sites.cave_addr,
         );
@@ -1231,7 +1353,10 @@ mod tests {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    fn make_synthetic_dllfield(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32, u32) {
+    fn make_synthetic_dllfield(
+        base: u32,
+        with_sigs: bool,
+    ) -> (Vec<u8>, u32, u32, u32, u32, u32) {
         let code_rel = 0x180usize;
         let seg1_rel = 0xEE000usize;
         let code_size = 0x10CE80usize;
@@ -1244,6 +1369,7 @@ mod tests {
         write_u32_le(&mut buf, 0xED05C, 0xE12F_FF1E);
 
         let upd_off = code_rel + 0x0C_6B20;
+        let trig_off = code_rel + 0x0C_7B4C;
         let tab_off = code_rel + 0x07_5CE0;
         let cfg_sig_off = code_rel + 0x0C_972C;
         let cfg_target_off = code_rel + 0x0B_0BBC;
@@ -1251,6 +1377,15 @@ mod tests {
             for (i, &(w, _)) in FM_UPDATE_SIG.iter().enumerate() {
                 write_u32_le(&mut buf, upd_off + i * 4, w);
             }
+            for (i, &(w, _)) in FM_CHECK_TRIGGER_SIG.iter().enumerate() {
+                write_u32_le(&mut buf, trig_off + i * 4, w);
+            }
+            write_u32_le(&mut buf, trig_off + FM_CHECK_TRIGGER_RET1_OFFSET, 0xE3A0_0001);
+            write_u32_le(
+                &mut buf,
+                trig_off + FM_CHECK_TRIGGER_RET1_OFFSET + 4,
+                0xE8BD_80F8,
+            );
             for (i, &(w, _)) in FM_REQ_TAB_SIG.iter().enumerate() {
                 write_u32_le(&mut buf, tab_off + i * 4, w);
             }
@@ -1271,6 +1406,8 @@ mod tests {
         (
             buf,
             base + (upd_off + FM_UPDATE_HOOK_OFFSET) as u32,
+            base + (trig_off + FM_CHECK_TRIGGER_HOOK_OFFSET) as u32,
+            base + (trig_off + FM_CHECK_TRIGGER_RET1_OFFSET) as u32,
             base + tab_off as u32,
             base + cfg_target_off as u32,
         )
@@ -1279,25 +1416,63 @@ mod tests {
     #[test]
     fn scans_dllfield_and_builds_verified_trampoline() {
         let base = 0x0070_0000u32;
-        let (buf, hook, req_tab, cfg_target) = make_synthetic_dllfield(base, true);
+        let (buf, hook, trig_hook, trig_ret1, req_tab, cfg_target) =
+            make_synthetic_dllfield(base, true);
         let sites = scan_dllfield_hook(base, &buf, Some(base + 0x000E_E000))
-            .expect("should match FieldMenu Update, RequestChangeTab, ConfigMenu sigs and cave");
+            .expect("should match FieldMenu Update, Trigger, RequestChangeTab, ConfigMenu sigs and cave");
         assert_eq!(sites.hook_addr, hook);
         assert_eq!(sites.resume_addr, hook + 4);
+        assert_eq!(sites.trigger_hook_addr, trig_hook);
+        assert_eq!(sites.trigger_resume_addr, trig_hook + 4);
+        assert_eq!(sites.trigger_ret1_addr, trig_ret1);
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D2A0);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D3A0);
 
-        let words = build_field_trampoline(&sites).expect("trampoline builds cleanly");
+        let (words, trig_entry) =
+            build_field_trampoline(&sites).expect("trampoline builds cleanly");
         assert!(words.len() * 4 <= CAVE_SIZE);
+        assert!(trig_entry > sites.cave_addr);
+        assert!(trig_entry < sites.mailbox_addr);
         assert_eq!(words[words.len() - 1], sites.mailbox_addr);
-        assert_eq!(words[words.len() - 3], 0xE5D4_10BC);
-        let ret_idx = words.len() - 2;
+        assert_eq!(words[words.len() - 3], 0xE584_50A4); // replaced insn at trigger_hook_addr
+        let trig_ret_idx = words.len() - 2;
         assert_eq!(
-            decode_arm_branch_target(sites.cave_addr + (ret_idx as u32) * 4, words[ret_idx]),
+            decode_arm_branch_target(
+                sites.cave_addr + (trig_ret_idx as u32) * 4,
+                words[trig_ret_idx]
+            ),
+            sites.trigger_resume_addr
+        );
+        // Verify Entry #2 branches to trigger_ret1_addr (for cmd 2, 3, 4)
+        let trig_entry_idx = ((trig_entry - sites.cave_addr) / 4) as usize;
+        assert_eq!(words[trig_entry_idx - 2], 0xE5D4_10BC); // Entry #1 replaced insn
+        let upd_ret_idx = trig_entry_idx - 1;
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.cave_addr + (upd_ret_idx as u32) * 4,
+                words[upd_ret_idx]
+            ),
             sites.resume_addr
         );
+        let ret1_branches: Vec<u32> = words[trig_entry_idx..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| {
+                if (w & 0xFF00_0000) == 0xEA00_0000 {
+                    Some(decode_arm_branch_target(
+                        trig_entry + (i as u32) * 4,
+                        w,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .filter(|&t| t == sites.trigger_ret1_addr)
+            .collect();
+        assert_eq!(ret1_branches.len(), 3);
+
         let bl_targets: Vec<u32> = words
             .iter()
             .enumerate()
@@ -1312,9 +1487,12 @@ mod tests {
                 sites.req_change_tab_addr,
             ]
         );
+        // Destructor teardown of PssSubProcMainMenu before PssSubProcConfigMenu
+        assert!(words.contains(&0xE590_2430)); // ldr r2, [r0, #0x430]
+        assert!(words.contains(&0xE12F_FF33)); // blx r3 (vt[1])
+        assert!(words.contains(&0xE580_2430)); // str r2, [r0, #0x430]
         assert!(words.contains(&0xE353_0003)); // CMD_PSS_VIA_MENU
         assert!(words.contains(&0xE353_0004)); // CMD_OPEN_SAVE
-        assert!(words.contains(&0xE380_0C02)); // orr r0, r0, #0x200
         assert!(words.contains(&0xE380_0010)); // orr r0, r0, #0x10
         assert!(words.contains(&0xE5C4_0076)); // strb r0, [r4, #0x76]
         assert!(words.contains(&0xE3A0_0034)); // mov r0, #52
@@ -1401,10 +1579,13 @@ mod tests {
         hook.sites = Some(FieldHookSites {
             hook_addr: 0x0800_0000,
             resume_addr: 0x0800_0004,
+            trigger_hook_addr: 0x0800_0030,
+            trigger_resume_addr: 0x0800_0034,
+            trigger_ret1_addr: 0x0800_005C,
             req_change_tab_addr: 0x0800_0010,
             pss_config_menu_addr: Some(0x0800_0020),
             cave_addr: 0x0800_0100,
-            mailbox_addr: 0x0800_0340,
+            mailbox_addr: 0x0800_0440,
         });
 
         // Strict direct call falls back when heartbeat is stale
@@ -1426,18 +1607,18 @@ mod tests {
         );
         let mut cmd = [0u8; 4];
         let mut arg0 = [0u8; 4];
-        mem.read_bytes(0x0800_0340 + MB_CMD, &mut cmd);
-        mem.read_bytes(0x0800_0340 + MB_ARG0, &mut arg0);
+        mem.read_bytes(0x0800_0440 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_0440 + MB_ARG0, &mut arg0);
         assert_eq!(u32::from_le_bytes(cmd), CMD_SET_TAB);
         assert_eq!(u32::from_le_bytes(arg0), 3);
 
         // Clear mailbox & test try_open_save with pending resume
-        mem.write32_privileged(0x0800_0340 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_0440 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_save(&mut mem, true),
             DirectResult::Handled(Some("[HOOK] Direct Save"))
         );
-        mem.read_bytes(0x0800_0340 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_0440 + MB_CMD, &mut cmd);
         assert_eq!(u32::from_le_bytes(cmd), CMD_OPEN_SAVE);
 
         // Live heartbeat tests PSS subproc dispatch (60..=64)
@@ -1451,13 +1632,13 @@ mod tests {
             (64, CMD_PSS_VIA_MENU, 1, 0, 3),
         ];
         for (act, ec, ea0, ea1, ea2) in expected {
-            mem.write32_privileged(0x0800_0340 + MB_CMD, CMD_NONE);
+            mem.write32_privileged(0x0800_0440 + MB_CMD, CMD_NONE);
             assert!(matches!(
                 hook.try_pss_subproc(&mut mem, act),
                 DirectResult::Handled(Some(_))
             ));
             let mut b = [0u8; 16];
-            mem.read_bytes(0x0800_0340 + MB_CMD, &mut b);
+            mem.read_bytes(0x0800_0440 + MB_CMD, &mut b);
             assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), ec);
             assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), ea0);
             assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), ea1);
