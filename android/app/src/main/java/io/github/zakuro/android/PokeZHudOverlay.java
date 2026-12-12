@@ -2118,7 +2118,7 @@ final class PokeZHudOverlay {
             stack.addView(rowBtn, rlp);
         }
 
-        // Compact Kalos Z Utility Row: PC Box | Wardrobe | O-Powers | HM
+        // Compact Kalos Z Utility Row: PC Box | Wardrobe | PSS | HM
         LinearLayout utilRow = new LinearLayout(activity);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
         utilRow.setPadding(0, dp(10), 0, 0);
@@ -2135,7 +2135,7 @@ final class PokeZHudOverlay {
         wardBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
         wardBtn.setTextSize(11f);
         wardBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
-        TextView pssBtn = actionPill("O-Powers", KALOS_NAVY, 0xfff59e0b, () -> {
+        TextView pssBtn = actionPill("PSS", KALOS_NAVY, 0xfff59e0b, () -> {
             PokeZCompanion.nativeUiAction(48);
         });
         pssBtn.setBackground(PokeZTheme.glossButton(activity, 0xffb45309, 0xff78350f, 0xfffbbf24, 8));

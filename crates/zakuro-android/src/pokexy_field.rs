@@ -1098,12 +1098,19 @@ impl FieldAndBattleController {
                     self.macro_queue.extend(build_touch_tap_macro((288, 178)));
                     toast = Some("Returning to Super Training…".to_owned());
                 }
-                60 | 61 | 63 | 64 => {
+                60 | 61 | 62 | 63 | 64 => {
+                    let need_b = field_hook.needs_b_for_pss_subproc(ui_act);
                     match field_hook.try_pss_subproc(mem, ui_act) {
                         DirectResult::Handled(msg) => {
+                            if need_b {
+                                self.enqueue_button_tap(PadState::B);
+                            }
                             toast = msg.map(str::to_owned);
                         }
                         DirectResult::HandledMsg(msg) => {
+                            if need_b {
+                                self.enqueue_button_tap(PadState::B);
+                            }
                             toast = Some(msg);
                         }
                         DirectResult::Fallback => {
@@ -1117,6 +1124,10 @@ impl FieldAndBattleController {
                                     crate::one_screen::request_pss_shortcut(1);
                                     toast = Some(format!("[MACRO: {reason}] Opening O-Powers…"));
                                 }
+                                62 => {
+                                    crate::one_screen::request_pss_shortcut(2);
+                                    toast = Some(format!("[MACRO: {reason}] Opening Holo Caster…"));
+                                }
                                 63 => {
                                     crate::one_screen::request_pss_shortcut(3);
                                     toast = Some(format!("[MACRO: {reason}] Opening PSS Profile…"));
@@ -1128,10 +1139,6 @@ impl FieldAndBattleController {
                             }
                         }
                     }
-                }
-                62 => {
-                    crate::one_screen::request_pss_shortcut(2);
-                    toast = Some("[MACRO: holocaster-ext] Opening Holo Caster…".to_owned());
                 }
                 65 => {
                     self.enqueue_button_tap(PadState::B);
@@ -1161,11 +1168,26 @@ impl FieldAndBattleController {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
-                    if !was_x_open {
-                        self.macro_queue.clear();
-                        self.macro_queue.extend(build_button_tap_macro(PadState::X));
+                    match field_hook.try_open_save(mem, true) {
+                        DirectResult::Handled(msg) => {
+                            self.macro_queue.clear();
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.macro_queue.clear();
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            if !was_x_open {
+                                self.macro_queue.clear();
+                                self.macro_queue.extend(build_button_tap_macro(PadState::X));
+                            }
+                            toast = Some(format!(
+                                "[MACRO: {}] Classic 3DS screen open — tap Save to save your game",
+                                field_hook.last_fallback_detail()
+                            ));
+                        }
                     }
-                    toast = Some("Classic 3DS screen open — tap Save to save your game".to_owned());
                 }
                 52 if !in_battle => {
                     let delta = live_ram_delta();

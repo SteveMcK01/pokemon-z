@@ -401,9 +401,7 @@ public final class Game extends NativeActivity {
                     }
                     @Override public void onClassic3dsAction(int uiActionCode) {
                         menuOpen = false;
-                        if (uiActionCode == 51 && openedByXButton) {
-                            PokeZCompanion.nativeSetRawBottomScreen(true);
-                        } else if (uiActionCode > 0) {
+                        if (uiActionCode > 0) {
                             PokeZCompanion.nativeUiAction(uiActionCode);
                         }
                         nativeCommand(RESUME);

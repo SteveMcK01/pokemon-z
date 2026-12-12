@@ -11,9 +11,9 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x180;
+const CAVE_SIZE: usize = 0x240;
 const MAILBOX_SIZE: usize = 0x20;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x1A0
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x260
 
 // Mailbox offsets (bytes relative to `mailbox_addr`):
 const MB_HEARTBEAT: u32 = 0x00;
@@ -28,6 +28,8 @@ const MB_ACK_SEQ: u32 = 0x1C;
 const CMD_NONE: u32 = 0;
 const CMD_SET_TAB: u32 = 1;
 const CMD_PSS_SUBPROC: u32 = 2;
+const CMD_PSS_VIA_MENU: u32 = 3;
+const CMD_OPEN_SAVE: u32 = 4;
 
 const FM_UPDATE_HOOK_OFFSET: usize = 0x3C; // offset of `ldrb r1, [r4, #0xbc]` inside FM_UPDATE_SIG
 
@@ -64,6 +66,30 @@ const FM_REQ_TAB_SIG: [(u32, u32); 11] = [
     (0x13A0_1033, 0xFFFF_FFFF), // movne r1, #51
     (0x15C0_10BC, 0xFFFF_FFFF), // strbne r1, [r0, #0xbc]
 ];
+
+const FM_STATE2_CONFIG_SIG: [(u32, u32); 12] = [
+    (0xE594_00A8, 0xFFFF_FFFF), // ldr r0, [r4, #0xa8]
+    (0xE380_0502, 0xFFFF_FFFF), // orr r0, r0, #0x800000
+    (0xE584_00A8, 0xFFFF_FFFF), // str r0, [r4, #0xa8]
+    (0xE3A0_0034, 0xFFFF_FFFF), // mov r0, #52
+    (0xE8BD_81F0, 0xFFFF_FFFF), // pop {r4..r8, pc}
+    (0xE594_0044, 0xFFFF_FFFF), // ldr r0, [r4, #0x44]
+    (0xE280_00B8, 0xFFFF_FFFF), // add r0, r0, #0xb8
+    (0xEB00_0000, 0xFF00_0000), // bl PssSubProcConfigMenu (offset +0x1C)
+    (0xE3A0_0003, 0xFFFF_FFFF), // mov r0, #3
+    (0xE8BD_81F0, 0xFFFF_FFFF), // pop {r4..r8, pc}
+    (0xE3A0_0002, 0xFFFF_FFFF), // mov r0, #2
+    (0xE8BD_81F0, 0xFFFF_FFFF), // pop {r4..r8, pc}
+];
+const FM_STATE2_CONFIG_BL_OFFSET: usize = 0x1C;
+
+fn decode_arm_bl_target(bl_addr: u32, insn: u32) -> Option<u32> {
+    if (insn & 0x0F00_0000) != 0x0B00_0000 {
+        return None;
+    }
+    let imm = (((insn & 0x00FF_FFFF) as i32) << 8) >> 8;
+    Some(bl_addr.wrapping_add(8).wrapping_add((imm << 2) as u32))
+}
 
 const TITLE_MOVIE_SIG: [(u32, u32); 6] = [
     (0xE92D_4010, 0xFFFF_FFFF), // push {r4, lr}
@@ -204,12 +230,13 @@ pub struct FieldHookSites {
     pub hook_addr: u32,
     pub resume_addr: u32,
     pub req_change_tab_addr: u32,
+    pub pss_config_menu_addr: Option<u32>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
 }
 
 /// Scans a mapped `DllField.cro` prefix starting at `cro_base` for `FieldMenu::UpdateFunc`,
-/// `FieldMenu::RequestChangeTab`, and an empty `.text` tail cave before `seg[1]`.
+/// `FieldMenu::RequestChangeTab`, `PssSubProcConfigMenu`, and an empty `.text` tail cave before `seg[1]`.
 pub fn scan_dllfield_hook_diag(
     cro_base: u32,
     cro_buf: &[u8],
@@ -252,10 +279,21 @@ pub fn scan_dllfield_hook_diag(
     encode_arm_branch(cave_addr, req_change_tab_addr, true).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, resume_addr, false).ok_or("branch-range")?;
 
+    let pss_config_menu_addr =
+        find_masked_sig(cro_buf, code_rel, text_limit, &FM_STATE2_CONFIG_SIG).and_then(|rel| {
+            let bl_rel = rel + FM_STATE2_CONFIG_BL_OFFSET;
+            let bl_addr = cro_base.wrapping_add(bl_rel as u32);
+            let insn = read_u32_le(cro_buf, bl_rel)?;
+            let target = decode_arm_bl_target(bl_addr, insn)?;
+            encode_arm_branch(cave_addr, target, true)?;
+            Some(target)
+        });
+
     Ok(FieldHookSites {
         hook_addr,
         resume_addr,
         req_change_tab_addr,
+        pss_config_menu_addr,
         cave_addr,
         mailbox_addr,
     })
@@ -279,14 +317,18 @@ enum FixupKind {
 /// Assembles the ARM32 `FieldMenu` trampoline placed at `sites.cave_addr`.
 pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
     const L_CHK_SUBPROC: usize = 0;
-    const L_SUBPROC_NEED_PSS: usize = 1;
-    const L_CLEAR_BAD: usize = 2;
-    const L_DONE: usize = 3;
-    const L_LIT_MAILBOX: usize = 4;
+    const L_CHK_VIA_MENU: usize = 1;
+    const L_VIA_MENU_ST2: usize = 2;
+    const L_VIA_MENU_CFG: usize = 3;
+    const L_CHK_SAVE: usize = 4;
+    const L_SUBPROC_NEED_PSS: usize = 5;
+    const L_CLEAR_BAD: usize = 6;
+    const L_DONE: usize = 7;
+    const L_LIT_MAILBOX: usize = 8;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(80);
-    let mut labels = [0usize; 5];
-    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(12);
+    let mut insns: Vec<u32> = Vec::with_capacity(140);
+    let mut labels = [0usize; 9];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(24);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
         fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
@@ -343,7 +385,7 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
     // cmd == 2: CMD_PSS_SUBPROC
     labels[L_CHK_SUBPROC] = insns.len();
     insns.push(0xE353_0002); // cmp r3, #2
-    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CLEAR_BAD);
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CHK_VIA_MENU);
     insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74] (cur_tab)
     insns.push(0xE350_0002); // cmp r0, #2 (PSS?)
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SUBPROC_NEED_PSS);
@@ -370,7 +412,89 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
     insns.push(0xE584_00A8); // str r0, [r4, #0xa8]
     emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
 
-    // Not on PSS tab yet: request switch to tab 2 while keeping cmd=2 pending
+    // cmd == 3: CMD_PSS_VIA_MENU (Holo Caster / PSS Settings launched via State 2 UI lock)
+    labels[L_CHK_VIA_MENU] = insns.len();
+    insns.push(0xE353_0003); // cmp r3, #3
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CHK_SAVE);
+    insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74] (cur_tab)
+    insns.push(0xE350_0002); // cmp r0, #2 (PSS?)
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SUBPROC_NEED_PSS);
+    // If cur_state (r2) == 1: request PssSubProcMainMenu (ac=14) while keeping cmd=3 pending
+    insns.push(0xE352_0001); // cmp r2, #1
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_VIA_MENU_ST2);
+    insns.push(0xE3A0_000E); // mov r0, #14
+    insns.push(0xE584_00AC); // str r0, [r4, #0xac]
+    insns.push(0xE594_00A4); // ldr r0, [r4, #0xa4]
+    insns.push(0xE380_0902); // orr r0, r0, #0x8000
+    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+
+    labels[L_VIA_MENU_ST2] = insns.len();
+    insns.push(0xE352_0002); // cmp r2, #2 (State 2: PssSubProcMainMenu active)
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    // Consume cmd and ack_seq++
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
+    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE581_001C); // str r0, [r1, #0x1c]
+    // arg0 == 0 -> external [r4+0xA8] app + target state arg2
+    insns.push(0xE591_0010); // ldr r0, [r1, #0x10]
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_VIA_MENU_CFG);
+    insns.push(0xE591_2014); // ldr r2, [r1, #0x14]
+    insns.push(0xE594_00A8); // ldr r0, [r4, #0xa8]
+    insns.push(0xE180_0002); // orr r0, r0, r2
+    insns.push(0xE584_00A8); // str r0, [r4, #0xa8]
+    insns.push(0xE591_0018); // ldr r0, [r1, #0x18]
+    insns.push(0xE5C4_00BC); // strb r0, [r4, #0xbc]
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+
+    labels[L_VIA_MENU_CFG] = insns.len();
+    if let Some(cfg_addr) = sites.pss_config_menu_addr {
+        insns.push(0xE350_0001); // cmp r0, #1
+        emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+        insns.push(0xE92D_000A); // push {r1, r3} (8-byte aligned)
+        insns.push(0xE594_0044); // ldr r0, [r4, #0x44]
+        insns.push(0xE280_00B8); // add r0, r0, #0xb8
+        fixups.push((insns.len(), FixupKind::AbsBranch(cfg_addr, true)));
+        insns.push(0);
+        insns.push(0xE8BD_000A); // pop {r1, r3}
+        insns.push(0xE591_0018); // ldr r0, [r1, #0x18]
+        insns.push(0xE5C4_00BC); // strb r0, [r4, #0xbc]
+        emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+    } else {
+        emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+    }
+
+    // cmd == 4: CMD_OPEN_SAVE (Direct X-Menu Save -> EventReport via State 52)
+    labels[L_CHK_SAVE] = insns.len();
+    insns.push(0xE353_0004); // cmp r3, #4
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CLEAR_BAD);
+    // Require cur_state (r2) in {1, 39, 41, 44}
+    insns.push(0xE352_0001); // cmp r2, #1
+    insns.push(0x1352_0027); // cmpne r2, #39
+    insns.push(0x1352_0029); // cmpne r2, #41
+    insns.push(0x1352_002C); // cmpne r2, #44
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    // Consume cmd and ack_seq++
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
+    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE581_001C); // str r0, [r1, #0x1c]
+    // Mirror X-Menu Save handler: [r4+0x76]=4, [r4+0xA4]|=0x210 (0x200|0x10), [r4+0xBC]=52
+    insns.push(0xE3A0_0004); // mov r0, #4
+    insns.push(0xE5C4_0076); // strb r0, [r4, #0x76]
+    insns.push(0xE594_00A4); // ldr r0, [r4, #0xa4]
+    insns.push(0xE380_0C02); // orr r0, r0, #0x200
+    insns.push(0xE380_0010); // orr r0, r0, #0x10
+    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
+    insns.push(0xE3A0_0034); // mov r0, #52
+    insns.push(0xE5C4_00BC); // strb r0, [r4, #0xbc]
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+
+    // Not on PSS tab yet: request switch to tab 2 while keeping cmd pending
     labels[L_SUBPROC_NEED_PSS] = insns.len();
     insns.push(0xE352_0027); // cmp r2, #39
     insns.push(0x1352_0029); // cmpne r2, #41
@@ -743,13 +867,65 @@ impl FieldHook {
         }
     }
 
-    /// Launches offline PSS subprocs directly (`60=Menu`, `61=O-Powers`, `63=Profile`, `64=Settings`).
+    /// Returns `true` if `FieldMenu` is currently in a PSS subscreen that should be closed
+    /// with `B` before launching `ui_act`.
+    pub fn needs_b_for_pss_subproc(&self, ui_act: u32) -> bool {
+        if !self.installed || self.last_cur_tab != 2 {
+            return false;
+        }
+        match ui_act {
+            60 => matches!(self.last_cur_state, 3 | 12 | 33),
+            61 => matches!(self.last_cur_state, 2 | 3 | 12),
+            62 => matches!(self.last_cur_state, 3 | 12 | 33),
+            63 => matches!(self.last_cur_state, 2 | 3 | 12 | 33),
+            64 => matches!(self.last_cur_state, 12 | 33),
+            _ => false,
+        }
+    }
+
+    /// Launches offline PSS subprocs directly (`60=Menu`, `61=O-Powers`, `62=Holo Caster`, `63=Profile`, `64=Settings`).
     pub fn try_pss_subproc(&mut self, mem: &mut Memory, ui_act: u32) -> DirectResult {
-        let (a4_mask, a8_mask, ac_val, label) = match ui_act {
-            60 => (0x0000_8000u32, 0u32, 0u32, "[HOOK] Direct PSS Menu"),
-            61 => (0x0000_0800u32, 0u32, 0u32, "[HOOK] Direct O-Powers"),
-            63 => (0u32, 0x0000_8000u32, 0u32, "[HOOK] Direct PSS Profile"),
-            64 => (0x8000_0000u32, 0u32, 0u32, "[HOOK] Direct PSS Settings"),
+        let (cmd, arg0, arg1, arg2, already_open, label) = match ui_act {
+            60 => (
+                CMD_PSS_SUBPROC,
+                0x0000_8000u32,
+                0u32,
+                14u32,
+                self.last_cur_tab == 2 && self.last_cur_state == 2,
+                "[HOOK] Direct PSS Menu",
+            ),
+            61 => (
+                CMD_PSS_SUBPROC,
+                0x0000_8000u32,
+                0u32,
+                16u32,
+                self.last_cur_tab == 2 && self.last_cur_state == 33,
+                "[HOOK] Direct O-Powers",
+            ),
+            62 => (
+                CMD_PSS_VIA_MENU,
+                0u32,
+                0x0010_0000u32,
+                52u32,
+                false,
+                "[HOOK] Direct Holo Caster",
+            ),
+            63 => (
+                CMD_PSS_SUBPROC,
+                0x0000_8000u32,
+                0u32,
+                13u32,
+                false,
+                "[HOOK] Direct PSS Profile",
+            ),
+            64 => (
+                CMD_PSS_VIA_MENU,
+                1u32,
+                0u32,
+                3u32,
+                self.last_cur_tab == 2 && self.last_cur_state == 3,
+                "[HOOK] Direct PSS Settings",
+            ),
             _ => {
                 self.last_fallback_reason = "bad-pss-act";
                 return DirectResult::Fallback;
@@ -758,12 +934,58 @@ impl FieldHook {
         if !self.check_ready(mem) {
             return DirectResult::Fallback;
         }
-        if !matches!(self.last_cur_state, 1 | 39 | 41) {
+        if self.last_unlocked_tabs != 0 && (self.last_unlocked_tabs & (1 << (2 - 1))) == 0 {
+            return DirectResult::Handled(Some("PSS isn't unlocked yet!"));
+        }
+        if already_open {
+            return DirectResult::Handled(Some(label));
+        }
+        if ui_act == 64
+            && self
+                .sites
+                .and_then(|s| s.pss_config_menu_addr)
+                .is_none()
+        {
+            self.last_fallback_reason = "no-cfg-sig";
+            return DirectResult::Fallback;
+        }
+        let state_ok = matches!(self.last_cur_state, 1 | 39 | 41)
+            || self.needs_b_for_pss_subproc(ui_act)
+            || (matches!(ui_act, 62 | 64)
+                && self.last_cur_tab == 2
+                && self.last_cur_state == 2);
+        if !state_ok {
             self.last_fallback_reason = "pss-busy";
             return DirectResult::Fallback;
         }
-        if self.write_mailbox(mem, CMD_PSS_SUBPROC, a4_mask, a8_mask, ac_val) {
+        if self.write_mailbox(mem, cmd, arg0, arg1, arg2) {
             DirectResult::Handled(Some(label))
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+
+    /// Launches `EventReport` / `FieldReport` (the 3DS Save confirmation screen) directly via `FieldMenu` State 52.
+    pub fn try_open_save(&mut self, mem: &mut Memory, allow_pending_resume: bool) -> DirectResult {
+        if allow_pending_resume {
+            if !self.installed {
+                self.last_fallback_reason = self.install_status;
+                return DirectResult::Fallback;
+            }
+            if !self.mailbox_cmd_idle(mem) {
+                self.last_fallback_reason = "cmd-busy";
+                return DirectResult::Fallback;
+            }
+        } else if !self.check_ready(mem) {
+            return DirectResult::Fallback;
+        }
+        if !allow_pending_resume && !matches!(self.last_cur_state, 1 | 39 | 41 | 44) {
+            self.last_fallback_reason = "save-busy";
+            return DirectResult::Fallback;
+        }
+        if self.write_mailbox(mem, CMD_OPEN_SAVE, 0, 0, 0) {
+            DirectResult::Handled(Some("[HOOK] Direct Save"))
         } else {
             self.last_fallback_reason = "mb-write";
             DirectResult::Fallback
@@ -1009,7 +1231,7 @@ mod tests {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    fn make_synthetic_dllfield(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32) {
+    fn make_synthetic_dllfield(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32, u32) {
         let code_rel = 0x180usize;
         let seg1_rel = 0xEE000usize;
         let code_size = 0x10CE80usize;
@@ -1023,6 +1245,8 @@ mod tests {
 
         let upd_off = code_rel + 0x0C_6B20;
         let tab_off = code_rel + 0x07_5CE0;
+        let cfg_sig_off = code_rel + 0x0C_972C;
+        let cfg_target_off = code_rel + 0x0B_0BBC;
         if with_sigs {
             for (i, &(w, _)) in FM_UPDATE_SIG.iter().enumerate() {
                 write_u32_le(&mut buf, upd_off + i * 4, w);
@@ -1030,25 +1254,40 @@ mod tests {
             for (i, &(w, _)) in FM_REQ_TAB_SIG.iter().enumerate() {
                 write_u32_le(&mut buf, tab_off + i * 4, w);
             }
+            for (i, &(w, _)) in FM_STATE2_CONFIG_SIG.iter().enumerate() {
+                let word = if i * 4 == FM_STATE2_CONFIG_BL_OFFSET {
+                    encode_arm_branch(
+                        base + (cfg_sig_off + i * 4) as u32,
+                        base + cfg_target_off as u32,
+                        true,
+                    )
+                    .unwrap()
+                } else {
+                    w
+                };
+                write_u32_le(&mut buf, cfg_sig_off + i * 4, word);
+            }
         }
         (
             buf,
             base + (upd_off + FM_UPDATE_HOOK_OFFSET) as u32,
             base + tab_off as u32,
+            base + cfg_target_off as u32,
         )
     }
 
     #[test]
     fn scans_dllfield_and_builds_verified_trampoline() {
         let base = 0x0070_0000u32;
-        let (buf, hook, req_tab) = make_synthetic_dllfield(base, true);
+        let (buf, hook, req_tab, cfg_target) = make_synthetic_dllfield(base, true);
         let sites = scan_dllfield_hook(base, &buf, Some(base + 0x000E_E000))
-            .expect("should match FieldMenu Update & RequestChangeTab sigs and cave");
+            .expect("should match FieldMenu Update, RequestChangeTab, ConfigMenu sigs and cave");
         assert_eq!(sites.hook_addr, hook);
         assert_eq!(sites.resume_addr, hook + 4);
         assert_eq!(sites.req_change_tab_addr, req_tab);
+        assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D1E0);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D2A0);
 
         let words = build_field_trampoline(&sites).expect("trampoline builds cleanly");
         assert!(words.len() * 4 <= CAVE_SIZE);
@@ -1067,8 +1306,18 @@ mod tests {
             .collect();
         assert_eq!(
             bl_targets,
-            vec![sites.req_change_tab_addr, sites.req_change_tab_addr]
+            vec![
+                sites.req_change_tab_addr,
+                cfg_target,
+                sites.req_change_tab_addr,
+            ]
         );
+        assert!(words.contains(&0xE353_0003)); // CMD_PSS_VIA_MENU
+        assert!(words.contains(&0xE353_0004)); // CMD_OPEN_SAVE
+        assert!(words.contains(&0xE380_0C02)); // orr r0, r0, #0x200
+        assert!(words.contains(&0xE380_0010)); // orr r0, r0, #0x10
+        assert!(words.contains(&0xE5C4_0076)); // strb r0, [r4, #0x76]
+        assert!(words.contains(&0xE3A0_0034)); // mov r0, #52
     }
 
     #[test]
@@ -1153,8 +1402,9 @@ mod tests {
             hook_addr: 0x0800_0000,
             resume_addr: 0x0800_0004,
             req_change_tab_addr: 0x0800_0010,
+            pss_config_menu_addr: Some(0x0800_0020),
             cave_addr: 0x0800_0100,
-            mailbox_addr: 0x0800_0280,
+            mailbox_addr: 0x0800_0340,
         });
 
         // Strict direct call falls back when heartbeat is stale
@@ -1164,6 +1414,10 @@ mod tests {
         );
         assert_eq!(hook.last_fallback_reason(), "fm-idle");
         assert_eq!(hook.last_fallback_detail(), "fm-idle(st=1,tab=2,hb=0)");
+        assert_eq!(
+            hook.try_open_save(&mut mem, false),
+            DirectResult::Fallback
+        );
 
         // Resuming from X-Menu writes CMD_SET_TAB even while heartbeat is paused
         assert_eq!(
@@ -1172,10 +1426,43 @@ mod tests {
         );
         let mut cmd = [0u8; 4];
         let mut arg0 = [0u8; 4];
-        mem.read_bytes(0x0800_0280 + MB_CMD, &mut cmd);
-        mem.read_bytes(0x0800_0280 + MB_ARG0, &mut arg0);
+        mem.read_bytes(0x0800_0340 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_0340 + MB_ARG0, &mut arg0);
         assert_eq!(u32::from_le_bytes(cmd), CMD_SET_TAB);
         assert_eq!(u32::from_le_bytes(arg0), 3);
+
+        // Clear mailbox & test try_open_save with pending resume
+        mem.write32_privileged(0x0800_0340 + MB_CMD, CMD_NONE);
+        assert_eq!(
+            hook.try_open_save(&mut mem, true),
+            DirectResult::Handled(Some("[HOOK] Direct Save"))
+        );
+        mem.read_bytes(0x0800_0340 + MB_CMD, &mut cmd);
+        assert_eq!(u32::from_le_bytes(cmd), CMD_OPEN_SAVE);
+
+        // Live heartbeat tests PSS subproc dispatch (60..=64)
+        hook.frames_since_heartbeat = 0;
+        hook.last_field_menu_ptr = 0x0810_0000;
+        let expected = [
+            (60u32, CMD_PSS_SUBPROC, 0x8000u32, 0u32, 14u32),
+            (61, CMD_PSS_SUBPROC, 0x8000, 0, 16),
+            (62, CMD_PSS_VIA_MENU, 0, 0x0010_0000, 52),
+            (63, CMD_PSS_SUBPROC, 0x8000, 0, 13),
+            (64, CMD_PSS_VIA_MENU, 1, 0, 3),
+        ];
+        for (act, ec, ea0, ea1, ea2) in expected {
+            mem.write32_privileged(0x0800_0340 + MB_CMD, CMD_NONE);
+            assert!(matches!(
+                hook.try_pss_subproc(&mut mem, act),
+                DirectResult::Handled(Some(_))
+            ));
+            let mut b = [0u8; 16];
+            mem.read_bytes(0x0800_0340 + MB_CMD, &mut b);
+            assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), ec);
+            assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), ea0);
+            assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), ea1);
+            assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), ea2);
+        }
     }
 
     #[test]
