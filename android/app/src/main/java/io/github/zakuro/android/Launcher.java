@@ -1515,7 +1515,7 @@ public final class Launcher extends Activity {
         TextView summary = text(c, (interpreted.contains(id) ? "No native code: runs more slowly in the interpreter.\n" : "") + summaries.get(id), 16, 0xffcbd5e1); summary.setPadding(0, s.dp(16), 0, 0); page.addView(summary);
         page.addView(new View(c), new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout buttons = new LinearLayout(c); String[] labels = {"Continue", "Options", "Settings"};
-        Runnable[] actions = {() -> play(id), () -> openStandaloneOptions(id), () -> options(id)};
+        Runnable[] actions = {() -> play(id, SaveManager.findMainSaveFile(this, id).isFile()), () -> openStandaloneOptions(id), () -> options(id)};
         for (int i = 0; i < labels.length; i++) {
             Button b = new Button(c); b.setText(labels[i]); b.setAllCaps(false); b.setTextSize(20); b.setTextColor(0xffffffff);
             b.setBackground(s.button(i == 0 ? Palette.PRIMARY : Palette.SECONDARY)); b.setMinHeight(s.dp(96)); Runnable action = actions[i]; b.setOnClickListener(v -> action.run()); b.setFocusable(false);

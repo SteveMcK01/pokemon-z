@@ -4,10 +4,9 @@
 
 #![allow(dead_code)]
 
-use crate::pokexy_battle_hook::{
-    decode_arm_branch_target, encode_arm_branch, encode_arm_cond_branch, DirectResult,
-};
+use crate::pokexy_battle_hook::{encode_arm_branch, encode_arm_cond_branch, DirectResult};
 use crate::pokexy_patches::read_mapped_cro_prefix;
+use std::collections::VecDeque;
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
@@ -473,6 +472,20 @@ impl FieldHook {
         self.last_fallback_reason
     }
 
+    pub fn last_fallback_detail(&self) -> String {
+        if !self.installed {
+            self.install_status.to_owned()
+        } else {
+            format!(
+                "{}(st={},tab={},hb={})",
+                self.last_fallback_reason,
+                self.last_cur_state,
+                self.last_cur_tab,
+                self.last_heartbeat
+            )
+        }
+    }
+
     pub fn is_field_menu_live(&self) -> bool {
         self.installed
             && self.frames_since_heartbeat <= 6
@@ -592,12 +605,16 @@ impl FieldHook {
             self.install_status = "bad-branch";
             return None;
         };
-        if !system.memory.is_writable(sites.cave_addr, TOTAL_CAVE_BYTES as u32) {
+        if !system
+            .memory
+            .is_writable(sites.mailbox_addr, MAILBOX_SIZE as u32)
+        {
             self.install_status = "not-writable";
             return None;
         }
-        if Self::read_u32(&mut system.memory, sites.hook_addr)
-            != Some(FM_UPDATE_SIG[FM_UPDATE_HOOK_OFFSET / 4].0)
+        if !system.memory.is_readable(sites.hook_addr, 4)
+            || Self::read_u32(&mut system.memory, sites.hook_addr)
+                != Some(FM_UPDATE_SIG[FM_UPDATE_HOOK_OFFSET / 4].0)
         {
             self.install_status = "hook-mismatch";
             return None;
@@ -679,7 +696,12 @@ impl FieldHook {
     }
 
     /// Maps `sheet3_mode` (`1=PSS`, `2=Amie`, `3=SuperTraining`) to `DllField` tab ID and switches directly.
-    pub fn try_set_subscreen_tab(&mut self, mem: &mut Memory, sheet3_mode: u8) -> DirectResult {
+    pub fn try_set_subscreen_tab(
+        &mut self,
+        mem: &mut Memory,
+        sheet3_mode: u8,
+        allow_pending_resume: bool,
+    ) -> DirectResult {
         let (target_tab, label) = match sheet3_mode {
             1 => (2u8, "[HOOK] Direct PSS"),
             2 => (3u8, "[HOOK] Direct Pokémon-Amie"),
@@ -689,7 +711,16 @@ impl FieldHook {
                 return DirectResult::Fallback;
             }
         };
-        if !self.check_ready(mem) {
+        if allow_pending_resume {
+            if !self.installed {
+                self.last_fallback_reason = self.install_status;
+                return DirectResult::Fallback;
+            }
+            if !self.mailbox_cmd_idle(mem) {
+                self.last_fallback_reason = "cmd-busy";
+                return DirectResult::Fallback;
+            }
+        } else if !self.check_ready(mem) {
             return DirectResult::Fallback;
         }
         if self.last_unlocked_tabs != 0
@@ -700,7 +731,7 @@ impl FieldHook {
         if self.last_cur_tab == target_tab {
             return DirectResult::Handled(Some(label));
         }
-        if !matches!(self.last_cur_state, 1 | 39 | 41) {
+        if !allow_pending_resume && !matches!(self.last_cur_state, 1 | 39 | 41 | 51) {
             self.last_fallback_reason = "tab-busy";
             return DirectResult::Fallback;
         }
@@ -747,32 +778,55 @@ pub struct TitleSkipSites {
     pub title_mov_addr: u32,
 }
 
-pub fn scan_dlltitle_skip(
+pub fn scan_dlltitle_skip_diag(
     cro_base: u32,
     cro_buf: &[u8],
     seg1_addr: Option<u32>,
-) -> Option<TitleSkipSites> {
-    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr).ok()?;
-    let movie_rel = find_masked_sig(cro_buf, code_rel, text_limit, &TITLE_MOVIE_SIG)?;
+) -> Result<TitleSkipSites, &'static str> {
+    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr)?;
+    let movie_rel =
+        find_masked_sig(cro_buf, code_rel, text_limit, &TITLE_MOVIE_SIG).ok_or("sig-movie")?;
     let search_end = (movie_rel + 0x100).min(text_limit);
     let finish_rel = find_masked_sig(
         cro_buf,
         movie_rel + 0x20,
         search_end,
         &TITLE_MOVIE_FINISH_SIG,
-    )?;
-    let title_rel = find_masked_sig(cro_buf, code_rel, text_limit, &TITLE_PROC_SIG)?;
+    )
+    .ok_or("sig-finish")?;
+    let title_rel =
+        find_masked_sig(cro_buf, code_rel, text_limit, &TITLE_PROC_SIG).ok_or("sig-title")?;
 
     let movie_branch_addr = cro_base.wrapping_add((movie_rel + 0x08) as u32);
     let finish_addr = cro_base.wrapping_add(finish_rel as u32);
-    let movie_branch_insn = encode_arm_branch(movie_branch_addr, finish_addr, false)?;
+    let movie_branch_insn =
+        encode_arm_branch(movie_branch_addr, finish_addr, false).ok_or("branch-range")?;
     let title_mov_addr = cro_base.wrapping_add((title_rel + 0x08) as u32);
 
-    Some(TitleSkipSites {
+    Ok(TitleSkipSites {
         movie_branch_addr,
         movie_branch_insn,
         title_mov_addr,
     })
+}
+
+pub fn scan_dlltitle_skip(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Option<TitleSkipSites> {
+    scan_dlltitle_skip_diag(cro_base, cro_buf, seg1_addr).ok()
+}
+
+pub fn scan_dllstartmenu_skip_diag(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Result<u32, &'static str> {
+    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr)?;
+    let upd_rel = find_masked_sig(cro_buf, code_rel, text_limit, &START_MENU_UPDATE_SIG)
+        .ok_or("sig-start")?;
+    Ok(cro_base.wrapping_add(upd_rel as u32))
 }
 
 pub fn scan_dllstartmenu_skip(
@@ -780,27 +834,27 @@ pub fn scan_dllstartmenu_skip(
     cro_buf: &[u8],
     seg1_addr: Option<u32>,
 ) -> Option<u32> {
-    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr).ok()?;
-    let upd_rel = find_masked_sig(cro_buf, code_rel, text_limit, &START_MENU_UPDATE_SIG)?;
-    Some(cro_base.wrapping_add(upd_rel as u32))
+    scan_dllstartmenu_skip_diag(cro_base, cro_buf, seg1_addr).ok()
 }
 
 #[derive(Default)]
 pub struct BootSkipHook {
     enabled: bool,
+    disarmed_by_field: bool,
+    reported_disabled: bool,
     patched_title_base: Option<u32>,
     patched_start_base: Option<u32>,
-    pending_toast: Option<String>,
+    pending_toasts: VecDeque<String>,
 }
 
 impl BootSkipHook {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        if !enabled {
-            self.patched_title_base = None;
-            self.patched_start_base = None;
-            self.pending_toast = None;
-        }
+        self.disarmed_by_field = false;
+        self.reported_disabled = false;
+        self.patched_title_base = None;
+        self.patched_start_base = None;
+        self.pending_toasts.clear();
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -808,14 +862,11 @@ impl BootSkipHook {
     }
 
     pub fn take_toast(&mut self) -> Option<String> {
-        self.pending_toast.take()
+        self.pending_toasts.pop_front()
     }
 
     pub fn sync_before_frame(&mut self, system: &mut System) -> Vec<(String, u32)> {
         let mut dirty = Vec::new();
-        if !self.enabled {
-            return dirty;
-        }
         // Disarm once the overworld has loaded so soft resets don't unexpectedly auto-skip.
         if system
             .cro
@@ -824,6 +875,7 @@ impl BootSkipHook {
             .any(|m| m.name.eq_ignore_ascii_case("DllField"))
         {
             self.enabled = false;
+            self.disarmed_by_field = true;
             return dirty;
         }
 
@@ -833,31 +885,8 @@ impl BootSkipHook {
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case("DllTitle"))
             .map(|m| (m.base, m.size, m.segments.get(1).copied()));
-        if let Some((cro_base, cro_size, seg1_addr)) = dlltitle {
-            if self.patched_title_base != Some(cro_base) {
-                self.patched_title_base = Some(cro_base);
-                let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
-                if let Some(sites) = scan_dlltitle_skip(cro_base, &cro_buf, seg1_addr) {
-                    if system.memory.is_writable(sites.movie_branch_addr, 4)
-                        && system.memory.is_writable(sites.title_mov_addr, 4)
-                    {
-                        let ok = system
-                            .memory
-                            .write32_privileged(sites.movie_branch_addr, sites.movie_branch_insn)
-                            && system
-                                .memory
-                                .write32_privileged(sites.title_mov_addr, 0xE3A0_0002); // mov r0, #2
-                        if ok {
-                            log::info!(
-                                "PokeZPatcher: fast-boot skipped DllTitle at 0x{cro_base:08X} (movie=0x{:08X}, title=0x{:08X})",
-                                sites.movie_branch_addr,
-                                sites.title_mov_addr
-                            );
-                            dirty.push(("DllTitle".to_owned(), cro_base));
-                        }
-                    }
-                }
-            }
+        if dlltitle.is_none() {
+            self.patched_title_base = None;
         }
 
         let dllstart = system
@@ -866,26 +895,102 @@ impl BootSkipHook {
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case("DllStartMenu"))
             .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+        if dllstart.is_none() {
+            self.patched_start_base = None;
+        }
+
+        if !self.enabled {
+            if !self.disarmed_by_field && !self.reported_disabled && dllstart.is_some() {
+                self.reported_disabled = true;
+                self.pending_toasts
+                    .push_back("[BOOT: auto_continue=off]".to_owned());
+            }
+            return dirty;
+        }
+
+        if let Some((cro_base, cro_size, seg1_addr)) = dlltitle {
+            if self.patched_title_base != Some(cro_base) {
+                self.patched_title_base = Some(cro_base);
+                let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+                match scan_dlltitle_skip_diag(cro_base, &cro_buf, seg1_addr) {
+                    Ok(sites) => {
+                        if system.memory.is_readable(sites.movie_branch_addr, 4)
+                            && system.memory.is_readable(sites.title_mov_addr, 4)
+                        {
+                            let ok = system
+                                .memory
+                                .write32_privileged(sites.movie_branch_addr, sites.movie_branch_insn)
+                                && system
+                                    .memory
+                                    .write32_privileged(sites.title_mov_addr, 0xE3A0_0002); // mov r0, #2
+                            if ok {
+                                log::info!(
+                                    "PokeZPatcher: fast-boot skipped DllTitle at 0x{cro_base:08X} (movie=0x{:08X}, title=0x{:08X})",
+                                    sites.movie_branch_addr,
+                                    sites.title_mov_addr
+                                );
+                                self.pending_toasts
+                                    .push_back("[HOOK] Fast Boot: Skipped Title".to_owned());
+                                dirty.push(("DllTitle".to_owned(), cro_base));
+                            } else {
+                                self.pending_toasts
+                                    .push_back("[BOOT: title-write-fail]".to_owned());
+                            }
+                        } else {
+                            self.pending_toasts
+                                .push_back("[BOOT: title-unmapped]".to_owned());
+                        }
+                    }
+                    Err(reason) => {
+                        log::info!(
+                            "PokeZPatcher: DllTitle.cro at 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}, seg1={seg1_addr:?}) skip scan failed ({reason})",
+                            cro_buf.len()
+                        );
+                        self.pending_toasts
+                            .push_back(format!("[BOOT: title-{reason}]"));
+                    }
+                }
+            }
+        }
+
         if let Some((cro_base, cro_size, seg1_addr)) = dllstart {
             if self.patched_start_base != Some(cro_base) {
                 self.patched_start_base = Some(cro_base);
                 let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
-                if let Some(patch_addr) = scan_dllstartmenu_skip(cro_base, &cro_buf, seg1_addr) {
-                    let byte_len = (START_MENU_CONTINUE_PATCH.len() * 4) as u32;
-                    if system.memory.is_writable(patch_addr, byte_len) {
-                        let mut ok = true;
-                        for (i, &w) in START_MENU_CONTINUE_PATCH.iter().enumerate() {
-                            ok &= system
-                                .memory
-                                .write32_privileged(patch_addr.wrapping_add((i * 4) as u32), w);
+                match scan_dllstartmenu_skip_diag(cro_base, &cro_buf, seg1_addr) {
+                    Ok(patch_addr) => {
+                        let byte_len = (START_MENU_CONTINUE_PATCH.len() * 4) as u32;
+                        if system.memory.is_readable(patch_addr, byte_len) {
+                            let mut ok = true;
+                            for (i, &w) in START_MENU_CONTINUE_PATCH.iter().enumerate() {
+                                ok &= system.memory.write32_privileged(
+                                    patch_addr.wrapping_add((i * 4) as u32),
+                                    w,
+                                );
+                            }
+                            if ok {
+                                log::info!(
+                                    "PokeZPatcher: fast-boot skipped DllStartMenu Continue at 0x{patch_addr:08X}"
+                                );
+                                self.pending_toasts
+                                    .push_back("[HOOK] Fast Boot → Overworld".to_owned());
+                                dirty.push(("DllStartMenu".to_owned(), cro_base));
+                            } else {
+                                self.pending_toasts
+                                    .push_back("[BOOT: start-write-fail]".to_owned());
+                            }
+                        } else {
+                            self.pending_toasts
+                                .push_back("[BOOT: start-unmapped]".to_owned());
                         }
-                        if ok {
-                            log::info!(
-                                "PokeZPatcher: fast-boot skipped DllStartMenu Continue at 0x{patch_addr:08X}"
-                            );
-                            self.pending_toast = Some("[HOOK] Fast Boot → Overworld".to_owned());
-                            dirty.push(("DllStartMenu".to_owned(), cro_base));
-                        }
+                    }
+                    Err(reason) => {
+                        log::info!(
+                            "PokeZPatcher: DllStartMenu.cro at 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}, seg1={seg1_addr:?}) skip scan failed ({reason})",
+                            cro_buf.len()
+                        );
+                        self.pending_toasts
+                            .push_back(format!("[BOOT: start-{reason}]"));
                     }
                 }
             }
@@ -898,6 +1003,7 @@ impl BootSkipHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pokexy_battle_hook::decode_arm_branch_target;
 
     fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -1006,11 +1112,82 @@ mod tests {
     #[test]
     fn field_hook_unhooked_falls_back() {
         let mut hook = FieldHook::default();
-        let mut mem = Memory::new(false, 0);
+        let mut mem = Memory::new(false, 0x0400_0000);
         assert!(!hook.is_field_menu_live());
-        assert_eq!(hook.try_set_subscreen_tab(&mut mem, 1), DirectResult::Fallback);
+        assert_eq!(
+            hook.try_set_subscreen_tab(&mut mem, 1, false),
+            DirectResult::Fallback
+        );
+        assert_eq!(hook.last_fallback_reason(), "no-cro");
+        assert_eq!(hook.last_fallback_detail(), "no-cro");
+        assert_eq!(
+            hook.try_set_subscreen_tab(&mut mem, 1, true),
+            DirectResult::Fallback
+        );
         assert_eq!(hook.last_fallback_reason(), "no-cro");
         assert_eq!(hook.try_pss_subproc(&mut mem, 61), DirectResult::Fallback);
         assert_eq!(hook.last_fallback_reason(), "no-cro");
+    }
+
+    #[test]
+    fn field_hook_allow_pending_resume_writes_mailbox_when_installed() {
+        let mut hook = FieldHook::default();
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x1000)
+            .expect("allocate test page");
+        mem.map(
+            0x0800_0000,
+            blk.addr,
+            blk.size,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+        hook.installed = true;
+        hook.install_status = "installed";
+        hook.last_cur_tab = 2; // PSS currently active
+        hook.last_cur_state = 1;
+        hook.frames_since_heartbeat = 20; // e.g. X-menu paused FieldMenu heartbeat
+        hook.sites = Some(FieldHookSites {
+            hook_addr: 0x0800_0000,
+            resume_addr: 0x0800_0004,
+            req_change_tab_addr: 0x0800_0010,
+            cave_addr: 0x0800_0100,
+            mailbox_addr: 0x0800_0280,
+        });
+
+        // Strict direct call falls back when heartbeat is stale
+        assert_eq!(
+            hook.try_set_subscreen_tab(&mut mem, 2, false),
+            DirectResult::Fallback
+        );
+        assert_eq!(hook.last_fallback_reason(), "fm-idle");
+        assert_eq!(hook.last_fallback_detail(), "fm-idle(st=1,tab=2,hb=0)");
+
+        // Resuming from X-Menu writes CMD_SET_TAB even while heartbeat is paused
+        assert_eq!(
+            hook.try_set_subscreen_tab(&mut mem, 2, true),
+            DirectResult::Handled(Some("[HOOK] Direct Pokémon-Amie"))
+        );
+        let mut cmd = [0u8; 4];
+        let mut arg0 = [0u8; 4];
+        mem.read_bytes(0x0800_0280 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_0280 + MB_ARG0, &mut arg0);
+        assert_eq!(u32::from_le_bytes(cmd), CMD_SET_TAB);
+        assert_eq!(u32::from_le_bytes(arg0), 3);
+    }
+
+    #[test]
+    fn diag_scanners_report_specific_reasons() {
+        let bad = vec![0u8; 0x2000];
+        assert_eq!(
+            scan_dlltitle_skip_diag(0x0050_0000, &bad, None),
+            Err("bad-cro")
+        );
+        assert_eq!(
+            scan_dllstartmenu_skip_diag(0x0050_0000, &bad, None),
+            Err("bad-cro")
+        );
     }
 }

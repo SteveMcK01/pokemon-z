@@ -1018,13 +1018,13 @@ impl FieldAndBattleController {
                         49 => "Pokémon-Amie",
                         _ => "Super Training Hub",
                     };
-                    if was_x_open || in_submenu {
+                    if in_submenu {
                         crate::one_screen::request_subscreen_tab_sync(mode);
                         self.macro_queue.clear();
                         self.macro_queue.extend(build_button_tap_macro(PadState::B));
                         toast = Some(format!("[MACRO: submenu-open] Opening {label}…"));
-                    } else {
-                        match field_hook.try_set_subscreen_tab(mem, mode) {
+                    } else if was_x_open {
+                        match field_hook.try_set_subscreen_tab(mem, mode, true) {
                             DirectResult::Handled(msg) => {
                                 toast = msg.map(str::to_owned);
                             }
@@ -1035,7 +1035,25 @@ impl FieldAndBattleController {
                                 crate::one_screen::request_subscreen_tab_sync(mode);
                                 toast = Some(format!(
                                     "[MACRO: {}] Opening {label}…",
-                                    field_hook.last_fallback_reason()
+                                    field_hook.last_fallback_detail()
+                                ));
+                            }
+                        }
+                        self.macro_queue.clear();
+                        self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                    } else {
+                        match field_hook.try_set_subscreen_tab(mem, mode, false) {
+                            DirectResult::Handled(msg) => {
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                crate::one_screen::request_subscreen_tab_sync(mode);
+                                toast = Some(format!(
+                                    "[MACRO: {}] Opening {label}…",
+                                    field_hook.last_fallback_detail()
                                 ));
                             }
                         }
@@ -1089,7 +1107,7 @@ impl FieldAndBattleController {
                             toast = Some(msg);
                         }
                         DirectResult::Fallback => {
-                            let reason = field_hook.last_fallback_reason();
+                            let reason = field_hook.last_fallback_detail();
                             match ui_act {
                                 60 => {
                                     self.enqueue_touch_tap(160, 14);
@@ -1195,7 +1213,7 @@ impl FieldAndBattleController {
                 && self.macro_queue.len() > macro_len_before
                 && matches!(
                     ui_act,
-                    30..=32 | 40..=47 | 54..=55 | 58..=59 | 65..=69
+                    30..=32 | 40..=47 | 58..=59 | 65..=69
                 )
             {
                 toast = Some("[MACRO] Running touch/button macro…".to_owned());
