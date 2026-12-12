@@ -168,11 +168,10 @@ fn write_config_block(system: &mut System, block_id: u32, out: u32, size: u32) {
                 };
             }
         }
-        // EULA version.
+        // EULA version (agreed_version = 0xFFFF, latest_version = 0xFFFF so EULA checks pass).
         0x000D_0000 => {
-            if data.len() >= 2 {
-                data[0] = 1;
-                data[1] = 1;
+            for byte in data.iter_mut().take(4) {
+                *byte = 0xFF;
             }
         }
         // parental controls, disabled.
@@ -244,5 +243,27 @@ mod tests {
         assert_eq!(ask(0x0009, 49), (0, u16::from_le_bytes(*b"US") as u32));
         assert_eq!(ask(0x000A, u16::from_le_bytes(*b"GB") as u32), (0, 110));
         assert_eq!(ask(0x0009, 2).0, super::COUNTRY_NOT_FOUND);
+    }
+
+    #[test]
+    fn eula_block_reports_max_agreed_version() {
+        let (mut system, buffer) = system_with_thread();
+        let mut out = [0u8; 4];
+        let blk = system
+            .memory
+            .phys
+            .allocate(crate::memory::MemoryRegion::Application, 0x1000)
+            .unwrap();
+        system.memory.map(
+            0x1000_0000,
+            blk.addr,
+            blk.size,
+            crate::memory::Permission::RW,
+            crate::memory::MemoryState::Private,
+        );
+        write_config_block(&mut system, 0x000D_0000, 0x1000_0000, 4);
+        system.memory.read_bytes(0x1000_0000, &mut out);
+        assert_eq!(out, [0xFF, 0xFF, 0xFF, 0xFF]);
+        let _ = buffer;
     }
 }

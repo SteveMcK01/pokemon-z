@@ -213,7 +213,16 @@ impl Surface {
             let height = self.window.0.height().max(1) as u32;
             let upload = !self.touch_texture;
             self.touch_texture = true;
-            let bottom_frame = if pz_cfg.one_screen_mode && pz_cfg.one_screen_sub_style == 0 {
+            let is_floating_pip = self.settings.layout == crate::settings::Layout::Custom
+                && self.settings.top_size > 0
+                && self.settings.bottom_size > 0
+                && self.settings.top_x <= self.settings.bottom_x
+                && self.settings.top_x + self.settings.top_size
+                    >= self.settings.bottom_x + self.settings.bottom_size;
+            let bottom_frame = if pz_cfg.one_screen_mode
+                && pz_cfg.one_screen_sub_style == 0
+                && is_floating_pip
+            {
                 shown
                     .iter()
                     .find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom)

@@ -1025,7 +1025,7 @@ fn open_file(
                 MEDIA_NAND => open_system_archive(system, archive_path),
                 MEDIA_GAMECARD => {
                     let kind = system.memory.read32(path_ptr + 8);
-                    open_ncch_kind(system, kind)
+                    open_ncch_kind(system, kind, None)
                 }
                 MEDIA_SDMC => {
                     let content_index = system.memory.read32(path_ptr + 4) as u16;
@@ -1050,21 +1050,39 @@ fn open_file(
     }
 }
 
+fn parse_self_ncch_exefs_name(bytes: &[u8]) -> Option<&str> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let s = std::str::from_utf8(&bytes[..end]).ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn open_self_ncch(
     system: &mut System,
     path_type: u32,
     path_size: u32,
     path_ptr: u32,
 ) -> Option<u32> {
-    // a binary path selects which part of the NCCH, an empty path means RomFS.
+    // a binary path selects which part of the NCCH (plus optional 8-byte ExeFS filename at +4),
+    // an empty path means RomFS.
     let kind = if path_type == PATH_BINARY && path_size >= 4 {
         use zakuro_cpu::Bus;
         system.memory.read32(path_ptr)
     } else {
         SELF_NCCH_ROMFS
     };
+    let exefs_name = if path_type == PATH_BINARY && path_size >= 12 && kind == SELF_NCCH_EXEFS {
+        let mut raw = [0u8; 8];
+        system.memory.read_bytes(path_ptr + 4, &mut raw);
+        parse_self_ncch_exefs_name(&raw).map(str::to_owned)
+    } else {
+        None
+    };
 
-    open_ncch_kind(system, kind)
+    open_ncch_kind(system, kind, exefs_name.as_deref())
 }
 
 /// opens one of the system's shared data archives on NAND.
@@ -1097,7 +1115,7 @@ fn system_archive_data(path: NcchArchivePath, data_dir: Option<&std::path::Path>
     }
 }
 
-fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
+fn open_ncch_kind(system: &mut System, kind: u32, exefs_name: Option<&str>) -> Option<u32> {
     let title = system.title.as_ref()?;
     match kind {
         // the update's RomFS, which a game opens besides its own, its own
@@ -1112,9 +1130,13 @@ fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
             Some(system.services.fs.add_file(OpenFile { path: path.into(), backing }))
         }
         SELF_NCCH_CODE | SELF_NCCH_EXEFS => {
-            let data = title.exefs_file(".code")?.to_vec();
+            let name = match kind {
+                SELF_NCCH_EXEFS => exefs_name.filter(|s| !s.is_empty()).unwrap_or(".code"),
+                _ => ".code",
+            };
+            let data = title.exefs_file(name)?.to_vec();
             Some(system.services.fs.add_file(OpenFile {
-                path: "exefs:/.code".into(),
+                path: format!("exefs:/{name}"),
                 backing: FileBacking::Memory(data),
             }))
         }
@@ -1142,10 +1164,18 @@ fn romfs_backing(title: &zakuro_fs::Title) -> Option<FileBacking> {
 fn open_sd_title(system: &mut System, title_id: u64, content_index: u16, kind: u32) -> Option<u32> {
     let title = system.title.as_ref()?;
     if title_id == title.program_id() {
-        return open_ncch_kind(system, kind);
+        return open_ncch_kind(system, kind, None);
     }
     if title.update().is_some_and(|update| update.title_id == title_id) {
-        return open_ncch_kind(system, if kind == SELF_NCCH_ROMFS { SELF_NCCH_UPDATE_ROMFS } else { kind });
+        return open_ncch_kind(
+            system,
+            if kind == SELF_NCCH_ROMFS {
+                SELF_NCCH_UPDATE_ROMFS
+            } else {
+                kind
+            },
+            None,
+        );
     }
     let Some(dlc) = system.dlc.iter().find(|dlc| dlc.title_id == title_id) else {
         log::warn!("fs: {title_id:016X} is not on the SD card");
@@ -1252,3 +1282,15 @@ fn decode_path(system: &mut System, path_type: u32, path_size: u32, path_ptr: u3
 /// kept so the descriptor helper stays in scope for the mapped-buffer replies
 /// above, which build their descriptors by hand.
 pub const _MAPPED_BUFFER_RW: u32 = Descriptor::static_buffer(0, 0);
+
+#[cfg(test)]
+mod tests {
+    use super::parse_self_ncch_exefs_name;
+
+    #[test]
+    fn parses_self_ncch_exefs_filename_cleanly() {
+        assert_eq!(parse_self_ncch_exefs_name(b"icon\0\0\0\0"), Some("icon"));
+        assert_eq!(parse_self_ncch_exefs_name(b".code\0\0\0"), Some(".code"));
+        assert_eq!(parse_self_ncch_exefs_name(b"\0\0\0\0\0\0\0\0"), None);
+    }
+}

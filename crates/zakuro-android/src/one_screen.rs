@@ -17,6 +17,7 @@ static DUAL_PREVIEW_EXPANDED: AtomicBool = AtomicBool::new(false);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
 static SAVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROFILE_APP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
 
 pub const CRO_FLAG_BAG: u32 = 1 << 0;
@@ -24,6 +25,7 @@ pub const CRO_FLAG_TOWN_MAP: u32 = 1 << 1;
 pub const CRO_FLAG_OTHER_SUBMENU: u32 = 1 << 2;
 pub const CRO_FLAG_FIELD: u32 = 1 << 3;
 pub const CRO_FLAG_DUAL_FULLSCREEN: u32 = 1 << 4;
+pub const CRO_FLAG_BOTTOM_FULLSCREEN: u32 = 1 << 5;
 
 pub fn set_save_dialog_active(active: bool) {
     SAVE_DIALOG_ACTIVE.store(active, Ordering::Release);
@@ -31,6 +33,24 @@ pub fn set_save_dialog_active(active: bool) {
 
 pub fn is_save_dialog_active() -> bool {
     SAVE_DIALOG_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn set_profile_app_active(active: bool) {
+    PROFILE_APP_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn is_profile_app_active() -> bool {
+    PROFILE_APP_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn is_dual_fullscreen_active(scene: SceneKind) -> bool {
+    (scene == SceneKind::Menu && (live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN) != 0)
+        || (scene == SceneKind::BootOrTitle && is_profile_app_active())
+}
+
+pub fn is_bottom_fullscreen_active(scene: SceneKind) -> bool {
+    (scene == SceneKind::Overworld && is_save_dialog_active())
+        || (scene == SceneKind::Menu && (live_cro_flags() & CRO_FLAG_BOTTOM_FULLSCREEN) != 0)
 }
 
 pub fn live_cro_flags() -> u32 {
@@ -443,6 +463,9 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             if name.starts_with("dllzukan") {
                 has_zukan = true;
             }
+            if matches!(name.as_str(), "dllreport" | "dllgameclearsave") {
+                flags |= CRO_FLAG_BOTTOM_FULLSCREEN;
+            }
             has_menu = true;
         }
     }
@@ -523,6 +546,7 @@ impl OneScreenState {
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
         LIVE_CRO_FLAGS.store(0, Ordering::Release);
         SAVE_DIALOG_ACTIVE.store(false, Ordering::Release);
+        PROFILE_APP_ACTIVE.store(false, Ordering::Release);
         DUAL_TOP_RECT_X.store(0, Ordering::Release);
         DUAL_TOP_RECT_Y.store(0, Ordering::Release);
         DUAL_TOP_RECT_W.store(0, Ordering::Release);
@@ -606,6 +630,9 @@ impl OneScreenState {
             if new_scene != SceneKind::Overworld {
                 SAVE_DIALOG_ACTIVE.store(false, Ordering::Release);
             }
+            if matches!(new_scene, SceneKind::Overworld | SceneKind::Battle) {
+                PROFILE_APP_ACTIVE.store(false, Ordering::Release);
+            }
             if !new_scene.is_dual_bottom_primary() {
                 DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
             }
@@ -639,8 +666,7 @@ impl OneScreenState {
         if eff == SceneKind::SuperTrainingArena && cfg.one_screen_mode && cfg.native_gen6_ui {
             return true;
         }
-        if eff == SceneKind::Overworld
-            && is_save_dialog_active()
+        if (is_bottom_fullscreen_active(eff) || is_dual_fullscreen_active(eff))
             && cfg.one_screen_mode
             && cfg.native_gen6_ui
         {
@@ -829,16 +855,13 @@ pub fn effective_display(
         return out;
     }
 
-    if scene == SceneKind::Overworld && is_save_dialog_active() && cfg.native_gen6_ui {
+    if is_bottom_fullscreen_active(scene) && cfg.native_gen6_ui {
         out.layout = Layout::BottomOnly;
         out.swap_screens = false;
         return out;
     }
 
-    if scene == SceneKind::Menu
-        && (live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN) != 0
-        && cfg.native_gen6_ui
-    {
+    if is_dual_fullscreen_active(scene) && cfg.native_gen6_ui {
         let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
         out.swap_screens = false;
         if aspect < 1.45 {
@@ -1786,5 +1809,35 @@ mod tests {
         assert!(!save_st.bottom_visible(&cfg));
         assert!(save_st.effective_touch_visible(&cfg));
         save_st.reset();
+
+        // Save second stage (DllReport.cro) stays full-screen BottomOnly with touch controls hidden
+        let mut rep_st = OneScreenState::default();
+        rep_st.update_cros(["DllField", "DllReport.cro"], true);
+        assert_eq!(rep_st.scene(), SceneKind::Menu);
+        assert_ne!(live_cro_flags() & CRO_FLAG_BOTTOM_FULLSCREEN, 0);
+        assert!(!rep_st.effective_touch_visible(&cfg));
+        let rep_disp = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Menu, false);
+        assert_eq!(rep_disp.layout, Layout::BottomOnly);
+        rep_st.reset();
+
+        // Profile (BootOrTitle while PROFILE_APP_ACTIVE is true): Stacked/side-by-side + no touch controls; clears on Overworld
+        let mut prof_st = OneScreenState::default();
+        prof_st.update_cros(["DllField"], true);
+        set_profile_app_active(true);
+        let empty: [&str; 0] = [];
+        prof_st.update_cros(empty, true);
+        assert_eq!(prof_st.scene(), SceneKind::BootOrTitle);
+        assert!(is_dual_fullscreen_active(prof_st.scene()));
+        assert!(!prof_st.effective_touch_visible(&cfg));
+        let prof_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::BootOrTitle, false);
+        assert_eq!(prof_fold.layout, Layout::Stacked);
+        assert_eq!(prof_fold.screen_gap, 0);
+        let prof_wide = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::BootOrTitle, false);
+        assert_eq!(prof_wide.layout, Layout::Custom);
+        assert_eq!((prof_wide.top_x, prof_wide.top_size, prof_wide.bottom_x, prof_wide.bottom_size), (1, 55, 57, 42));
+        prof_st.update_cros(["DllField"], true);
+        assert!(!is_profile_app_active());
+        assert!(prof_st.effective_touch_visible(&cfg));
+        prof_st.reset();
     }
 }

@@ -492,6 +492,7 @@ impl FieldAndBattleController {
         self.battle_needs_b_reset = false;
         self.save_dialog_watch = None;
         crate::one_screen::set_save_dialog_active(false);
+        crate::one_screen::set_profile_app_active(false);
         PENDING_UI_ACTION.store(0, Ordering::Release);
         PENDING_BOTTOM_TAP_XY.store(0, Ordering::Release);
         TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
@@ -1084,6 +1085,7 @@ impl FieldAndBattleController {
                 }
                 53 => {
                     crate::one_screen::set_save_dialog_active(false);
+                    crate::one_screen::set_profile_app_active(false);
                     self.save_dialog_watch = None;
                     crate::one_screen::request_sheet3_mode(0);
                     crate::one_screen::request_raw_bottom(false);
@@ -1146,11 +1148,17 @@ impl FieldAndBattleController {
                             if need_b {
                                 self.enqueue_button_tap(PadState::B);
                             }
+                            if ui_act == 63 {
+                                crate::one_screen::set_profile_app_active(true);
+                            }
                             toast = msg.map(str::to_owned);
                         }
                         DirectResult::HandledMsg(msg) => {
                             if need_b {
                                 self.enqueue_button_tap(PadState::B);
+                            }
+                            if ui_act == 63 {
+                                crate::one_screen::set_profile_app_active(true);
                             }
                             toast = Some(msg);
                         }
