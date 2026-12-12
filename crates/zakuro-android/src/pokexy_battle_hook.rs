@@ -522,7 +522,7 @@ impl BattleHook {
     pub fn is_root_menu_live(&self) -> bool {
         self.installed
             && self.frames_since_heartbeat <= 6
-            && (0x0800_0000..0x1800_0000).contains(&self.last_client_ptr)
+            && (0x0010_0000..0x4000_0000).contains(&self.last_client_ptr)
     }
 
     fn clear_module(&mut self) {
@@ -558,7 +558,7 @@ impl BattleHook {
     }
 
     fn read_u32(mem: &mut Memory, addr: u32) -> Option<u32> {
-        if !(0x0800_0000..0x1800_0000).contains(&addr) || !mem.is_readable(addr, 4) {
+        if !(0x0010_0000..0x4000_0000).contains(&addr) || !mem.is_readable(addr, 4) {
             return None;
         }
         let mut b = [0u8; 4];
@@ -567,7 +567,7 @@ impl BattleHook {
     }
 
     fn read_u16(mem: &mut Memory, addr: u32) -> Option<u16> {
-        if !(0x0800_0000..0x1800_0000).contains(&addr) || !mem.is_readable(addr, 2) {
+        if !(0x0010_0000..0x4000_0000).contains(&addr) || !mem.is_readable(addr, 2) {
             return None;
         }
         let mut b = [0u8; 2];
@@ -576,7 +576,7 @@ impl BattleHook {
     }
 
     fn read_u8(mem: &mut Memory, addr: u32) -> Option<u8> {
-        if !(0x0800_0000..0x1800_0000).contains(&addr) || !mem.is_readable(addr, 1) {
+        if !(0x0010_0000..0x4000_0000).contains(&addr) || !mem.is_readable(addr, 1) {
             return None;
         }
         let mut b = [0u8; 1];
@@ -1116,5 +1116,29 @@ mod tests {
         assert_eq!(hook.last_fallback_reason(), "no-cro");
         assert_eq!(hook.try_battle_switch(&mut mem, 1), DirectResult::Fallback);
         assert_eq!(hook.try_battle_menu_action(&mut mem, 2), DirectResult::Fallback);
+    }
+
+    #[test]
+    fn scans_low_base_cro_and_accepts_hook_check() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let base = 0x0070_0000u32;
+        let (buf, hook, _next, _legal) = make_synthetic_cro(base, true);
+        let sites = scan_dllbattle_hook(base, &buf, Some(base + 0x000C_E000))
+            .expect("should match low-base CRO signatures and cave");
+        assert_eq!(sites.hook_addr, hook);
+        assert_eq!(sites.cave_addr, base + 0x000C_D380);
+        let words = build_battle_trampoline(&sites).expect("trampoline builds at low base");
+        assert_eq!(words[words.len() - 2], sites.mailbox_addr);
+
+        let map_len = (buf.len() as u32 + 0xFFF) & !0xFFF;
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let block = mem.phys.allocate(MemoryRegion::Application, map_len).unwrap();
+        mem.map(base, block.addr, map_len, Permission::RW | Permission::EXECUTE, MemoryState::Code);
+        mem.write_bytes(base, &buf);
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.hook_addr),
+            Some(BTL_WAIT_ACT_SIG[0].0)
+        );
     }
 }
