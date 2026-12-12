@@ -22,9 +22,9 @@ use zakuro_core::System;
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
 
-const CAVE_SIZE: usize = 0x180;
+const CAVE_SIZE: usize = 0x1C0;
 const MAILBOX_SIZE: usize = 0x20;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x1A0
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x1E0
 
 // Masked ARM32 instruction signatures `(word, mask)` inside `DllBattle.cro` `.text`:
 const BTL_WAIT_ACT_SIG: [(u32, u32); 10] = [
@@ -131,6 +131,15 @@ pub fn encode_arm_branch(src: u32, dst: u32, link: bool) -> Option<u32> {
     Some(base | ((delta_words as u32) & 0x00FF_FFFF))
 }
 
+/// Decodes the target virtual address of an ARM32 `B` or `BL` instruction at `src`.
+pub fn decode_arm_branch_target(src: u32, insn: u32) -> u32 {
+    let mut imm = (insn & 0x00FF_FFFF) as i32;
+    if (imm & 0x0080_0000) != 0 {
+        imm |= !0x00FF_FFFF;
+    }
+    src.wrapping_add(8).wrapping_add((imm << 2) as u32)
+}
+
 /// Encodes a conditional ARM32 `B<cond>` (e.g. `0x0` = EQ, `0x1` = NE, `0xE` = AL) from `src` to `dst`.
 pub fn encode_arm_cond_branch(cond: u32, src: u32, dst: u32) -> Option<u32> {
     if cond > 0xF || (src & 3) != 0 || (dst & 3) != 0 {
@@ -172,6 +181,7 @@ pub struct BattleHookSites {
     pub resume_addr: u32,
     pub next_poke_addr: u32,
     pub check_legal_addr: u32,
+    pub cancel_act_addr: u32,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
 }
@@ -251,6 +261,22 @@ pub fn scan_dllbattle_hook_diag(
     let check_legal_rel =
         find_masked_sig(cro_buf, code_rel, text_limit, &BTL_CHECK_LEGAL_SIG).ok_or("sig-legal")?;
 
+    if hook_rel < 0x18 || read_u32_le(cro_buf, hook_rel - 0x18) != Some(0xE594_00C8) {
+        return Err("sig-cancel");
+    }
+    let cancel_bl_rel = hook_rel - 0x10;
+    let cancel_bl_word = read_u32_le(cro_buf, cancel_bl_rel).ok_or("sig-cancel")?;
+    if (cancel_bl_word & 0xFF00_0000) != 0xEB00_0000 {
+        return Err("sig-cancel");
+    }
+    let cancel_act_addr =
+        decode_arm_branch_target(cro_base.wrapping_add(cancel_bl_rel as u32), cancel_bl_word);
+    if cancel_act_addr < cro_base.wrapping_add(code_rel as u32)
+        || cancel_act_addr >= cro_base.wrapping_add(text_limit as u32)
+    {
+        return Err("sig-cancel");
+    }
+
     let scan_floor = text_limit.saturating_sub(0x1000).max(code_rel);
     let mut last_nz = scan_floor.saturating_sub(1);
     let mut idx = text_limit;
@@ -279,6 +305,7 @@ pub fn scan_dllbattle_hook_diag(
 
     encode_arm_branch(hook_addr, cave_addr, false).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, check_legal_addr, true).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, cancel_act_addr, true).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, resume_addr, false).ok_or("branch-range")?;
 
     Ok(BattleHookSites {
@@ -286,6 +313,7 @@ pub fn scan_dllbattle_hook_diag(
         resume_addr,
         next_poke_addr,
         check_legal_addr,
+        cancel_act_addr,
         cave_addr,
         mailbox_addr,
     })
@@ -317,9 +345,11 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     const L_SKIP_BALL: usize = 4;
     const L_LIT_MAILBOX: usize = 5;
     const L_LIT_NEXT_POKE: usize = 6;
+    const L_SKIP_CANCEL_ACT: usize = 7;
+    const L_SKIP_CANCEL_MENU: usize = 8;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(96);
-    let mut labels = [0usize; 7];
+    let mut insns: Vec<u32> = Vec::with_capacity(112);
+    let mut labels = [0usize; 9];
     let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(16);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
@@ -424,6 +454,22 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     insns.push(0xE5C4_209F); // strb r2, [r4, #0x9f]
 
     labels[L_SKIP_BALL] = insns.len();
+    // Cleanly close active ActionSelect so SelAct_NextPoke's WaitEndActionSelect sees ui_state == 0.
+    insns.push(0xE594_00C8); // ldr r0, [r4, #0xc8] (btlv)
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_CANCEL_ACT);
+    insns.push(0xE590_2190); // ldr r2, [r0, #0x190] (ui_mgr)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_CANCEL_ACT);
+    insns.push(0xE592_2088); // ldr r2, [r2, #0x88] (active_ui)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_CANCEL_ACT);
+    insns.push(0xE92D_000A); // push {r1, r3} (8-byte aligned)
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.cancel_act_addr, true)));
+    insns.push(0);
+    insns.push(0xE8BD_000A); // pop {r1, r3}
+    labels[L_SKIP_CANCEL_ACT] = insns.len();
+
     insns.push(0xE3A0_2001); // mov r2, #1 (status = ok)
     insns.push(0xE581_201C); // str r2, [r1, #0x1c]
     emit_ldr_lit(&mut insns, &mut fixups, 2, L_LIT_NEXT_POKE);
@@ -437,6 +483,21 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     labels[L_MARK_OK_PASS] = insns.len();
     insns.push(0xE3A0_2001); // mov r2, #1
     insns.push(0xE581_201C); // str r2, [r1, #0x1c]
+    // Cleanly close active ActionSelect while preserving r0 (menu return code) and r1 (mailbox ptr).
+    insns.push(0xE92D_0003); // push {r0, r1} (8-byte aligned)
+    insns.push(0xE594_00C8); // ldr r0, [r4, #0xc8] (btlv)
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_CANCEL_MENU);
+    insns.push(0xE590_2190); // ldr r2, [r0, #0x190] (ui_mgr)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_CANCEL_MENU);
+    insns.push(0xE592_2088); // ldr r2, [r2, #0x88] (active_ui)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_CANCEL_MENU);
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.cancel_act_addr, true)));
+    insns.push(0);
+    labels[L_SKIP_CANCEL_MENU] = insns.len();
+    insns.push(0xE8BD_0003); // pop {r0, r1}
 
     labels[L_PASSTHROUGH] = insns.len();
     insns.push(0xE350_0001); // cmp r0, #1 (replaced instruction at hook_addr)
@@ -977,15 +1038,7 @@ mod tests {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    fn decode_branch_target(src: u32, insn: u32) -> u32 {
-        let mut imm = (insn & 0x00FF_FFFF) as i32;
-        if (imm & 0x0080_0000) != 0 {
-            imm |= !0x00FF_FFFF;
-        }
-        src.wrapping_add(8).wrapping_add((imm << 2) as u32)
-    }
-
-    fn make_synthetic_cro(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32, u32) {
+    fn make_synthetic_cro(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32, u32, u32) {
         // Match real CRO0 layout: CODE_SIZE spans seg[0] (.text) + seg[1] (.rodata),
         // with zero RWX alignment gap immediately before seg[1] (0xCD364..0xCE000).
         let code_rel = 0x180usize;
@@ -1002,7 +1055,12 @@ mod tests {
         let hook_off = code_rel + 0x00B148;
         let next_off = code_rel + 0x008C64;
         let legal_off = code_rel + 0x0734C0;
+        let cancel_addr = base + (code_rel + 0x043E24) as u32;
         if with_sigs {
+            write_u32_le(&mut buf, hook_off - 0x18, 0xE594_00C8);
+            let cancel_bl =
+                encode_arm_branch(base + (hook_off - 0x10) as u32, cancel_addr, true).unwrap();
+            write_u32_le(&mut buf, hook_off - 0x10, cancel_bl);
             for (i, &(w, _)) in BTL_WAIT_ACT_SIG.iter().enumerate() {
                 // Slightly perturb a branch immediate on i==2 to test mask tolerance
                 let val = if i == 2 { (w & 0xFF00_0000) | 0x2A } else { w };
@@ -1020,6 +1078,7 @@ mod tests {
             base + hook_off as u32,
             base + next_off as u32,
             base + legal_off as u32,
+            cancel_addr,
         )
     }
 
@@ -1048,18 +1107,19 @@ mod tests {
     #[test]
     fn scans_synthetic_cro_and_builds_verified_trampoline() {
         let base = 0x0800_0000u32;
-        let (buf, hook, next, legal) = make_synthetic_cro(base, true);
+        let (buf, hook, next, legal, cancel) = make_synthetic_cro(base, true);
         let sites = scan_dllbattle_hook(base, &buf, Some(base + 0x000C_E000))
             .expect("should match all 3 masked signatures and seg[1] cave");
         assert_eq!(sites.hook_addr, hook);
         assert_eq!(sites.resume_addr, hook + 4);
         assert_eq!(sites.next_poke_addr, next);
         assert_eq!(sites.check_legal_addr, legal);
+        assert_eq!(sites.cancel_act_addr, cancel);
         assert_eq!(sites.cave_addr, base + 0x000C_D380);
-        assert_eq!(sites.mailbox_addr, base + 0x000C_D500);
+        assert_eq!(sites.mailbox_addr, base + 0x000C_D540);
 
         let words = build_battle_trampoline(&sites).expect("trampoline builds cleanly");
-        assert_eq!(words.len(), 82);
+        assert_eq!(words.len(), 106);
         assert!(words.len() * 4 <= CAVE_SIZE);
 
         // Literal pool contains mailbox_addr and next_poke_addr
@@ -1070,19 +1130,21 @@ mod tests {
         assert_eq!(words[words.len() - 4], 0xE350_0001);
         let pass_b_idx = words.len() - 3;
         assert_eq!(
-            decode_branch_target(sites.cave_addr + (pass_b_idx as u32) * 4, words[pass_b_idx]),
+            decode_arm_branch_target(sites.cave_addr + (pass_b_idx as u32) * 4, words[pass_b_idx]),
             sites.resume_addr
         );
 
-        // Verify early return pops {r4-r8, pc} and CheckMoveLegal BL targets check_legal_addr
+        // Verify early return pops {r4-r8, pc} and BLs target CheckMoveLegal and CancelActionSelect
         assert!(words.contains(&0xE8BD_81F0));
-        let bl_idx = words
+        let bl_targets: Vec<u32> = words
             .iter()
-            .position(|&w| (w & 0xFF00_0000) == 0xEB00_0000)
-            .expect("should contain BL to CheckMoveLegal");
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(sites.cave_addr + (i as u32) * 4, w))
+            .collect();
         assert_eq!(
-            decode_branch_target(sites.cave_addr + (bl_idx as u32) * 4, words[bl_idx]),
-            sites.check_legal_addr
+            bl_targets,
+            vec![sites.check_legal_addr, sites.cancel_act_addr, sites.cancel_act_addr]
         );
     }
 
@@ -1090,11 +1152,11 @@ mod tests {
     fn scanner_rejects_missing_sigs_or_dirty_cave() {
         let base = 0x0800_0000u32;
         let seg1 = Some(base + 0x000C_E000);
-        let (buf_no_sig, _, _, _) = make_synthetic_cro(base, false);
+        let (buf_no_sig, _, _, _, _) = make_synthetic_cro(base, false);
         assert_eq!(scan_dllbattle_hook_diag(base, &buf_no_sig, seg1), Err("sig-wait"));
         assert_eq!(scan_dllbattle_hook(base, &buf_no_sig, seg1), None);
 
-        let (mut buf_dirty, _, _, _) = make_synthetic_cro(base, true);
+        let (mut buf_dirty, _, _, _, _) = make_synthetic_cro(base, true);
         buf_dirty[0xCDF00] = 0xFF;
         assert_eq!(scan_dllbattle_hook_diag(base, &buf_dirty, seg1), Err("no-cave"));
         assert_eq!(scan_dllbattle_hook(base, &buf_dirty, seg1), None);
@@ -1123,7 +1185,7 @@ mod tests {
         use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
 
         let base = 0x0070_0000u32;
-        let (buf, hook, _next, _legal) = make_synthetic_cro(base, true);
+        let (buf, hook, _next, _legal, _cancel) = make_synthetic_cro(base, true);
         let sites = scan_dllbattle_hook(base, &buf, Some(base + 0x000C_E000))
             .expect("should match low-base CRO signatures and cave");
         assert_eq!(sites.hook_addr, hook);
