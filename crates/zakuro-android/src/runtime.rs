@@ -59,6 +59,13 @@ impl HasDisplayHandle for Window {
         Ok(unsafe { DisplayHandle::borrow_raw(AndroidDisplayHandle::new().into()) })
     }
 }
+const PROFILE_BANNER_TEXTURE_ID: u64 = u64::MAX - 4;
+const PROFILE_CAPTION_TEXTURE_ID: u64 = u64::MAX - 5;
+const PROFILE_BANNER_W: u32 = 512;
+const PROFILE_BANNER_H: u32 = 62;
+const PROFILE_BANNER_V_START: f32 = 644.0 / 768.0;
+const PROFILE_BANNER_RGBA: &[u8] = include_bytes!("assets/profile_banner.rgba");
+
 struct Surface {
     presenter: VulkanPresenter,
     window: Window,
@@ -68,6 +75,9 @@ struct Surface {
     settings: Advanced,
     cursor_texture: bool,
     touch_texture: bool,
+    profile_banner_texture: bool,
+    profile_caption_size: [u32; 2],
+    last_profile_caption: Vec<u8>,
     cpu_images: [Option<zakuro_core::Screen>; 3],
 }
 impl Surface {
@@ -89,6 +99,9 @@ impl Surface {
             settings: settings.clone(),
             cursor_texture: false,
             touch_texture: false,
+            profile_banner_texture: false,
+            profile_caption_size: [0, 0],
+            last_profile_caption: Vec::new(),
             cpu_images: [None, None, None],
         };
         surface.configure(settings);
@@ -243,6 +256,9 @@ impl Surface {
                 &mut overlay,
             );
         }
+        if one_screen::is_profile_app_active() {
+            self.profile_banner(system, &shown, &mut overlay);
+        }
         if let Some(cursor) = cursor {
             self.cursor(cursor, &mut overlay);
         }
@@ -271,6 +287,91 @@ impl Surface {
             self.cpu_images = [None, None, None];
         }
         result
+    }
+    fn profile_banner(
+        &mut self,
+        system: &mut System,
+        shown: &[(zakuro_gpu::Viewport, zakuro_gpu::Shown)],
+        overlay: &mut Overlay,
+    ) {
+        let Some((v, _)) = shown.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom) else {
+            return;
+        };
+        let win_w = self.window.0.width().max(1) as u32;
+        let win_h = self.window.0.height().max(1) as u32;
+        let clip = [0, 0, win_w, win_h];
+
+        if !self.profile_banner_texture {
+            overlay.textures.push(OverlayTexture {
+                id: PROFILE_BANNER_TEXTURE_ID,
+                offset: None,
+                size: [PROFILE_BANNER_W, PROFILE_BANNER_H],
+                pixels: PROFILE_BANNER_RGBA.to_vec(),
+                linear: true,
+            });
+            self.profile_banner_texture = true;
+        }
+
+        let bx0 = v.x;
+        let bx1 = v.x + v.width;
+        let by0 = v.y + v.height * PROFILE_BANNER_V_START;
+        let by1 = v.y + v.height;
+        overlay.meshes.push(OverlayMesh {
+            texture: PROFILE_BANNER_TEXTURE_ID,
+            clip,
+            vertices: vec![
+                OverlayVertex { position: [bx0, by0], uv: [0.0, 0.0], color: [255; 4] },
+                OverlayVertex { position: [bx1, by0], uv: [1.0, 0.0], color: [255; 4] },
+                OverlayVertex { position: [bx1, by1], uv: [1.0, 1.0], color: [255; 4] },
+                OverlayVertex { position: [bx0, by1], uv: [0.0, 1.0], color: [255; 4] },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        });
+
+        let (top_arc, top_w, top_h) = system.read_screen_scaled(Screen::Top);
+        if let Some((pixels, cw, ch, min_row, max_row)) =
+            one_screen::extract_profile_top_caption_rgba(&top_arc, top_w, top_h)
+        {
+            if self.profile_caption_size != [cw, ch] || self.last_profile_caption != pixels {
+                overlay.textures.push(OverlayTexture {
+                    id: PROFILE_CAPTION_TEXTURE_ID,
+                    offset: None,
+                    size: [cw, ch],
+                    pixels: pixels.clone(),
+                    linear: true,
+                });
+                self.profile_caption_size = [cw, ch];
+                self.last_profile_caption = pixels;
+            }
+            let pad = (ch / 35).max(1);
+            let r0 = min_row.saturating_sub(pad);
+            let r1 = (max_row + 1 + pad).min(ch);
+            let active_h = (r1 - r0).max(1) as f32;
+            let v0 = r0 as f32 / ch as f32;
+            let v1 = r1 as f32 / ch as f32;
+
+            let text_x0 = v.x + v.width * 0.032;
+            let max_text_w = v.width * 0.855;
+            let min_ref_h = (ch as f32) * (20.0 / 35.0);
+            let scale = (v.height * 0.088 / active_h.max(min_ref_h)).min(max_text_w / cw as f32);
+            let quad_w = cw as f32 * scale;
+            let quad_h = active_h * scale;
+            let bar_center_y = v.y + v.height * 0.942;
+            let text_y0 = bar_center_y - quad_h * 0.5;
+            let text_y1 = text_y0 + quad_h;
+
+            overlay.meshes.push(OverlayMesh {
+                texture: PROFILE_CAPTION_TEXTURE_ID,
+                clip,
+                vertices: vec![
+                    OverlayVertex { position: [text_x0, text_y0], uv: [0.0, v0], color: [255; 4] },
+                    OverlayVertex { position: [text_x0 + quad_w, text_y0], uv: [1.0, v0], color: [255; 4] },
+                    OverlayVertex { position: [text_x0 + quad_w, text_y1], uv: [1.0, v1], color: [255; 4] },
+                    OverlayVertex { position: [text_x0, text_y1], uv: [0.0, v1], color: [255; 4] },
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            });
+        }
     }
     fn cursor(&mut self, cursor: [f32; 2], overlay: &mut Overlay) {
         let width = self.window.0.width().max(1) as u32;

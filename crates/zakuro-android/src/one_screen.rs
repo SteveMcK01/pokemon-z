@@ -44,13 +44,89 @@ pub fn is_profile_app_active() -> bool {
 }
 
 pub fn is_dual_fullscreen_active(scene: SceneKind) -> bool {
-    (scene == SceneKind::Menu && (live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN) != 0)
-        || (scene == SceneKind::BootOrTitle && is_profile_app_active())
+    scene == SceneKind::Menu && (live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN) != 0
 }
 
 pub fn is_bottom_fullscreen_active(scene: SceneKind) -> bool {
     (scene == SceneKind::Overworld && is_save_dialog_active())
         || (scene == SceneKind::Menu && (live_cro_flags() & CRO_FLAG_BOTTOM_FULLSCREEN) != 0)
+        || (scene == SceneKind::BootOrTitle && is_profile_app_active())
+}
+
+/// Extracts raw anti-aliased premultiplied white caption text from the top
+/// 3DS screen's dark-navy caption box while Profile (`app_id = 20`) is active.
+/// Returns `(premul_rgba, crop_w, crop_h, min_active_row, max_active_row)`.
+pub fn extract_profile_top_caption_rgba(
+    top_rgba: &[u8],
+    top_w: u32,
+    top_h: u32,
+) -> Option<(Vec<u8>, u32, u32, u32, u32)> {
+    let needed = (top_w as usize).checked_mul(top_h as usize)?.checked_mul(4)?;
+    if top_w == 0 || top_h == 0 || top_rgba.len() < needed {
+        return None;
+    }
+    let x0 = (top_w * 56) / 400;
+    let x1 = (top_w * 344) / 400;
+    let y0 = (top_h * 196) / 240;
+    let y1 = (top_h * 231) / 240;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let total = (cw as usize) * (ch as usize);
+    let mut navy_count = 0usize;
+    let mut out = vec![0u8; total * 4];
+    let mut min_row = ch;
+    let mut max_row = 0u32;
+
+    for cy in 0..ch {
+        let sy = y0 + cy;
+        let mut row_active = false;
+        for cx in 0..cw {
+            let sx = x0 + cx;
+            let src_i = ((sy * top_w + sx) * 4) as usize;
+            let r = top_rgba[src_i];
+            let g = top_rgba[src_i + 1];
+            let b = top_rgba[src_i + 2];
+            if r < 48 && g < 70 && b > r.saturating_add(15) {
+                navy_count += 1;
+            }
+            let m = r.min(g);
+            let a = if m <= 36 {
+                0u8
+            } else if m >= 216 {
+                255u8
+            } else {
+                (((m - 36) as u32 * 255) / 180) as u8
+            };
+            if a > 0 {
+                let dst_i = ((cy * cw + cx) * 4) as usize;
+                out[dst_i] = a;
+                out[dst_i + 1] = a;
+                out[dst_i + 2] = a;
+                out[dst_i + 3] = a;
+                if a > 24 {
+                    row_active = true;
+                }
+            }
+        }
+        if row_active {
+            if cy < min_row {
+                min_row = cy;
+            }
+            if cy > max_row {
+                max_row = cy;
+            }
+        }
+    }
+
+    // Require the dark-navy caption box to be visible (>= 35% of crop pixels)
+    // and at least one bright white text row.
+    if navy_count * 100 < total * 35 || min_row > max_row {
+        return None;
+    }
+    Some((out, cw, ch, min_row, max_row))
 }
 
 pub fn live_cro_flags() -> u32 {
@@ -1820,24 +1896,58 @@ mod tests {
         assert_eq!(rep_disp.layout, Layout::BottomOnly);
         rep_st.reset();
 
-        // Profile (BootOrTitle while PROFILE_APP_ACTIVE is true): Stacked/side-by-side + no touch controls; clears on Overworld
+        // Profile (BootOrTitle while PROFILE_APP_ACTIVE is true): BottomOnly fullscreen + no touch controls; clears on Overworld
         let mut prof_st = OneScreenState::default();
         prof_st.update_cros(["DllField"], true);
         set_profile_app_active(true);
         let empty: [&str; 0] = [];
         prof_st.update_cros(empty, true);
         assert_eq!(prof_st.scene(), SceneKind::BootOrTitle);
-        assert!(is_dual_fullscreen_active(prof_st.scene()));
+        assert!(!is_dual_fullscreen_active(prof_st.scene()));
+        assert!(is_bottom_fullscreen_active(prof_st.scene()));
         assert!(!prof_st.effective_touch_visible(&cfg));
         let prof_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::BootOrTitle, false);
-        assert_eq!(prof_fold.layout, Layout::Stacked);
-        assert_eq!(prof_fold.screen_gap, 0);
+        assert_eq!(prof_fold.layout, Layout::BottomOnly);
         let prof_wide = effective_display(&base, 2400, 1080, &cfg, true, None, SceneKind::BootOrTitle, false);
-        assert_eq!(prof_wide.layout, Layout::Custom);
-        assert_eq!((prof_wide.top_x, prof_wide.top_size, prof_wide.bottom_x, prof_wide.bottom_size), (1, 55, 57, 42));
+        assert_eq!(prof_wide.layout, Layout::BottomOnly);
         prof_st.update_cros(["DllField"], true);
         assert!(!is_profile_app_active());
         assert!(prof_st.effective_touch_visible(&cfg));
         prof_st.reset();
+    }
+
+    #[test]
+    fn extract_profile_top_caption_rgba_filters_navy_box_and_keeps_white_text() {
+        let w = 400u32;
+        let h = 240u32;
+        // Pure yellow screen -> no navy caption box -> None
+        let mut yellow = vec![0u8; (w * h * 4) as usize];
+        for px in yellow.chunks_exact_mut(4) {
+            px.copy_from_slice(&[250, 200, 60, 255]);
+        }
+        assert!(extract_profile_top_caption_rgba(&yellow, w, h).is_none());
+
+        // Add dark navy box (x 50..350, y 194..234) and a crisp white glyph row at y=206..209
+        for y in 194..234u32 {
+            for x in 50..350u32 {
+                let i = ((y * w + x) * 4) as usize;
+                yellow[i..i + 4].copy_from_slice(&[10, 28, 82, 255]);
+            }
+        }
+        for y in 206..=208u32 {
+            for x in 70..120u32 {
+                let i = ((y * w + x) * 4) as usize;
+                yellow[i..i + 4].copy_from_slice(&[248, 248, 252, 255]);
+            }
+        }
+        let (rgba, cw, ch, min_r, max_r) =
+            extract_profile_top_caption_rgba(&yellow, w, h).expect("caption extracted");
+        assert_eq!((cw, ch), (288, 35));
+        assert_eq!((min_r, max_r), (10, 12)); // 206 - 196 ..= 208 - 196
+        // Navy background pixel is fully transparent
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // White text pixel is full opaque premultiplied white
+        let glyph_i = ((11 * cw + 20) * 4) as usize;
+        assert_eq!(&rgba[glyph_i..glyph_i + 4], &[255, 255, 255, 255]);
     }
 }
