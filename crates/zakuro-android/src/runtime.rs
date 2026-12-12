@@ -645,6 +645,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
+    patcher.set_auto_continue_boot(launch.auto_continue);
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
     let mut follower = pokexy_follower::FollowerController::new();
     let mut wild_ctrl = pokexy_wild::WildOverworldController::new();
@@ -1549,9 +1550,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let user_active = !configured.buttons.is_empty() || configured.touch.is_some();
         let raw_bottom_visible = one_screen.bottom_visible(&pz_cfg);
+        let (battle_hook, field_hook) = patcher.hooks_mut();
         if let Some(msg) = field_ctrl.sync_before_frame(
             &mut system.memory,
-            patcher.battle_hook_mut(),
+            battle_hook,
+            field_hook,
             &pz_cfg,
             in_battle,
             raw_bottom_visible,
@@ -1783,6 +1786,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         };
         system.gpu.set_scene3d(hint, instances);
         patcher.sync_before_frame(system, &pz_cfg, in_battle, wild_cmd);
+        if let Some(msg) = patcher.take_boot_skip_toast() {
+            platform::message(app, &msg);
+        }
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
         }

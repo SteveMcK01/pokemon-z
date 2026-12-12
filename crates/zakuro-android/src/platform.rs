@@ -79,6 +79,8 @@ pub struct Launch {
     pub console_id: Option<u64>,
     /// local wireless rooms are allowed: the nightly build, which has the network permission.
     pub rooms: bool,
+    /// Skip title/movie/start menu once on boot when "TAP TO CONTINUE" is chosen with a save.
+    pub auto_continue: bool,
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -105,6 +107,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         camera,
         console_id,
         rooms,
+        auto_continue,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
@@ -147,6 +150,10 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         let hooks: String = env.get_string(&JString::from(hooks))?.into();
         let key = env.new_string("rooms")?;
         let rooms = env
+            .call_method(&intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z", &[JValue::Object(&key), JValue::Bool(0)])?
+            .z()?;
+        let key = env.new_string("auto_continue")?;
+        let auto_continue = env
             .call_method(&intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z", &[JValue::Object(&key), JValue::Bool(0)])?
             .z()?;
         let key = env.new_string("texture_packs")?;
@@ -197,6 +204,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             camera,
             console_id,
             rooms,
+            auto_continue,
         ))
     })?;
     let advanced = crate::settings::Advanced::parse(&advanced_json)?;
@@ -252,6 +260,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         camera,
         console_id,
         rooms,
+        auto_continue,
     })
 }
 

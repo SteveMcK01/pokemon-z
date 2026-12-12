@@ -8,6 +8,10 @@ import java.io.FileInputStream;
 /** Both launchers resolve installed files here; external Intents cannot select native code. */
 final class GameLaunch {
     static Intent intent(Context context, String id) throws Exception {
+        return intent(context, id, false);
+    }
+
+    static Intent intent(Context context, String id, boolean autoContinue) throws Exception {
         if (id == null || !id.matches("[0-9A-F]{16}")) throw new java.io.IOException("Invalid game ID");
         File version = GameImport.active(context,id);
         GameSettings settings = GameSettings.load(context,id);
@@ -24,6 +28,7 @@ final class GameLaunch {
         intent.putExtra("camera",GameImport.cameraFile(context,id).getAbsolutePath()); // the cameras' picture, when one was chosen
         // stable has no network permission: no rooms. An extra, not the settings, so a restart from the game (a copy of this intent) keeps it
         intent.putExtra("rooms",GameImport.nightly(context));
+        intent.putExtra("auto_continue", autoContinue);
         settings.apply(intent,version);
         return intent;
     }

@@ -399,6 +399,8 @@ pub struct PokeZPatcher {
     pre_battle_levels: [u8; 6],
     frame_counter: u32,
     battle_hook: crate::pokexy_battle_hook::BattleHook,
+    field_hook: crate::pokexy_field_hook::FieldHook,
+    boot_skip: crate::pokexy_field_hook::BootSkipHook,
 }
 
 impl PokeZPatcher {
@@ -406,11 +408,25 @@ impl PokeZPatcher {
         *self = Self::default();
     }
 
-    pub fn battle_hook_mut(&mut self) -> &mut crate::pokexy_battle_hook::BattleHook {
-        &mut self.battle_hook
+    pub fn hooks_mut(
+        &mut self,
+    ) -> (
+        &mut crate::pokexy_battle_hook::BattleHook,
+        &mut crate::pokexy_field_hook::FieldHook,
+    ) {
+        (&mut self.battle_hook, &mut self.field_hook)
+    }
+
+    pub fn set_auto_continue_boot(&mut self, enabled: bool) {
+        self.boot_skip.set_enabled(enabled);
+    }
+
+    pub fn take_boot_skip_toast(&mut self) -> Option<String> {
+        self.boot_skip.take_toast()
     }
 
     pub fn poll_battle_hook_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
+        self.field_hook.sync_after_frame(mem);
         self.battle_hook.sync_after_frame(mem)
     }
 
@@ -870,6 +886,22 @@ impl PokeZPatcher {
         }
 
         if let Some(dirty) = self.battle_hook.sync_before_frame(system, in_battle) {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
+            }
+        }
+        if let Some(dirty) = self.field_hook.sync_before_frame(system) {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
+            }
+        }
+        for dirty in self.boot_skip.sync_before_frame(system) {
             if !cro_dirty
                 .iter()
                 .any(|(n, b)| *b == dirty.1 && *n == dirty.0)

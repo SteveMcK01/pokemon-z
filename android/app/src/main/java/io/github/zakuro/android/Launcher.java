@@ -1180,7 +1180,7 @@ public final class Launcher extends Activity {
         continuePlayBtn.setStateListAnimator(null);
         continuePlayBtn.setMinimumHeight(dp(44));
         continuePlayBtn.setBackground(PokeZTheme.battleGlossCmd(this, 0xff38bdf8, 0xff2563eb, 0xff1d4ed8, 0xffbae6fd, 10));
-        continuePlayBtn.setOnClickListener(v -> play(activeId));
+        continuePlayBtn.setOnClickListener(v -> play(activeId, SaveManager.findMainSaveFile(this, activeId).isFile()));
         continuePlayBtn.setFocusedByDefault(true);
         primaryCtaBtn = continuePlayBtn;
         continueCard.addView(continuePlayBtn, new LinearLayout.LayoutParams(-1, -2));
@@ -1564,10 +1564,14 @@ public final class Launcher extends Activity {
     }
 
     private void play(String id) {
+        play(id, false);
+    }
+
+    private void play(String id, boolean autoContinue) {
         if (busyNotice()) return;
         setActiveRomId(id);
         try {
-            startActivity(GameLaunch.intent(this, id));
+            startActivity(GameLaunch.intent(this, id, autoContinue));
         } catch (Exception e) { controllerDialog(new AlertDialog.Builder(this, p.dialogTheme()).setTitle("Couldn't open this game").setMessage("Open Settings to replace native game code without copying the ROM.\n\n" + e.getMessage()).setPositiveButton("OK", null).create()).show(); }
     }
 

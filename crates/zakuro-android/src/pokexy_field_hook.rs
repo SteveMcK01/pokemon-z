@@ -1,0 +1,1016 @@
+//! Direct ARM32 runtime hooks for `DllField.cro` (`FieldMenu` subscreen tab & PSS subproc control)
+//! and one-shot fast-boot skipping of `DllTitle.cro` / `DllStartMenu.cro` when launching via
+//! Pokémon Z Main Menu "TAP TO CONTINUE".
+
+#![allow(dead_code)]
+
+use crate::pokexy_battle_hook::{
+    decode_arm_branch_target, encode_arm_branch, encode_arm_cond_branch, DirectResult,
+};
+use crate::pokexy_patches::read_mapped_cro_prefix;
+use zakuro_core::memory::Memory;
+use zakuro_core::System;
+
+const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
+const CAVE_SIZE: usize = 0x180;
+const MAILBOX_SIZE: usize = 0x20;
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x1A0
+
+// Mailbox offsets (bytes relative to `mailbox_addr`):
+const MB_HEARTBEAT: u32 = 0x00;
+const MB_FIELD_MENU_PTR: u32 = 0x04;
+const MB_STATE_PACK: u32 = 0x08;
+const MB_CMD: u32 = 0x0C;
+const MB_ARG0: u32 = 0x10;
+const MB_ARG1: u32 = 0x14;
+const MB_ARG2: u32 = 0x18;
+const MB_ACK_SEQ: u32 = 0x1C;
+
+const CMD_NONE: u32 = 0;
+const CMD_SET_TAB: u32 = 1;
+const CMD_PSS_SUBPROC: u32 = 2;
+
+const FM_UPDATE_HOOK_OFFSET: usize = 0x3C; // offset of `ldrb r1, [r4, #0xbc]` inside FM_UPDATE_SIG
+
+// Masked ARM32 signatures verified against Pokémon X `DllField.cro`, `DllTitle.cro`, `DllStartMenu.cro`:
+const FM_UPDATE_SIG: [(u32, u32); 16] = [
+    (0xE92D_4010, 0xFFFF_FFFF), // push {r4, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (0xE5D0_0020, 0xFFFF_FFFF), // ldrb r0, [r0, #0x20]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x13A0_0001, 0xFFFF_FFFF), // movne r0, #1
+    (0x1A00_0000, 0xFF00_0000), // bne <any>
+    (0xE5D4_009A, 0xFFFF_FFFF), // ldrb r0, [r4, #0x9a]
+    (0xE350_0001, 0xFFFF_FFFF), // cmp r0, #1
+    (0x1A00_0000, 0xFF00_0000), // bne <any>
+    (0xE5D4_0091, 0xFFFF_FFFF), // ldrb r0, [r4, #0x91]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x0594_0070, 0xFFFF_FFFF), // ldreq r0, [r4, #0x70]
+    (0x0B00_0000, 0xFF00_0000), // bleq <any>
+    (0xE1A0_0004, 0xFFFF_FFFF), // mov r0, r4
+    (0xEB00_0000, 0xFF00_0000), // bl <any>
+    (0xE5D4_10BC, 0xFFFF_FFFF), // ldrb r1, [r4, #0xbc] (hook site)
+];
+
+const FM_REQ_TAB_SIG: [(u32, u32); 11] = [
+    (0xE92D_4008, 0xFFFF_FFFF), // push {r3, lr}
+    (0xE5D0_2074, 0xFFFF_FFFF), // ldrb r2, [r0, #0x74]
+    (0xE152_0001, 0xFFFF_FFFF), // cmp r2, r1
+    (0x03A0_1004, 0xFFFF_FFFF), // moveq r1, #4
+    (0x05C0_10B3, 0xFFFF_FFFF), // strbeq r1, [r0, #0xb3]
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+    (0xE5D0_20BC, 0xFFFF_FFFF), // ldrb r2, [r0, #0xbc]
+    (0xE5C0_10B3, 0xFFFF_FFFF), // strb r1, [r0, #0xb3]
+    (0xE352_0031, 0xFFFF_FFFF), // cmp r2, #49
+    (0x13A0_1033, 0xFFFF_FFFF), // movne r1, #51
+    (0x15C0_10BC, 0xFFFF_FFFF), // strbne r1, [r0, #0xbc]
+];
+
+const TITLE_MOVIE_SIG: [(u32, u32); 6] = [
+    (0xE92D_4010, 0xFFFF_FFFF), // push {r4, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (0xE590_0048, 0xFFFF_FFFF), // ldr r0, [r0, #0x48] (patch site: +0x08)
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0xE594_0044, 0xFFFF_FFFF), // ldr r0, [r4, #0x44]
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+];
+
+const TITLE_MOVIE_FINISH_SIG: [(u32, u32); 3] = [
+    (0xE3A0_0001, 0xFFFF_FFFF), // mov r0, #1
+    (0xE584_004C, 0xFFFF_FFFF), // str r0, [r4, #0x4c]
+    (0xE8BD_8010, 0xFFFF_FFFF), // pop {r4, pc}
+];
+
+const TITLE_PROC_SIG: [(u32, u32); 9] = [
+    (0xE590_6018, 0xFFFF_FFFF), // ldr r6, [r0, #0x18]
+    (0xE595_0020, 0xFFFF_FFFF), // ldr r0, [r5, #0x20]
+    (0xEB00_0000, 0xFF00_0000), // bl TitleDisp::Update (patch site: +0x08 -> mov r0, #2)
+    (0xE350_0002, 0xFFFF_FFFF), // cmp r0, #2
+    (0xE585_0024, 0xFFFF_FFFF), // str r0, [r5, #0x24]
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+    (0xE350_0003, 0xFFFF_FFFF), // cmp r0, #3
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+    (0xE350_0004, 0xFFFF_FFFF), // cmp r0, #4
+];
+
+const START_MENU_UPDATE_SIG: [(u32, u32); 8] = [
+    (0xE92D_4070, 0xFFFF_FFFF), // push {r4, r5, r6, lr}
+    (0xE590_4024, 0xFFFF_FFFF), // ldr r4, [r0, #0x24]
+    (0xE59F_0000, 0xFFFF_F000), // ldr r0, [pc, #imm]
+    (0xE284_5004, 0xFFFF_FFFF), // add r5, r4, #4
+    (0xE594_1008, 0xFFFF_FFFF), // ldr r1, [r4, #0x8]
+    (0xE080_1181, 0xFFFF_FFFF), // add r1, r0, r1, lsl #3
+    (0xE591_0004, 0xFFFF_FFFF), // ldr r0, [r1, #4]
+    (0xE591_1000, 0xFFFF_FFFF), // ldr r1, [r1]
+];
+
+const START_MENU_CONTINUE_PATCH: [u32; 9] = [
+    0xE590_1024, // ldr r1, [r0, #0x24] (MainSystem*)
+    0xE351_0000, // cmp r1, #0
+    0x1591_1004, // ldrne r1, [r1, #0x4] (StartMenuParam*)
+    0xE351_0000, // cmp r1, #0
+    0xE3A0_2000, // mov r2, #0
+    0x15C1_2001, // strbne r2, [r1, #0x1] (choice = 0 = Continue)
+    0x15C1_2002, // strbne r2, [r1, #0x2] (canceled = 0)
+    0xE3A0_0001, // mov r0, #1 (PROC_RES_FINISH)
+    0xE12F_FF1E, // bx lr
+];
+
+const fn align_up(v: usize, align: usize) -> usize {
+    (v + (align - 1)) & !(align - 1)
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+    let b = buf.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn find_masked_sig(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    sig: &[(u32, u32)],
+) -> Option<usize> {
+    let byte_len = sig.len() * 4;
+    if start > end || end > buf.len() || end - start < byte_len {
+        return None;
+    }
+    let last = end - byte_len;
+    for off in (start..=last).step_by(4) {
+        let mut matched = true;
+        for (i, &(expected, mask)) in sig.iter().enumerate() {
+            let Some(word) = read_u32_le(buf, off + i * 4) else {
+                matched = false;
+                break;
+            };
+            if (word & mask) != (expected & mask) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(off);
+        }
+    }
+    None
+}
+
+fn cro_text_bounds(cro_base: u32, cro_buf: &[u8], seg1_addr: Option<u32>) -> Result<(usize, usize), &'static str> {
+    if cro_buf.len() < 0x180 || read_u32_le(cro_buf, 0x80) != Some(CRO_MAGIC) {
+        return Err("bad-cro");
+    }
+    let code_field = read_u32_le(cro_buf, 0xB0).ok_or("bad-cro")?;
+    let code_size = read_u32_le(cro_buf, 0xB4).ok_or("bad-cro")? as usize;
+    let code_rel = code_field.checked_sub(cro_base).unwrap_or(code_field) as usize;
+    let code_end = code_rel.checked_add(code_size).ok_or("bad-cro")?;
+    if code_size < 0x100 || code_end > cro_buf.len() {
+        return Err("bad-cro");
+    }
+
+    let mut text_limit = seg1_addr
+        .and_then(|a| a.checked_sub(cro_base))
+        .map(|d| d as usize)
+        .filter(|&d| d > code_rel && d <= cro_buf.len());
+
+    if text_limit.is_none() {
+        if let (Some(seg_tbl_field), Some(seg_num)) =
+            (read_u32_le(cro_buf, 0xC8), read_u32_le(cro_buf, 0xCC))
+        {
+            if seg_num >= 2 {
+                let seg_tbl_rel = seg_tbl_field
+                    .checked_sub(cro_base)
+                    .unwrap_or(seg_tbl_field) as usize;
+                if let Some(seg1_field) = seg_tbl_rel
+                    .checked_add(12)
+                    .and_then(|o| read_u32_le(cro_buf, o))
+                {
+                    let seg1_rel = seg1_field.checked_sub(cro_base).unwrap_or(seg1_field) as usize;
+                    if seg1_rel > code_rel && seg1_rel <= cro_buf.len() {
+                        text_limit = Some(seg1_rel);
+                    }
+                }
+            }
+        }
+    }
+
+    let text_limit = text_limit.unwrap_or(code_end).min(cro_buf.len());
+    if text_limit <= code_rel {
+        return Err("bad-cro");
+    }
+    Ok((code_rel, text_limit))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldHookSites {
+    pub hook_addr: u32,
+    pub resume_addr: u32,
+    pub req_change_tab_addr: u32,
+    pub cave_addr: u32,
+    pub mailbox_addr: u32,
+}
+
+/// Scans a mapped `DllField.cro` prefix starting at `cro_base` for `FieldMenu::UpdateFunc`,
+/// `FieldMenu::RequestChangeTab`, and an empty `.text` tail cave before `seg[1]`.
+pub fn scan_dllfield_hook_diag(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Result<FieldHookSites, &'static str> {
+    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr)?;
+
+    let upd_rel = find_masked_sig(cro_buf, code_rel, text_limit, &FM_UPDATE_SIG)
+        .ok_or("sig-fm-upd")?;
+    let req_tab_rel = find_masked_sig(cro_buf, code_rel, text_limit, &FM_REQ_TAB_SIG)
+        .ok_or("sig-fm-tab")?;
+
+    let scan_floor = text_limit.saturating_sub(0x1000).max(code_rel);
+    let mut last_nz = scan_floor.saturating_sub(1);
+    let mut idx = text_limit;
+    while idx > scan_floor {
+        idx -= 1;
+        if cro_buf[idx] != 0 {
+            last_nz = idx;
+            break;
+        }
+    }
+    let cave_rel = align_up(last_nz + 1, 0x20);
+    if cave_rel + TOTAL_CAVE_BYTES > text_limit
+        || !cro_buf[cave_rel..cave_rel + TOTAL_CAVE_BYTES]
+            .iter()
+            .all(|&b| b == 0)
+    {
+        return Err("no-cave");
+    }
+
+    let hook_rel = upd_rel + FM_UPDATE_HOOK_OFFSET;
+    let hook_addr = cro_base.wrapping_add(hook_rel as u32);
+    let resume_addr = hook_addr.wrapping_add(4);
+    let req_change_tab_addr = cro_base.wrapping_add(req_tab_rel as u32);
+    let cave_addr = cro_base.wrapping_add(cave_rel as u32);
+    let mailbox_addr = cave_addr.wrapping_add(CAVE_SIZE as u32);
+
+    encode_arm_branch(hook_addr, cave_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, req_change_tab_addr, true).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, resume_addr, false).ok_or("branch-range")?;
+
+    Ok(FieldHookSites {
+        hook_addr,
+        resume_addr,
+        req_change_tab_addr,
+        cave_addr,
+        mailbox_addr,
+    })
+}
+
+pub fn scan_dllfield_hook(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Option<FieldHookSites> {
+    scan_dllfield_hook_diag(cro_base, cro_buf, seg1_addr).ok()
+}
+
+#[derive(Clone, Copy)]
+enum FixupKind {
+    CondBranch(u32, usize),
+    AbsBranch(u32, bool),
+    LdrLiteral(u32, usize),
+}
+
+/// Assembles the ARM32 `FieldMenu` trampoline placed at `sites.cave_addr`.
+pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<Vec<u32>> {
+    const L_CHK_SUBPROC: usize = 0;
+    const L_SUBPROC_NEED_PSS: usize = 1;
+    const L_CLEAR_BAD: usize = 2;
+    const L_DONE: usize = 3;
+    const L_LIT_MAILBOX: usize = 4;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(80);
+    let mut labels = [0usize; 5];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(12);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+    let emit_ldr_lit = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, rd, lbl| {
+        fixups.push((insns.len(), FixupKind::LdrLiteral(rd, lbl)));
+        insns.push(0);
+    };
+
+    // r1 = mailbox_addr
+    emit_ldr_lit(&mut insns, &mut fixups, 1, L_LIT_MAILBOX);
+    // heartbeat++ and field_menu_ptr = r4
+    insns.push(0xE591_2000); // ldr r2, [r1, #0]
+    insns.push(0xE282_2001); // add r2, r2, #1
+    insns.push(0xE581_2000); // str r2, [r1, #0]
+    insns.push(0xE581_4004); // str r4, [r1, #4]
+    // Pack state_pack = cur_tab | (cur_state << 8) | (unlocked << 16)
+    insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74]
+    insns.push(0xE5D4_20BC); // ldrb r2, [r4, #0xbc]
+    insns.push(0xE5D4_3075); // ldrb r3, [r4, #0x75]
+    insns.push(0xE180_0402); // orr r0, r0, r2, lsl #8
+    insns.push(0xE180_0803); // orr r0, r0, r3, lsl #16
+    insns.push(0xE581_0008); // str r0, [r1, #8]
+
+    // r3 = mailbox.cmd; if == 0 -> L_DONE
+    insns.push(0xE591_300C); // ldr r3, [r1, #0x0c]
+    insns.push(0xE353_0000); // cmp r3, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_DONE);
+
+    // cmd == 1: CMD_SET_TAB
+    insns.push(0xE353_0001); // cmp r3, #1
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CHK_SUBPROC); // bne L_CHK_SUBPROC
+    // Require cur_state (r2) in {1, 39, 41}
+    insns.push(0xE352_0001); // cmp r2, #1
+    insns.push(0x1352_0027); // cmpne r2, #39
+    insns.push(0x1352_0029); // cmpne r2, #41
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    // Consume cmd and ack_seq++
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
+    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE581_001C); // str r0, [r1, #0x1c]
+    // Call FieldMenu::RequestChangeTab(r0=r4, r1=mailbox.arg0)
+    insns.push(0xE92D_000A); // push {r1, r3} (8-byte aligned)
+    insns.push(0xE1A0_0004); // mov r0, r4
+    insns.push(0xE591_1010); // ldr r1, [r1, #0x10]
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.req_change_tab_addr, true)));
+    insns.push(0);
+    insns.push(0xE8BD_000A); // pop {r1, r3}
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+
+    // cmd == 2: CMD_PSS_SUBPROC
+    labels[L_CHK_SUBPROC] = insns.len();
+    insns.push(0xE353_0002); // cmp r3, #2
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CLEAR_BAD);
+    insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74] (cur_tab)
+    insns.push(0xE350_0002); // cmp r0, #2 (PSS?)
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SUBPROC_NEED_PSS);
+    // Require cur_state (r2) == 1 (PSS idle)
+    insns.push(0xE352_0001); // cmp r2, #1
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    // Consume cmd and ack_seq++
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
+    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE581_001C); // str r0, [r1, #0x1c]
+    // Apply arg0 (-> [r4+0xA4], optional [r4+0xAC]=arg2 if bit 0x8000 set) & arg1 (-> [r4+0xA8])
+    insns.push(0xE591_2010); // ldr r2, [r1, #0x10]
+    insns.push(0xE312_0902); // tst r2, #0x8000
+    insns.push(0x1591_0018); // ldrne r0, [r1, #0x18]
+    insns.push(0x1584_00AC); // strne r0, [r4, #0xac]
+    insns.push(0xE594_00A4); // ldr r0, [r4, #0xa4]
+    insns.push(0xE180_0002); // orr r0, r0, r2
+    insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
+    insns.push(0xE591_2014); // ldr r2, [r1, #0x14]
+    insns.push(0xE594_00A8); // ldr r0, [r4, #0xa8]
+    insns.push(0xE180_0002); // orr r0, r0, r2
+    insns.push(0xE584_00A8); // str r0, [r4, #0xa8]
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+
+    // Not on PSS tab yet: request switch to tab 2 while keeping cmd=2 pending
+    labels[L_SUBPROC_NEED_PSS] = insns.len();
+    insns.push(0xE352_0027); // cmp r2, #39
+    insns.push(0x1352_0029); // cmpne r2, #41
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    insns.push(0xE92D_000A); // push {r1, r3} (8-byte aligned)
+    insns.push(0xE1A0_0004); // mov r0, r4
+    insns.push(0xE3A0_1002); // mov r1, #2 (PSS tab)
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.req_change_tab_addr, true)));
+    insns.push(0);
+    insns.push(0xE8BD_000A); // pop {r1, r3}
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
+
+    labels[L_CLEAR_BAD] = insns.len();
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
+
+    labels[L_DONE] = insns.len();
+    insns.push(0xE5D4_10BC); // ldrb r1, [r4, #0xbc] (replaced instruction at hook_addr)
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.resume_addr, false)));
+    insns.push(0);
+
+    labels[L_LIT_MAILBOX] = insns.len();
+    insns.push(sites.mailbox_addr);
+
+    if insns.len() * 4 > CAVE_SIZE {
+        return None;
+    }
+
+    for (idx, kind) in fixups {
+        let src = sites.cave_addr.wrapping_add((idx * 4) as u32);
+        match kind {
+            FixupKind::CondBranch(cond, lbl) => {
+                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
+                insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
+            }
+            FixupKind::AbsBranch(dst, link) => {
+                insns[idx] = encode_arm_branch(src, dst, link)?;
+            }
+            FixupKind::LdrLiteral(rd, lbl) => {
+                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
+                let off = dst.checked_sub(src.wrapping_add(8))?;
+                if off >= 4096 || rd > 15 {
+                    return None;
+                }
+                insns[idx] = 0xE59F_0000 | (rd << 12) | off;
+            }
+        }
+    }
+
+    Some(insns)
+}
+
+pub struct FieldHook {
+    dllfield_base: Option<u32>,
+    sites: Option<FieldHookSites>,
+    installed: bool,
+    install_status: &'static str,
+    last_fallback_reason: &'static str,
+    last_heartbeat: u32,
+    frames_since_heartbeat: u8,
+    last_field_menu_ptr: u32,
+    last_cur_tab: u8,
+    last_cur_state: u8,
+    last_unlocked_tabs: u8,
+    last_ack_seq: u32,
+    pending_cmd_frames: u16,
+}
+
+impl Default for FieldHook {
+    fn default() -> Self {
+        Self {
+            dllfield_base: None,
+            sites: None,
+            installed: false,
+            install_status: "no-cro",
+            last_fallback_reason: "no-cro",
+            last_heartbeat: 0,
+            frames_since_heartbeat: 0,
+            last_field_menu_ptr: 0,
+            last_cur_tab: 0,
+            last_cur_state: 0,
+            last_unlocked_tabs: 0,
+            last_ack_seq: 0,
+            pending_cmd_frames: 0,
+        }
+    }
+}
+
+impl FieldHook {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    pub fn last_fallback_reason(&self) -> &'static str {
+        self.last_fallback_reason
+    }
+
+    pub fn is_field_menu_live(&self) -> bool {
+        self.installed
+            && self.frames_since_heartbeat <= 6
+            && (0x0010_0000..0x4000_0000).contains(&self.last_field_menu_ptr)
+    }
+
+    fn clear_module(&mut self) {
+        self.dllfield_base = None;
+        self.sites = None;
+        self.installed = false;
+        self.install_status = "no-cro";
+        self.last_heartbeat = 0;
+        self.frames_since_heartbeat = 0;
+        self.last_field_menu_ptr = 0;
+        self.last_cur_tab = 0;
+        self.last_cur_state = 0;
+        self.last_unlocked_tabs = 0;
+        self.last_ack_seq = 0;
+        self.pending_cmd_frames = 0;
+    }
+
+    fn read_u32(mem: &mut Memory, addr: u32) -> Option<u32> {
+        if !(0x0010_0000..0x4000_0000).contains(&addr) || !mem.is_readable(addr, 4) {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        mem.read_bytes(addr, &mut b);
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn mailbox_cmd_idle(&self, mem: &mut Memory) -> bool {
+        let Some(sites) = self.sites else {
+            return false;
+        };
+        if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
+            return false;
+        }
+        let mut b = [0u8; 4];
+        mem.read_bytes(sites.mailbox_addr + MB_CMD, &mut b);
+        u32::from_le_bytes(b) == CMD_NONE
+    }
+
+    fn check_ready(&mut self, mem: &mut Memory) -> bool {
+        if !self.installed {
+            self.last_fallback_reason = self.install_status;
+            return false;
+        }
+        if !self.is_field_menu_live() {
+            self.last_fallback_reason = if self.frames_since_heartbeat > 6 {
+                "fm-idle"
+            } else {
+                "no-fm"
+            };
+            return false;
+        }
+        if !self.mailbox_cmd_idle(mem) {
+            self.last_fallback_reason = "cmd-busy";
+            return false;
+        }
+        true
+    }
+
+    fn write_mailbox(&mut self, mem: &mut Memory, cmd: u32, arg0: u32, arg1: u32, arg2: u32) -> bool {
+        let Some(sites) = self.sites else {
+            return false;
+        };
+        let mb = sites.mailbox_addr;
+        let ok = mem.write32_privileged(mb + MB_ARG0, arg0)
+            && mem.write32_privileged(mb + MB_ARG1, arg1)
+            && mem.write32_privileged(mb + MB_ARG2, arg2)
+            && mem.write32_privileged(mb + MB_CMD, cmd);
+        if ok {
+            self.pending_cmd_frames = 0;
+        }
+        ok
+    }
+
+    /// Installs the `DllField.cro` `FieldMenu` hook once when `DllField` loads.
+    /// Returns `Some(("DllField", cro_base))` when code memory changed so AOT can refresh.
+    pub fn sync_before_frame(&mut self, system: &mut System) -> Option<(String, u32)> {
+        let dllfield = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllField"))
+            .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+
+        let Some((cro_base, cro_size, seg1_addr)) = dllfield else {
+            self.clear_module();
+            return None;
+        };
+
+        if self.dllfield_base == Some(cro_base) {
+            return None;
+        }
+
+        self.clear_module();
+        self.dllfield_base = Some(cro_base);
+
+        let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+        let sites = match scan_dllfield_hook_diag(cro_base, &cro_buf, seg1_addr) {
+            Ok(s) => s,
+            Err(reason) => {
+                self.install_status = reason;
+                log::info!(
+                    "PokeZPatcher: DllField.cro at 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}, seg1={seg1_addr:?}) FieldMenu hook scan failed ({reason}); using macro fallback",
+                    cro_buf.len()
+                );
+                return None;
+            }
+        };
+        let Some(trampoline) = build_field_trampoline(&sites) else {
+            self.install_status = "bad-trampoline";
+            return None;
+        };
+        let Some(branch_word) = encode_arm_branch(sites.hook_addr, sites.cave_addr, false) else {
+            self.install_status = "bad-branch";
+            return None;
+        };
+        if !system.memory.is_writable(sites.cave_addr, TOTAL_CAVE_BYTES as u32) {
+            self.install_status = "not-writable";
+            return None;
+        }
+        if Self::read_u32(&mut system.memory, sites.hook_addr)
+            != Some(FM_UPDATE_SIG[FM_UPDATE_HOOK_OFFSET / 4].0)
+        {
+            self.install_status = "hook-mismatch";
+            return None;
+        }
+
+        let mut ok = true;
+        for (i, &w) in trampoline.iter().enumerate() {
+            ok &= system
+                .memory
+                .write32_privileged(sites.cave_addr.wrapping_add((i * 4) as u32), w);
+        }
+        for i in 0..(MAILBOX_SIZE / 4) {
+            ok &= system
+                .memory
+                .write32_privileged(sites.mailbox_addr.wrapping_add((i * 4) as u32), 0);
+        }
+        ok &= system.memory.write32_privileged(sites.hook_addr, branch_word);
+
+        if !ok {
+            self.install_status = "write-fail";
+            return None;
+        }
+
+        self.sites = Some(sites);
+        self.installed = true;
+        self.install_status = "installed";
+        log::info!(
+            "PokeZPatcher: installed DllField FieldMenu hook at 0x{:08X} (req_tab=0x{:08X}, cave=0x{:08X})",
+            sites.hook_addr,
+            sites.req_change_tab_addr,
+            sites.cave_addr,
+        );
+        Some(("DllField".to_owned(), cro_base))
+    }
+
+    /// Reads the `FieldMenu` heartbeat and clears stale pending mailbox commands if unconsumed.
+    pub fn sync_after_frame(&mut self, mem: &mut Memory) {
+        if !self.installed {
+            return;
+        }
+        let Some(sites) = self.sites else {
+            return;
+        };
+        if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
+            return;
+        }
+        let mut raw = [0u8; MAILBOX_SIZE];
+        mem.read_bytes(sites.mailbox_addr, &mut raw);
+        let heartbeat = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let fm_ptr = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        let state_pack = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let cmd = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+        let ack_seq = u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap());
+
+        if heartbeat != self.last_heartbeat {
+            self.last_heartbeat = heartbeat;
+            self.frames_since_heartbeat = 0;
+            self.last_field_menu_ptr = fm_ptr;
+            self.last_cur_tab = (state_pack & 0xFF) as u8;
+            self.last_cur_state = ((state_pack >> 8) & 0xFF) as u8;
+            self.last_unlocked_tabs = ((state_pack >> 16) & 0xFF) as u8;
+        } else {
+            self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
+        }
+
+        if ack_seq != self.last_ack_seq {
+            self.last_ack_seq = ack_seq;
+        }
+
+        if cmd != CMD_NONE {
+            self.pending_cmd_frames = self.pending_cmd_frames.saturating_add(1);
+            if self.pending_cmd_frames > 90 {
+                mem.write32_privileged(sites.mailbox_addr + MB_CMD, CMD_NONE);
+                self.pending_cmd_frames = 0;
+            }
+        } else {
+            self.pending_cmd_frames = 0;
+        }
+    }
+
+    /// Maps `sheet3_mode` (`1=PSS`, `2=Amie`, `3=SuperTraining`) to `DllField` tab ID and switches directly.
+    pub fn try_set_subscreen_tab(&mut self, mem: &mut Memory, sheet3_mode: u8) -> DirectResult {
+        let (target_tab, label) = match sheet3_mode {
+            1 => (2u8, "[HOOK] Direct PSS"),
+            2 => (3u8, "[HOOK] Direct Pokémon-Amie"),
+            3 => (1u8, "[HOOK] Direct Super Training"),
+            _ => {
+                self.last_fallback_reason = "bad-tab";
+                return DirectResult::Fallback;
+            }
+        };
+        if !self.check_ready(mem) {
+            return DirectResult::Fallback;
+        }
+        if self.last_unlocked_tabs != 0
+            && (self.last_unlocked_tabs & (1 << (target_tab - 1))) == 0
+        {
+            return DirectResult::Handled(Some("That feature isn't unlocked yet!"));
+        }
+        if self.last_cur_tab == target_tab {
+            return DirectResult::Handled(Some(label));
+        }
+        if !matches!(self.last_cur_state, 1 | 39 | 41) {
+            self.last_fallback_reason = "tab-busy";
+            return DirectResult::Fallback;
+        }
+        if self.write_mailbox(mem, CMD_SET_TAB, target_tab as u32, 0, 0) {
+            DirectResult::Handled(Some(label))
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+
+    /// Launches offline PSS subprocs directly (`60=Menu`, `61=O-Powers`, `63=Profile`, `64=Settings`).
+    pub fn try_pss_subproc(&mut self, mem: &mut Memory, ui_act: u32) -> DirectResult {
+        let (a4_mask, a8_mask, ac_val, label) = match ui_act {
+            60 => (0x0000_8000u32, 0u32, 0u32, "[HOOK] Direct PSS Menu"),
+            61 => (0x0000_0800u32, 0u32, 0u32, "[HOOK] Direct O-Powers"),
+            63 => (0u32, 0x0000_8000u32, 0u32, "[HOOK] Direct PSS Profile"),
+            64 => (0x8000_0000u32, 0u32, 0u32, "[HOOK] Direct PSS Settings"),
+            _ => {
+                self.last_fallback_reason = "bad-pss-act";
+                return DirectResult::Fallback;
+            }
+        };
+        if !self.check_ready(mem) {
+            return DirectResult::Fallback;
+        }
+        if !matches!(self.last_cur_state, 1 | 39 | 41) {
+            self.last_fallback_reason = "pss-busy";
+            return DirectResult::Fallback;
+        }
+        if self.write_mailbox(mem, CMD_PSS_SUBPROC, a4_mask, a8_mask, ac_val) {
+            DirectResult::Handled(Some(label))
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleSkipSites {
+    pub movie_branch_addr: u32,
+    pub movie_branch_insn: u32,
+    pub title_mov_addr: u32,
+}
+
+pub fn scan_dlltitle_skip(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Option<TitleSkipSites> {
+    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr).ok()?;
+    let movie_rel = find_masked_sig(cro_buf, code_rel, text_limit, &TITLE_MOVIE_SIG)?;
+    let search_end = (movie_rel + 0x100).min(text_limit);
+    let finish_rel = find_masked_sig(
+        cro_buf,
+        movie_rel + 0x20,
+        search_end,
+        &TITLE_MOVIE_FINISH_SIG,
+    )?;
+    let title_rel = find_masked_sig(cro_buf, code_rel, text_limit, &TITLE_PROC_SIG)?;
+
+    let movie_branch_addr = cro_base.wrapping_add((movie_rel + 0x08) as u32);
+    let finish_addr = cro_base.wrapping_add(finish_rel as u32);
+    let movie_branch_insn = encode_arm_branch(movie_branch_addr, finish_addr, false)?;
+    let title_mov_addr = cro_base.wrapping_add((title_rel + 0x08) as u32);
+
+    Some(TitleSkipSites {
+        movie_branch_addr,
+        movie_branch_insn,
+        title_mov_addr,
+    })
+}
+
+pub fn scan_dllstartmenu_skip(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Option<u32> {
+    let (code_rel, text_limit) = cro_text_bounds(cro_base, cro_buf, seg1_addr).ok()?;
+    let upd_rel = find_masked_sig(cro_buf, code_rel, text_limit, &START_MENU_UPDATE_SIG)?;
+    Some(cro_base.wrapping_add(upd_rel as u32))
+}
+
+#[derive(Default)]
+pub struct BootSkipHook {
+    enabled: bool,
+    patched_title_base: Option<u32>,
+    patched_start_base: Option<u32>,
+    pending_toast: Option<String>,
+}
+
+impl BootSkipHook {
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.patched_title_base = None;
+            self.patched_start_base = None;
+            self.pending_toast = None;
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn take_toast(&mut self) -> Option<String> {
+        self.pending_toast.take()
+    }
+
+    pub fn sync_before_frame(&mut self, system: &mut System) -> Vec<(String, u32)> {
+        let mut dirty = Vec::new();
+        if !self.enabled {
+            return dirty;
+        }
+        // Disarm once the overworld has loaded so soft resets don't unexpectedly auto-skip.
+        if system
+            .cro
+            .modules
+            .iter()
+            .any(|m| m.name.eq_ignore_ascii_case("DllField"))
+        {
+            self.enabled = false;
+            return dirty;
+        }
+
+        let dlltitle = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllTitle"))
+            .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+        if let Some((cro_base, cro_size, seg1_addr)) = dlltitle {
+            if self.patched_title_base != Some(cro_base) {
+                self.patched_title_base = Some(cro_base);
+                let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+                if let Some(sites) = scan_dlltitle_skip(cro_base, &cro_buf, seg1_addr) {
+                    if system.memory.is_writable(sites.movie_branch_addr, 4)
+                        && system.memory.is_writable(sites.title_mov_addr, 4)
+                    {
+                        let ok = system
+                            .memory
+                            .write32_privileged(sites.movie_branch_addr, sites.movie_branch_insn)
+                            && system
+                                .memory
+                                .write32_privileged(sites.title_mov_addr, 0xE3A0_0002); // mov r0, #2
+                        if ok {
+                            log::info!(
+                                "PokeZPatcher: fast-boot skipped DllTitle at 0x{cro_base:08X} (movie=0x{:08X}, title=0x{:08X})",
+                                sites.movie_branch_addr,
+                                sites.title_mov_addr
+                            );
+                            dirty.push(("DllTitle".to_owned(), cro_base));
+                        }
+                    }
+                }
+            }
+        }
+
+        let dllstart = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllStartMenu"))
+            .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+        if let Some((cro_base, cro_size, seg1_addr)) = dllstart {
+            if self.patched_start_base != Some(cro_base) {
+                self.patched_start_base = Some(cro_base);
+                let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+                if let Some(patch_addr) = scan_dllstartmenu_skip(cro_base, &cro_buf, seg1_addr) {
+                    let byte_len = (START_MENU_CONTINUE_PATCH.len() * 4) as u32;
+                    if system.memory.is_writable(patch_addr, byte_len) {
+                        let mut ok = true;
+                        for (i, &w) in START_MENU_CONTINUE_PATCH.iter().enumerate() {
+                            ok &= system
+                                .memory
+                                .write32_privileged(patch_addr.wrapping_add((i * 4) as u32), w);
+                        }
+                        if ok {
+                            log::info!(
+                                "PokeZPatcher: fast-boot skipped DllStartMenu Continue at 0x{patch_addr:08X}"
+                            );
+                            self.pending_toast = Some("[HOOK] Fast Boot → Overworld".to_owned());
+                            dirty.push(("DllStartMenu".to_owned(), cro_base));
+                        }
+                    }
+                }
+            }
+        }
+
+        dirty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn make_synthetic_dllfield(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32) {
+        let code_rel = 0x180usize;
+        let seg1_rel = 0xEE000usize;
+        let code_size = 0x10CE80usize;
+        let total = align_up(code_rel + code_size, 0x1000) + 0x1000;
+        let mut buf = vec![0u8; total];
+        write_u32_le(&mut buf, 0x80, CRO_MAGIC);
+        write_u32_le(&mut buf, 0xB0, base.wrapping_add(code_rel as u32));
+        write_u32_le(&mut buf, 0xB4, code_size as u32);
+        write_u32_le(&mut buf, seg1_rel, 0x1234_5678);
+        write_u32_le(&mut buf, 0xED05C, 0xE12F_FF1E);
+
+        let upd_off = code_rel + 0x0C_6B20;
+        let tab_off = code_rel + 0x07_5CE0;
+        if with_sigs {
+            for (i, &(w, _)) in FM_UPDATE_SIG.iter().enumerate() {
+                write_u32_le(&mut buf, upd_off + i * 4, w);
+            }
+            for (i, &(w, _)) in FM_REQ_TAB_SIG.iter().enumerate() {
+                write_u32_le(&mut buf, tab_off + i * 4, w);
+            }
+        }
+        (
+            buf,
+            base + (upd_off + FM_UPDATE_HOOK_OFFSET) as u32,
+            base + tab_off as u32,
+        )
+    }
+
+    #[test]
+    fn scans_dllfield_and_builds_verified_trampoline() {
+        let base = 0x0070_0000u32;
+        let (buf, hook, req_tab) = make_synthetic_dllfield(base, true);
+        let sites = scan_dllfield_hook(base, &buf, Some(base + 0x000E_E000))
+            .expect("should match FieldMenu Update & RequestChangeTab sigs and cave");
+        assert_eq!(sites.hook_addr, hook);
+        assert_eq!(sites.resume_addr, hook + 4);
+        assert_eq!(sites.req_change_tab_addr, req_tab);
+        assert_eq!(sites.cave_addr, base + 0x000E_D060);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D1E0);
+
+        let words = build_field_trampoline(&sites).expect("trampoline builds cleanly");
+        assert!(words.len() * 4 <= CAVE_SIZE);
+        assert_eq!(words[words.len() - 1], sites.mailbox_addr);
+        assert_eq!(words[words.len() - 3], 0xE5D4_10BC);
+        let ret_idx = words.len() - 2;
+        assert_eq!(
+            decode_arm_branch_target(sites.cave_addr + (ret_idx as u32) * 4, words[ret_idx]),
+            sites.resume_addr
+        );
+        let bl_targets: Vec<u32> = words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(sites.cave_addr + (i as u32) * 4, w))
+            .collect();
+        assert_eq!(
+            bl_targets,
+            vec![sites.req_change_tab_addr, sites.req_change_tab_addr]
+        );
+    }
+
+    #[test]
+    fn scans_dlltitle_and_dllstartmenu_skip_sites() {
+        let base = 0x0050_0000u32;
+        let mut title_buf = vec![0u8; 0x20000];
+        write_u32_le(&mut title_buf, 0x80, CRO_MAGIC);
+        write_u32_le(&mut title_buf, 0xB0, base + 0x180);
+        write_u32_le(&mut title_buf, 0xB4, 0x1CE80);
+        for (i, &(w, _)) in TITLE_MOVIE_SIG.iter().enumerate() {
+            write_u32_le(&mut title_buf, 0x16904 + i * 4, w);
+        }
+        for (i, &(w, _)) in TITLE_MOVIE_FINISH_SIG.iter().enumerate() {
+            write_u32_le(&mut title_buf, 0x169AC + i * 4, w);
+        }
+        for (i, &(w, _)) in TITLE_PROC_SIG.iter().enumerate() {
+            write_u32_le(&mut title_buf, 0x17A80 + i * 4, w);
+        }
+        let ts = scan_dlltitle_skip(base, &title_buf, Some(base + 0x1D000))
+            .expect("should find DllTitle movie and title skip sites");
+        assert_eq!(ts.movie_branch_addr, base + 0x1690C);
+        assert_eq!(
+            decode_arm_branch_target(ts.movie_branch_addr, ts.movie_branch_insn),
+            base + 0x169AC
+        );
+        assert_eq!(ts.title_mov_addr, base + 0x17A88);
+
+        let mut start_buf = vec![0u8; 0x4000];
+        write_u32_le(&mut start_buf, 0x80, CRO_MAGIC);
+        write_u32_le(&mut start_buf, 0xB0, base + 0x180);
+        write_u32_le(&mut start_buf, 0xB4, 0x2000);
+        for (i, &(w, _)) in START_MENU_UPDATE_SIG.iter().enumerate() {
+            write_u32_le(&mut start_buf, 0x1890 + i * 4, w);
+        }
+        assert_eq!(
+            scan_dllstartmenu_skip(base, &start_buf, Some(base + 0x2000)),
+            Some(base + 0x1890)
+        );
+    }
+
+    #[test]
+    fn field_hook_unhooked_falls_back() {
+        let mut hook = FieldHook::default();
+        let mut mem = Memory::new(false, 0);
+        assert!(!hook.is_field_menu_live());
+        assert_eq!(hook.try_set_subscreen_tab(&mut mem, 1), DirectResult::Fallback);
+        assert_eq!(hook.last_fallback_reason(), "no-cro");
+        assert_eq!(hook.try_pss_subproc(&mut mem, 61), DirectResult::Fallback);
+        assert_eq!(hook.last_fallback_reason(), "no-cro");
+    }
+}

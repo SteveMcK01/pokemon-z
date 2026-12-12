@@ -9,6 +9,7 @@
 
 use crate::one_screen::{live_cro_flags, CRO_FLAG_TOWN_MAP};
 use crate::pokexy_battle_hook::{BattleHook, DirectResult};
+use crate::pokexy_field_hook::FieldHook;
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{
     species_field_hm_mask, FIELD_BIT_CUT, FIELD_BIT_DIG, FIELD_BIT_FLASH, FIELD_BIT_FLY,
@@ -573,6 +574,7 @@ impl FieldAndBattleController {
         &mut self,
         mem: &mut Memory,
         battle_hook: &mut BattleHook,
+        field_hook: &mut FieldHook,
         cfg: &PokeZConfig,
         in_battle: bool,
         raw_bottom_visible: bool,
@@ -1011,16 +1013,33 @@ impl FieldAndBattleController {
                     crate::one_screen::request_raw_bottom(true);
                     let mode = (ui_act - 47) as u8; // 48->1 (PSS), 49->2 (Amie), 50->3 (SuperTrainingHub)
                     crate::one_screen::request_sheet3_mode(mode);
-                    crate::one_screen::request_subscreen_tab_sync(mode);
+                    let label = match ui_act {
+                        48 => "PSS",
+                        49 => "Pokémon-Amie",
+                        _ => "Super Training Hub",
+                    };
                     if was_x_open || in_submenu {
+                        crate::one_screen::request_subscreen_tab_sync(mode);
                         self.macro_queue.clear();
                         self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                        toast = Some(format!("[MACRO: submenu-open] Opening {label}…"));
+                    } else {
+                        match field_hook.try_set_subscreen_tab(mem, mode) {
+                            DirectResult::Handled(msg) => {
+                                toast = msg.map(str::to_owned);
+                            }
+                            DirectResult::HandledMsg(msg) => {
+                                toast = Some(msg);
+                            }
+                            DirectResult::Fallback => {
+                                crate::one_screen::request_subscreen_tab_sync(mode);
+                                toast = Some(format!(
+                                    "[MACRO: {}] Opening {label}…",
+                                    field_hook.last_fallback_reason()
+                                ));
+                            }
+                        }
                     }
-                    toast = Some(match ui_act {
-                        48 => "Opening Offline PSS…".to_owned(),
-                        49 => "Opening Pokémon-Amie…".to_owned(),
-                        _ => "Opening Super Training Hub…".to_owned(),
-                    });
                 }
                 53 => {
                     crate::one_screen::request_sheet3_mode(0);
@@ -1061,25 +1080,40 @@ impl FieldAndBattleController {
                     self.macro_queue.extend(build_touch_tap_macro((288, 178)));
                     toast = Some("Returning to Super Training…".to_owned());
                 }
-                60 => {
-                    self.enqueue_touch_tap(160, 14);
-                    toast = Some("Opening PSS Menu…".to_owned());
-                }
-                61 => {
-                    crate::one_screen::request_pss_shortcut(1);
-                    toast = Some("Opening O-Powers…".to_owned());
+                60 | 61 | 63 | 64 => {
+                    match field_hook.try_pss_subproc(mem, ui_act) {
+                        DirectResult::Handled(msg) => {
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            let reason = field_hook.last_fallback_reason();
+                            match ui_act {
+                                60 => {
+                                    self.enqueue_touch_tap(160, 14);
+                                    toast = Some(format!("[MACRO: {reason}] Opening PSS Menu…"));
+                                }
+                                61 => {
+                                    crate::one_screen::request_pss_shortcut(1);
+                                    toast = Some(format!("[MACRO: {reason}] Opening O-Powers…"));
+                                }
+                                63 => {
+                                    crate::one_screen::request_pss_shortcut(3);
+                                    toast = Some(format!("[MACRO: {reason}] Opening PSS Profile…"));
+                                }
+                                _ => {
+                                    crate::one_screen::request_pss_shortcut(4);
+                                    toast = Some(format!("[MACRO: {reason}] Opening PSS Settings…"));
+                                }
+                            }
+                        }
+                    }
                 }
                 62 => {
                     crate::one_screen::request_pss_shortcut(2);
-                    toast = Some("Opening Holo Caster…".to_owned());
-                }
-                63 => {
-                    crate::one_screen::request_pss_shortcut(3);
-                    toast = Some("Opening PSS Profile…".to_owned());
-                }
-                64 => {
-                    crate::one_screen::request_pss_shortcut(4);
-                    toast = Some("Opening PSS Settings…".to_owned());
+                    toast = Some("[MACRO: holocaster-ext] Opening Holo Caster…".to_owned());
                 }
                 65 => {
                     self.enqueue_button_tap(PadState::B);
@@ -1157,11 +1191,11 @@ impl FieldAndBattleController {
                 }
                 _ => {}
             }
-            if toast.is_none()
+                if toast.is_none()
                 && self.macro_queue.len() > macro_len_before
                 && matches!(
                     ui_act,
-                    30..=32 | 40..=47 | 54..=55 | 58..=60 | 65..=69
+                    30..=32 | 40..=47 | 54..=55 | 58..=59 | 65..=69
                 )
             {
                 toast = Some("[MACRO] Running touch/button macro…".to_owned());
@@ -1275,15 +1309,16 @@ mod tests {
         let mut ctrl = FieldAndBattleController::default();
 
         let mut hook = BattleHook::default();
+        let mut fhook = FieldHook::default();
         request_ui_action(1);
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, false);
         assert!(ctrl.is_macro_busy());
         let first_len = ctrl.macro_queue.len();
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
 
         // A second battle command while the first macro is still running is ignored
         request_ui_action(22);
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.len(), first_len);
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
     }
@@ -1294,25 +1329,26 @@ mod tests {
         let mut mem = Memory::new(false, 0);
         let mut ctrl = FieldAndBattleController::default();
         let mut hook = BattleHook::default();
+        let mut fhook = FieldHook::default();
 
         // Standard Corner Cluster move without prior raw bottom screen -> no B reset
         request_ui_action(1);
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
         assert!(ctrl.macro_queue.front().unwrap().buttons.is_empty());
         ctrl.macro_queue.clear();
 
         // User reveals raw 3DS screen in battle, then returns to Corner Cluster
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, true);
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, true);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, false);
         request_ui_action(22);
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.front().unwrap().buttons, PadState::B);
 
         // Next battle action after reset is consumed does not prepend B again
         ctrl.macro_queue.clear();
         request_ui_action(2);
-        ctrl.sync_before_frame(&mut mem, &mut hook, &cfg, true, false);
+        ctrl.sync_before_frame(&mut mem, &mut hook, &mut fhook, &cfg, true, false);
         assert_eq!(ctrl.macro_queue.front().unwrap().touch, Some((160, 100)));
         assert!(ctrl.macro_queue.front().unwrap().buttons.is_empty());
     }
