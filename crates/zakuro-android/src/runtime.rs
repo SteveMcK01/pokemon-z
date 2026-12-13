@@ -1653,7 +1653,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             && !one_screen.bottom_visible(&pz_cfg)
             && win_aspect < 1.55
         {
-            (win_aspect / 0.770).clamp(5.0 / 3.0, 2.20)
+            (win_aspect / 0.771).clamp(5.0 / 3.0, 2.20)
         } else {
             win_aspect
         };

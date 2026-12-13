@@ -5051,22 +5051,22 @@ final class PokeZHudOverlay {
             LinearLayout walletCard = new LinearLayout(activity);
             walletCard.setOrientation(LinearLayout.VERTICAL);
             walletCard.setGravity(Gravity.CENTER);
-            walletCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+            walletCard.setPadding(dp(12), dp(12), dp(12), dp(12));
             walletCard.setBackground(PokeZTheme.glassPanel(activity, 0xff3b1907, 0xff281004, 0x99f59e0b, 1, 11));
-            walletCard.addView(txt("TRAINER WALLET", 11f, 0xfffbbf24, true));
-            TextView bigMoney = txt("₽" + String.format(Locale.US, "%,d", money), 19.5f, 0xfffef08a, true);
-            bigMoney.setPadding(0, dp(3), 0, dp(4));
+            walletCard.addView(txt("TRAINER WALLET", 13f, 0xfffbbf24, true));
+            TextView bigMoney = txt("₽" + String.format(Locale.US, "%,d", money), 24f, 0xfffef08a, true);
+            bigMoney.setPadding(0, dp(4), 0, dp(5));
             walletCard.addView(bigMoney);
             TextView sellHint = txt("Select an item on the left satchel, adjust quantity below, then press SELL (A).",
-                    12.5f, 0xfffde68a, false);
+                    14f, 0xfffde68a, false);
             sellHint.setGravity(Gravity.CENTER);
-            sellHint.setLineSpacing(dp(2), 1f);
+            sellHint.setLineSpacing(dp(3), 1f);
             walletCard.addView(sellHint);
             LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(-1, 0, 1f);
             wlp.bottomMargin = dp(10);
             rightDock.addView(walletCard, wlp);
 
-            TextView qHdr = txt("How many to sell?", 13f, 0xfffef3c7, true);
+            TextView qHdr = txt("How many to sell?", 14f, 0xfffef3c7, true);
             qHdr.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(-1, -2);
             qLp.bottomMargin = dp(8);
@@ -5079,9 +5079,9 @@ final class PokeZHudOverlay {
             int[] sActs = {68, 67, 66, 69};
             for (int i = 0; i < 4; i++) {
                 final int act = sActs[i];
-                TextView sb = txt(sLabels[i], 14.5f, 0xffffffff, true);
+                TextView sb = txt(sLabels[i], 15.5f, 0xffffffff, true);
                 sb.setGravity(Gravity.CENTER);
-                sb.setPadding(dp(4), dp(12), dp(4), dp(12));
+                sb.setPadding(dp(4), dp(14), dp(4), dp(14));
                 sb.setBackground(PokeZTheme.glossButton(activity, 0xffb45309, 0xff78350f, 0xfffde68a, 9));
                 sb.setOnClickListener(v -> PokeZCompanion.nativeUiAction(act));
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -5092,18 +5092,18 @@ final class PokeZHudOverlay {
             srLp.bottomMargin = dp(10);
             rightDock.addView(stepRow, srLp);
 
-            TextView primaryBtn = txt("SELL  (A)", 15f, 0xffffffff, true);
+            TextView primaryBtn = txt("SELL  (A)", 16f, 0xffffffff, true);
             primaryBtn.setGravity(Gravity.CENTER);
-            primaryBtn.setPadding(dp(12), dp(13), dp(12), dp(13));
+            primaryBtn.setPadding(dp(12), dp(14), dp(12), dp(14));
             primaryBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
             primaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
             LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
             pLp.bottomMargin = dp(8);
             rightDock.addView(primaryBtn, pLp);
 
-            TextView cancelBtn = txt("CANCEL  (B)", 13.5f, 0xfffef3c7, true);
+            TextView cancelBtn = txt("CANCEL  (B)", 14.5f, 0xfffef3c7, true);
             cancelBtn.setGravity(Gravity.CENTER);
-            cancelBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+            cancelBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
             cancelBtn.setBackground(PokeZTheme.glossButton(activity, 0xff57331d, 0xff381e0f, 0xfff59e0b, 10));
             cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
             rightDock.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
@@ -5149,16 +5149,16 @@ final class PokeZHudOverlay {
             LinearLayout boutiqueCard = new LinearLayout(activity);
             boutiqueCard.setOrientation(LinearLayout.VERTICAL);
             boutiqueCard.setGravity(Gravity.CENTER);
-            boutiqueCard.setPadding(dp(12), dp(10), dp(12), dp(10));
+            boutiqueCard.setPadding(dp(12), dp(12), dp(12), dp(12));
             boutiqueCard.setBackground(PokeZTheme.glassPanel(activity, 0xff491526, 0xff2d0b16, 0x99f59e0b, 1, 11));
-            boutiqueCard.addView(txt("KALOS BOUTIQUE FITTING", 11f, 0xfffbbf24, true));
-            TextView bigMoney = txt("₽" + String.format(Locale.US, "%,d", money), 19.5f, 0xfffef08a, true);
-            bigMoney.setPadding(0, dp(3), 0, dp(4));
+            boutiqueCard.addView(txt("KALOS BOUTIQUE FITTING", 13f, 0xfffbbf24, true));
+            TextView bigMoney = txt("₽" + String.format(Locale.US, "%,d", money), 24f, 0xfffef08a, true);
+            bigMoney.setPadding(0, dp(4), 0, dp(5));
             boutiqueCard.addView(bigMoney);
             TextView fitHint = txt("Select items on the left rack and check the fitting mirror above before trying on.",
-                    12.5f, 0xfffde68a, false);
+                    14f, 0xfffde68a, false);
             fitHint.setGravity(Gravity.CENTER);
-            fitHint.setLineSpacing(dp(2), 1f);
+            fitHint.setLineSpacing(dp(3), 1f);
             boutiqueCard.addView(fitHint);
             LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(-1, 0, 1f);
             bclp.bottomMargin = dp(10);
@@ -5171,9 +5171,9 @@ final class PokeZHudOverlay {
             int[] wActs = {66, 67, 70};
             for (int i = 0; i < 3; i++) {
                 final int act = wActs[i];
-                TextView wb = txt(wLabels[i], 13f, 0xfffef3c7, true);
+                TextView wb = txt(wLabels[i], 14f, 0xfffef3c7, true);
                 wb.setGravity(Gravity.CENTER);
-                wb.setPadding(dp(4), dp(12), dp(4), dp(12));
+                wb.setPadding(dp(4), dp(14), dp(4), dp(14));
                 wb.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff70243d, 0xff491526, 0xff2c0c17, 0xfff59e0b, 9));
                 wb.setOnClickListener(v -> PokeZCompanion.nativeUiAction(act));
                 LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -5184,18 +5184,18 @@ final class PokeZHudOverlay {
             nrLp.bottomMargin = dp(10);
             rightDock.addView(navRow, nrLp);
 
-            TextView primaryBtn = txt("TRY ON / EQUIP  (A)", 15f, 0xffffffff, true);
+            TextView primaryBtn = txt("TRY ON / EQUIP  (A)", 16f, 0xffffffff, true);
             primaryBtn.setGravity(Gravity.CENTER);
-            primaryBtn.setPadding(dp(12), dp(13), dp(12), dp(13));
+            primaryBtn.setPadding(dp(12), dp(14), dp(12), dp(14));
             primaryBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff38bdf8, 0xff0284c7, 0xff0c4a6e, 0xffbae6fd, 10));
             primaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
             LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
             pLp.bottomMargin = dp(8);
             rightDock.addView(primaryBtn, pLp);
 
-            TextView cancelBtn = txt("BACK  (B)", 13.5f, 0xfffef3c7, true);
+            TextView cancelBtn = txt("BACK  (B)", 14.5f, 0xfffef3c7, true);
             cancelBtn.setGravity(Gravity.CENTER);
-            cancelBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+            cancelBtn.setPadding(dp(12), dp(12), dp(12), dp(12));
             cancelBtn.setBackground(PokeZTheme.glossButton(activity, 0xff475569, 0xff334155, 0xfff59e0b, 10));
             cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
             rightDock.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
@@ -5216,24 +5216,92 @@ final class PokeZHudOverlay {
         LinearLayout botCard = new LinearLayout(activity);
         botCard.setOrientation(LinearLayout.HORIZONTAL);
         botCard.setGravity(Gravity.CENTER_VERTICAL);
-        botCard.setPadding(dp(14), dp(8), dp(14), dp(8));
+        botCard.setPadding(dp(16), dp(12), dp(16), dp(12));
         botCard.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 11));
 
-        TextView hintTv = txt(
-                isWardrobe
-                        ? "Boutique Catalog  ·  Live 3D Fitting Preview in Mirror"
-                        : isBerryFields
-                                ? "Route 7 Berry Fields  ·  Tap Berries or Mulch on Left"
-                                : isJuiceShoppe
-                                        ? "Lumiose Juice Shoppe  ·  Choose 2 Berries to Blend"
-                                        : "Poké Mart Satchel  ·  Tap Items & Adjust Sell Quantity",
-                13f, (isWardrobe || isSellItem) ? 0xfffef3c7 : (isBerryFields ? 0xffbbf7d0 : 0xffcbd5e1), true);
-        botCard.addView(hintTv, new LinearLayout.LayoutParams(0, -2, 1f));
-        botCard.addView(badge(isWardrobe ? "A: TRY ON" : (isSellItem ? "A: SELL" : "A: CONFIRM"), 0xff15803d));
-        TextView bTag = badge("B: BACK", isSellItem ? 0xff92400e : 0xff334155);
-        LinearLayout.LayoutParams btlp = new LinearLayout.LayoutParams(-2, -2);
-        btlp.setMarginStart(dp(6));
-        botCard.addView(bTag, btlp);
+        LinearLayout botInfoCluster = new LinearLayout(activity);
+        botInfoCluster.setOrientation(LinearLayout.HORIZONTAL);
+        botInfoCluster.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout iconTile = new LinearLayout(activity);
+        iconTile.setGravity(Gravity.CENTER);
+        iconTile.setPadding(dp(8), dp(8), dp(8), dp(8));
+        iconTile.setBackground(PokeZTheme.glassPanel(activity,
+                isSellItem ? 0xff451a03 : (isWardrobe ? 0xff491526 : 0xff1e293b),
+                isSellItem ? 0xff281004 : (isWardrobe ? 0xff2d0b16 : 0xff0f172a),
+                accentColor, 1, 12));
+        if (isSellItem) {
+            Bitmap bagBmp = PokeZTheme.optionalResBitmap(activity, "bag_satchel_kalos");
+            if (bagBmp != null) {
+                ImageView bagIv = new ImageView(activity);
+                bagIv.setImageBitmap(bagBmp);
+                bagIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                iconTile.addView(bagIv, new LinearLayout.LayoutParams(dp(32), dp(32)));
+            } else {
+                iconTile.addView(PokeZTheme.iconView(activity, PokeZTheme.ICON_BAG, 30, 0xfffef3c7));
+            }
+        } else if (isWardrobe) {
+            iconTile.addView(PokeZTheme.iconView(activity, PokeZTheme.ICON_HANGER, 30, 0xfffef3c7));
+        } else {
+            iconTile.addView(PokeZTheme.iconView(activity, PokeZTheme.ICON_BAG, 30, 0xffe2e8f0));
+        }
+        botInfoCluster.addView(iconTile, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+        LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setGravity(Gravity.CENTER_VERTICAL);
+        String botTitle = isWardrobe ? "Kalos Boutique Catalog"
+                : isSellItem ? "Poké Mart Satchel"
+                : isBerryFields ? "Route 7 Berry Fields"
+                : "Lumiose Juice Shoppe";
+        String botSub = isWardrobe ? "Browse garments above & inspect in the mirror"
+                : isSellItem ? "Tap items above & set sell quantity on the right"
+                : isBerryFields ? "Tap berries or mulch plots above to tend"
+                : "Choose two berries above to blend";
+        TextView botTitleTv = txt(botTitle, 16.5f,
+                (isWardrobe || isSellItem) ? 0xfffef3c7 : (isBerryFields ? 0xffbbf7d0 : 0xfff8fafc), true);
+        TextView botSubTv = txt(botSub, 13.5f,
+                (isWardrobe || isSellItem) ? 0xfffde68a : (isBerryFields ? 0xff86efac : 0xffcbd5e1), false);
+        botSubTv.setLineSpacing(dp(2), 1f);
+        botSubTv.setPadding(0, dp(2), 0, 0);
+        textCol.addView(botTitleTv);
+        textCol.addView(botSubTv);
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        tcLp.setMarginStart(dp(12));
+        botInfoCluster.addView(textCol, tcLp);
+        botCard.addView(botInfoCluster, new LinearLayout.LayoutParams(0, -1, 1.35f));
+
+        LinearLayout botActionCluster = new LinearLayout(activity);
+        botActionCluster.setOrientation(LinearLayout.HORIZONTAL);
+        botActionCluster.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView botPrimaryBtn = txt(isWardrobe ? "TRY ON  (A)" : (isSellItem ? "SELL  (A)" : "CONFIRM  (A)"),
+                15.5f, 0xffffffff, true);
+        botPrimaryBtn.setGravity(Gravity.CENTER);
+        botPrimaryBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        botPrimaryBtn.setBackground(isWardrobe
+                ? PokeZTheme.battleGlossCmd(activity, 0xff38bdf8, 0xff0284c7, 0xff0c4a6e, 0xffbae6fd, 10)
+                : PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
+        botPrimaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
+        botActionCluster.addView(botPrimaryBtn, new LinearLayout.LayoutParams(0, -1, 1.15f));
+
+        TextView botBackBtn = txt("BACK  (B)", 14.5f,
+                (isSellItem || isWardrobe) ? 0xfffef3c7 : 0xffe2e8f0, true);
+        botBackBtn.setGravity(Gravity.CENTER);
+        botBackBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        botBackBtn.setBackground(isSellItem
+                ? PokeZTheme.glossButton(activity, 0xff57331d, 0xff381e0f, 0xfff59e0b, 10)
+                : isWardrobe
+                        ? PokeZTheme.glossButton(activity, 0xff475569, 0xff334155, 0xfff59e0b, 10)
+                        : PokeZTheme.glossButton(activity, 0xff334155, 0xff1e293b, 0xff64748b, 10));
+        botBackBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+        LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(0, -1, 0.85f);
+        bbLp.setMarginStart(dp(8));
+        botActionCluster.addView(botBackBtn, bbLp);
+
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(0, -1, 0.95f);
+        acLp.setMarginStart(dp(12));
+        botCard.addView(botActionCluster, acLp);
         bottomRow.addView(botCard, new LinearLayout.LayoutParams(-1, -1));
         townMapBottomRoot.addView(bottomRow, new LinearLayout.LayoutParams(-1, -1));
 

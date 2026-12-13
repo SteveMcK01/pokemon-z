@@ -1233,7 +1233,12 @@ pub fn effective_display(
         let window_aspect = w / h;
         let top_aspect = out.top_width / 240.0;
         if in_battle && cfg.native_gen6_ui && window_aspect < top_aspect - 0.02 {
-            let top_size = ((0.770 * top_aspect / window_aspect) * 100.0)
+            let desired_w = (240.0 * (window_aspect / 0.771)).clamp(400.0, 440.0);
+            if desired_w > out.top_width {
+                out.top_width = desired_w;
+            }
+            let eff_top_aspect = out.top_width / 240.0;
+            let top_size = ((0.771 * eff_top_aspect / window_aspect) * 100.0 + 0.05)
                 .floor()
                 .clamp(70.0, 100.0) as i32;
             out.layout = Layout::Custom;
@@ -2129,6 +2134,14 @@ mod tests {
         let cam_places = crate::geometry::places(&battle_fold_cam, 1024, 773, false);
         assert!((cam_places[0].0.width - 1024.0).abs() < 0.01);
         assert!(cam_places[0].0.height <= 773.0 * 0.772);
+
+        // Battle on 1024x773 Fold inner display without dynamic aspect override fills 100% width & meets deckTop cleanly
+        let battle_fold_no_cam = effective_display(&base, 1024, 773, &cfg, false, None, SceneKind::Battle, false);
+        assert_eq!(battle_fold_no_cam.layout, Layout::Custom);
+        assert_eq!((battle_fold_no_cam.top_x, battle_fold_no_cam.top_y, battle_fold_no_cam.top_size), (0, 0, 100));
+        let no_cam_places = crate::geometry::places(&battle_fold_no_cam, 1024, 773, false);
+        assert!((no_cam_places[0].0.width - 1024.0).abs() < 0.01);
+        assert!(no_cam_places[0].0.height >= 773.0 * 0.768 && no_cam_places[0].0.height <= 773.0 * 0.772);
 
         // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
         let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, SceneKind::Battle, false);
