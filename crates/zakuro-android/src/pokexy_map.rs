@@ -218,7 +218,7 @@ fn mark_coll_stairs(
             let (x1, y1, z1) = (f32_at(cur + 16), f32_at(cur + 20), f32_at(cur + 24));
             let (x2, y2, z2) = (f32_at(cur + 32), f32_at(cur + 36), f32_at(cur + 40));
             let dy = y0.max(y1).max(y2) - y0.min(y1).min(y2);
-            if dy >= 8.0 && dy.is_finite() {
+            if dy >= 16.0 && dy.is_finite() {
                 let e1 = (x1 - x0, y1 - y0, z1 - z0);
                 let e2 = (x2 - x0, y2 - y0, z2 - z0);
                 let nx = e1.1 * e2.2 - e1.2 * e2.1;
@@ -227,7 +227,7 @@ fn mark_coll_stairs(
                 let ln = (nx * nx + ny * ny + nz * nz).sqrt();
                 if ln > 1e-3 {
                     let uny = (ny / ln).abs();
-                    if uny > 0.35 && uny < 0.985 {
+                    if uny > 0.35 && uny < 0.90 {
                         let minx = x0.min(x1).min(x2);
                         let maxx = x0.max(x1).max(x2);
                         let minz = z0.min(z1).min(z2);
@@ -244,7 +244,27 @@ fn mark_coll_stairs(
                                 if gx < gw && gy < gh {
                                     let idx = gy * gw + gx;
                                     if matches!(grid[idx], 1 | 23) {
-                                        grid[idx] = stair_tid;
+                                        let mut near_ledge = false;
+                                        for oy in -1isize..=1 {
+                                            for ox in -1isize..=1 {
+                                                let nx = gx as isize + ox;
+                                                let ny = gy as isize + oy;
+                                                if nx >= 0
+                                                    && nx < gw as isize
+                                                    && ny >= 0
+                                                    && ny < gh as isize
+                                                    && matches!(
+                                                        grid[(ny as usize) * gw + (nx as usize)],
+                                                        10..=13
+                                                    )
+                                                {
+                                                    near_ledge = true;
+                                                }
+                                            }
+                                        }
+                                        if !near_ledge {
+                                            grid[idx] = stair_tid;
+                                        }
                                     }
                                 }
                             }
@@ -479,29 +499,111 @@ fn classify_warp_with_zonedata(
         let end = start.checked_add(56)?;
         zd.get(start..end)
     });
+    let lower = dest_name.to_ascii_lowercase();
     if let Some(m) = dz_zd.and_then(zone_meta) {
         if m.mat == 49 || m.bgm0 == 16 {
             return ("Center", "Pokémon Center".to_owned());
         }
         if m.bgm0 == 17 {
-            let label = if dest_name.to_ascii_lowercase().contains("gym") {
+            let label = if lower.contains("gym") {
                 dest_name.to_owned()
             } else {
                 format!("{dest_name} Gym")
             };
-            return ("Gym", label);
+            let kind = if m.area == 62 || matches!(dest_zone, 55 | 56) {
+                "Gym:Santalune"
+            } else if m.area == 63 || dest_zone == 160 {
+                "Gym:Cyllage"
+            } else if m.area == 64 || dest_zone == 175 {
+                "Gym:Shalour"
+            } else if m.area == 65 || dest_zone == 191 {
+                "Gym:Coumarine"
+            } else if matches!(m.area, 66 | 155 | 158) || matches!(dest_zone, 77..=82) {
+                "Gym:Lumiose"
+            } else if m.area == 67 || dest_zone == 203 {
+                "Gym:Laverre"
+            } else if m.area == 68 || dest_zone == 215 {
+                "Gym:Anistar"
+            } else if m.area == 69 || dest_zone == 226 {
+                "Gym:Snowbelle"
+            } else {
+                "Gym"
+            };
+            return (kind, label);
+        }
+        if matches!(dest_zone, 246..=256) || lower.contains("league") {
+            return ("Landmark:League", dest_name.to_owned());
+        }
+        if matches!(dest_zone, 287..=302) || m.bgm0 == 15 || lower.contains("parfum palace") {
+            return ("Landmark:ParfumPalace", dest_name.to_owned());
+        }
+        if matches!(dest_zone, 181..=186) || m.bgm0 == 49 || lower.contains("tower of mastery") {
+            return ("Landmark:TowerOfMastery", dest_name.to_owned());
+        }
+        if matches!(dest_zone, 339..=342) || m.bgm0 == 65 || lower.contains("ball factory") {
+            return ("Landmark:PokeBallFactory", dest_name.to_owned());
+        }
+        if matches!(dest_zone, 320..=328) || m.bgm0 == 66 || lower.contains("power plant") {
+            return ("Landmark:PowerPlant", dest_name.to_owned());
+        }
+        if dest_zone == 274
+            || (m.area == 152 && m.bgm0 == 44)
+            || m.area == 90
+            || dest_zone == 48
+            || lower.contains("fossil lab")
+        {
+            return ("Landmark:FossilLab", dest_name.to_owned());
+        }
+        if dest_zone == 245 || lower.contains("battle maison") {
+            return ("Landmark:BattleMaison", "Battle Maison".to_owned());
+        }
+        if dest_zone == 265 || lower.contains("battle chateau") {
+            return ("Landmark:BattleChateau", "Battle Chateau".to_owned());
+        }
+        if m.area == 143 || dest_zone == 49 || lower.contains("aquarium") {
+            return ("Unique:Aquarium", dest_name.to_owned());
+        }
+        if m.area == 144 || dest_zone == 62 || lower.contains("trainer's school") {
+            return ("Unique:TrainersSchool", "Trainer's School".to_owned());
+        }
+        if matches!(m.area, 87 | 88)
+            || matches!(dest_zone, 14..=16)
+            || lower.contains("shabboneau")
+        {
+            return ("Unique:ShabboneauCastle", dest_name.to_owned());
         }
         if m.area == 73 || m.bgm0 == 38 {
             return ("Mart", "Boutique".to_owned());
         }
         if m.area == 72 || m.bgm0 == 39 {
-            return ("Mart", "Coiffure Clips".to_owned());
+            return ("Store:CoiffureClips", "Coiffure Clips".to_owned());
         }
         if m.area == 99 || m.bgm0 == 69 {
-            return ("Mart", "Café / Shop".to_owned());
+            return ("Store:Cafe", dest_name.to_owned());
+        }
+        if m.area == 119 || matches!(dest_zone, 104..=106) {
+            return ("Store:BattleInstitute", "Battle Institute".to_owned());
+        }
+        if m.area == 140 || dest_zone == 135 {
+            return ("Store:PRVideo", "PR Video Studio".to_owned());
+        }
+        if m.area == 149 || dest_zone == 257 {
+            return ("Store:FriendSafari", "Friend Safari".to_owned());
+        }
+        if lower.contains("juice shoppe") {
+            return ("Store:JuiceShoppe", dest_name.to_owned());
+        }
+        if m.area == 159 || matches!(dest_zone, 139 | 188) || lower.contains("station") {
+            return ("Store:Station", dest_name.to_owned());
+        }
+        if m.bgm0 == 133 || matches!(m.area, 93 | 94 | 100 | 102) || lower.contains("hotel") {
+            if lower.contains("lost hotel") {
+                return ("Unique:LostHotel", dest_name.to_owned());
+            }
+            return ("Store:Hotel", dest_name.to_owned());
         }
         if m.bgm0 == 71 || m.mat == 124 || m.mat == 125 {
-            let label = if dest_name.to_ascii_lowercase().contains("gate") {
+            let label = if lower.contains("gate") {
                 dest_name.to_owned()
             } else {
                 format!("{dest_name} Gate")
@@ -511,6 +613,40 @@ fn classify_warp_with_zonedata(
         if m.bgm0 == 18 || m.area == 101 {
             return ("Lab", "Sycamore Pokémon Lab".to_owned());
         }
+    }
+
+    if lower.contains("windmill") {
+        return ("Unique:Windmill", dest_name.to_owned());
+    }
+    if lower.contains("lost hotel") {
+        return ("Unique:LostHotel", dest_name.to_owned());
+    }
+    if lower.contains("museum") {
+        return ("Unique:Museum", dest_name.to_owned());
+    }
+    if lower.contains("scary house") {
+        return ("Unique:ScaryHouse", dest_name.to_owned());
+    }
+    if lower.contains("sundial") {
+        return ("Unique:Sundial", dest_name.to_owned());
+    }
+    if lower.contains("aquarium") {
+        return ("Unique:Aquarium", dest_name.to_owned());
+    }
+    if lower.contains("trainer's school") {
+        return ("Unique:TrainersSchool", dest_name.to_owned());
+    }
+    if lower.contains("shabboneau") {
+        return ("Unique:ShabboneauCastle", dest_name.to_owned());
+    }
+    if lower.contains("juice shoppe") {
+        return ("Store:JuiceShoppe", dest_name.to_owned());
+    }
+    if lower.contains("battle institute") {
+        return ("Store:BattleInstitute", dest_name.to_owned());
+    }
+    if lower.contains("friend safari") {
+        return ("Store:FriendSafari", dest_name.to_owned());
     }
 
     let name_kind = classify_warp_kind(dest_name);
@@ -1013,10 +1149,18 @@ pub fn extract_zone_map_from_garcs_centered(
     // Paint green lawn foundations (19) matching true outdoor building footprints
     if !cur_is_indoor {
         for w in &warps {
-            let (rx, ry_top) = match w.kind {
-                "Center" | "Mart" | "Gate" | "Lab" => (2isize, -3isize),
-                "Door" | "Gym" => (3isize, -4isize),
-                _ => continue,
+            let (rx, ry_top) = if matches!(w.kind, "Center" | "Mart" | "Gate" | "Lab")
+                || w.kind.starts_with("Store:")
+            {
+                (2isize, -3isize)
+            } else if w.kind == "Door"
+                || w.kind.starts_with("Gym")
+                || w.kind.starts_with("Landmark:")
+                || w.kind.starts_with("Unique:")
+            {
+                (3isize, -4isize)
+            } else {
+                continue;
             };
             let lwx = w.x.floor() as isize - base_tile_x as isize;
             let lwy = w.y.floor() as isize - base_tile_y as isize;
@@ -1031,6 +1175,31 @@ pub fn extract_zone_map_from_garcs_centered(
                         }
                     }
                 }
+            }
+        }
+        if zone_id == 53 {
+            let lcx = 443isize - base_tile_x as isize;
+            let lcy = 569isize - base_tile_y as isize;
+            if lcx >= 0 && lcx < gw as isize && lcy >= 0 && lcy < gh as isize {
+                for dy in -3isize..=0isize {
+                    for dx in -2isize..=2isize {
+                        let gx = lcx + dx;
+                        let gy = lcy + dy;
+                        if gx >= 0 && gx < gw as isize && gy >= 0 && gy < gh as isize {
+                            let cell = &mut grid[(gy as usize) * gw + (gx as usize)];
+                            if matches!(*cell, 0 | 2) {
+                                *cell = 19;
+                            }
+                        }
+                    }
+                }
+                npcs.push(MapPoint {
+                    x: 443,
+                    y: 569,
+                    kind: "BgBldg",
+                    model: 8,
+                    script: 0,
+                });
             }
         }
     }
@@ -1409,7 +1578,7 @@ mod tests {
         );
         assert_eq!(
             classify_warp_with_zonedata(2, "Santalune City", 1, "Santalune City", Some(&master)),
-            ("Gym", "Santalune City Gym".to_owned())
+            ("Gym:Santalune", "Santalune City Gym".to_owned())
         );
         assert_eq!(
             classify_warp_with_zonedata(3, "Santalune City", 1, "Santalune City", Some(&master)),
@@ -1455,13 +1624,20 @@ mod tests {
         push_tri(&mut coll, [[-108.0, 0.0, -288.0], [-72.0, 0.0, -288.0], [-72.0, 0.0, -252.0]]);
         // Vertical wall (ignored: uny == 0)
         push_tri(&mut coll, [[-54.0, 0.0, -288.0], [-54.0, 36.0, -288.0], [-54.0, 36.0, -252.0]]);
+        // Shallow ledge bevel (ignored: dy = 9.0 < 16.0 and uny = 0.95 >= 0.90)
+        push_tri(&mut coll, [[-36.0, 0.0, -288.0], [-36.0, 9.0, -252.0], [0.0, 9.0, -252.0]]);
+        // Sloped triangle adjacent to a jumpable ledge tile (10) (ignored)
+        push_tri(&mut coll, [[36.0, 0.0, -288.0], [72.0, 36.0, -288.0], [72.0, 36.0, -252.0]]);
 
         let mut grid = vec![1u8; 40 * 40];
+        grid[5 * 40 + 23] = 10; // jumpable ledge next to x=22..23, z=4..5
         mark_coll_stairs(&coll, &mut grid, 40, 40, 0, 0);
         assert_eq!(grid[4 * 40 + 11], 22);
         assert_eq!(grid[5 * 40 + 12], 22);
         assert_eq!(grid[4 * 40 + 14], 1);
         assert_eq!(grid[4 * 40 + 17], 1);
+        assert_eq!(grid[4 * 40 + 18], 1);
+        assert_eq!(grid[4 * 40 + 22], 1);
 
         // Synthetic 40x40 Santalune plaza with 1x1 lamp post (10,10), 3x3 fountain ringed by mosaic (28,0,0,0),
         // plus Billboard (w=2, h=1) and Sign (w=1, h=1) furniture

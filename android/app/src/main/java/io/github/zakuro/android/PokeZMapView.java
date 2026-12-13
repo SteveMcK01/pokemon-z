@@ -12,6 +12,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import org.json.JSONArray;
@@ -112,24 +113,33 @@ final class PokeZMapView extends View {
     private Bitmap bmpIcons;
     private Bitmap bmpBuildings;
     private Bitmap bmpProps;
+    private Bitmap bmpDirtEdges;
+    private Bitmap bmpGyms;
+    private Bitmap bmpStorefronts;
+    private Bitmap bmpLandmarks;
+    private Bitmap bmpUnique;
+    private Bitmap bmpBgBuildings;
+    private final HashMap<Long, Rect> cellCropCache = new HashMap<>();
 
     private static final class Poi {
         final float x, y;
         final String kind, label;
         final int color;
         final int span;
+        final int model;
 
         Poi(float x, float y, String kind, String label, int color) {
-            this(x, y, kind, label, color, 1);
+            this(x, y, kind, label, color, 1, 0);
         }
 
-        Poi(float x, float y, String kind, String label, int color, int span) {
+        Poi(float x, float y, String kind, String label, int color, int span, int model) {
             this.x = x;
             this.y = y;
             this.kind = kind;
             this.label = label;
             this.color = color;
             this.span = Math.max(1, span);
+            this.model = Math.max(0, model);
         }
     }
 
@@ -171,6 +181,62 @@ final class PokeZMapView extends View {
         bmpIcons = PokeZTheme.optionalResBitmap(ctx, "pz_map_icons");
         bmpBuildings = PokeZTheme.optionalResBitmap(ctx, "pz_map_buildings");
         bmpProps = PokeZTheme.optionalResBitmap(ctx, "pz_map_props");
+        bmpDirtEdges = PokeZTheme.optionalResBitmap(ctx, "pz_map_dirt_edges");
+        bmpGyms = PokeZTheme.optionalResBitmap(ctx, "pz_map_gyms");
+        bmpStorefronts = PokeZTheme.optionalResBitmap(ctx, "pz_map_storefronts");
+        bmpLandmarks = PokeZTheme.optionalResBitmap(ctx, "pz_map_landmarks");
+        bmpUnique = PokeZTheme.optionalResBitmap(ctx, "pz_map_unique");
+        bmpBgBuildings = PokeZTheme.optionalResBitmap(ctx, "pz_map_bg_buildings");
+    }
+
+    private Rect getTightCellRect(Bitmap bmp, int cols, int rows, int col, int row) {
+        int cw = Math.max(1, bmp.getWidth() / cols);
+        int ch = Math.max(1, bmp.getHeight() / rows);
+        int cx0 = col * cw;
+        int cy0 = row * ch;
+        int cellIdx = row * cols + col;
+        long key = (((long) System.identityHashCode(bmp)) << 32)
+                | ((cols & 0xFFFL) << 20)
+                | ((rows & 0xFFL) << 12)
+                | (cellIdx & 0xFFFL);
+        Rect cached = cellCropCache.get(key);
+        if (cached != null) return cached;
+
+        int[] px = new int[cw * ch];
+        bmp.getPixels(px, 0, cw, cx0, cy0, cw, ch);
+        int minX = cw;
+        int minY = ch;
+        int maxX = -1;
+        int maxY = -1;
+        for (int yy = 0; yy < ch; yy++) {
+            int rowOff = yy * cw;
+            for (int xx = 0; xx < cw; xx++) {
+                if ((px[rowOff + xx] >>> 24) > 20) {
+                    if (xx < minX) minX = xx;
+                    if (xx > maxX) maxX = xx;
+                    if (yy < minY) minY = yy;
+                    if (yy > maxY) maxY = yy;
+                }
+            }
+        }
+        Rect r = (minX <= maxX && minY <= maxY)
+                ? new Rect(cx0 + minX, cy0 + minY, cx0 + maxX + 1, cy0 + maxY + 1)
+                : new Rect(cx0, cy0, cx0 + cw, cy0 + ch);
+        cellCropCache.put(key, r);
+        return r;
+    }
+
+    private void drawAtlasCellTight(Canvas c, Bitmap bmp, int cols, int rows, int col, int row,
+            float cx, float botY, float maxW, float maxH, boolean preserveTallAspect, Paint p) {
+        if (bmp == null) return;
+        Rect src = getTightCellRect(bmp, cols, rows, col, row);
+        float drawW = maxW;
+        if (preserveTallAspect && src.height() > 0 && maxH > 0f) {
+            float srcRatio = (float) src.width() / (float) src.height();
+            drawW = Math.min(maxW, maxH * srcRatio * 1.25f);
+        }
+        tmpRect.set(cx - drawW * 0.5f, botY - maxH, cx + drawW * 0.5f, botY);
+        c.drawBitmap(bmp, src, tmpRect, p);
     }
 
     private void drawAtlasCell(Canvas c, Bitmap bmp, int cols, int rows, int col, int row,
@@ -395,17 +461,19 @@ final class PokeZMapView extends View {
                 JSONObject npc = npcs.optJSONObject(i);
                 if (npc == null) continue;
                 String kind = npc.optString("kind", "NPC");
+                int model = npc.optInt("model", 0);
                 int span = "Fountain".equals(kind)
                         ? Math.max(1, npc.optInt("script", 5))
-                        : Math.max(1, npc.optInt("model", 1));
+                        : Math.max(1, model);
                 int col = "Fountain".equals(kind) ? 0xff38bdf8
                         : ("Billboard".equals(kind) || "Sign".equals(kind)) ? 0xff60a5fa
+                        : "BgBldg".equals(kind) ? 0xffa8a29e
                         : 0xffcbd5e1;
                 String lbl = "Fountain".equals(kind) ? "Plaza Fountain"
-                        : ("Billboard".equals(kind) || "Sign".equals(kind)) ? (kind + " #" + npc.optInt("script"))
+                        : "BgBldg".equals(kind) ? "Building"
                         : (kind + " #" + npc.optInt("script"));
                 pois.add(new Poi((float) npc.optDouble("x"), (float) npc.optDouble("y"),
-                        kind, lbl, col, span));
+                        kind, lbl, col, span, model));
             }
         }
         Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
@@ -419,9 +487,12 @@ final class PokeZMapView extends View {
     }
 
     private static int colorForWarpKind(String kind) {
+        if (kind.startsWith("Gym")) return 0xfff59e0b;
+        if (kind.startsWith("Landmark:")) return 0xffa855f7;
+        if (kind.startsWith("Store:")) return 0xff3b82f6;
+        if (kind.startsWith("Unique:")) return 0xff14b8a6;
         switch (kind) {
             case "Center": return 0xfff43f5e;
-            case "Gym": return 0xfff59e0b;
             case "Mart": return 0xff3b82f6;
             case "Lab": return 0xff06b6d4;
             case "Gate": return 0xff94a3b8;
@@ -454,6 +525,56 @@ final class PokeZMapView extends View {
 
     private static boolean isTownWalkableTile(int t) {
         return t == 1 || t == 20 || t == 21 || t == 23 || t == 24;
+    }
+
+    private static boolean isGrassBorderNeighbor(int t) {
+        return t == 2 || t == 3 || t == 4 || t == 5 || t == 6 || t == 7
+                || (t >= 10 && t <= 13) || t == 19;
+    }
+
+    private int tileAtGrid(int x, int y) {
+        if (x < 0 || x >= mapW || y < 0 || y >= mapH) return 0;
+        return tiles[y * mapW + x] & 0xFF;
+    }
+
+    private void drawRouteDirtEdges(Canvas canvas, int x, int y, float l, float t, float r, float b) {
+        if (bmpDirtEdges == null) return;
+        int ew = bmpDirtEdges.getWidth() / 2;
+        int eh = bmpDirtEdges.getHeight();
+        int stripSrcW = Math.max(1, Math.round(ew * 0.43f));
+        float stripDstW = (r - l) * 0.43f;
+        float stripDstH = (b - t) * 0.43f;
+        float cx = (l + r) * 0.5f;
+        float cy = (t + b) * 0.5f;
+
+        if (isGrassBorderNeighbor(tileAtGrid(x - 1, y))) {
+            tmpSrc.set(0, 0, stripSrcW, eh);
+            tmpRect.set(l, t, l + stripDstW, b);
+            canvas.drawBitmap(bmpDirtEdges, tmpSrc, tmpRect, tilePaint);
+        }
+        if (isGrassBorderNeighbor(tileAtGrid(x + 1, y))) {
+            tmpSrc.set(ew * 2 - stripSrcW, 0, ew * 2, eh);
+            tmpRect.set(r - stripDstW, t, r, b);
+            canvas.drawBitmap(bmpDirtEdges, tmpSrc, tmpRect, tilePaint);
+        }
+        if (isGrassBorderNeighbor(tileAtGrid(x, y - 1))) {
+            canvas.save();
+            canvas.rotate(90f, cx, cy);
+            tmpSrc.set(0, 0, stripSrcW, eh);
+            tmpRect.set(cx - (b - t) * 0.5f, cy - (r - l) * 0.5f,
+                    cx - (b - t) * 0.5f + stripDstH, cy + (r - l) * 0.5f);
+            canvas.drawBitmap(bmpDirtEdges, tmpSrc, tmpRect, tilePaint);
+            canvas.restore();
+        }
+        if (isGrassBorderNeighbor(tileAtGrid(x, y + 1))) {
+            canvas.save();
+            canvas.rotate(90f, cx, cy);
+            tmpSrc.set(ew * 2 - stripSrcW, 0, ew * 2, eh);
+            tmpRect.set(cx + (b - t) * 0.5f - stripDstH, cy - (r - l) * 0.5f,
+                    cx + (b - t) * 0.5f, cy + (r - l) * 0.5f);
+            canvas.drawBitmap(bmpDirtEdges, tmpSrc, tmpRect, tilePaint);
+            canvas.restore();
+        }
     }
 
     private void drawTerrainTile(Canvas canvas, int x, int y, int tid, float l, float t, float r, float b) {
@@ -686,6 +807,9 @@ final class PokeZMapView extends View {
             } else {
                 drawAtlasCell(canvas, sheet, 4, 4, col, row, l, t, r, b, 2, tilePaint);
             }
+            if (isRouteZone && !isRoute9 && tid == 1 && zoneBiome == BIOME_OUTDOOR && !isWaterBridgeTile(x, y)) {
+                drawRouteDirtEdges(canvas, x, y, l, t, r, b);
+            }
             return;
         }
         int col = tid < TILE_PALETTE.length ? TILE_PALETTE[tid] : 0xff64748b;
@@ -790,11 +914,11 @@ final class PokeZMapView extends View {
                     float cx = baseLeft + (x + 0.5f) * zoom;
                     float cy = baseTop + (y + 0.5f) * zoom;
                     if (bmpProps != null) {
-                        float lw = zoom * 1.45f;
-                        float lh = zoom * 1.90f;
+                        float lw = zoom * 1.10f;
+                        float lh = zoom * 1.85f;
                         float bot = cy + zoom * 0.25f;
-                        drawAtlasCell(canvas, bmpProps, 4, 3, 0, 0,
-                                cx - lw * 0.5f, bot - lh, cx + lw * 0.5f, bot, 0, spritePaint);
+                        drawAtlasCellTight(canvas, bmpProps, 4, 3, 0, 0,
+                                cx, bot, lw, lh, true, spritePaint);
                     } else {
                         fillPaint.setColor(0xfffacc15);
                         canvas.drawCircle(cx, cy, Math.max(dp(2.5f), zoom * 0.28f), fillPaint);
@@ -847,7 +971,10 @@ final class PokeZMapView extends View {
             boolean isExit = poi.kind.startsWith("Exit:");
             boolean isTr = "Trainer".equals(poi.kind);
             boolean isItem = "Item".equals(poi.kind) || "Hidden".equals(poi.kind);
-            boolean isProp = "Fountain".equals(poi.kind) || "Billboard".equals(poi.kind) || "Sign".equals(poi.kind);
+            boolean isProp = "Fountain".equals(poi.kind)
+                    || "Billboard".equals(poi.kind)
+                    || "Sign".equals(poi.kind)
+                    || "BgBldg".equals(poi.kind);
             boolean isNpc = !isExit && !isTr && !isItem && !isProp;
             if ((isExit && !showExits) || (isTr && !showTrainers) || (isItem && !showItems)
                     || (isNpc && (!showNpcs || miniMode))) {
@@ -856,24 +983,39 @@ final class PokeZMapView extends View {
             float px = baseLeft + (poi.x - originX + 0.5f) * zoom;
             float py = baseTop + (poi.y - originY + 0.5f) * zoom;
 
-            if (isProp && bmpProps != null) {
-                if ("Fountain".equals(poi.kind)) {
-                    float fSize = zoom * Math.max(4.4f, poi.span);
-                    drawAtlasCell(canvas, bmpProps, 4, 3, 1, 0,
-                            px - fSize * 0.5f, py - fSize * 0.55f,
-                            px + fSize * 0.5f, py + fSize * 0.45f, 0, spritePaint);
-                } else if ("Billboard".equals(poi.kind)) {
-                    float bw = zoom * Math.max(1.8f, poi.span * 1.05f);
-                    float bh = zoom * 1.85f;
-                    float bot = py + zoom * 0.25f;
-                    drawAtlasCell(canvas, bmpProps, 4, 3, 2, 0,
-                            px - bw * 0.5f, bot - bh, px + bw * 0.5f, bot, 0, spritePaint);
-                } else {
-                    float sw = zoom * 1.35f;
-                    float sh = zoom * 1.35f;
-                    float bot = py + zoom * 0.25f;
-                    drawAtlasCell(canvas, bmpProps, 4, 3, 1, 1,
-                            px - sw * 0.5f, bot - sh, px + sw * 0.5f, bot, 0, spritePaint);
+            if (isProp) {
+                if ("BgBldg".equals(poi.kind)) {
+                    if (bmpBgBuildings != null) {
+                        int bCol = poi.model % 3;
+                        int bRow = Math.min(2, poi.model / 3);
+                        float bW = zoom * 4.8f;
+                        float bH = zoom * 4.2f;
+                        float bot = py + zoom * 0.35f;
+                        drawAtlasCellTight(canvas, bmpBgBuildings, 3, 3, bCol, bRow,
+                                px, bot, bW, bH, true, spritePaint);
+                    }
+                    continue;
+                }
+                if (bmpProps != null) {
+                    if ("Fountain".equals(poi.kind)) {
+                        float fSize = zoom * Math.max(3.6f, poi.span * 0.95f);
+                        float bot = py + fSize * 0.45f;
+                        drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 0,
+                                px, bot, fSize, fSize, true, spritePaint);
+                    } else if ("Billboard".equals(poi.kind)) {
+                        float bx = px + (poi.span - 1) * 0.5f * zoom;
+                        float bw = zoom * Math.max(1.75f, poi.span * 0.96f);
+                        float bh = zoom * 1.85f;
+                        float bot = py + zoom * 0.25f;
+                        drawAtlasCellTight(canvas, bmpProps, 4, 3, 2, 0,
+                                bx, bot, bw, bh, true, spritePaint);
+                    } else {
+                        float sw = zoom * 1.05f;
+                        float sh = zoom * 1.25f;
+                        float bot = py + zoom * 0.25f;
+                        drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 1,
+                                px, bot, sw, sh, true, spritePaint);
+                    }
                 }
                 continue;
             }
@@ -893,27 +1035,159 @@ final class PokeZMapView extends View {
                             px - exitSize * 0.55f, py - exitSize * 0.55f,
                             px + exitSize * 0.55f, py + exitSize * 0.55f, 0, spritePaint);
                 } else if ("Lab".equals(exitKind)) {
-                    float bW = zoom * 4.8f;
+                    float bW = zoom * 4.9f;
                     float bH = zoom * 4.2f;
                     float bBot = py + zoom * 0.35f;
-                    drawAtlasCell(canvas, bmpIcons, 4, 3, 3, 2,
-                            px - bW * 0.5f, bBot - bH, px + bW * 0.5f, bBot, 0, spritePaint);
+                    drawAtlasCellTight(canvas, bmpIcons, 4, 3, 3, 2,
+                            px, bBot, bW, bH, true, spritePaint);
                 } else {
+                    Bitmap bSheet = bmpBuildings;
+                    int bCols = 3;
+                    int bRows = 2;
                     int bCol;
                     int bRow;
                     float bW;
                     float bH;
                     switch (exitKind) {
-                        case "Center": bCol = 0; bRow = 0; bW = zoom * 4.8f; bH = zoom * 4.2f; break;
-                        case "Mart":   bCol = 1; bRow = 0; bW = zoom * 4.8f; bH = zoom * 4.2f; break;
-                        case "Gate":   bCol = 2; bRow = 1; bW = zoom * 4.8f; bH = zoom * 4.2f; break;
+                        case "Center": bCol = 0; bRow = 0; bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Mart":   bCol = 1; bRow = 0; bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Gate":   bCol = 2; bRow = 1; bW = zoom * 4.9f; bH = zoom * 4.2f; break;
                         case "Cave":   bCol = 1; bRow = 1; bW = zoom * 3.8f; bH = zoom * 3.4f; break;
-                        case "Gym":    bCol = 0; bRow = 1; bW = zoom * 6.4f; bH = zoom * 5.2f; break;
-                        default:       bCol = 2; bRow = 0; bW = zoom * 6.4f; bH = zoom * 5.2f; break; // Kalos House
+                        case "Gym":
+                        case "Gym:Santalune":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 0; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Cyllage":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 1; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Shalour":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 2; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Coumarine":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 3; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Lumiose":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 0; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Laverre":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 1; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Anistar":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 2; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Gym:Snowbelle":
+                            if (bmpGyms != null) { bSheet = bmpGyms; bCols = 4; bRows = 2; bCol = 3; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Store:Hotel":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 0; bRow = 0; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:Station":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 1; bRow = 0; }
+                            else { bCol = 2; bRow = 1; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:Cafe":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 2; bRow = 0; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:CoiffureClips":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 3; bRow = 0; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:PRVideo":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 0; bRow = 1; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:JuiceShoppe":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 1; bRow = 1; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:BattleInstitute":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 2; bRow = 1; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Store:FriendSafari":
+                            if (bmpStorefronts != null) { bSheet = bmpStorefronts; bCols = 4; bRows = 2; bCol = 3; bRow = 1; }
+                            else { bCol = 1; bRow = 0; }
+                            bW = zoom * 4.9f; bH = zoom * 4.2f; break;
+                        case "Landmark:League":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 0; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:ParfumPalace":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 1; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:TowerOfMastery":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 2; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:PokeBallFactory":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 3; bRow = 0; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:PowerPlant":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 0; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:FossilLab":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 1; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:BattleMaison":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 2; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Landmark:BattleChateau":
+                            if (bmpLandmarks != null) { bSheet = bmpLandmarks; bCols = 4; bRows = 2; bCol = 3; bRow = 1; }
+                            else { bCol = 0; bRow = 1; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:Aquarium":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 0; bRow = 0; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:Windmill":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 1; bRow = 0; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:LostHotel":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 2; bRow = 0; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:TrainersSchool":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 3; bRow = 0; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:ShabboneauCastle":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 0; bRow = 1; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:Museum":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 1; bRow = 1; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:ScaryHouse":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 2; bRow = 1; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        case "Unique:Sundial":
+                            if (bmpUnique != null) { bSheet = bmpUnique; bCols = 4; bRows = 2; bCol = 3; bRow = 1; }
+                            else { bCol = 2; bRow = 0; }
+                            bW = zoom * 6.4f; bH = zoom * 5.2f; break;
+                        default:
+                            bCol = 2; bRow = 0; bW = zoom * 6.8f; bH = zoom * 4.8f; break; // Kalos House
                     }
                     float bBot = py + zoom * 0.35f;
-                    drawAtlasCell(canvas, bmpBuildings, 3, 2, bCol, bRow,
-                            px - bW * 0.5f, bBot - bH, px + bW * 0.5f, bBot, 0, spritePaint);
+                    drawAtlasCellTight(canvas, bSheet, bCols, bRows, bCol, bRow,
+                            px, bBot, bW, bH, true, spritePaint);
                 }
                 continue;
             }
