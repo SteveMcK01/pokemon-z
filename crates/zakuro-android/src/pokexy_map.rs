@@ -186,8 +186,44 @@ fn entry_decoded<'a>(garc: &'a [u8], idx: &GarcIndex, entry: usize) -> Option<Co
 
 fn classify_warp_kind(dest_name: &str) -> &'static str {
     let lower = dest_name.to_ascii_lowercase();
-    if lower.contains("center") || lower.contains("pokémon center") {
+    if lower.contains("center")
+        || lower.contains("pokémon center")
+        || lower.contains("pokemon center")
+    {
         "Center"
+    } else if lower.contains("gym")
+        || lower.contains("cathedral")
+        || lower.contains("tower of mastery")
+        || lower.contains("palace")
+        || lower.contains("pokemon league")
+        || lower.contains("pokémon league")
+    {
+        "Gym"
+    } else if lower.contains("mart")
+        || lower.contains("boutique")
+        || lower.contains("shop")
+        || lower.contains("salon")
+        || lower.contains("coiffure")
+        || lower.contains("café")
+        || lower.contains("cafe")
+        || lower.contains("restaurant")
+        || lower.contains("juice")
+        || lower.contains("emporium")
+        || lower.contains("herb")
+    {
+        "Mart"
+    } else if lower.contains("lab")
+        || lower.contains("institute")
+        || lower.contains("maison")
+        || lower.contains("power plant")
+        || lower.contains("factory")
+        || lower.contains("station")
+        || lower.contains("studio")
+        || lower.contains("prism tower")
+    {
+        "Lab"
+    } else if lower.contains("gate") || lower.contains("gatehouse") {
+        "Gate"
     } else if lower.contains("cave")
         || lower.contains("cavern")
         || lower.contains("tunnel")
@@ -195,12 +231,20 @@ fn classify_warp_kind(dest_name: &str) -> &'static str {
         || lower.contains("frost")
         || lower.contains("glittering")
         || lower.contains("terminus")
+        || lower.contains("mine")
+        || lower.contains("den")
     {
         "Cave"
     } else if lower.contains("route")
         || lower.contains("city")
         || lower.contains("town")
         || lower.contains("village")
+        || lower.contains("forest")
+        || lower.contains("woods")
+        || lower.contains("bay")
+        || lower.contains("plaza")
+        || lower.contains("boulevard")
+        || lower.contains("avenue")
         || lower.contains("league")
     {
         "Route"
@@ -933,5 +977,18 @@ mod tests {
             .expect("extract zone 0 in real XY encdata order");
         assert_eq!(snap.zone_id, 0);
         assert_eq!(snap.name, "Aquacorde Town");
+    }
+
+    #[test]
+    fn classifies_kalos_warp_destinations_for_map_buildings() {
+        assert_eq!(classify_warp_kind("Pokémon Center"), "Center");
+        assert_eq!(classify_warp_kind("Santalune City Gym"), "Gym");
+        assert_eq!(classify_warp_kind("Lumiose Boutique"), "Mart");
+        assert_eq!(classify_warp_kind("Sycamore Pokémon Lab"), "Lab");
+        assert_eq!(classify_warp_kind("Route 2 Gate"), "Gate");
+        assert_eq!(classify_warp_kind("Glittering Cave"), "Cave");
+        assert_eq!(classify_warp_kind("Route 3"), "Route");
+        assert_eq!(classify_warp_kind("Aquacorde Town"), "Route");
+        assert_eq!(classify_warp_kind("Player's House"), "Door");
     }
 }
