@@ -240,15 +240,25 @@ final class PokeZCompanion {
         root.setPadding(dp(12), dp(8), dp(12), dp(16));
 
         // Top Hardware Bar: Cyan Lens + LEDs | Title & Status | Close Button
+        boolean hasBezel = PokeZTheme.hasKantoBezelAsset(activity);
         LinearLayout header = new LinearLayout(activity);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(4), dp(2), dp(4), dp(8));
-
-        View sensorCluster = PokeZTheme.kantoPokedexSensorCluster(activity);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
-        slp.setMarginEnd(dp(10));
-        header.addView(sensorCluster, slp);
+        if (hasBezel) {
+            header.setBackground(PokeZTheme.kantoPokedexHeaderDrawable(activity));
+            header.setMinimumHeight(dp(56));
+            header.setPadding(dp(8), dp(4), dp(10), dp(4));
+            View spacer = new View(activity);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(124), dp(46));
+            slp.setMarginEnd(dp(10));
+            header.addView(spacer, slp);
+        } else {
+            header.setPadding(dp(4), dp(2), dp(4), dp(8));
+            View sensorCluster = PokeZTheme.kantoPokedexSensorCluster(activity);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+            slp.setMarginEnd(dp(10));
+            header.addView(sensorCluster, slp);
+        }
 
         LinearLayout hdrTextCol = new LinearLayout(activity);
         hdrTextCol.setOrientation(LinearLayout.VERTICAL);
@@ -287,7 +297,9 @@ final class PokeZCompanion {
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
         clp.setMarginStart(dp(8));
         header.addView(closeBtn, clp);
-        root.addView(header);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
+        if (hasBezel) hlp.bottomMargin = dp(6);
+        root.addView(header, hlp);
 
         // Hardware 4-Tab Bar (Map | Radar | Pokédex | Gameplay / QoL)
         LinearLayout tabs = new LinearLayout(activity);
@@ -300,15 +312,20 @@ final class PokeZCompanion {
         tabs.setBackground(tabTrack);
 
         String[] names = {"Map", "Radar", "Pokédex", "Gameplay / QoL"};
+        int[] tabIcons = {
+            PokeZTheme.ICON_MAP_PIN, PokeZTheme.ICON_RADAR,
+            PokeZTheme.ICON_POKEDEX, PokeZTheme.ICON_SETTINGS
+        };
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             Button btn = new Button(activity);
             btn.setText(names[i]);
             btn.setAllCaps(false);
             btn.setTextSize(12.5f);
-            btn.setPadding(dp(6), dp(6), dp(6), dp(6));
+            btn.setPadding(dp(12), dp(6), dp(10), dp(6));
             btn.setMinimumHeight(dp(38));
             btn.setStateListAnimator(null);
+            PokeZTheme.setLeftIcon(activity, btn, tabIcons[i], 16, 6);
             btn.setOnClickListener(v -> selectTab(idx));
             tabButtons[i] = btn;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);

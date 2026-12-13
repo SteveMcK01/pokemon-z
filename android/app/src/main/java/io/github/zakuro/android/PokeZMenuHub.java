@@ -366,6 +366,8 @@ final class PokeZMenuHub {
             dismissWithoutCallback();
             callbacks.onOpenCompanion(1);
         });
+        radarQuick.setPadding(dp(12), dp(6), dp(12), dp(6));
+        PokeZTheme.setLeftIcon(activity, radarQuick, PokeZTheme.ICON_RADAR, 16, 6);
         LinearLayout.LayoutParams rqp = new LinearLayout.LayoutParams(-2, -2);
         rqp.setMarginEnd(dp(6));
         hdr.addView(radarQuick, rqp);
@@ -3725,8 +3727,10 @@ final class PokeZMenuHub {
         TextView saveBtn = txt("SAVE GAME", 16f, 0xff0f172a, true);
         saveBtn.setGravity(Gravity.CENTER);
         saveBtn.setMinimumHeight(dp(48));
+        saveBtn.setPadding(dp(22), dp(8), dp(22), dp(8));
         saveBtn.setElevation(dp(2));
         saveBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 12));
+        PokeZTheme.setLeftIcon(activity, saveBtn, PokeZTheme.ICON_SAVE, 18, 8);
         saveBtn.setOnClickListener(v -> {
             dismissWithoutCallback();
             callbacks.onClassic3dsAction(51);

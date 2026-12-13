@@ -767,38 +767,41 @@ final class PokeZDexPanel {
 
         LinearLayout btnStrip = new LinearLayout(activity);
         btnStrip.setGravity(Gravity.CENTER_VERTICAL);
-        TextView cryBtn = glossBtn("▶ Play Cry", 0xff1e3a8a, 0xff142654, KALOS_CYAN, () -> {
+        TextView cryBtn = glossBtn("Play Cry", 0xff1e3a8a, 0xff142654, KALOS_CYAN, () -> {
             PokeZSprites.playPokemonCry(activity, sid, activeForm);
             model3dIv.animate().scaleX(1.08f).scaleY(1.08f).setDuration(110)
                     .withEndAction(() -> model3dIv.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140).start())
                     .start();
         });
-        cryBtn.setPadding(dp(7), dp(7), dp(7), dp(7));
+        cryBtn.setPadding(dp(9), dp(7), dp(9), dp(7));
+        PokeZTheme.setLeftIcon(activity, cryBtn, PokeZTheme.ICON_CRY, 16, 6);
         btnStrip.addView(cryBtn, new LinearLayout.LayoutParams(0, -2, 1.05f));
 
         if (allowShiny) {
-            TextView shinyBtn = glossBtn(shinyToggle ? "★ Shiny: ON" : "★ Shiny",
+            TextView shinyBtn = glossBtn(shinyToggle ? "Shiny: ON" : "Shiny",
                     shinyToggle ? 0xffd97706 : 0xff1e3a8a,
                     shinyToggle ? 0xff92400e : 0xff142654,
                     shinyToggle ? KALOS_GOLD : 0xff60a5fa, () -> {
                         shinyToggle = !shinyToggle;
                         populateDetail(host, sid);
                     });
-            shinyBtn.setPadding(dp(7), dp(7), dp(7), dp(7));
+            shinyBtn.setPadding(dp(9), dp(7), dp(9), dp(7));
+            PokeZTheme.setLeftIcon(activity, shinyBtn, PokeZTheme.ICON_SHINY, 16, 6);
             LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(0, -2, 1f);
             sblp.setMarginStart(dp(5));
             btnStrip.addView(shinyBtn, sblp);
         }
 
         TextView formBtn = glossBtn(
-                formCount > 1 ? ("⇄ Forme " + (activeForm + 1) + "/" + formCount) : "⇄ Forme",
+                formCount > 1 ? ("Forme " + (activeForm + 1) + "/" + formCount) : "Forme",
                 0xff1e293b, 0xff0f172a, STROKE_SUB, () -> {
                     if (formCount > 1) {
                         formIdx = (activeForm + 1) % formCount;
                         populateDetail(host, sid);
                     }
                 });
-        formBtn.setPadding(dp(7), dp(7), dp(7), dp(7));
+        formBtn.setPadding(dp(9), dp(7), dp(9), dp(7));
+        PokeZTheme.setLeftIcon(activity, formBtn, PokeZTheme.ICON_SWAP, 15, 5);
         LinearLayout.LayoutParams fblp = new LinearLayout.LayoutParams(0, -2, 1f);
         fblp.setMarginStart(dp(5));
         btnStrip.addView(formBtn, fblp);
@@ -1116,24 +1119,26 @@ final class PokeZDexPanel {
         LinearLayout ctrlRow = new LinearLayout(activity);
         ctrlRow.setGravity(Gravity.CENTER_VERTICAL);
         ctrlRow.setPadding(0, dp(4), 0, 0);
-        TextView cryPill = glossBtn("▶ Cry", 0xff1e3a8a, 0xff142654, KALOS_CYAN, () -> {
+        TextView cryPill = glossBtn("Cry", 0xff1e3a8a, 0xff142654, KALOS_CYAN, () -> {
             PokeZSprites.playPokemonCry(activity, sid, activeForm);
             hero3dIv.animate().scaleX(1.08f).scaleY(1.08f).setDuration(110)
                     .withEndAction(() -> hero3dIv.animate().scaleX(1.0f).scaleY(1.0f).setDuration(140).start())
                     .start();
         });
-        cryPill.setPadding(dp(8), dp(6), dp(8), dp(6));
+        cryPill.setPadding(dp(9), dp(6), dp(9), dp(6));
+        PokeZTheme.setLeftIcon(activity, cryPill, PokeZTheme.ICON_CRY, 16, 6);
         ctrlRow.addView(cryPill, new LinearLayout.LayoutParams(0, -2, 0.95f));
 
         if (allowShiny) {
-            TextView shinyPill = glossBtn(shinyToggle ? "★ Shiny" : "✨ Shiny",
+            TextView shinyPill = glossBtn(shinyToggle ? "Shiny: ON" : "Shiny",
                     shinyToggle ? 0xffd97706 : 0xff1e3a8a,
                     shinyToggle ? 0xff92400e : 0xff142654,
                     shinyToggle ? KALOS_GOLD : 0xff60a5fa, () -> {
                         shinyToggle = !shinyToggle;
                         requestRender();
                     });
-            shinyPill.setPadding(dp(8), dp(6), dp(8), dp(6));
+            shinyPill.setPadding(dp(9), dp(6), dp(9), dp(6));
+            PokeZTheme.setLeftIcon(activity, shinyPill, PokeZTheme.ICON_SHINY, 16, 6);
             LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(0, -2, 1f);
             splp.setMarginStart(dp(5));
             ctrlRow.addView(shinyPill, splp);
@@ -1149,6 +1154,10 @@ final class PokeZDexPanel {
                 requestRender();
             }
         });
+        if (formCount > 1) {
+            midPill.setPadding(dp(9), dp(6), dp(9), dp(6));
+            PokeZTheme.setLeftIcon(activity, midPill, PokeZTheme.ICON_SWAP, 15, 5);
+        }
         midPill.setPadding(dp(8), dp(6), dp(8), dp(6));
         LinearLayout.LayoutParams mplp = new LinearLayout.LayoutParams(0, -2, 1.05f);
         mplp.setMarginStart(dp(5));

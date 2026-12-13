@@ -1465,6 +1465,9 @@ final class PokeZHudOverlay {
             yesBtn.setGravity(Gravity.CENTER);
             yesBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
             yesBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
+            if (uiBattlePromptState == 1) {
+                PokeZTheme.setLeftIcon(activity, yesBtn, PokeZTheme.ICON_SWAP, 16, 6);
+            }
             LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(-1, -2);
             ylp.topMargin = dp(7);
             card.addView(yesBtn, ylp);
@@ -1478,6 +1481,9 @@ final class PokeZHudOverlay {
             noBtn.setGravity(Gravity.CENTER);
             noBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
             noBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
+            if (uiBattlePromptState == 1) {
+                PokeZTheme.setLeftIcon(activity, noBtn, PokeZTheme.ICON_SWORDS, 16, 6);
+            }
             LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
             nlp.topMargin = dp(6);
             card.addView(noBtn, nlp);
@@ -3731,8 +3737,9 @@ final class PokeZHudOverlay {
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
         topBar.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 0));
-        topBar.addView(txt("PHOTO SPOT  ·  " + spotName, 13.5f, 0xfff8fafc, true),
-                new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView photoTitle = txt("PHOTO SPOT  ·  " + spotName, 13.5f, 0xfff8fafc, true);
+        PokeZTheme.setLeftIcon(activity, photoTitle, PokeZTheme.ICON_CAMERA, 18, 8);
+        topBar.addView(photoTitle, new LinearLayout.LayoutParams(0, -2, 1f));
         topBar.addView(badge("NATIVE 5:3", 0xff0284c7));
         TextView expBtn = txt("⤢ Full View", 11, 0xffffffff, true);
         expBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
@@ -3755,10 +3762,11 @@ final class PokeZHudOverlay {
         rightDock.setPadding(dp(10), dp(8), dp(10), dp(8));
         rightDock.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 12));
 
-        TextView takeBtn = txt("●  TAKE PHOTO  (A)", 13, 0xffffffff, true);
+        TextView takeBtn = txt("TAKE PHOTO  (A)", 13, 0xffffffff, true);
         takeBtn.setGravity(Gravity.CENTER);
-        takeBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
+        takeBtn.setPadding(dp(12), dp(9), dp(12), dp(9));
         takeBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 9));
+        PokeZTheme.setLeftIcon(activity, takeBtn, PokeZTheme.ICON_CAMERA, 18, 6);
         takeBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
         tlp.bottomMargin = dp(7);
@@ -3806,6 +3814,7 @@ final class PokeZHudOverlay {
 
         townMapRightRoot.addView(rightDock, new LinearLayout.LayoutParams(-1, -1));
         townMapRingView.setDualWindowFrame(botRect, topRect, bgColor, accentColor, panelTop, null);
+        townMapRingView.setDualTopOverlay(PokeZTheme.optionalResBitmap(activity, "studio_viewfinder_overlay"));
         townMapRingView.setVisibility(View.VISIBLE);
         townMapTopRoot.setVisibility(View.VISIBLE);
         townMapRightRoot.setVisibility(View.VISIBLE);
@@ -3840,8 +3849,9 @@ final class PokeZHudOverlay {
                 slp.setMarginEnd(dp(10));
                 topBar.addView(backSplit, slp);
             }
-            topBar.addView(txt("PR VIDEO STUDIO  ·  Stage Playback", 13.5f, 0xfff8fafc, true),
-                    new LinearLayout.LayoutParams(0, -2, 1f));
+            TextView prStageTitle = txt("PR VIDEO STUDIO  ·  Stage Playback", 13.5f, 0xfff8fafc, true);
+            PokeZTheme.setLeftIcon(activity, prStageTitle, PokeZTheme.ICON_CLAPPER, 18, 8);
+            topBar.addView(prStageTitle, new LinearLayout.LayoutParams(0, -2, 1f));
             topBar.addView(badge("10.0s CLIP", 0xffb45309));
             TextView bBtn = txt("BACK (B)", 11, 0xffe2e8f0, true);
             bBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
@@ -3883,8 +3893,9 @@ final class PokeZHudOverlay {
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
         topBar.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 0));
-        topBar.addView(txt("PR VIDEO STUDIO  ·  Lumiose City", 13.5f, 0xfff8fafc, true),
-                new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView prTitle = txt("PR VIDEO STUDIO  ·  Lumiose City", 13.5f, 0xfff8fafc, true);
+        PokeZTheme.setLeftIcon(activity, prTitle, PokeZTheme.ICON_CLAPPER, 18, 8);
+        topBar.addView(prTitle, new LinearLayout.LayoutParams(0, -2, 1f));
         topBar.addView(badge("10.0s CLIP", 0xffb45309));
         LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-2, -2);
         nlp.setMarginStart(dp(6));
@@ -4037,6 +4048,8 @@ final class PokeZHudOverlay {
 
         TextView titleTv = txt("PR ASSET EDITOR  ·  Clip Assets", 14, 0xfff8fafc, true);
         titleTv.setGravity(Gravity.CENTER);
+        titleTv.setPadding(dp(10), 0, 0, 0);
+        PokeZTheme.setLeftIcon(activity, titleTv, PokeZTheme.ICON_CLAPPER, 18, 6);
         topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView fullBtn = txt("⤢ Full Stage", 11, 0xffffffff, true);
@@ -4215,8 +4228,9 @@ final class PokeZHudOverlay {
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
         topBar.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 0));
-        topBar.addView(txt(title, 13.5f, 0xfffef3c7, true),
-                new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView salonTitle = txt(title, 13.5f, 0xfffef3c7, true);
+        PokeZTheme.setLeftIcon(activity, salonTitle, PokeZTheme.ICON_HANGER, 18, 8);
+        topBar.addView(salonTitle, new LinearLayout.LayoutParams(0, -2, 1f));
         TextView moneyPill = txt(moneyText, 11.5f, 0xfffef08a, true);
         moneyPill.setPadding(dp(10), dp(4), dp(10), dp(4));
         moneyPill.setBackground(boxBg(0xff451a03, 0xfff59e0b, 1, 8));
@@ -4358,6 +4372,7 @@ final class PokeZHudOverlay {
 
         townMapRightRoot.addView(rightDock, new LinearLayout.LayoutParams(-1, -1));
         townMapRingView.setDualWindowFrame(botRect, topRect, bgColor, accentColor, panelTop, null);
+        townMapRingView.setDualTopOverlay(PokeZTheme.optionalResBitmap(activity, "studio_mirror_frame"));
         townMapRingView.setVisibility(View.VISIBLE);
         townMapTopRoot.setVisibility(View.VISIBLE);
         townMapRightRoot.setVisibility(View.VISIBLE);
@@ -4914,6 +4929,11 @@ final class PokeZHudOverlay {
                 blp.setMarginStart(dp(10));
                 topBar.addView(bagIv, blp);
             }
+        } else if (isWardrobe) {
+            View hangerIv = PokeZTheme.iconView(activity, PokeZTheme.ICON_HANGER, 22, 0xfffef3c7);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(24), dp(24));
+            hlp.setMarginStart(dp(10));
+            topBar.addView(hangerIv, hlp);
         }
 
         TextView titleTv = txt(screenTitle, 14, isWardrobe ? 0xfffef3c7 : 0xfff8fafc, true);
@@ -5115,6 +5135,9 @@ final class PokeZHudOverlay {
         townMapBottomRoot.addView(bottomRow, new LinearLayout.LayoutParams(-1, -1));
 
         townMapRingView.setDualWindowFrame(botRect, topRect, bgColor, accentColor, panelTop, topFrameTitle);
+        if (isWardrobe) {
+            townMapRingView.setDualTopOverlay(PokeZTheme.optionalResBitmap(activity, "studio_mirror_frame"));
+        }
         townMapRingView.setVisibility(View.VISIBLE);
         townMapTopRoot.setVisibility(View.VISIBLE);
         townMapRightRoot.setVisibility(View.VISIBLE);
@@ -5129,6 +5152,7 @@ final class PokeZHudOverlay {
         private int filterMode = KalosTownMapData.FILTER_ALL;
         private KalosTownMapData.KalosNode selectedNode = null;
         private Bitmap frameBitmap = null;
+        private Bitmap dualTopOverlayBmp = null;
         private float frameBottomScale = 1.0f;
         private int frameOuterFillColor = 0;
         private RectF frameInnerRect = null;
@@ -5178,6 +5202,7 @@ final class PokeZHudOverlay {
 
         void setState(int filterMode, KalosTownMapData.KalosNode selectedNode) {
             this.frameBitmap = null;
+            this.dualTopOverlayBmp = null;
             this.frameBottomScale = 1.0f;
             this.frameOuterFillColor = 0;
             this.frameInnerRect = null;
@@ -5191,6 +5216,7 @@ final class PokeZHudOverlay {
 
         void setFrameOverlay(Bitmap bmp, float bottomScale, int outerFillColor, RectF innerRect) {
             this.frameBitmap = bmp;
+            this.dualTopOverlayBmp = null;
             this.frameBottomScale = bottomScale;
             this.frameOuterFillColor = outerFillColor;
             this.frameInnerRect = innerRect;
@@ -5203,6 +5229,7 @@ final class PokeZHudOverlay {
         void setDualWindowFrame(
                 RectF botRect, RectF topRect, int bgColor, int accentColor, int cardBgColor, String topTitle) {
             this.frameBitmap = null;
+            this.dualTopOverlayBmp = null;
             this.frameBottomScale = 1.0f;
             this.frameOuterFillColor = 0;
             this.frameInnerRect = null;
@@ -5212,6 +5239,11 @@ final class PokeZHudOverlay {
             this.dualAccentColor = accentColor;
             this.dualCardBgColor = cardBgColor;
             this.dualTopTitle = topTitle;
+            invalidate();
+        }
+
+        void setDualTopOverlay(Bitmap bmp) {
+            this.dualTopOverlayBmp = bmp;
             invalidate();
         }
 
@@ -5255,6 +5287,10 @@ final class PokeZHudOverlay {
                     }
                     framePaint.setStrokeWidth(dens * 2f);
                     canvas.drawRoundRect(dualTopRect, dens * 8f, dens * 8f, framePaint);
+                    if (dualTopOverlayBmp != null && !dualTopOverlayBmp.isRecycled()) {
+                        srcRect.set(0, 0, dualTopOverlayBmp.getWidth(), dualTopOverlayBmp.getHeight());
+                        canvas.drawBitmap(dualTopOverlayBmp, srcRect, dualTopRect, bmpPaint);
+                    }
                 }
                 return;
             }

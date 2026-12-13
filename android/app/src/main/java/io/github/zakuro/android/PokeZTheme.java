@@ -96,6 +96,13 @@ final class PokeZTheme {
     static final int ICON_RUN = 20;
     static final int ICON_MAP_PIN = 21;
     static final int ICON_RIBBON = 22;
+    static final int ICON_SWAP = 23;
+    static final int ICON_SHINY = 24;
+    static final int ICON_CRY = 25;
+    static final int ICON_CAMERA = 26;
+    static final int ICON_CLAPPER = 27;
+    static final int ICON_RADAR = 28;
+    static final int ICON_HANGER = 29;
 
     private static final Map<String, Bitmap> RES_BMP_CACHE = new HashMap<>();
     private static final Set<String> RES_BMP_MISSING = new HashSet<>();
@@ -890,8 +897,60 @@ final class PokeZTheme {
         return track;
     }
 
+    static String iconResName(int iconId) {
+        switch (iconId) {
+            case ICON_POKEDEX: return "ui_icon_pokedex";
+            case ICON_POKEBALL: return "ui_icon_pokeball";
+            case ICON_BAG: return "ui_icon_bag";
+            case ICON_TRAINER_CARD: return "ui_icon_trainer_card";
+            case ICON_SAVE: return "ui_icon_save";
+            case ICON_AMIE: return "ui_icon_amie";
+            case ICON_SUPER_TRAINING: return "ui_icon_super_training";
+            case ICON_PSS: return "ui_icon_pss";
+            case ICON_SETTINGS: return "ui_icon_settings";
+            case ICON_MEGA: return "ui_icon_mega";
+            case ICON_GRASS: return "ui_icon_grass";
+            case ICON_FLOWERS: return "ui_icon_flowers";
+            case ICON_WATER: return "ui_icon_water";
+            case ICON_SWORDS: return "ui_icon_swords";
+            case ICON_RUN: return "ui_icon_run";
+            case ICON_MAP_PIN: return "ui_icon_map_pin";
+            case ICON_RIBBON: return "ui_icon_ribbon";
+            case ICON_SWAP: return "ui_icon_swap";
+            case ICON_SHINY: return "ui_icon_shiny";
+            case ICON_CRY: return "ui_icon_cry";
+            case ICON_CAMERA: return "ui_icon_camera";
+            case ICON_CLAPPER: return "ui_icon_clapper";
+            case ICON_RADAR: return "ui_icon_radar";
+            case ICON_HANGER: return "ui_icon_hanger";
+            default: return null;
+        }
+    }
+
+    static Drawable iconDrawable(Context ctx, int iconId, int tintColor) {
+        String resName = iconResName(iconId);
+        if (resName != null && ctx != null) {
+            Drawable custom = optionalResDrawable(ctx, resName);
+            if (custom != null) {
+                return custom.mutate();
+            }
+        }
+        return new VectorIconDrawable(iconId, tintColor);
+    }
+
+    static void setLeftIcon(Context ctx, TextView tv, int iconId, int sizeDp, int padDp) {
+        if (ctx == null || tv == null) return;
+        Drawable d = iconDrawable(ctx, iconId, 0xffffffff);
+        if (d == null) return;
+        int px = dp(ctx, sizeDp);
+        Drawable mut = d.mutate();
+        mut.setBounds(0, 0, px, px);
+        tv.setCompoundDrawables(mut, null, null, null);
+        tv.setCompoundDrawablePadding(dp(ctx, padDp));
+    }
+
     static ImageView iconView(Context ctx, int iconId, int sizeDp, int tintColor) {
-        return iconView(ctx, new VectorIconDrawable(iconId, tintColor), sizeDp);
+        return iconView(ctx, iconDrawable(ctx, iconId, tintColor), sizeDp);
     }
 
     static ImageView iconView(Context ctx, Drawable drawable, int sizeDp) {
@@ -937,7 +996,10 @@ final class PokeZTheme {
     }
 
     static ImageView megaOrbView(Context ctx, int sizeDp, boolean armed) {
-        Drawable orb = optionalResDrawable(ctx, "mega_orb_icon");
+        Drawable orb = optionalResDrawable(ctx, "ui_icon_mega");
+        if (orb == null) {
+            orb = optionalResDrawable(ctx, "mega_orb_icon");
+        }
         if (orb == null) {
             orb = new VectorIconDrawable(ICON_MEGA, 0);
         }
@@ -972,7 +1034,10 @@ final class PokeZTheme {
         ring.setStroke(Math.max(2, dp(ctx, armed ? 2.5f : 2.0f)), armed ? KALOS_GOLD : 0xff60a5fa);
         frame.setBackground(ring);
 
-        Drawable orb = optionalResDrawable(ctx, "mega_orb_icon");
+        Drawable orb = optionalResDrawable(ctx, "ui_icon_mega");
+        if (orb == null) {
+            orb = optionalResDrawable(ctx, "mega_orb_icon");
+        }
         if (orb == null) {
             orb = new VectorIconDrawable(ICON_MEGA, 0);
         }
@@ -1072,6 +1137,18 @@ final class PokeZTheme {
 
     static Drawable kantoPokedexChassisDrawable(Context ctx) {
         return new KantoPokedexChassisDrawable(ctx.getResources().getDisplayMetrics().density);
+    }
+
+    static boolean hasKantoBezelAsset(Context ctx) {
+        return optionalResBitmap(ctx, "companion_pokedex_bezel") != null;
+    }
+
+    static Drawable kantoPokedexHeaderDrawable(Context ctx) {
+        Bitmap bmp = optionalResBitmap(ctx, "companion_pokedex_bezel");
+        if (bmp != null) {
+            return new KantoPokedexHeaderDrawable(ctx.getResources().getDisplayMetrics().density, bmp);
+        }
+        return null;
     }
 
     static View kantoPokedexSensorCluster(Context ctx) {
@@ -2597,6 +2674,58 @@ final class PokeZTheme {
         @Override public void setAlpha(int alpha) {}
         @Override public void setColorFilter(ColorFilter colorFilter) {}
         @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    /** Aspect-preserving Gemini-rendered crimson hardware header with sapphire lens + LEDs. */
+    private static final class KantoPokedexHeaderDrawable extends Drawable {
+        private static final int SPLIT_SRC_X = 288;
+        private final float density;
+        private final Bitmap bmp;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Rect src = new Rect();
+        private final RectF dst = new RectF();
+        private final Path clipPath = new Path();
+        private final float[] radii;
+
+        KantoPokedexHeaderDrawable(float density, Bitmap bmp) {
+            this.density = density;
+            this.bmp = bmp;
+            float r = 12f * density;
+            this.radii = new float[]{r, r, r, r, 4f * density, 4f * density, 4f * density, 4f * density};
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            if (bmp == null || bmp.isRecycled()) return;
+            Rect b = getBounds();
+            int w = b.width();
+            int h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            int bw = bmp.getWidth();
+            int bh = bmp.getHeight();
+            int splitX = Math.min(SPLIT_SRC_X, bw - 4);
+            float leftW = Math.min(w * 0.45f, h * (splitX / (float) Math.max(1, bh)));
+
+            canvas.save();
+            clipPath.reset();
+            dst.set(b.left, b.top, b.right, b.bottom);
+            clipPath.addRoundRect(dst, radii, Path.Direction.CW);
+            canvas.clipPath(clipPath);
+
+            src.set(0, 0, splitX, bh);
+            dst.set(b.left, b.top, b.left + leftW, b.bottom);
+            canvas.drawBitmap(bmp, src, dst, paint);
+
+            src.set(splitX, 0, bw, bh);
+            dst.set(b.left + leftW - 1f, b.top, b.right, b.bottom);
+            canvas.drawBitmap(bmp, src, dst, paint);
+            canvas.restore();
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
     /** Gen 1 Kanto cyan optical lens + Red / Yellow / Green indicator LED cluster. */
