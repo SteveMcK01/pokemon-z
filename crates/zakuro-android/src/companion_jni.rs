@@ -1,9 +1,9 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
 use crate::{
-    pokexy_cry, pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_intro_hook, pokexy_live,
-    pokexy_map, pokexy_pc, pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_strinput_hook,
-    pokexy_types,
+    pokexy_cry, pokexy_custom_boy, pokexy_facility_hook, pokexy_fashion, pokexy_field,
+    pokexy_intro_hook, pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_sm_anim,
+    pokexy_sprites, pokexy_strinput_hook, pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
@@ -813,4 +813,55 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeStarte
     idx: jint,
 ) {
     pokexy_intro_hook::request_starter_select(idx.max(0) as u32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeFacilityStateJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_facility_hook::facility_state_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeWazaOboeForget(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    slot: jint,
+) {
+    pokexy_facility_hook::request_waza_oboe_forget(slot.max(0) as u32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeWazaOboeCancel(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_facility_hook::request_waza_oboe_cancel();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeWazaOmoidashiSelect(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    move_id: jint,
+) {
+    pokexy_facility_hook::request_waza_omoidashi_select(move_id.max(0) as u32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeWazaOmoidashiCancel(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_facility_hook::request_waza_omoidashi_cancel();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeBattlePartySelect(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    choice: jint,
+) {
+    pokexy_facility_hook::request_battle_party_select(choice.max(0) as u32);
 }

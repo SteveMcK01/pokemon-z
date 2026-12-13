@@ -41,6 +41,8 @@ mod pokexy_custom_boy;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_dex;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_facility_hook;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_fashion;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_field_hook;

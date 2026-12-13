@@ -403,6 +403,7 @@ pub struct PokeZPatcher {
     boot_skip: crate::pokexy_field_hook::BootSkipHook,
     strinput_hook: crate::pokexy_strinput_hook::StrInputHook,
     intro_hook: crate::pokexy_intro_hook::IntroHookSuite,
+    facility_hook: crate::pokexy_facility_hook::FacilityHookSuite,
     hook_toasts: std::collections::VecDeque<String>,
 }
 
@@ -957,6 +958,17 @@ impl PokeZPatcher {
             }
         }
         self.hook_toasts.extend(intro_toasts);
+
+        let (fac_dirty, fac_toasts) = self.facility_hook.sync_before_frame(system);
+        for dirty in fac_dirty {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
+            }
+        }
+        self.hook_toasts.extend(fac_toasts);
 
         if let Some(lib) = system.recompiled.as_mut() {
             if text_dirty {

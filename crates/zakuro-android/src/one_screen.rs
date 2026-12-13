@@ -436,7 +436,8 @@ pub fn publish_ui_state(
         | ((pss_subscreen as u32) << 13)
         | ((dual_preview_expanded() as u32) << 14)
         | ((overworld_ready as u32) << 15)
-        | (((battle_prompt_state as u32) & 0x7) << 16);
+        | (((battle_prompt_state as u32) & 0x7) << 16)
+        | (((crate::pokexy_facility_hook::active_facility_kind() as u32) & 0x3) << 19);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -650,6 +651,7 @@ impl OneScreenState {
         *self = Self::default();
         crate::pokexy_strinput_hook::reset_strinput_state();
         crate::pokexy_intro_hook::reset_intro_state();
+        crate::pokexy_facility_hook::reset_facility_state();
         PENDING_RAW_BOTTOM.store(-1, Ordering::Release);
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
@@ -765,6 +767,12 @@ impl OneScreenState {
     }
 
     pub fn effective_touch_visible(&self, cfg: &PokeZConfig) -> bool {
+        if crate::pokexy_facility_hook::active_facility_kind() != 0
+            && cfg.one_screen_mode
+            && cfg.native_gen6_ui
+        {
+            return false;
+        }
         let eff = self.effective_scene();
         if matches!(
             eff,
@@ -860,6 +868,12 @@ impl OneScreenState {
             && cfg.native_gen6_ui
             && matches!(eff, SceneKind::BootOrTitle | SceneKind::Menu)
             && !is_profile_app_active()
+        {
+            return false;
+        }
+        if crate::pokexy_facility_hook::active_facility_kind() != 0
+            && cfg.one_screen_mode
+            && cfg.native_gen6_ui
         {
             return false;
         }
