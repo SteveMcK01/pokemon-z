@@ -7,9 +7,13 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub const TOUCH_TEXTURE_ID: u64 = u64::MAX - 1;
 pub const JOY_BASE_TEXTURE_ID: u64 = u64::MAX - 2;
 pub const JOY_KNOB_TEXTURE_ID: u64 = u64::MAX - 3;
+pub const HUD_RAIL_TEXTURE_ID: u64 = u64::MAX - 6;
+pub const HUD_BOTTOM_TEXTURE_ID: u64 = u64::MAX - 7;
 
 const JOY_BASE_RGBA: &[u8] = include_bytes!("assets/pokeball_joy_base.rgba");
 const JOY_KNOB_RGBA: &[u8] = include_bytes!("assets/pokeball_joy_knob.rgba");
+const HUD_RAIL_RGBA: &[u8] = include_bytes!("assets/hud_rail_icons.rgba");
+const HUD_BOTTOM_RGBA: &[u8] = include_bytes!("assets/hud_bottom_pills.rgba");
 
 pub mod bits {
     pub const A: u32 = 1;
@@ -63,6 +67,10 @@ pub struct TouchLayout {
 
 impl TouchLayout {
     pub fn compute(ww: f32, wh: f32, safe: [f32; 4], scale_pct: u32) -> Self {
+        Self::compute_with_pip(ww, wh, safe, scale_pct, false)
+    }
+
+    pub fn compute_with_pip(ww: f32, wh: f32, safe: [f32; 4], scale_pct: u32, pip_btn_visible: bool) -> Self {
         let sx = safe[0];
         let sy = safe[1];
         let sw = safe[2].max(1.0);
@@ -140,12 +148,14 @@ impl TouchLayout {
             hh: row_hh + gap * 0.72,
         };
 
-        // Thin 5-icon right utility sidebar cleanly between top Gear row and bottom-right ABXY
-        let rail_hw = (u * 0.025 * sc).clamp(20.0, 54.0);
-        let slot_hh = rail_hw * 0.86;
-        let slot_gap = slot_hh * 0.28;
+        // Thin right utility sidebar cleanly between top Gear row and bottom-right ABXY
+        // 4 slots normally [Menu, FF, Skates, Stick/D-Pad]; 5 slots when fallback Lower-Screen toggle is needed.
+        let slot_count = if pip_btn_visible { 5 } else { 4 };
+        let rail_hw = (u * 0.028 * sc).clamp(24.0, 58.0);
+        let slot_hh = rail_hw * 0.90;
+        let slot_gap = slot_hh * 0.26;
         let rail_step = 2.0 * slot_hh + slot_gap;
-        let rail_hh = 2.0 * rail_step + slot_hh + rail_hw * 0.35;
+        let rail_hh = ((slot_count as f32 - 1.0) * 0.5) * rail_step + slot_hh + rail_hw * 0.34;
         let rail_cx = sx + sw - margin * 0.45 - rail_hw;
         let top_guard = sy + margin + u * 0.085;
         let bot_guard = (face_cy - face_step - btn_r - u * 0.022).max(top_guard + 2.0 * rail_hh);
@@ -156,10 +166,11 @@ impl TouchLayout {
             hw: rail_hw,
             hh: rail_hh,
         };
-        let rail_slot = |idx: i32| RectGeom {
+        let half_span = (slot_count as f32 - 1.0) * 0.5;
+        let rail_slot = |idx: usize| RectGeom {
             cx: rail_cx,
-            cy: rail_cy + ((idx - 2) as f32) * rail_step,
-            hw: rail_hw * 0.86,
+            cy: rail_cy + ((idx as f32) - half_span) * rail_step,
+            hw: rail_hw * 0.88,
             hh: slot_hh,
         };
 
@@ -177,9 +188,9 @@ impl TouchLayout {
             rail_bg,
             menu_btn: rail_slot(0),
             ff_btn: rail_slot(1),
-            pip_btn: rail_slot(2),
-            skates_btn: rail_slot(3),
-            stick_mode_btn: rail_slot(4),
+            pip_btn: if pip_btn_visible { rail_slot(2) } else { RectGeom::default() },
+            skates_btn: rail_slot(if pip_btn_visible { 3 } else { 2 }),
+            stick_mode_btn: rail_slot(if pip_btn_visible { 4 } else { 3 }),
         }
     }
 }
@@ -237,6 +248,7 @@ pub struct TouchController {
     skates_mode: bool,
     dpad_mode: bool,
     rail_visible: bool,
+    pip_btn_visible: bool,
     arena_stick_only: bool,
     stylus_xy: Option<(f32, f32)>,
     pending_actions: TouchActions,
@@ -253,6 +265,7 @@ impl Default for TouchController {
             skates_mode: false,
             dpad_mode: false,
             rail_visible: true,
+            pip_btn_visible: false,
             arena_stick_only: false,
             stylus_xy: None,
             pending_actions: TouchActions::default(),
@@ -344,12 +357,16 @@ impl TouchController {
         self.rail_visible = visible;
     }
 
+    pub fn set_pip_btn_visible(&mut self, visible: bool) {
+        self.pip_btn_visible = visible;
+    }
+
     pub fn set_arena_stick_only(&mut self, only: bool) {
         self.arena_stick_only = only;
     }
 
     pub fn update_layout(&mut self, ww: f32, wh: f32, safe: [f32; 4], cfg: &PokeZConfig) {
-        self.layout = TouchLayout::compute(ww, wh, safe, cfg.touch_scale);
+        self.layout = TouchLayout::compute_with_pip(ww, wh, safe, cfg.touch_scale, self.pip_btn_visible);
     }
 
     fn classify_down(&self, x: f32, y: f32, touch_visible: bool) -> FingerRole {
@@ -361,7 +378,7 @@ impl TouchController {
             if hit_rect(&l.ff_btn, x, y, 8.0) {
                 return FingerRole::FfBtn;
             }
-            if hit_rect(&l.pip_btn, x, y, 8.0) {
+            if self.pip_btn_visible && hit_rect(&l.pip_btn, x, y, 8.0) {
                 return FingerRole::PipBtn;
             }
             if hit_rect(&l.skates_btn, x, y, 8.0) {
@@ -442,7 +459,7 @@ impl TouchController {
                 FingerRole::FfBtn if hit_rect(&l.ff_btn, x, y, 12.0) => {
                     self.pending_actions.toggled_ff = true;
                 }
-                FingerRole::PipBtn if hit_rect(&l.pip_btn, x, y, 12.0) => {
+                FingerRole::PipBtn if self.pip_btn_visible && hit_rect(&l.pip_btn, x, y, 12.0) => {
                     self.pending_actions.toggled_pip = true;
                 }
                 FingerRole::SkatesBtn if hit_rect(&l.skates_btn, x, y, 12.0) => {
@@ -570,9 +587,25 @@ impl TouchController {
                 pixels: JOY_KNOB_RGBA.to_vec(),
                 linear: true,
             });
+            overlay.textures.push(OverlayTexture {
+                id: HUD_RAIL_TEXTURE_ID,
+                offset: None,
+                size: [384, 256],
+                pixels: HUD_RAIL_RGBA.to_vec(),
+                linear: true,
+            });
+            overlay.textures.push(OverlayTexture {
+                id: HUD_BOTTOM_TEXTURE_ID,
+                offset: None,
+                size: [512, 256],
+                pixels: HUD_BOTTOM_RGBA.to_vec(),
+                linear: true,
+            });
         }
 
         let mut b = MeshBuilder::default();
+        let mut rail_b = MeshBuilder::default();
+        let mut bot_b = MeshBuilder::default();
         let l = &self.layout;
         let pokedex = cfg.ui_theme == 0;
         let op = (cfg.touch_opacity as f32 / 100.0).clamp(0.20, 1.0);
@@ -607,7 +640,7 @@ impl TouchController {
             }
         }
 
-        // Thin 5-icon right utility sidebar: [Menu ≡, FF ⏩, Touchpad, Skates, Stick/D-Pad]
+        // Right utility sidebar: [Menu, FF, (Fallback Bottom-Screen Toggle if shown), Skates, Stick/D-Pad]
         if self.rail_visible {
             b.push_pill(
                 &l.rail_bg,
@@ -621,14 +654,22 @@ impl TouchController {
             } else {
                 cfg.pip_enabled && !cfg.pip_collapsed
             };
-            let rail_slots: [(&RectGeom, bool, [f32; 3], u8); 5] = [
+            let mut rail_slots: [(&RectGeom, bool, [f32; 3], u8); 5] = [
                 (&l.menu_btn, false, [0.92, 0.96, 1.0], 0),
                 (&l.ff_btn, ff_active, [1.0, 0.78, 0.24], 1),
-                (&l.pip_btn, pip_open, [0.24, 0.86, 0.98], 2),
                 (&l.skates_btn, self.skates_mode, [0.24, 0.92, 0.58], 3),
                 (&l.stick_mode_btn, self.dpad_mode, [0.46, 0.82, 1.0], 4),
+                (&l.pip_btn, false, [0.0; 3], 255),
             ];
-            for (idx, (rc, active, tint, kind)) in rail_slots.iter().enumerate() {
+            let slot_count = if self.pip_btn_visible {
+                rail_slots[2] = (&l.pip_btn, pip_open, [0.24, 0.86, 0.98], 2);
+                rail_slots[3] = (&l.skates_btn, self.skates_mode, [0.24, 0.92, 0.58], 3);
+                rail_slots[4] = (&l.stick_mode_btn, self.dpad_mode, [0.46, 0.82, 1.0], 4);
+                5
+            } else {
+                4
+            };
+            for (idx, (rc, active, tint, kind)) in rail_slots[..slot_count].iter().enumerate() {
                 if idx > 0 {
                     let prev_y = rail_slots[idx - 1].0.cy;
                     let div_y = (prev_y + rc.cy) * 0.5;
@@ -644,18 +685,44 @@ impl TouchController {
                         [tint[0], tint[1], tint[2], 0.92],
                     );
                 }
-                let col = if *active {
-                    [tint[0], tint[1], tint[2], 0.98]
-                } else {
-                    [0.92, 0.95, 1.0, 0.88]
+                let (cell_col, cell_row): (f32, f32) = match kind {
+                    0 => (0.0, 0.0),                                 // X-Menu
+                    1 => (1.0, 0.0),                                 // Fast-Forward
+                    2 => (2.0, 0.0),                                 // Lower DS Screen Fallback
+                    3 => (0.0, 1.0),                                 // Roller Skates
+                    _ => (if self.dpad_mode { 2.0 } else { 1.0 }, 1.0), // Stick / D-Pad swap
                 };
-                let ih = rc.hh.min(rc.hw) * 0.92;
-                match kind {
-                    0 => b.draw_icon_menu_bars(rc.cx, rc.cy, ih, thick * 0.92, col),
-                    1 => b.draw_icon_ff(ff_active, cfg.fast_forward_speed, rc.cx, rc.cy, ih, thick * 0.88, col),
-                    2 => b.draw_icon_pip(pip_open, rc.cx, rc.cy, ih, thick * 0.90, col),
-                    3 => b.draw_icon_skates(self.skates_mode, rc.cx, rc.cy, ih, thick * 0.90, col),
-                    _ => b.draw_icon_stick_swap(self.dpad_mode, rc.cx, rc.cy, ih, thick * 0.88, col),
+                let u0 = cell_col / 3.0;
+                let u1 = (cell_col + 1.0) / 3.0;
+                let v0 = cell_row / 2.0;
+                let v1 = (cell_row + 1.0) / 2.0;
+                let ir = rc.hh.min(rc.hw) * 0.90;
+                let cy_off = if *kind == 1 && ff_active { -ir * 0.08 } else { 0.0 };
+                let icon_tint = if *active {
+                    premul([1.0, 1.0, 1.0, 0.99])
+                } else {
+                    premul([0.96, 0.97, 1.0, 0.94])
+                };
+                rail_b.push_textured_uv_quad(
+                    rc.cx - ir,
+                    rc.cy + cy_off - ir,
+                    rc.cx + ir,
+                    rc.cy + cy_off + ir,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    icon_tint,
+                );
+                if *kind == 1 && ff_active {
+                    let pips = (cfg.fast_forward_speed as usize + 1).clamp(1, 4);
+                    let pip_r = thick * 0.62;
+                    let pstep = pip_r * 3.1;
+                    let px0 = rc.cx - (pips as f32 - 1.0) * pstep * 0.5;
+                    let py = rc.cy + ir * 0.86;
+                    for i in 0..pips {
+                        b.push_circle(px0 + (i as f32) * pstep, py, pip_r, [tint[0], tint[1], tint[2], 0.98]);
+                    }
                 }
             }
         }
@@ -759,38 +826,49 @@ impl TouchController {
                 }
             }
 
-            // Clean 4-button bottom bar: translucent navy capsule + [L] [SELECT] [START] [R]
+            // Clean 4-button bottom bar: translucent navy capsule + custom glossy Poké-bezel [L] [SELECT] [START] [R]
             if !self.arena_stick_only {
                 b.push_pill(
                     &l.bottom_bar,
                     l.bottom_bar.hh * 0.82,
                     thick * 0.85,
-                    [0.08, 0.14, 0.24, 0.68 * op],
-                    [0.34, 0.50, 0.74, 0.58 * op],
+                    [0.08, 0.14, 0.24, 0.58 * op],
+                    [0.34, 0.50, 0.74, 0.50 * op],
                 );
-                let mut draw_bar_pill = |rc: &RectGeom, bit: u32, label: &str| {
+                let mut draw_bar_pill = |rc: &RectGeom, bit: u32, cell_col: f32, cell_row: f32| {
                     let down = (m & bit) != 0;
-                    let (fill, rim) = if pokedex {
-                        (
-                            if down { [0.18, 0.68, 0.92, 0.82 * op] } else { [0.11, 0.15, 0.20, 0.66 * op] },
-                            if down { [0.46, 0.92, 1.00, 0.96 * op] } else { [0.86, 0.28, 0.34, 0.84 * op] },
-                        )
+                    let max_hw = rc.hw * 1.06;
+                    let max_hh = rc.hh * 1.18;
+                    let phh = max_hh.min(max_hw * 0.5);
+                    let phw = phh * 2.0;
+                    let scale = if down { 0.94 } else { 1.0 };
+                    let qhw = phw * scale;
+                    let qhh = phh * scale;
+                    let tint = if down {
+                        premul([1.0, 1.0, 1.0, (op * 1.05).min(1.0)])
                     } else {
-                        (
-                            if down { [0.35, 0.65, 0.95, 0.72 * op] } else { [0.12, 0.16, 0.24, 0.60 * op] },
-                            [0.75, 0.82, 0.94, (if down { 0.94 } else { 0.66 }) * op],
-                        )
+                        premul([0.94, 0.95, 1.0, 0.94 * op])
                     };
-                    b.push_pill(rc, rc.hh * 0.86, thick * 0.92, fill, rim);
-                    let col = [0.95, 0.97, 1.0, (if down { 0.99 } else { 0.88 }) * op];
-                    let char_scale = if label.len() > 2 { 0.28 } else { 0.42 };
-                    let lh = (rc.hh * 0.78).min(rc.hw * char_scale);
-                    b.draw_label_shadowed(label, rc.cx, rc.cy, lh, thick * 0.82, col);
+                    let u0 = cell_col * 0.5;
+                    let u1 = (cell_col + 1.0) * 0.5;
+                    let v0 = cell_row * 0.5;
+                    let v1 = (cell_row + 1.0) * 0.5;
+                    bot_b.push_textured_uv_quad(
+                        rc.cx - qhw,
+                        rc.cy - qhh,
+                        rc.cx + qhw,
+                        rc.cy + qhh,
+                        u0,
+                        v0,
+                        u1,
+                        v1,
+                        tint,
+                    );
                 };
-                draw_bar_pill(&l.l_btn, bits::L, "L");
-                draw_bar_pill(&l.select_btn, bits::SELECT, "SELECT");
-                draw_bar_pill(&l.start_btn, bits::START, "START");
-                draw_bar_pill(&l.r_btn, bits::R, "R");
+                draw_bar_pill(&l.l_btn, bits::L, 0.0, 0.0);
+                draw_bar_pill(&l.select_btn, bits::SELECT, 0.0, 1.0);
+                draw_bar_pill(&l.start_btn, bits::START, 1.0, 1.0);
+                draw_bar_pill(&l.r_btn, bits::R, 1.0, 0.0);
             }
         }
 
@@ -800,6 +878,22 @@ impl TouchController {
                 clip: [0, 0, ww, wh],
                 vertices: b.vertices,
                 indices: b.indices,
+            });
+        }
+        if !rail_b.vertices.is_empty() {
+            overlay.meshes.push(OverlayMesh {
+                texture: HUD_RAIL_TEXTURE_ID,
+                clip: [0, 0, ww, wh],
+                vertices: rail_b.vertices,
+                indices: rail_b.indices,
+            });
+        }
+        if !bot_b.vertices.is_empty() {
+            overlay.meshes.push(OverlayMesh {
+                texture: HUD_BOTTOM_TEXTURE_ID,
+                clip: [0, 0, ww, wh],
+                vertices: bot_b.vertices,
+                indices: bot_b.indices,
             });
         }
 
@@ -864,12 +958,28 @@ impl MeshBuilder {
     }
 
     fn push_textured_quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: [u8; 4]) {
+        self.push_textured_uv_quad(x0, y0, x1, y1, 0.0, 0.0, 1.0, 1.0, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_textured_uv_quad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        u0: f32,
+        v0: f32,
+        u1: f32,
+        v1: f32,
+        color: [u8; 4],
+    ) {
         let base = self.vertices.len() as u32;
         for (position, uv) in [
-            ([x0, y0], [0.0, 0.0]),
-            ([x1, y0], [1.0, 0.0]),
-            ([x1, y1], [1.0, 1.0]),
-            ([x0, y1], [0.0, 1.0]),
+            ([x0, y0], [u0, v0]),
+            ([x1, y0], [u1, v0]),
+            ([x1, y1], [u1, v1]),
+            ([x0, y1], [u0, v1]),
         ] {
             self.vertices.push(OverlayVertex { position, uv, color });
         }
@@ -1294,105 +1404,6 @@ impl MeshBuilder {
         base(self, false, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
         base(self, hidden, cx, cy, t, rgba);
     }
-
-    fn draw_icon_pip(&mut self, pip_open: bool, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
-        let base = |this: &mut Self, open: bool, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
-            let hw = h * 0.76;
-            let hh = h * 0.50;
-            let iw = hw * 0.40;
-            let ih = hh * 0.42;
-            let ix = ox - hw + iw + lt * 1.35;
-            let iy = oy - hh + ih + lt * 1.35;
-            this.push_rect_outline(ox, oy, hw, hh, lt, c);
-            if open {
-                this.push_quad([ix - iw, iy - ih], [ix + iw, iy - ih], [ix + iw, iy + ih], [ix - iw, iy + ih], [0.32, 0.88, 0.98, c[3]]);
-            } else {
-                this.push_rect_outline(ix, iy, iw, ih, lt * 0.85, c);
-            }
-        };
-        base(self, false, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
-        base(self, pip_open, cx, cy, t, rgba);
-    }
-
-    fn draw_icon_ff(&mut self, ff_on: bool, speed_idx: u8, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
-        let base = |this: &mut Self, ox: f32, oy: f32, c: [f32; 4]| {
-            let count = if ff_on && speed_idx >= 3 { 3 } else { 2 };
-            let th = h * 0.42;
-            let tw = h * 0.38;
-            let step = tw * 1.15;
-            let y_off = if ff_on { -h * 0.08 } else { 0.0 };
-            let start_x = ox - (count as f32 - 1.0) * step * 0.5;
-            for i in 0..count {
-                let tx = start_x + (i as f32) * step;
-                this.push_tri([tx - tw * 0.55, oy + y_off - th], [tx + tw * 0.72, oy + y_off], [tx - tw * 0.55, oy + y_off + th], c);
-            }
-            if ff_on {
-                let pips = (speed_idx as usize + 1).clamp(1, 4);
-                let pip_r = t * 0.62;
-                let pstep = pip_r * 3.1;
-                let px0 = ox - (pips as f32 - 1.0) * pstep * 0.5;
-                let py = oy + h * 0.48;
-                for i in 0..pips {
-                    this.push_circle(px0 + (i as f32) * pstep, py, pip_r, c);
-                }
-            }
-        };
-        base(self, cx + t * 0.40, cy + t * 0.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
-        base(self, cx, cy, rgba);
-    }
-
-    fn draw_icon_menu_bars(&mut self, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
-        let base = |this: &mut Self, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
-            let hw = h * 0.56;
-            let dy = h * 0.32;
-            this.push_line(ox - hw, oy - dy, ox + hw, oy - dy, lt, c);
-            this.push_line(ox - hw, oy, ox + hw, oy, lt, c);
-            this.push_line(ox - hw, oy + dy, ox + hw, oy + dy, lt, c);
-        };
-        base(self, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
-        base(self, cx, cy, t, rgba);
-    }
-
-    fn draw_icon_skates(&mut self, active: bool, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
-        let base = |this: &mut Self, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
-            let hw = h * 0.62;
-            let hh = h * 0.56;
-            // Boot cuff & sole
-            this.push_line(ox - hw * 0.55, oy - hh * 0.80, ox - hw * 0.55, oy + hh * 0.25, lt, c);
-            this.push_line(ox - hw * 0.55, oy - hh * 0.80, ox + hw * 0.05, oy - hh * 0.80, lt, c);
-            this.push_line(ox + hw * 0.05, oy - hh * 0.80, ox + hw * 0.15, oy - hh * 0.15, lt, c);
-            this.push_line(ox + hw * 0.15, oy - hh * 0.15, ox + hw * 0.72, oy + hh * 0.05, lt, c);
-            this.push_line(ox + hw * 0.72, oy + hh * 0.05, ox + hw * 0.72, oy + hh * 0.28, lt, c);
-            this.push_line(ox - hw * 0.62, oy + hh * 0.28, ox + hw * 0.75, oy + hh * 0.28, lt, c);
-            // Two skate wheels
-            let wr = h * 0.20;
-            this.push_circle(ox - hw * 0.32, oy + hh * 0.68, wr, c);
-            this.push_circle(ox + hw * 0.44, oy + hh * 0.68, wr, c);
-            if active {
-                this.push_circle(ox - hw * 0.32, oy + hh * 0.68, wr * 0.45, [0.06, 0.14, 0.22, c[3]]);
-                this.push_circle(ox + hw * 0.44, oy + hh * 0.68, wr * 0.45, [0.06, 0.14, 0.22, c[3]]);
-            }
-        };
-        base(self, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
-        base(self, cx, cy, t, rgba);
-    }
-
-    fn draw_icon_stick_swap(&mut self, dpad_mode: bool, cx: f32, cy: f32, h: f32, t: f32, rgba: [f32; 4]) {
-        let base = |this: &mut Self, is_dpad: bool, ox: f32, oy: f32, lt: f32, c: [f32; 4]| {
-            if is_dpad {
-                let r = h * 0.60;
-                this.push_line(ox - r, oy, ox + r, oy, lt * 1.6, c);
-                this.push_line(ox, oy - r, ox, oy + r, lt * 1.6, c);
-            } else {
-                let r = h * 0.56;
-                this.push_ring(ox, oy, r, lt, c);
-                this.push_line(ox - r, oy, ox + r, oy, lt * 0.85, c);
-                this.push_circle(ox, oy, r * 0.34, c);
-            }
-        };
-        base(self, dpad_mode, cx + t * 0.35, cy + t * 0.35, t * 1.40, [0.06, 0.07, 0.09, rgba[3] * 0.85]);
-        base(self, dpad_mode, cx, cy, t, rgba);
-    }
 }
 
 #[cfg(test)]
@@ -1477,14 +1488,37 @@ mod tests {
                 true,
                 &mut overlay,
             );
-            assert_eq!(overlay.textures.len(), 3);
-            assert_eq!(overlay.meshes.len(), 3);
+            assert_eq!(overlay.textures.len(), 5);
+            assert_eq!(overlay.meshes.len(), 5);
             for mesh in &overlay.meshes {
                 assert!(!mesh.vertices.is_empty());
                 assert_eq!(mesh.indices.len() % 3, 0);
                 assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()));
             }
         }
+    }
+
+    #[test]
+    fn pip_button_hidden_by_default_and_appears_for_fallback() {
+        let mut ctrl = TouchController::default();
+        let cfg = PokeZConfig::default();
+        let (ww, wh) = (2160.0, 1848.0);
+        let safe = [0.0, 0.0, ww, wh];
+
+        ctrl.update_layout(ww, wh, safe, &cfg);
+        assert_eq!(ctrl.layout.pip_btn.hw, 0.0);
+        // When hidden, tapping the gap between ff_btn and skates_btn must not toggle pip
+        let mid_y = (ctrl.layout.ff_btn.cy + ctrl.layout.skates_btn.cy) * 0.5;
+        ctrl.pointer_down(1, ctrl.layout.ff_btn.cx, mid_y, ww, wh, safe, &cfg, true);
+        ctrl.pointer_up(1, ctrl.layout.ff_btn.cx, mid_y, true);
+        assert!(!ctrl.take_actions().toggled_pip);
+
+        ctrl.set_pip_btn_visible(true);
+        ctrl.update_layout(ww, wh, safe, &cfg);
+        assert!(ctrl.layout.pip_btn.hw > 0.0);
+        ctrl.pointer_down(2, ctrl.layout.pip_btn.cx, ctrl.layout.pip_btn.cy, ww, wh, safe, &cfg, true);
+        ctrl.pointer_up(2, ctrl.layout.pip_btn.cx, ctrl.layout.pip_btn.cy, true);
+        assert!(ctrl.take_actions().toggled_pip);
     }
 
     #[test]

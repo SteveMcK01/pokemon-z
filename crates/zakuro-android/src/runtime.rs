@@ -996,6 +996,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             && !eff_scene.is_dual_bottom_primary()
                             && !eff_scene.is_dual_top_stack(),
                     );
+                    touch_ctrl.set_pip_btn_visible(!pz_cfg.one_screen_mode || one_screen.bottom_visible(&pz_cfg));
                     touch_ctrl.set_arena_stick_only(arena_mode);
                     let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                     input.read(
@@ -1028,6 +1029,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 && !eff_scene.is_dual_bottom_primary()
                                 && !eff_scene.is_dual_top_stack(),
                         );
+                        touch_ctrl.set_pip_btn_visible(!pz_cfg.one_screen_mode || sub_visible);
                         touch_ctrl.set_arena_stick_only(arena_mode);
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
                         if second.is_none() {
@@ -2039,6 +2041,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     && !eff_scene.is_dual_bottom_primary()
                     && !eff_scene.is_dual_top_stack(),
             );
+            touch_ctrl.set_pip_btn_visible(!pz_cfg.one_screen_mode || sub_visible);
             touch_ctrl.set_arena_stick_only(
                 eff_scene == one_screen::SceneKind::SuperTrainingArena
                     && pz_cfg.one_screen_mode
