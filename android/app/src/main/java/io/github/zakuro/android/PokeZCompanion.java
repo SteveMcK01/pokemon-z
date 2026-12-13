@@ -79,6 +79,12 @@ final class PokeZCompanion {
     static native String nativeStrInputStateJson();
     static native void nativeStrInputConfirm(String text);
     static native void nativeStrInputCancel();
+    static native String nativeIntroStateJson();
+    static native void nativeLangSelectConfirm(int langId);
+    static native void nativeIntroGender(int gender, boolean confirm);
+    static native void nativeIntroSkin(int skin, boolean confirm);
+    static native void nativeIntroBack();
+    static native void nativeStarterSelectConfirm(int idx);
     static native void nativeUiAction(int actionCode);
     static native int[] nativeTownMapState();
     static native void nativeBottomTouchTap(int x, int y);

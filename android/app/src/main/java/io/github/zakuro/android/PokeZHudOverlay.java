@@ -142,6 +142,9 @@ final class PokeZHudOverlay {
     private float pipSwipeStartX = 0f;
     private Dialog strInputDialog = null;
     private int lastStrInputSessionId = 0;
+    private Dialog introOverlayDialog = null;
+    private String lastIntroOverlayKey = "";
+    private int introSelectedStarterIdx = -1;
 
     PokeZHudOverlay(Activity activity, String titleId, HostActions hostActions) {
         this.activity = activity;
@@ -320,8 +323,12 @@ final class PokeZHudOverlay {
             renderRepelBanner();
             pollTownMapAndSync(true);
             pollStrInput();
+            pollIntroOverlay();
         } else if (uiSceneCode == 12 || strInputDialog != null) {
             pollStrInput();
+            if (introOverlayDialog != null) dismissIntroOverlay();
+        } else if (uiSceneCode >= 13 && uiSceneCode <= 15 || introOverlayDialog != null) {
+            pollIntroOverlay();
         } else if (uiSceneCode >= 5) {
             boolean liveChanged = false;
             if ((uiSceneCode == 7 || uiSceneCode == 8 || uiSceneCode == 10 || uiSceneCode == 11)
@@ -4315,5 +4322,344 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         });
+    }
+
+    // ── Screens 29–31: Language Select, Trainer Appearance & Starter Select ─
+
+    private void pollIntroOverlay() {
+        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || uiRawBottomVisible || uiSceneCode == 12) {
+            dismissIntroOverlay();
+            return;
+        }
+        String raw = PokeZCompanion.nativeIntroStateJson();
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject(raw);
+            boolean langActive = obj.optBoolean("lang_active", false);
+            int langSess = obj.optInt("lang_session_id", 0);
+            boolean introActive = obj.optBoolean("intro_active", false);
+            int introSess = obj.optInt("intro_session_id", 0);
+            int introState = obj.optInt("intro_state", 0);
+            int gender = obj.optInt("gender", 0);
+            int skin = obj.optInt("skin", 0);
+            boolean starterActive = obj.optBoolean("starter_active", false);
+            int starterSess = obj.optInt("starter_session_id", 0);
+            int starterTrio = obj.optInt("starter_trio", 0);
+
+            if (langActive) {
+                String key = "lang:" + langSess;
+                if (!key.equals(lastIntroOverlayKey) || introOverlayDialog == null) {
+                    lastIntroOverlayKey = key;
+                    showLanguageSelectOverlay();
+                }
+            } else if (introActive && (introState == 13 || introState == 16)) {
+                String key = "intro:" + introSess + ":" + introState + ":" + gender + ":" + skin;
+                if (!key.equals(lastIntroOverlayKey) || introOverlayDialog == null) {
+                    lastIntroOverlayKey = key;
+                    showIntroAppearanceOverlay(introState, gender, skin);
+                }
+            } else if (starterActive) {
+                if (introSelectedStarterIdx < 0 || introSelectedStarterIdx > 2) {
+                    introSelectedStarterIdx = 1; // default middle starter highlight
+                }
+                String key = "starter:" + starterSess + ":" + starterTrio + ":" + introSelectedStarterIdx;
+                if (!key.equals(lastIntroOverlayKey) || introOverlayDialog == null) {
+                    lastIntroOverlayKey = key;
+                    showStarterSelectOverlay(starterSess, starterTrio, introSelectedStarterIdx);
+                }
+            } else {
+                dismissIntroOverlay();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    void dismissIntroOverlay() {
+        lastIntroOverlayKey = "";
+        introSelectedStarterIdx = -1;
+        Dialog d = introOverlayDialog;
+        introOverlayDialog = null;
+        if (d != null) {
+            try {
+                if (d.isShowing()) d.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void showIntroDialogCard(View card, boolean blockTouchesOutside) {
+        Dialog prev = introOverlayDialog;
+        introOverlayDialog = null;
+        if (prev != null) {
+            try {
+                if (prev.isShowing()) prev.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(false);
+
+        FrameLayout outer = new FrameLayout(activity);
+        outer.setPadding(dp(12), dp(4), dp(12), dp(10));
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(dp(780), Math.max(dp(300), screenW - dp(24)));
+        outer.addView(card, new FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER_HORIZONTAL));
+        dialog.setContentView(outer);
+
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(0));
+            w.setGravity(Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+            WindowManager.LayoutParams wlp = w.getAttributes();
+            wlp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            wlp.dimAmount = 0.0f;
+            w.setAttributes(wlp);
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            if (!blockTouchesOutside) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            }
+        }
+        introOverlayDialog = dialog;
+        dialog.show();
+    }
+
+    private void showLanguageSelectOverlay() {
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(txt("SELECT LANGUAGE", 13.5f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(txt("Permanent for this save", 11f, 0xff93c5fd, false));
+        card.addView(hdr);
+
+        final int[] ids = {1, 2, 3, 4, 5, 7, 8};
+        final String[] names = {"日本語", "English", "Français", "Italiano", "Deutsch", "Español", "한국어"};
+
+        LinearLayout row1 = new LinearLayout(activity);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r1lp = new LinearLayout.LayoutParams(-1, -2);
+        r1lp.topMargin = dp(8);
+        LinearLayout row2 = new LinearLayout(activity);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
+        r2lp.topMargin = dp(6);
+
+        for (int i = 0; i < ids.length; i++) {
+            final int langId = ids[i];
+            boolean isEn = (langId == 2);
+            TextView btn = txt(names[i], 13f, 0xffffffff, true);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(dp(8), dp(10), dp(8), dp(10));
+            btn.setBackground(isEn
+                    ? PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 9)
+                    : PokeZTheme.battleGlossCmd(activity, 0xff1e3554, 0xff14253d, 0xff0c1829, 0x8838bdf8, 9));
+            btn.setOnClickListener(v -> {
+                PokeZCompanion.nativeLangSelectConfirm(langId);
+                dismissIntroOverlay();
+            });
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if ((i < 4 && i > 0) || (i >= 4 && i > 4)) blp.setMarginStart(dp(6));
+            if (i < 4) row1.addView(btn, blp);
+            else row2.addView(btn, blp);
+        }
+        card.addView(row1, r1lp);
+        card.addView(row2, r2lp);
+        showIntroDialogCard(card, false);
+    }
+
+    private void showIntroAppearanceOverlay(int introState, int gender, int skin) {
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        if (introState == 13) {
+            LinearLayout hdr = new LinearLayout(activity);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.setGravity(Gravity.CENTER_VERTICAL);
+            hdr.addView(txt("APPEARANCE · SELECT TRAINER", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+            hdr.addView(txt("Tap to preview", 11f, 0xff93c5fd, false));
+            card.addView(hdr);
+
+            LinearLayout optRow = new LinearLayout(activity);
+            optRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
+            olp.topMargin = dp(8);
+            olp.bottomMargin = dp(8);
+
+            for (int g = 0; g < 2; g++) {
+                final int fg = g;
+                boolean sel = (gender == g);
+                TextView pill = txt(g == 0 ? "♂  BOY  (Calem)" : "♀  GIRL  (Serena)", 13.5f, 0xffffffff, true);
+                pill.setGravity(Gravity.CENTER);
+                pill.setPadding(dp(10), dp(10), dp(10), dp(10));
+                int topC = sel ? (g == 0 ? 0xff3b82f6 : 0xffec4899) : 0xff1e3554;
+                int botC = sel ? (g == 0 ? 0xff1d4ed8 : 0xffbe185d) : 0xff14253d;
+                int rimC = sel ? (g == 0 ? 0xff93c5fd : 0xfff9a8d4) : 0x88475569;
+                pill.setBackground(PokeZTheme.battleGlossCmd(activity, topC, botC, 0xff0f172a, rimC, 9));
+                pill.setOnClickListener(v -> PokeZCompanion.nativeIntroGender(fg, false));
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (g > 0) plp.setMarginStart(dp(8));
+                optRow.addView(pill, plp);
+            }
+            card.addView(optRow, olp);
+
+            LinearLayout bar = new LinearLayout(activity);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
+            TextView confirmBtn = txt("✓ CONFIRM GENDER (A)", 12f, 0xffffffff, true);
+            confirmBtn.setGravity(Gravity.CENTER);
+            confirmBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
+            confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
+            confirmBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroGender(gender, true));
+            bar.addView(confirmBtn);
+            card.addView(bar);
+        } else {
+            LinearLayout hdr = new LinearLayout(activity);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.setGravity(Gravity.CENTER_VERTICAL);
+            hdr.addView(txt("APPEARANCE · HAIR & SKIN TONE", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+            hdr.addView(txt("Tap to preview in mirror", 11f, 0xff93c5fd, false));
+            card.addView(hdr);
+
+            LinearLayout optRow = new LinearLayout(activity);
+            optRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
+            olp.topMargin = dp(8);
+            olp.bottomMargin = dp(8);
+            final String[] toneNames = {"FAIR", "MEDIUM", "TAN"};
+            final int[] swatchColors = {0xfffde6cc, 0xffe2ae83, 0xff9b6643};
+
+            for (int s = 0; s < 3; s++) {
+                final int fs = s;
+                boolean sel = (skin == s);
+                LinearLayout pill = new LinearLayout(activity);
+                pill.setOrientation(LinearLayout.HORIZONTAL);
+                pill.setGravity(Gravity.CENTER);
+                pill.setPadding(dp(8), dp(9), dp(8), dp(9));
+                pill.setBackground(sel
+                        ? PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9)
+                        : PokeZTheme.battleGlossCmd(activity, 0xff1e3554, 0xff14253d, 0xff0c1829, 0x88475569, 9));
+                View swatch = new View(activity);
+                GradientDrawable sd = new GradientDrawable();
+                sd.setShape(GradientDrawable.OVAL);
+                sd.setColor(swatchColors[s]);
+                sd.setStroke(dp(1), 0xffffffff);
+                swatch.setBackground(sd);
+                LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(dp(14), dp(14));
+                swlp.setMarginEnd(dp(6));
+                pill.addView(swatch, swlp);
+                pill.addView(txt(toneNames[s], 12.5f, 0xffffffff, true));
+                pill.setOnClickListener(v -> PokeZCompanion.nativeIntroSkin(fs, false));
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
+                if (s > 0) plp.setMarginStart(dp(6));
+                optRow.addView(pill, plp);
+            }
+            card.addView(optRow, olp);
+
+            LinearLayout bar = new LinearLayout(activity);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            TextView backBtn = txt("◀ BACK (B)", 11.5f, 0xffffffff, true);
+            backBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+            backBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 8));
+            backBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroBack());
+            bar.addView(backBtn);
+
+            bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
+
+            TextView confirmBtn = txt("✓ CONFIRM LOOK (A)", 12f, 0xffffffff, true);
+            confirmBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
+            confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
+            confirmBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroSkin(skin, true));
+            bar.addView(confirmBtn);
+            card.addView(bar);
+        }
+        showIntroDialogCard(card, false);
+    }
+
+    private void showStarterSelectOverlay(int session, int trio, int selectedIdx) {
+        final int[] speciesIds = (trio == 0) ? new int[]{650, 653, 656} : new int[]{1, 4, 7};
+        final String[] names = (trio == 0)
+                ? new String[]{"Chespin", "Fennekin", "Froakie"}
+                : new String[]{"Bulbasaur", "Charmander", "Squirtle"};
+        final String[] types = (trio == 0)
+                ? new String[]{"GRASS", "FIRE", "WATER"}
+                : new String[]{"GRASS / PSN", "FIRE", "WATER"};
+        final int[] topColors = {0xff22c55e, 0xffef4444, 0xff3b82f6};
+        final int[] botColors = {0xff15803d, 0xffb91c1c, 0xff1d4ed8};
+        final int[] rimColors = {0xff86efac, 0xfffca5a5, 0xff93c5fd};
+
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(txt(trio == 0 ? "CHOOSE YOUR KALOS PARTNER" : "CHOOSE YOUR KANTO PARTNER",
+                13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(txt("Tap Pokémon, then Confirm", 11f, 0xff93c5fd, false));
+        card.addView(hdr);
+
+        LinearLayout trioRow = new LinearLayout(activity);
+        trioRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(-1, -2);
+        trlp.topMargin = dp(8);
+        trlp.bottomMargin = dp(8);
+
+        for (int i = 0; i < 3; i++) {
+            final int fi = i;
+            boolean sel = (selectedIdx == i);
+            LinearLayout slot = new LinearLayout(activity);
+            slot.setOrientation(LinearLayout.VERTICAL);
+            slot.setGravity(Gravity.CENTER);
+            slot.setPadding(dp(8), dp(8), dp(8), dp(8));
+            slot.setBackground(sel
+                    ? PokeZTheme.battleGlossCmd(activity, topColors[i], botColors[i], 0xff0f172a, rimColors[i], 10)
+                    : PokeZTheme.battleGlossCmd(activity, 0xff1b314f, 0xff112136, 0xff0b1626, 0x6664748b, 10));
+
+            ImageView sprite = PokeZSprites.pokemonIconView(activity, speciesIds[i], 42, topColors[i]);
+            slot.addView(sprite, new LinearLayout.LayoutParams(dp(42), dp(42)));
+            slot.addView(txt(names[i], 13f, 0xffffffff, true));
+            slot.addView(txt(types[i], 9.5f, sel ? 0xfffef08a : rimColors[i], true));
+
+            slot.setOnClickListener(v -> {
+                introSelectedStarterIdx = fi;
+                lastIntroOverlayKey = "starter:" + session + ":" + trio + ":" + fi;
+                showStarterSelectOverlay(session, trio, fi);
+            });
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i > 0) slp.setMarginStart(dp(8));
+            trioRow.addView(slot, slp);
+        }
+        card.addView(trioRow, trlp);
+
+        LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
+        String chosenName = names[Math.max(0, Math.min(2, selectedIdx))];
+        TextView chooseBtn = txt("✓ CHOOSE " + chosenName.toUpperCase(Locale.ROOT) + " (A)", 12f, 0xffffffff, true);
+        chooseBtn.setGravity(Gravity.CENTER);
+        chooseBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        chooseBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
+        chooseBtn.setOnClickListener(v -> {
+            int idx = Math.max(0, Math.min(2, introSelectedStarterIdx));
+            PokeZCompanion.nativeStarterSelectConfirm(idx);
+            dismissIntroOverlay();
+        });
+        bar.addView(chooseBtn);
+        card.addView(bar);
+
+        showIntroDialogCard(card, false);
     }
 }

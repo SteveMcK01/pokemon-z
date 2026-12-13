@@ -169,6 +169,9 @@ pub enum SceneKind {
     ShopSell,
     Wardrobe,
     StrInput,
+    LangSelect,
+    Intro,
+    StarterSelect,
 }
 
 impl SceneKind {
@@ -187,6 +190,9 @@ impl SceneKind {
             Self::ShopSell => 10,
             Self::Wardrobe => 11,
             Self::StrInput => 12,
+            Self::LangSelect => 13,
+            Self::Intro => 14,
+            Self::StarterSelect => 15,
         }
     }
 
@@ -441,6 +447,9 @@ fn normalize_cro_name(name: &str) -> String {
 
 fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
     let mut has_strinput = false;
+    let mut has_lang = false;
+    let mut has_intro = false;
+    let mut has_starter = false;
     let mut has_battle = false;
     let mut has_town_map = false;
     let mut has_st_arena = false;
@@ -477,6 +486,12 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         }
         if name == "dllstrinput" {
             has_strinput = true;
+        } else if name == "dlllangselect" {
+            has_lang = true;
+        } else if name == "dllintro" {
+            has_intro = true;
+        } else if name == "dllpoke3select" {
+            has_starter = true;
         } else if name == "dllbattle" || name == "dllcolosseum" {
             has_battle = true;
         } else if name == "dllsparring" {
@@ -527,7 +542,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllstartmenu"
                 | "dllnumberinput"
                 | "dlldialogcommon"
-                | "dllpoke3select"
                 | "dllnuts"
                 | "dllphotoviewer"
                 | "dllpokeviewer"
@@ -547,8 +561,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllcommendation"
                 | "dllcommwait"
                 | "dllfatalerrorproc"
-                | "dlllangselect"
-                | "dllintro"
                 | "dlltitle"
         ) || name.starts_with("dllzukan")
             || name.starts_with("dlltrainercard")
@@ -567,6 +579,12 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::StrInput
     } else if has_battle {
         SceneKind::Battle
+    } else if has_lang {
+        SceneKind::LangSelect
+    } else if has_intro {
+        SceneKind::Intro
+    } else if has_starter {
+        SceneKind::StarterSelect
     } else if has_st_arena {
         SceneKind::SuperTrainingArena
     } else if has_town_map && !has_zukan {
@@ -631,6 +649,7 @@ impl OneScreenState {
     pub fn reset(&mut self) {
         *self = Self::default();
         crate::pokexy_strinput_hook::reset_strinput_state();
+        crate::pokexy_intro_hook::reset_intro_state();
         PENDING_RAW_BOTTOM.store(-1, Ordering::Release);
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
@@ -756,6 +775,8 @@ impl OneScreenState {
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
                 | SceneKind::StrInput
+                | SceneKind::LangSelect
+                | SceneKind::StarterSelect
         ) && cfg.one_screen_mode
             && cfg.native_gen6_ui
         {
@@ -849,7 +870,11 @@ impl OneScreenState {
             SceneKind::Overworld | SceneKind::Cutscene => {
                 self.x_peek || (eff == SceneKind::Overworld && is_save_dialog_active())
             }
-            SceneKind::Battle | SceneKind::StrInput => !(cfg.one_screen_mode && cfg.native_gen6_ui),
+            SceneKind::Battle
+            | SceneKind::StrInput
+            | SceneKind::LangSelect
+            | SceneKind::Intro
+            | SceneKind::StarterSelect => !(cfg.one_screen_mode && cfg.native_gen6_ui),
             SceneKind::BootOrTitle
             | SceneKind::Menu
             | SceneKind::TownMap
@@ -1992,6 +2017,28 @@ mod tests {
         set_boot_skip_active(false);
         assert!(boot_st.bottom_visible(&cfg));
         boot_st.reset();
+
+        // New Game Intro scenes (Screens 29, 30, 31): hide bottom floating box while keeping top screen active.
+        let mut intro_st = OneScreenState::default();
+        intro_st.update_cros(["DllLangSelect.cro"], true);
+        assert_eq!(intro_st.scene(), SceneKind::LangSelect);
+        assert!(!intro_st.bottom_visible(&cfg));
+        assert!(!intro_st.effective_touch_visible(&cfg));
+
+        intro_st.update_cros(["DllIntro.cro"], true);
+        assert_eq!(intro_st.scene(), SceneKind::Intro);
+        assert!(!intro_st.bottom_visible(&cfg));
+        // Virtual A/B stay available during Intro dialogue states
+        assert!(intro_st.effective_touch_visible(&cfg));
+        // Child DllStrInput during intro switches to StrInput (Screen 32)
+        intro_st.update_cros(["DllIntro.cro", "DllStrInput.cro"], true);
+        assert_eq!(intro_st.scene(), SceneKind::StrInput);
+
+        intro_st.update_cros(["DllPoke3Select.cro"], true);
+        assert_eq!(intro_st.scene(), SceneKind::StarterSelect);
+        assert!(!intro_st.bottom_visible(&cfg));
+        assert!(!intro_st.effective_touch_visible(&cfg));
+        intro_st.reset();
     }
 
     #[test]

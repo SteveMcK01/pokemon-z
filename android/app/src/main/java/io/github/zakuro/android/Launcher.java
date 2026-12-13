@@ -1193,7 +1193,7 @@ public final class Launcher extends Activity {
             bottomDeck.addView(continueCard, new LinearLayout.LayoutParams(-1, -2));
         }
 
-        // 2. Bottom-Right Stacked Glossy Pills: NEW GAME | OPTIONS | SETTINGS
+        // 2. Bottom-Right Stacked Glossy Pills: NEW GAME | MYSTERY GIFT | OPTIONS | SETTINGS
         LinearLayout pillCol = new LinearLayout(this);
         pillCol.setOrientation(LinearLayout.VERTICAL);
         pillCol.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -1204,18 +1204,25 @@ public final class Launcher extends Activity {
                 () -> confirmNewGame(activeId));
         pillCol.addView(newGameBtn, new LinearLayout.LayoutParams(-1, -2));
 
+        Button mysteryGiftBtn = mainMenuPill("MYSTERY GIFT",
+                PokeZTheme.battleGlossCmd(this, 0xfff59e0b, 0xffd97706, 0xffb45309, 0xfffde68a, 11),
+                () -> launchMysteryGift(activeId));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+        mlp.topMargin = dp(6);
+        pillCol.addView(mysteryGiftBtn, mlp);
+
         Button optionsBtn = mainMenuPill("OPTIONS",
                 PokeZTheme.battleGlossCmd(this, 0xff1b3a56, 0xff11283e, 0xff0b1c2d, 0xff34d399, 11),
                 () -> openStandaloneOptions(activeId));
         LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
-        olp.topMargin = dp(8);
+        olp.topMargin = dp(6);
         pillCol.addView(optionsBtn, olp);
 
         Button settingsBtn = mainMenuPill("SETTINGS",
                 PokeZTheme.battleGlossCmd(this, 0xff1b3a56, 0xff11283e, 0xff0b1c2d, 0xff38bdf8, 11),
                 () -> options(activeId));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
-        slp.topMargin = dp(8);
+        slp.topMargin = dp(6);
         pillCol.addView(settingsBtn, slp);
 
         TextView verCaption = styledText(this, "v" + Updater.installed(this) + " · Offline Complete Edition", 10.5f, 0xffcbd5e1, false);
@@ -1280,10 +1287,19 @@ public final class Launcher extends Activity {
         chooser("Active Game", items.toArray(new String[0][]), actions.toArray(new Runnable[0]));
     }
 
+    private void launchMysteryGift(String id) {
+        File main = SaveManager.findMainSaveFile(this, id);
+        if (!main.isFile() || main.length() == 0) {
+            android.widget.Toast.makeText(this, "Create a save file first before accessing Mystery Gift.", android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        play(id, GameLaunch.BOOT_MYSTERY_GIFT);
+    }
+
     private void confirmNewGame(String id) {
         File main = SaveManager.findMainSaveFile(this, id);
         if (!main.isFile() || main.length() == 0) {
-            play(id);
+            play(id, GameLaunch.BOOT_NEW_GAME);
             return;
         }
         controllerDialog(new AlertDialog.Builder(this, p.dialogTheme())
@@ -1301,10 +1317,10 @@ public final class Launcher extends Activity {
                                 src.delete();
                             }
                         } catch (Exception ignored) {}
-                        runOnUiThread(() -> play(id));
+                        runOnUiThread(() -> play(id, GameLaunch.BOOT_NEW_GAME));
                     }, "pokez-new-game").start();
                 })
-                .setNeutralButton("Launch Title Screen", (d, w) -> play(id))
+                .setNeutralButton("Launch Title Screen", (d, w) -> play(id, GameLaunch.BOOT_NORMAL))
                 .setNegativeButton("Cancel", null).create(), true).show();
     }
 
@@ -1564,14 +1580,18 @@ public final class Launcher extends Activity {
     }
 
     private void play(String id) {
-        play(id, false);
+        play(id, GameLaunch.BOOT_NORMAL);
     }
 
     private void play(String id, boolean autoContinue) {
+        play(id, autoContinue ? GameLaunch.BOOT_CONTINUE : GameLaunch.BOOT_NORMAL);
+    }
+
+    private void play(String id, int bootMode) {
         if (busyNotice()) return;
         setActiveRomId(id);
         try {
-            startActivity(GameLaunch.intent(this, id, autoContinue));
+            startActivity(GameLaunch.intent(this, id, bootMode));
         } catch (Exception e) { controllerDialog(new AlertDialog.Builder(this, p.dialogTheme()).setTitle("Couldn't open this game").setMessage("Open Settings to replace native game code without copying the ROM.\n\n" + e.getMessage()).setPositiveButton("OK", null).create()).show(); }
     }
 

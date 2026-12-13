@@ -1,8 +1,9 @@
 //! Android JNI bridge for Pokémon Z Kalos Companion (Type Checker & SAV6XY Inspector/Sorter).
 
 use crate::{
-    pokexy_cry, pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map,
-    pokexy_pc, pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_strinput_hook, pokexy_types,
+    pokexy_cry, pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_intro_hook, pokexy_live,
+    pokexy_map, pokexy_pc, pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_strinput_hook,
+    pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
@@ -758,4 +759,58 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeStrInp
     _: JObject<'_>,
 ) {
     pokexy_strinput_hook::request_strinput_cancel();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeIntroStateJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_intro_hook::intro_state_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLangSelectConfirm(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    lang_id: jint,
+) {
+    pokexy_intro_hook::request_lang_select(lang_id.max(0) as u32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeIntroGender(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    gender: jint,
+    confirm: jboolean,
+) {
+    pokexy_intro_hook::request_intro_gender(gender.max(0) as u32, confirm != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeIntroSkin(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    skin: jint,
+    confirm: jboolean,
+) {
+    pokexy_intro_hook::request_intro_skin(skin.max(0) as u32, confirm != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeIntroBack(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_intro_hook::request_intro_back();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeStarterSelectConfirm(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    idx: jint,
+) {
+    pokexy_intro_hook::request_starter_select(idx.max(0) as u32);
 }

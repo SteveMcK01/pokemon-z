@@ -603,7 +603,10 @@ public final class Game extends NativeActivity {
         if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay=null; }
         nativeSecondSurface(null);
         hud.removeCallbacksAndMessages(null);
-        if (pokezHud != null) pokezHud.dismissStrInputOverlay();
+        if (pokezHud != null) {
+            pokezHud.dismissStrInputOverlay();
+            pokezHud.dismissIntroOverlay();
+        }
         for (android.view.View view : panels) {
             try { getWindowManager().removeViewImmediate(view); } catch (RuntimeException e) { android.util.Log.w("Zakuro", "Removing a HUD window", e); }
         }

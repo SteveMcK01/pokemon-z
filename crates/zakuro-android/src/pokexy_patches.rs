@@ -402,7 +402,8 @@ pub struct PokeZPatcher {
     field_hook: crate::pokexy_field_hook::FieldHook,
     boot_skip: crate::pokexy_field_hook::BootSkipHook,
     strinput_hook: crate::pokexy_strinput_hook::StrInputHook,
-    hook_toast: Option<String>,
+    intro_hook: crate::pokexy_intro_hook::IntroHookSuite,
+    hook_toasts: std::collections::VecDeque<String>,
 }
 
 impl PokeZPatcher {
@@ -432,12 +433,17 @@ impl PokeZPatcher {
         self.boot_skip.set_enabled(enabled);
     }
 
+    pub fn set_boot_mode(&mut self, mode: i32) {
+        self.boot_skip
+            .set_mode(crate::pokexy_field_hook::BootSkipMode::from_i32(mode));
+    }
+
     pub fn take_boot_skip_toast(&mut self) -> Option<String> {
         self.boot_skip.take_toast()
     }
 
     pub fn take_hook_toast(&mut self) -> Option<String> {
-        self.hook_toast.take()
+        self.hook_toasts.pop_front()
     }
 
     pub fn is_boot_skip_active(&self) -> bool {
@@ -937,9 +943,20 @@ impl PokeZPatcher {
                 cro_dirty.push(dirty);
             }
         }
-        if str_toast.is_some() {
-            self.hook_toast = str_toast;
+        if let Some(msg) = str_toast {
+            self.hook_toasts.push_back(msg);
         }
+
+        let (intro_dirty, intro_toasts) = self.intro_hook.sync_before_frame(system);
+        for dirty in intro_dirty {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
+            }
+        }
+        self.hook_toasts.extend(intro_toasts);
 
         if let Some(lib) = system.recompiled.as_mut() {
             if text_dirty {

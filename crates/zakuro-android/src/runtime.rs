@@ -757,8 +757,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
-    patcher.set_auto_continue_boot(launch.auto_continue);
-    one_screen::set_boot_skip_active(launch.auto_continue);
+    patcher.set_boot_mode(launch.boot_mode);
+    one_screen::set_boot_skip_active(launch.boot_mode != 0);
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
     let mut follower = pokexy_follower::FollowerController::new();
     let mut wild_ctrl = pokexy_wild::WildOverworldController::new();
@@ -1919,7 +1919,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if let Some(msg) = patcher.take_boot_skip_toast() {
             platform::message(app, &msg);
         }
-        if let Some(msg) = patcher.take_hook_toast() {
+        while let Some(msg) = patcher.take_hook_toast() {
             platform::message(app, &msg);
         }
         if benchmark_frames == 0 {

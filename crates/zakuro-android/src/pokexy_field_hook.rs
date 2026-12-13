@@ -149,17 +149,45 @@ const START_MENU_UPDATE_SIG: [(u32, u32); 8] = [
     (0xE591_1000, 0xFFFF_FFFF), // ldr r1, [r1]
 ];
 
-const START_MENU_CONTINUE_PATCH: [u32; 9] = [
-    0xE590_1024, // ldr r1, [r0, #0x24] (MainSystem*)
-    0xE351_0000, // cmp r1, #0
-    0x1591_1004, // ldrne r1, [r1, #0x4] (StartMenuParam*)
-    0xE351_0000, // cmp r1, #0
-    0xE3A0_2000, // mov r2, #0
-    0x15C1_2001, // strbne r2, [r1, #0x1] (choice = 0 = Continue)
-    0x15C1_2002, // strbne r2, [r1, #0x2] (canceled = 0)
-    0xE3A0_0001, // mov r0, #1 (PROC_RES_FINISH)
-    0xE12F_FF1E, // bx lr
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BootSkipMode {
+    #[default]
+    Disabled = 0,
+    Continue = 1,
+    NewGame = 2,
+    MysteryGift = 3,
+}
+
+impl BootSkipMode {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Continue,
+            2 => Self::NewGame,
+            3 => Self::MysteryGift,
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+pub fn start_menu_choice_patch(choice: u8) -> [u32; 9] {
+    [
+        0xE590_1024,                     // ldr r1, [r0, #0x24] (MainSystem*)
+        0xE351_0000,                     // cmp r1, #0
+        0x1591_1004,                     // ldrne r1, [r1, #0x4] (StartMenuParam*)
+        0xE351_0000,                     // cmp r1, #0
+        0xE3A0_2000 | (choice as u32),   // mov r2, #<choice> (0=Continue, 1=MysteryGift)
+        0x15C1_2001,                     // strbne r2, [r1, #0x1] (choice)
+        0xE3A0_2000,                     // mov r2, #0
+        0x15C1_2002,                     // strbne r2, [r1, #0x2] (canceled = 0)
+        0xE3A0_0001,                     // mov r0, #1 (PROC_RES_FINISH)
+    ]
+}
+
+const START_MENU_PATCH_TAIL: u32 = 0xE12F_FF1E; // bx lr
 
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
@@ -1311,8 +1339,8 @@ pub fn scan_dllstartmenu_skip(
 
 #[derive(Default)]
 pub struct BootSkipHook {
-    enabled: bool,
-    disarmed_by_field: bool,
+    mode: BootSkipMode,
+    disarmed_by_dest: bool,
     reported_disabled: bool,
     patched_title_base: Option<u32>,
     patched_start_base: Option<u32>,
@@ -1321,16 +1349,28 @@ pub struct BootSkipHook {
 
 impl BootSkipHook {
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        self.disarmed_by_field = false;
+        self.set_mode(if enabled {
+            BootSkipMode::Continue
+        } else {
+            BootSkipMode::Disabled
+        });
+    }
+
+    pub fn set_mode(&mut self, mode: BootSkipMode) {
+        self.mode = mode;
+        self.disarmed_by_dest = false;
         self.reported_disabled = false;
         self.patched_title_base = None;
         self.patched_start_base = None;
         self.pending_toasts.clear();
     }
 
+    pub fn mode(&self) -> BootSkipMode {
+        self.mode
+    }
+
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.mode.is_active()
     }
 
     pub fn take_toast(&mut self) -> Option<String> {
@@ -1339,15 +1379,16 @@ impl BootSkipHook {
 
     pub fn sync_before_frame(&mut self, system: &mut System) -> Vec<(String, u32)> {
         let mut dirty = Vec::new();
-        // Disarm once the overworld has loaded so soft resets don't unexpectedly auto-skip.
-        if system
-            .cro
-            .modules
-            .iter()
-            .any(|m| m.name.eq_ignore_ascii_case("DllField"))
-        {
-            self.enabled = false;
-            self.disarmed_by_field = true;
+        // Disarm once the destination CRO has loaded so soft resets don't unexpectedly auto-skip.
+        if system.cro.modules.iter().any(|m| {
+            m.name.eq_ignore_ascii_case("DllField")
+                || m.name.eq_ignore_ascii_case("DllLangSelect")
+                || m.name.eq_ignore_ascii_case("DllIntro")
+                || m.name.eq_ignore_ascii_case("DllGift")
+                || m.name.eq_ignore_ascii_case("DllMysteryGift")
+        }) {
+            self.mode = BootSkipMode::Disabled;
+            self.disarmed_by_dest = true;
             return dirty;
         }
 
@@ -1371,11 +1412,11 @@ impl BootSkipHook {
             self.patched_start_base = None;
         }
 
-        if !self.enabled {
-            if !self.disarmed_by_field && !self.reported_disabled && dllstart.is_some() {
+        if !self.mode.is_active() {
+            if !self.disarmed_by_dest && !self.reported_disabled && dllstart.is_some() {
                 self.reported_disabled = true;
                 self.pending_toasts
-                    .push_back("[BOOT: auto_continue=off]".to_owned());
+                    .push_back("[BOOT: boot_mode=normal]".to_owned());
             }
             return dirty;
         }
@@ -1428,24 +1469,38 @@ impl BootSkipHook {
         if let Some((cro_base, cro_size, seg1_addr)) = dllstart {
             if self.patched_start_base != Some(cro_base) {
                 self.patched_start_base = Some(cro_base);
+                let (choice, label) = match self.mode {
+                    BootSkipMode::Continue => (0u8, "[HOOK] Fast Boot → Overworld"),
+                    BootSkipMode::MysteryGift => (1u8, "[HOOK] Direct Mystery Gift"),
+                    BootSkipMode::NewGame => {
+                        self.mode = BootSkipMode::Disabled;
+                        self.disarmed_by_dest = true;
+                        return dirty;
+                    }
+                    BootSkipMode::Disabled => return dirty,
+                };
                 let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
                 match scan_dllstartmenu_skip_diag(cro_base, &cro_buf, seg1_addr) {
                     Ok(patch_addr) => {
-                        let byte_len = (START_MENU_CONTINUE_PATCH.len() * 4) as u32;
+                        let body = start_menu_choice_patch(choice);
+                        let byte_len = ((body.len() + 1) * 4) as u32;
                         if system.memory.is_readable(patch_addr, byte_len) {
                             let mut ok = true;
-                            for (i, &w) in START_MENU_CONTINUE_PATCH.iter().enumerate() {
+                            for (i, &w) in body.iter().enumerate() {
                                 ok &= system.memory.write32_privileged(
                                     patch_addr.wrapping_add((i * 4) as u32),
                                     w,
                                 );
                             }
+                            ok &= system.memory.write32_privileged(
+                                patch_addr.wrapping_add((body.len() * 4) as u32),
+                                START_MENU_PATCH_TAIL,
+                            );
                             if ok {
                                 log::info!(
-                                    "PokeZPatcher: fast-boot skipped DllStartMenu Continue at 0x{patch_addr:08X}"
+                                    "PokeZPatcher: fast-boot DllStartMenu choice={choice} at 0x{patch_addr:08X}"
                                 );
-                                self.pending_toasts
-                                    .push_back("[HOOK] Fast Boot → Overworld".to_owned());
+                                self.pending_toasts.push_back(label.to_owned());
                                 dirty.push(("DllStartMenu".to_owned(), cro_base));
                             } else {
                                 self.pending_toasts
@@ -1663,6 +1718,12 @@ mod tests {
             scan_dllstartmenu_skip(base, &start_buf, Some(base + 0x2000)),
             Some(base + 0x1890)
         );
+        assert_eq!(start_menu_choice_patch(0)[4], 0xE3A0_2000);
+        assert_eq!(start_menu_choice_patch(1)[4], 0xE3A0_2001);
+        assert_eq!(BootSkipMode::from_i32(0), BootSkipMode::Disabled);
+        assert_eq!(BootSkipMode::from_i32(1), BootSkipMode::Continue);
+        assert_eq!(BootSkipMode::from_i32(2), BootSkipMode::NewGame);
+        assert_eq!(BootSkipMode::from_i32(3), BootSkipMode::MysteryGift);
     }
 
     #[test]

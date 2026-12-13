@@ -81,6 +81,8 @@ pub struct Launch {
     pub rooms: bool,
     /// Skip title/movie/start menu once on boot when "TAP TO CONTINUE" is chosen with a save.
     pub auto_continue: bool,
+    /// Fast-boot mode (`0=normal`, `1=continue`, `2=new_game`, `3=mystery_gift`).
+    pub boot_mode: i32,
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -108,6 +110,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         console_id,
         rooms,
         auto_continue,
+        boot_mode,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
@@ -156,6 +159,12 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         let auto_continue = env
             .call_method(&intent, "getBooleanExtra", "(Ljava/lang/String;Z)Z", &[JValue::Object(&key), JValue::Bool(0)])?
             .z()?;
+        let key = env.new_string("boot_mode")?;
+        let raw_boot_mode = env
+            .call_method(&intent, "getIntExtra", "(Ljava/lang/String;I)I", &[JValue::Object(&key), JValue::Int(0)])?
+            .i()?;
+        let boot_mode = if raw_boot_mode == 0 && auto_continue { 1 } else { raw_boot_mode };
+        let auto_continue = boot_mode == 1;
         let key = env.new_string("texture_packs")?;
         let texture_packs = env
             .call_method(
@@ -205,6 +214,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             console_id,
             rooms,
             auto_continue,
+            boot_mode,
         ))
     })?;
     let advanced = crate::settings::Advanced::parse(&advanced_json)?;
@@ -261,6 +271,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         console_id,
         rooms,
         auto_continue,
+        boot_mode,
     })
 }
 

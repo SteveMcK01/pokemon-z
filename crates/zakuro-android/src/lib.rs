@@ -49,6 +49,8 @@ mod pokexy_field;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_follower;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_intro_hook;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_live;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_map;
