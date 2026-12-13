@@ -127,12 +127,18 @@ final class PokeZMapView extends View {
         final int color;
         final int span;
         final int model;
+        final float footW, footH;
 
         Poi(float x, float y, String kind, String label, int color) {
-            this(x, y, kind, label, color, 1, 0);
+            this(x, y, kind, label, color, 1, 0, 0f, 0f);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model) {
+            this(x, y, kind, label, color, span, model, 0f, 0f);
+        }
+
+        Poi(float x, float y, String kind, String label, int color, int span, int model,
+                float footW, float footH) {
             this.x = x;
             this.y = y;
             this.kind = kind;
@@ -140,6 +146,8 @@ final class PokeZMapView extends View {
             this.color = color;
             this.span = Math.max(1, span);
             this.model = Math.max(0, model);
+            this.footW = footW;
+            this.footH = footH;
         }
     }
 
@@ -429,8 +437,12 @@ final class PokeZMapView extends View {
                 if (w == null) continue;
                 String kind = w.optString("kind", "Door");
                 int c = colorForWarpKind(kind);
-                pois.add(new Poi((float) w.optDouble("x"), (float) w.optDouble("y"),
-                        "Exit:" + kind, w.optString("dest_name", "Exit"), c));
+                float bldgCx = (float) w.optDouble("bldg_cx", 0.0);
+                float wx = bldgCx > 0.5f ? bldgCx : (float) w.optDouble("x");
+                float bw = (float) w.optDouble("bldg_w", 0.0);
+                float bh = (float) w.optDouble("bldg_h", 0.0);
+                pois.add(new Poi(wx, (float) w.optDouble("y"),
+                        "Exit:" + kind, w.optString("dest_name", "Exit"), c, 1, 0, bw, bh));
             }
         }
         JSONArray tr = map.optJSONArray("trainers");
@@ -462,15 +474,18 @@ final class PokeZMapView extends View {
                 if (npc == null) continue;
                 String kind = npc.optString("kind", "NPC");
                 int model = npc.optInt("model", 0);
-                int span = "Fountain".equals(kind)
+                int span = ("Fountain".equals(kind) || "BgBldg".equals(kind))
                         ? Math.max(1, npc.optInt("script", 5))
+                        : "CafeTable".equals(kind) ? 3
                         : Math.max(1, model);
                 int col = "Fountain".equals(kind) ? 0xff38bdf8
                         : ("Billboard".equals(kind) || "Sign".equals(kind)) ? 0xff60a5fa
                         : "BgBldg".equals(kind) ? 0xffa8a29e
+                        : "CafeTable".equals(kind) ? 0xffd97706
                         : 0xffcbd5e1;
                 String lbl = "Fountain".equals(kind) ? "Plaza Fountain"
                         : "BgBldg".equals(kind) ? "Building"
+                        : "CafeTable".equals(kind) ? "Café Table"
                         : (kind + " #" + npc.optInt("script"));
                 pois.add(new Poi((float) npc.optDouble("x"), (float) npc.optDouble("y"),
                         kind, lbl, col, span, model));
@@ -974,7 +989,8 @@ final class PokeZMapView extends View {
             boolean isProp = "Fountain".equals(poi.kind)
                     || "Billboard".equals(poi.kind)
                     || "Sign".equals(poi.kind)
-                    || "BgBldg".equals(poi.kind);
+                    || "BgBldg".equals(poi.kind)
+                    || "CafeTable".equals(poi.kind);
             boolean isNpc = !isExit && !isTr && !isItem && !isProp;
             if ((isExit && !showExits) || (isTr && !showTrainers) || (isItem && !showItems)
                     || (isNpc && (!showNpcs || miniMode))) {
@@ -984,15 +1000,23 @@ final class PokeZMapView extends View {
             float py = baseTop + (poi.y - originY + 0.5f) * zoom;
 
             if (isProp) {
+                if ("CafeTable".equals(poi.kind)) {
+                    if (bmpProps != null) {
+                        drawAtlasCellTight(canvas, bmpProps, 4, 3, 0, 1,
+                                px, py + zoom * 0.45f, zoom * 2.8f, zoom * 1.65f, false, spritePaint);
+                    }
+                    continue;
+                }
                 if ("BgBldg".equals(poi.kind)) {
                     if (bmpBgBuildings != null) {
                         int bCol = poi.model % 3;
                         int bRow = Math.min(2, poi.model / 3);
-                        float bW = zoom * 4.8f;
-                        float bH = zoom * 4.2f;
-                        float bot = py + zoom * 0.35f;
+                        float bx = px + (poi.span - 1) * 0.5f * zoom;
+                        float bW = zoom * (Math.max(4.5f, poi.span) + 0.35f);
+                        float bH = zoom * Math.max(4.6f, Math.min(5.6f, poi.span * 0.80f));
+                        float bot = py + zoom * 0.85f;
                         drawAtlasCellTight(canvas, bmpBgBuildings, 3, 3, bCol, bRow,
-                                px, bot, bW, bH, true, spritePaint);
+                                bx, bot, bW, bH, false, spritePaint);
                     }
                     continue;
                 }
@@ -1035,11 +1059,11 @@ final class PokeZMapView extends View {
                             px - exitSize * 0.55f, py - exitSize * 0.55f,
                             px + exitSize * 0.55f, py + exitSize * 0.55f, 0, spritePaint);
                 } else if ("Lab".equals(exitKind)) {
-                    float bW = zoom * 4.9f;
-                    float bH = zoom * 4.2f;
+                    float bW = poi.footW > 1f ? zoom * (poi.footW + 0.35f) : zoom * 4.9f;
+                    float bH = poi.footH > 1f ? zoom * poi.footH : zoom * 4.2f;
                     float bBot = py + zoom * 0.35f;
                     drawAtlasCellTight(canvas, bmpIcons, 4, 3, 3, 2,
-                            px, bBot, bW, bH, true, spritePaint);
+                            px, bBot, bW, bH, false, spritePaint);
                 } else {
                     Bitmap bSheet = bmpBuildings;
                     int bCols = 3;
@@ -1185,9 +1209,19 @@ final class PokeZMapView extends View {
                         default:
                             bCol = 2; bRow = 0; bW = zoom * 6.8f; bH = zoom * 4.8f; break; // Kalos House
                     }
+                    if (poi.footW > 1f) {
+                        bW = zoom * (poi.footW + 0.35f);
+                    }
+                    if (poi.footH > 1f) {
+                        bH = zoom * poi.footH;
+                    }
                     float bBot = py + zoom * 0.35f;
+                    boolean tallSpire = "Gym:Lumiose".equals(exitKind)
+                            || "Landmark:TowerOfMastery".equals(exitKind)
+                            || "Unique:Windmill".equals(exitKind)
+                            || "Unique:Sundial".equals(exitKind);
                     drawAtlasCellTight(canvas, bSheet, bCols, bRows, bCol, bRow,
-                            px, bBot, bW, bH, true, spritePaint);
+                            px, bBot, bW, bH, tallSpire, spritePaint);
                 }
                 continue;
             }

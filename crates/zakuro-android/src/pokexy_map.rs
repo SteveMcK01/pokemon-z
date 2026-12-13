@@ -23,6 +23,9 @@ pub struct MapWarp {
     pub dest_zone: u16,
     pub dest_name: String,
     pub kind: &'static str,
+    pub bldg_cx: f32,
+    pub bldg_w: f32,
+    pub bldg_h: f32,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -797,10 +800,111 @@ fn parse_zone_entities(
             dest_zone,
             dest_name,
             kind,
+            bldg_cx: 0.0,
+            bldg_w: 0.0,
+            bldg_h: 0.0,
         });
     }
 
     let _ = cur.saturating_add((trig1_count + trig2_count) * 0x18);
+}
+
+fn parse_gr_bm_placements(sub3: &[u8], out: &mut Vec<(u32, f32, f32)>) {
+    if sub3.len() < 4 {
+        return;
+    }
+    let count = u32::from_le_bytes([sub3[0], sub3[1], sub3[2], sub3[3]]) as usize;
+    let max_count = (sub3.len() - 4) / 44;
+    for i in 0..count.min(max_count) {
+        let o = 4 + i * 44;
+        let model_id = u32::from_le_bytes([sub3[o], sub3[o + 1], sub3[o + 2], sub3[o + 3]]);
+        let px = f32::from_le_bytes([sub3[o + 28], sub3[o + 29], sub3[o + 30], sub3[o + 31]]);
+        let pz = f32::from_le_bytes([sub3[o + 36], sub3[o + 37], sub3[o + 38], sub3[o + 39]]);
+        if px.is_finite() && pz.is_finite() {
+            out.push((model_id, px / 18.0, pz / 18.0));
+        }
+    }
+}
+
+fn is_outdoor_building_warp(kind: &str) -> bool {
+    matches!(kind, "Center" | "Mart" | "Gate" | "Lab" | "Door")
+        || kind.starts_with("Gym")
+        || kind.starts_with("Store:")
+        || kind.starts_with("Landmark:")
+        || kind.starts_with("Unique:")
+}
+
+fn outdoor_building_size_spec(kind: &str) -> (f32, f32, f32, f32) {
+    if kind == "Center" {
+        (5.5, 6.8, 3.5, 5.2)
+    } else if matches!(kind, "Mart" | "Gate" | "Lab") || kind.starts_with("Store:") {
+        (4.6, 5.2, 3.0, 4.6)
+    } else if kind.starts_with("Gym")
+        || kind.starts_with("Landmark:")
+        || kind.starts_with("Unique:")
+    {
+        (6.5, 8.2, 4.5, 6.0)
+    } else {
+        (5.2, 6.5, 3.5, 5.2)
+    }
+}
+
+fn is_town_zone_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "city",
+        "town",
+        "village",
+        "lumiose",
+        "santalune",
+        "cyllage",
+        "shalour",
+        "coumarine",
+        "anistar",
+        "kiloude",
+        "vaniville",
+        "aquacorde",
+        "camphrier",
+        "ambrette",
+        "geosenge",
+        "dendemille",
+        "couriway",
+        "plaza",
+        "boulevard",
+        "avenue",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn bg_building_model_for_zone(name: &str, near_cafe: bool) -> u16 {
+    if near_cafe {
+        return 8;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("lumiose") {
+        1
+    } else if lower.contains("vaniville")
+        || lower.contains("aquacorde")
+        || lower.contains("camphrier")
+    {
+        2
+    } else if lower.contains("ambrette")
+        || lower.contains("cyllage")
+        || lower.contains("shalour")
+    {
+        3
+    } else if lower.contains("coumarine") {
+        4
+    } else if lower.contains("laverre") {
+        5
+    } else if lower.contains("dendemille") {
+        6
+    } else if lower.contains("snowbelle") {
+        7
+    } else {
+        0
+    }
 }
 
 /// Extracts a compact, tight-cropped `ZoneMapSnapshot` from X/Y GARC archives.
@@ -972,6 +1076,7 @@ pub fn extract_zone_map_from_garcs_centered(
     let base_tile_y = cy0 * 40;
     let mut grid = vec![0u8; gw * gh];
 
+    let mut bm_placements: Vec<(u32, f32, f32)> = Vec::new();
     let gr_idx = GarcIndex::parse(map_gr).ok()?;
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
@@ -1017,6 +1122,30 @@ pub fn extract_zone_map_from_garcs_centered(
                     (cx - cx0) * 40,
                     (cy - cy0) * 40,
                 );
+            }
+            if let Some(sub3) = gr.get(3) {
+                parse_gr_bm_placements(sub3, &mut bm_placements);
+            }
+        }
+    }
+
+    // Outdoor Café Table (BTB = 21, 18, 21) detection before Lamp Post / Fountain / dilation pass
+    if !cur_is_indoor {
+        for y in 0..gh {
+            for x in 1..gw.saturating_sub(1) {
+                let idx = y * gw + x;
+                if grid[idx] == 18 && grid[idx - 1] == 21 && grid[idx + 1] == 21 {
+                    grid[idx - 1] = 1;
+                    grid[idx] = 1;
+                    grid[idx + 1] = 1;
+                    npcs.push(MapPoint {
+                        x: (base_tile_x + x) as u16,
+                        y: (base_tile_y + y) as u16,
+                        script: 0,
+                        model: 3,
+                        kind: "CafeTable",
+                    });
+                }
             }
         }
     }
@@ -1146,60 +1275,229 @@ pub fn extract_zone_map_from_garcs_centered(
         }
     }
 
-    // Paint green lawn foundations (19) matching true outdoor building footprints
+    // Measure real footprints for outdoor enterable buildings & detect non-enterable town buildings
     if !cur_is_indoor {
-        for w in &warps {
-            let (rx, ry_top) = if matches!(w.kind, "Center" | "Mart" | "Gate" | "Lab")
-                || w.kind.starts_with("Store:")
-            {
-                (2isize, -3isize)
-            } else if w.kind == "Door"
-                || w.kind.starts_with("Gym")
-                || w.kind.starts_with("Landmark:")
-                || w.kind.starts_with("Unique:")
-            {
-                (3isize, -4isize)
-            } else {
+        let is_walkable_street = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24);
+        let mut covered = vec![false; gw * gh];
+        let mut bldg_meta: Vec<Option<(f32, f32, f32, f32, f32)>> = vec![None; warps.len()];
+
+        for (i, w) in warps.iter().enumerate() {
+            if !is_outdoor_building_warp(w.kind) {
+                continue;
+            }
+            let (min_w, def_w, max_half, def_h) = outdoor_building_size_spec(w.kind);
+            let mut cx = w.x;
+            let mut best_dist = f32::MAX;
+            for &(_mid, bx, bz) in &bm_placements {
+                let dy = w.y - bz;
+                let dx = (bx - w.x).abs();
+                if (0.8..=3.2).contains(&dy) && dx <= 1.6 && dx < best_dist {
+                    best_dist = dx;
+                    cx = bx;
+                }
+            }
+            bldg_meta[i] = Some((cx, min_w, def_w, max_half, def_h));
+        }
+
+        for i in 0..warps.len() {
+            let Some((cx, min_w, def_w, max_half, def_h)) = bldg_meta[i] else {
                 continue;
             };
-            let lwx = w.x.floor() as isize - base_tile_x as isize;
-            let lwy = w.y.floor() as isize - base_tile_y as isize;
-            for dy in ry_top..=0isize {
-                for dx in -rx..=rx {
-                    let gx = lwx + dx;
-                    let gy = lwy + dy;
-                    if gx >= 0 && gx < gw as isize && gy >= 0 && gy < gh as isize {
-                        let cell = &mut grid[(gy as usize) * gw + (gx as usize)];
-                        if matches!(*cell, 0 | 2) {
-                            *cell = 19;
-                        }
+            let wy = warps[i].y;
+            let mut bound_l = cx - max_half;
+            let mut bound_r = cx + max_half;
+            for j in 0..warps.len() {
+                if i == j {
+                    continue;
+                }
+                let Some((cx_j, _, _, max_half_j, _)) = bldg_meta[j] else {
+                    continue;
+                };
+                if (warps[j].y - wy).abs() > 2.5 {
+                    continue;
+                }
+                let mid = cx + (cx_j - cx) * (max_half / (max_half + max_half_j));
+                if cx_j < cx {
+                    bound_l = bound_l.max(mid);
+                } else if cx_j > cx {
+                    bound_r = bound_r.min(mid);
+                }
+            }
+            if bound_r < bound_l {
+                bound_l = cx - 2.0;
+                bound_r = cx + 2.0;
+            }
+
+            let y_wall = wy.floor() as isize - base_tile_y as isize - 1;
+            let cx_local = cx - base_tile_x as f32;
+            let min_tx = (bound_l.floor() as isize - base_tile_x as isize).max(0);
+            let max_tx = ((bound_r.ceil() as isize - 1) - base_tile_x as isize).min(gw as isize - 1);
+            let start_tx = (cx_local.floor() as isize).clamp(0, gw as isize - 1);
+
+            let is_col_valid = |tx: isize| -> bool {
+                if tx < 0 || tx >= gw as isize || y_wall < 1 || y_wall >= gh as isize {
+                    return false;
+                }
+                let v0 = grid[(y_wall as usize) * gw + (tx as usize)];
+                let v1 = grid[((y_wall - 1) as usize) * gw + (tx as usize)];
+                if !matches!(v0, 0 | 2 | 19) || !matches!(v1, 0 | 2 | 19) {
+                    return false;
+                }
+                for yf in (y_wall + 1)..=(y_wall + 3) {
+                    if yf >= 0
+                        && yf < gh as isize
+                        && is_walkable_street(grid[(yf as usize) * gw + (tx as usize)])
+                    {
+                        return true;
+                    }
+                }
+                false
+            };
+
+            let (mut left_w, mut right_w) = if is_col_valid(start_tx) && min_tx <= max_tx {
+                let mut lx = start_tx;
+                while lx > min_tx && is_col_valid(lx - 1) {
+                    lx -= 1;
+                }
+                let mut rx = start_tx;
+                while rx < max_tx && is_col_valid(rx + 1) {
+                    rx += 1;
+                }
+                (
+                    (base_tile_x as isize + lx) as f32,
+                    (base_tile_x as isize + rx + 1) as f32,
+                )
+            } else {
+                (cx - def_w * 0.5, cx + def_w * 0.5)
+            };
+
+            left_w = left_w.clamp(bound_l, bound_r);
+            right_w = right_w.clamp(bound_l, bound_r);
+            if right_w - left_w < min_w {
+                let center_mid = (left_w + right_w) * 0.5;
+                left_w = (center_mid - min_w * 0.5).max(bound_l);
+                right_w = (left_w + min_w).min(bound_r);
+                left_w = (right_w - min_w).max(bound_l);
+            }
+
+            let bw = (right_w - left_w).max(3.8);
+            let bh = (def_h * (bw / def_w).clamp(0.88, 1.15)).clamp(4.4, 6.4);
+            warps[i].bldg_cx = (left_w + right_w) * 0.5 - 0.5;
+            warps[i].bldg_w = bw;
+            warps[i].bldg_h = bh;
+
+            let gx0 = (left_w.floor() as isize - base_tile_x as isize).clamp(0, gw as isize);
+            let gx1 = (right_w.ceil() as isize - base_tile_x as isize).clamp(0, gw as isize);
+            let gy0 = (y_wall - 3).clamp(0, gh as isize);
+            let gy1 = (y_wall + 1).clamp(0, gh as isize - 1);
+            for gy in gy0..=gy1 {
+                for gx in gx0..gx1 {
+                    let idx = (gy as usize) * gw + (gx as usize);
+                    covered[idx] = true;
+                    if matches!(grid[idx], 0 | 2) {
+                        grid[idx] = 19;
                     }
                 }
             }
         }
-        if zone_id == 53 {
-            let lcx = 443isize - base_tile_x as isize;
-            let lcy = 569isize - base_tile_y as isize;
-            if lcx >= 0 && lcx < gw as isize && lcy >= 0 && lcy < gh as isize {
-                for dy in -3isize..=0isize {
-                    for dx in -2isize..=2isize {
-                        let gx = lcx + dx;
-                        let gy = lcy + dy;
-                        if gx >= 0 && gx < gw as isize && gy >= 0 && gy < gh as isize {
-                            let cell = &mut grid[(gy as usize) * gw + (gx as usize)];
-                            if matches!(*cell, 0 | 2) {
-                                *cell = 19;
-                            }
+
+        if is_town_zone_name(&name) && gh > 5 {
+            let cafe_tables: Vec<(isize, isize)> = npcs
+                .iter()
+                .filter(|n| n.kind == "CafeTable")
+                .map(|n| (n.x as isize, n.y as isize))
+                .collect();
+            let signs_and_cafes: Vec<(isize, isize)> = npcs
+                .iter()
+                .filter(|n| matches!(n.kind, "Sign" | "CafeTable"))
+                .map(|n| (n.x as isize, n.y as isize))
+                .collect();
+
+            for y in 4..gh.saturating_sub(1) {
+                let mut x = 0usize;
+                while x < gw {
+                    let is_run_col = |cx_loc: usize| -> bool {
+                        let idx = y * gw + cx_loc;
+                        grid[idx] == 2
+                            && !covered[idx]
+                            && matches!(grid[(y + 1) * gw + cx_loc], 1 | 20 | 23)
+                            && matches!(grid[(y - 1) * gw + cx_loc], 0 | 2)
+                            && !covered[(y - 1) * gw + cx_loc]
+                            && matches!(grid[(y - 2) * gw + cx_loc], 0 | 2)
+                            && matches!(grid[(y - 3) * gw + cx_loc], 0 | 2)
+                    };
+                    if !is_run_col(x) {
+                        x += 1;
+                        continue;
+                    }
+                    let x0 = x;
+                    while x + 1 < gw && is_run_col(x + 1) {
+                        x += 1;
+                    }
+                    let x1 = x;
+                    x += 1;
+
+                    let len = x1 - x0 + 1;
+                    if len < 5 {
+                        continue;
+                    }
+
+                    let mut top_street_cols = 0usize;
+                    for cx_loc in x0..=x1 {
+                        let has_top = (y >= 5 && matches!(grid[(y - 5) * gw + cx_loc], 1 | 20 | 23))
+                            || (y >= 6 && matches!(grid[(y - 6) * gw + cx_loc], 1 | 20 | 23));
+                        if has_top {
+                            top_street_cols += 1;
                         }
                     }
+                    let top_bounded = top_street_cols * 2 >= len;
+                    let attached = (x0 > 0 && covered[y * gw + x0 - 1])
+                        || (x1 + 1 < gw && covered[y * gw + x1 + 1]);
+                    let wx0 = base_tile_x as isize + x0 as isize;
+                    let wx1 = base_tile_x as isize + x1 as isize;
+                    let wy_world = base_tile_y as isize + y as isize;
+                    let has_nearby_prop = signs_and_cafes.iter().any(|&(px, py)| {
+                        px >= wx0 - 3 && px <= wx1 + 3 && py >= wy_world - 1 && py <= wy_world + 3
+                    });
+                    if !top_bounded && !attached && !has_nearby_prop {
+                        continue;
+                    }
+
+                    let sub_count = if len >= 12 { (len + 3) / 6 } else { 1 };
+                    for s in 0..sub_count {
+                        let sx0 = x0 + (s * len) / sub_count;
+                        let sx1 = x0 + ((s + 1) * len) / sub_count - 1;
+                        let sub_len = sx1.saturating_sub(sx0) + 1;
+                        if sub_len < 3 {
+                            continue;
+                        }
+                        let swx0 = base_tile_x as isize + sx0 as isize;
+                        let swx1 = base_tile_x as isize + sx1 as isize;
+                        let near_cafe = cafe_tables.iter().any(|&(cx_t, cy_t)| {
+                            cx_t >= swx0 - 5
+                                && cx_t <= swx1 + 5
+                                && cy_t >= wy_world - 4
+                                && cy_t <= wy_world + 4
+                        });
+                        let model = bg_building_model_for_zone(&name, near_cafe);
+                        for gy in y.saturating_sub(4)..=y {
+                            for gx in sx0..=sx1 {
+                                let idx = gy * gw + gx;
+                                covered[idx] = true;
+                                if matches!(grid[idx], 0 | 2) {
+                                    grid[idx] = 19;
+                                }
+                            }
+                        }
+                        npcs.push(MapPoint {
+                            x: swx0 as u16,
+                            y: wy_world as u16,
+                            script: sub_len as u16,
+                            model,
+                            kind: "BgBldg",
+                        });
+                    }
                 }
-                npcs.push(MapPoint {
-                    x: 443,
-                    y: 569,
-                    kind: "BgBldg",
-                    model: 8,
-                    script: 0,
-                });
             }
         }
     }
@@ -1701,5 +1999,86 @@ mod tests {
         assert!(snap.npcs.iter().any(|n| n.kind == "Fountain" && n.x == 16 && n.y == 16));
         assert!(snap.npcs.iter().any(|n| n.kind == "Billboard" && n.model == 2));
         assert!(snap.npcs.iter().any(|n| n.kind == "Sign" && n.model == 1));
+    }
+
+    #[test]
+    fn detects_cafe_tables_and_unenterable_town_buildings_with_measured_footprints() {
+        // Synthetic 40x40 Santalune-like town chunk:
+        // - Exterior border wall at y=0..4 (must NOT trigger BgBldg)
+        // - Interior 7x5 unenterable block at x=6..=12, y=10..=14 with street above (y=9) and below (y=15)
+        // - Nearby BTB cafe table at (9, 17)
+        // - Two side-by-side enterable houses at wall row y=25..=29, x=18..=31 (warps at 21.5, 29.5 and 28.5, 29.5)
+        let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        for y in 0..40usize {
+            for x in 0..40usize {
+                let is_ext_wall = y <= 4 || y >= 35 || x <= 2 || x >= 37;
+                let is_bg_block = (6..=12).contains(&x) && (10..=14).contains(&y);
+                let is_houses = (18..=31).contains(&x) && (25..=28).contains(&y);
+                if y == 17 && (x == 8 || x == 10) {
+                    gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0xEA]); // Cafe chair
+                } else if y == 17 && x == 9 {
+                    gr0.extend_from_slice(&[0x01, 0x00, 0x00, 0xD4]); // Cafe table center
+                } else if is_ext_wall || is_bg_block || is_houses {
+                    gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0x01]);
+                } else {
+                    gr0.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]);
+                }
+            }
+        }
+        let map_gr = build_test_garc(&[&pack_mini(*b"GR", &[&gr0])]);
+        let mut mm0 = vec![0u8; 10];
+        mm0[4..6].copy_from_slice(&1u16.to_le_bytes());
+        mm0[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let map_matrix = build_test_garc(&[&pack_mini(*b"MM", &[&mm0])]);
+
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        ent.extend_from_slice(&[0, 0, 2, 0]);
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        let push_warp = |buf: &mut Vec<u8>, dz: u16, wx: f32, wy: f32| {
+            let mut rec = [0u8; 0x18];
+            rec[0..2].copy_from_slice(&dz.to_le_bytes());
+            let rx = (wx * 18.0).round() as i16;
+            let ry = (wy * 18.0).round() as i16;
+            rec[8..10].copy_from_slice(&rx.to_le_bytes());
+            rec[0x0C..0x0E].copy_from_slice(&ry.to_le_bytes());
+            rec[0x0E..0x10].copy_from_slice(&1i16.to_le_bytes());
+            rec[0x10..0x12].copy_from_slice(&1i16.to_le_bytes());
+            buf.extend_from_slice(&rec);
+        };
+        push_warp(&mut ent, 1, 21.5, 29.5);
+        push_warp(&mut ent, 1, 28.5, 29.5);
+
+        let zd0 = [0u8; 0x38];
+        let mut zd1 = [0u8; 0x38];
+        zd1[0] = 3; // mtype = indoor house
+        zd1[4..6].copy_from_slice(&118u16.to_le_bytes()); // mat != 0
+        let zo0 = pack_mini(*b"ZO", &[&zd0, &ent]);
+        let zo1 = pack_mini(*b"ZO", &[&zd1, &[0u8; 12]]);
+        let mut master = Vec::new();
+        master.extend_from_slice(&zd0);
+        master.extend_from_slice(&zd1);
+        let encdata = build_test_garc(&[&zo0, &zo1, &master]);
+        let names = vec!["Santalune City".to_owned(), "House".to_owned()];
+
+        let snap = extract_zone_map_from_garcs_centered(0, &encdata, &map_matrix, &map_gr, &names, None)
+            .expect("extract town buildings");
+
+        assert!(snap.npcs.iter().any(|n| n.kind == "CafeTable" && n.x == 9 && n.y == 17));
+        assert_eq!(snap.tile_at(8, 17), 1);
+        assert_eq!(snap.tile_at(9, 17), 1);
+        assert_eq!(snap.tile_at(10, 17), 1);
+
+        let bg: Vec<&MapPoint> = snap.npcs.iter().filter(|n| n.kind == "BgBldg").collect();
+        assert_eq!(bg.len(), 1);
+        assert_eq!((bg[0].x, bg[0].y, bg[0].script, bg[0].model), (6, 14, 7, 8));
+
+        assert_eq!(snap.warps.len(), 2);
+        let left_r = snap.warps[0].bldg_cx + 0.5 + snap.warps[0].bldg_w * 0.5;
+        let right_l = snap.warps[1].bldg_cx + 0.5 - snap.warps[1].bldg_w * 0.5;
+        assert!((left_r - right_l).abs() < 0.05);
+        assert!(snap.warps[0].bldg_w >= 6.5 && snap.warps[1].bldg_w >= 6.5);
     }
 }
