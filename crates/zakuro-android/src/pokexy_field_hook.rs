@@ -7,13 +7,28 @@
 use crate::pokexy_battle_hook::{encode_arm_branch, encode_arm_cond_branch, DirectResult};
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x3C0;
-const MAILBOX_SIZE: usize = 0x20;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x3E0
+const CAVE_SIZE: usize = 0x460;
+const MAILBOX_SIZE: usize = 0x40;
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x4A0
+const CAM3D_TRAMP_OFFSET: u32 = 0x3C0;
+const SHOOT_TRAMP_OFFSET: u32 = 0x400;
+
+static CAMERA3D_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Returns live Photo Spots mode from `DllField.cro` (`app::camera3d`):
+/// `0` = inactive, `1` = Viewfinder (`Camera3DMain`), `2` = Shooting/Review (`Shooting`).
+pub fn camera3d_state() -> u8 {
+    CAMERA3D_STATE.load(Ordering::Acquire)
+}
+
+pub fn reset_camera3d_state() {
+    CAMERA3D_STATE.store(0, Ordering::Release);
+}
 
 // Mailbox offsets (bytes relative to `mailbox_addr`):
 const MB_HEARTBEAT: u32 = 0x00;
@@ -24,6 +39,10 @@ const MB_ARG0: u32 = 0x10;
 const MB_ARG1: u32 = 0x14;
 const MB_ARG2: u32 = 0x18;
 const MB_ACK_SEQ: u32 = 0x1C;
+const MB_CAM3D_HB: u32 = 0x20;
+const MB_CAM3D_PTR: u32 = 0x24;
+const MB_SHOOT_HB: u32 = 0x28;
+const MB_SHOOT_STATE: u32 = 0x2C;
 
 const CMD_NONE: u32 = 0;
 const CMD_SET_TAB: u32 = 1;
@@ -101,6 +120,34 @@ const FM_CHECK_TRIGGER_SIG: [(u32, u32); 10] = [
     (0xE1A0_100D, 0xFFFF_FFFF), // mov r1, sp
     (0xE1A0_0004, 0xFFFF_FFFF), // mov r0, r4
     (0xE584_50A8, 0xFFFF_FFFF), // str r5, [r4, #0xa8]
+];
+
+const CAM3D_UPDATE_HOOK_OFFSET: usize = 0x08;
+const CAM3D_DISPLACED_INSN: u32 = 0xE590_00B4; // ldr r0, [r0, #0xb4]
+const CAM3D_UPDATE_SIG: [(u32, u32); 10] = [
+    (0xE92D_4010, 0xFFFF_FFFF), // push {r4, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (CAM3D_DISPLACED_INSN, 0xFFFF_FFFF), // ldr r0, [r0, #0xb4] <-- hook site
+    (0xE5D0_1004, 0xFFFF_FFFF), // ldrb r1, [r0, #0x4]
+    (0xE351_0000, 0xFFFF_FFFF), // cmp r1, #0
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+    (0xE590_1000, 0xFFFF_FFFF), // ldr r1, [r0]
+    (0xE591_1008, 0xFFFF_FFFF), // ldr r1, [r1, #0x8]
+    (0xE12F_FF31, 0xFFFF_FFFF), // blx r1
+    (0xE594_00BC, 0xFFFF_FFFF), // ldr r0, [r4, #0xbc]
+];
+
+const CAM3D_SHOOT_HOOK_OFFSET: usize = 0x08;
+const CAM3D_SHOOT_DISPLACED_INSN: u32 = 0xE5D0_0008; // ldrb r0, [r0, #0x8]
+const CAM3D_SHOOT_SIG: [(u32, u32); 8] = [
+    (0xE92D_4070, 0xFFFF_FFFF), // push {r4, r5, r6, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (CAM3D_SHOOT_DISPLACED_INSN, 0xFFFF_FFFF), // ldrb r0, [r0, #0x8] <-- hook site
+    (0xE24D_D010, 0xFFFF_FFFF), // sub sp, sp, #16
+    (0xE3A0_6001, 0xFFFF_FFFF), // mov r6, #1
+    (0xE350_0007, 0xFFFF_FFFF), // cmp r0, #7
+    (0x379F_F100, 0xFFFF_FFFF), // ldrlo pc, [pc, r0, lsl #2]
+    (0xEA00_0000, 0xFF00_0000), // b <any>
 ];
 
 fn decode_arm_bl_target(bl_addr: u32, insn: u32) -> Option<u32> {
@@ -282,6 +329,8 @@ pub struct FieldHookSites {
     pub trigger_ret1_addr: u32,
     pub req_change_tab_addr: u32,
     pub pss_config_menu_addr: Option<u32>,
+    pub cam3d_hook_addr: Option<u32>,
+    pub shoot_hook_addr: Option<u32>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
 }
@@ -355,6 +404,23 @@ pub fn scan_dllfield_hook_diag(
             Some(target)
         });
 
+    let cam3d_hook_addr = find_masked_sig(cro_buf, code_rel, text_limit, &CAM3D_UPDATE_SIG)
+        .and_then(|rel| {
+            let ha = cro_base.wrapping_add((rel + CAM3D_UPDATE_HOOK_OFFSET) as u32);
+            let entry = cave_addr.wrapping_add(CAM3D_TRAMP_OFFSET);
+            encode_arm_branch(ha, entry, false)?;
+            encode_arm_branch(entry, ha.wrapping_add(4), false)?;
+            Some(ha)
+        });
+    let shoot_hook_addr = find_masked_sig(cro_buf, code_rel, text_limit, &CAM3D_SHOOT_SIG)
+        .and_then(|rel| {
+            let ha = cro_base.wrapping_add((rel + CAM3D_SHOOT_HOOK_OFFSET) as u32);
+            let entry = cave_addr.wrapping_add(SHOOT_TRAMP_OFFSET);
+            encode_arm_branch(ha, entry, false)?;
+            encode_arm_branch(entry, ha.wrapping_add(4), false)?;
+            Some(ha)
+        });
+
     Ok(FieldHookSites {
         hook_addr,
         resume_addr,
@@ -363,6 +429,8 @@ pub fn scan_dllfield_hook_diag(
         trigger_ret1_addr,
         req_change_tab_addr,
         pss_config_menu_addr,
+        cam3d_hook_addr,
+        shoot_hook_addr,
         cave_addr,
         mailbox_addr,
     })
@@ -675,7 +743,7 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     labels[L_LIT_MAILBOX] = insns.len();
     insns.push(sites.mailbox_addr);
 
-    if insns.len() * 4 > CAVE_SIZE {
+    if insns.len() * 4 > CAM3D_TRAMP_OFFSET as usize {
         return None;
     }
 
@@ -703,6 +771,65 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     Some((insns, trigger_entry_addr))
 }
 
+/// Assembles optional ARMv6K Photo Spots telemetry trampolines placed at `CAM3D_TRAMP_OFFSET`
+/// and `SHOOT_TRAMP_OFFSET` inside `sites.cave_addr`.
+pub fn build_camera3d_trampolines(sites: &FieldHookSites) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
+    let cam3d = sites.cam3d_hook_addr.and_then(|hook_addr| {
+        let entry = sites.cave_addr.wrapping_add(CAM3D_TRAMP_OFFSET);
+        let resume = hook_addr.wrapping_add(4);
+        let lit_idx = 9u32;
+        let ldr_lit_off = (lit_idx - 1 - 2) * 4;
+        let b_idx = 8u32;
+        let b_back = encode_arm_branch(entry.wrapping_add(b_idx * 4), resume, false)?;
+        let words = vec![
+            0xE92D_0006, // stmfd sp!, {r1, r2}
+            0xE59F_1000 | ldr_lit_off, // ldr r1, [pc, #lit] -> mailbox_addr
+            0xE591_2000 | MB_CAM3D_HB, // ldr r2, [r1, #MB_CAM3D_HB]
+            0xE282_2001, // add r2, r2, #1
+            0xE581_2000 | MB_CAM3D_HB, // str r2, [r1, #MB_CAM3D_HB]
+            0xE581_4000 | MB_CAM3D_PTR, // str r4, [r1, #MB_CAM3D_PTR]
+            0xE8BD_0006, // ldmfd sp!, {r1, r2}
+            CAM3D_DISPLACED_INSN, // ldr r0, [r0, #0xb4]
+            b_back,
+            sites.mailbox_addr,
+        ];
+        if (CAM3D_TRAMP_OFFSET as usize) + words.len() * 4 <= SHOOT_TRAMP_OFFSET as usize {
+            Some(words)
+        } else {
+            None
+        }
+    });
+
+    let shoot = sites.shoot_hook_addr.and_then(|hook_addr| {
+        let entry = sites.cave_addr.wrapping_add(SHOOT_TRAMP_OFFSET);
+        let resume = hook_addr.wrapping_add(4);
+        let lit_idx = 10u32;
+        let ldr_lit_off = (lit_idx - 1 - 2) * 4;
+        let b_idx = 9u32;
+        let b_back = encode_arm_branch(entry.wrapping_add(b_idx * 4), resume, false)?;
+        let words = vec![
+            0xE92D_0006, // stmfd sp!, {r1, r2}
+            0xE59F_1000 | ldr_lit_off, // ldr r1, [pc, #lit] -> mailbox_addr
+            0xE591_2000 | MB_SHOOT_HB, // ldr r2, [r1, #MB_SHOOT_HB]
+            0xE282_2001, // add r2, r2, #1
+            0xE581_2000 | MB_SHOOT_HB, // str r2, [r1, #MB_SHOOT_HB]
+            0xE5D4_2008, // ldrb r2, [r4, #0x8] (Shooting state)
+            0xE581_2000 | MB_SHOOT_STATE, // str r2, [r1, #MB_SHOOT_STATE]
+            0xE8BD_0006, // ldmfd sp!, {r1, r2}
+            CAM3D_SHOOT_DISPLACED_INSN, // ldrb r0, [r0, #0x8]
+            b_back,
+            sites.mailbox_addr,
+        ];
+        if (SHOOT_TRAMP_OFFSET as usize) + words.len() * 4 <= CAVE_SIZE {
+            Some(words)
+        } else {
+            None
+        }
+    });
+
+    (cam3d, shoot)
+}
+
 pub struct FieldHook {
     dllfield_base: Option<u32>,
     sites: Option<FieldHookSites>,
@@ -711,6 +838,10 @@ pub struct FieldHook {
     last_fallback_reason: &'static str,
     last_heartbeat: u32,
     frames_since_heartbeat: u8,
+    last_cam3d_hb: u32,
+    cam3d_stale: u8,
+    last_shoot_hb: u32,
+    shoot_stale: u8,
     last_field_menu_ptr: u32,
     last_cur_tab: u8,
     last_cur_state: u8,
@@ -729,6 +860,10 @@ impl Default for FieldHook {
             last_fallback_reason: "no-cro",
             last_heartbeat: 0,
             frames_since_heartbeat: 0,
+            last_cam3d_hb: 0,
+            cam3d_stale: 0xFF,
+            last_shoot_hb: 0,
+            shoot_stale: 0xFF,
             last_field_menu_ptr: 0,
             last_cur_tab: 0,
             last_cur_state: 0,
@@ -742,6 +877,7 @@ impl Default for FieldHook {
 impl FieldHook {
     pub fn reset(&mut self) {
         *self = Self::default();
+        reset_camera3d_state();
     }
 
     pub fn is_installed(&self) -> bool {
@@ -787,12 +923,17 @@ impl FieldHook {
         self.install_status = "no-cro";
         self.last_heartbeat = 0;
         self.frames_since_heartbeat = 0;
+        self.last_cam3d_hb = 0;
+        self.cam3d_stale = 0xFF;
+        self.last_shoot_hb = 0;
+        self.shoot_stale = 0xFF;
         self.last_field_menu_ptr = 0;
         self.last_cur_tab = 0;
         self.last_cur_state = 0;
         self.last_unlocked_tabs = 0;
         self.last_ack_seq = 0;
         self.pending_cmd_frames = 0;
+        reset_camera3d_state();
     }
 
     fn read_u32(mem: &mut Memory, addr: u32) -> Option<u32> {
@@ -933,6 +1074,44 @@ impl FieldHook {
             .memory
             .write32_privileged(sites.trigger_hook_addr, trig_branch_word);
 
+        let (cam3d_tramp, shoot_tramp) = build_camera3d_trampolines(&sites);
+        if let (Some(ha), Some(words)) = (sites.cam3d_hook_addr, cam3d_tramp) {
+            if system.memory.is_readable(ha, 4)
+                && Self::read_u32(&mut system.memory, ha) == Some(CAM3D_DISPLACED_INSN)
+            {
+                let entry = sites.cave_addr.wrapping_add(CAM3D_TRAMP_OFFSET);
+                if let Some(br) = encode_arm_branch(ha, entry, false) {
+                    let mut cam_ok = true;
+                    for (i, &w) in words.iter().enumerate() {
+                        cam_ok &= system
+                            .memory
+                            .write32_privileged(entry.wrapping_add((i * 4) as u32), w);
+                    }
+                    if cam_ok {
+                        let _ = system.memory.write32_privileged(ha, br);
+                    }
+                }
+            }
+        }
+        if let (Some(ha), Some(words)) = (sites.shoot_hook_addr, shoot_tramp) {
+            if system.memory.is_readable(ha, 4)
+                && Self::read_u32(&mut system.memory, ha) == Some(CAM3D_SHOOT_DISPLACED_INSN)
+            {
+                let entry = sites.cave_addr.wrapping_add(SHOOT_TRAMP_OFFSET);
+                if let Some(br) = encode_arm_branch(ha, entry, false) {
+                    let mut sh_ok = true;
+                    for (i, &w) in words.iter().enumerate() {
+                        sh_ok &= system
+                            .memory
+                            .write32_privileged(entry.wrapping_add((i * 4) as u32), w);
+                    }
+                    if sh_ok {
+                        let _ = system.memory.write32_privileged(ha, br);
+                    }
+                }
+            }
+        }
+
         if !ok {
             self.install_status = "write-fail";
             return None;
@@ -969,6 +1148,30 @@ impl FieldHook {
         let state_pack = u32::from_le_bytes(raw[8..12].try_into().unwrap());
         let cmd = u32::from_le_bytes(raw[12..16].try_into().unwrap());
         let ack_seq = u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap());
+        let cam3d_hb = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap());
+        let cam3d_ptr = u32::from_le_bytes(raw[0x24..0x28].try_into().unwrap());
+        let shoot_hb = u32::from_le_bytes(raw[0x28..0x2C].try_into().unwrap());
+
+        if cam3d_hb != self.last_cam3d_hb {
+            self.last_cam3d_hb = cam3d_hb;
+            self.cam3d_stale = 0;
+        } else {
+            self.cam3d_stale = self.cam3d_stale.saturating_add(1);
+        }
+        if shoot_hb != self.last_shoot_hb {
+            self.last_shoot_hb = shoot_hb;
+            self.shoot_stale = 0;
+        } else {
+            self.shoot_stale = self.shoot_stale.saturating_add(1);
+        }
+        let cam_state = if self.shoot_stale < 12 {
+            2
+        } else if self.cam3d_stale < 12 && (0x0010_0000..0x4000_0000).contains(&cam3d_ptr) {
+            1
+        } else {
+            0
+        };
+        CAMERA3D_STATE.store(cam_state, Ordering::Release);
 
         if heartbeat != self.last_heartbeat {
             self.last_heartbeat = heartbeat;
@@ -1557,6 +1760,8 @@ mod tests {
         let tab_off = code_rel + 0x07_5CE0;
         let cfg_sig_off = code_rel + 0x0C_972C;
         let cfg_target_off = code_rel + 0x0B_0BBC;
+        let cam3d_off = code_rel + 0x01_64F8;
+        let shoot_off = code_rel + 0x01_9E58;
         if with_sigs {
             for (i, &(w, _)) in FM_UPDATE_SIG.iter().enumerate() {
                 write_u32_le(&mut buf, upd_off + i * 4, w);
@@ -1586,6 +1791,12 @@ mod tests {
                 };
                 write_u32_le(&mut buf, cfg_sig_off + i * 4, word);
             }
+            for (i, &(w, _)) in CAM3D_UPDATE_SIG.iter().enumerate() {
+                write_u32_le(&mut buf, cam3d_off + i * 4, w);
+            }
+            for (i, &(w, _)) in CAM3D_SHOOT_SIG.iter().enumerate() {
+                write_u32_le(&mut buf, shoot_off + i * 4, w);
+            }
         }
         (
             buf,
@@ -1612,11 +1823,32 @@ mod tests {
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D420);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D4C0);
+        assert!(sites.cam3d_hook_addr.is_some());
+        assert!(sites.shoot_hook_addr.is_some());
 
         let (words, trig_entry) =
             build_field_trampoline(&sites).expect("trampoline builds cleanly");
-        assert!(words.len() * 4 <= CAVE_SIZE);
+        assert!(words.len() * 4 <= CAM3D_TRAMP_OFFSET as usize);
+        let (cam_tramp, shoot_tramp) = build_camera3d_trampolines(&sites);
+        let cam_words = cam_tramp.expect("cam3d trampoline builds");
+        let shoot_words = shoot_tramp.expect("shoot trampoline builds");
+        assert_eq!(cam_words[cam_words.len() - 1], sites.mailbox_addr);
+        assert_eq!(shoot_words[shoot_words.len() - 1], sites.mailbox_addr);
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.cave_addr + CAM3D_TRAMP_OFFSET + ((cam_words.len() - 2) as u32) * 4,
+                cam_words[cam_words.len() - 2]
+            ),
+            sites.cam3d_hook_addr.unwrap() + 4
+        );
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.cave_addr + SHOOT_TRAMP_OFFSET + ((shoot_words.len() - 2) as u32) * 4,
+                shoot_words[shoot_words.len() - 2]
+            ),
+            sites.shoot_hook_addr.unwrap() + 4
+        );
         assert!(trig_entry > sites.cave_addr);
         assert!(trig_entry < sites.mailbox_addr);
         assert_eq!(words[words.len() - 1], sites.mailbox_addr);
@@ -1775,8 +2007,10 @@ mod tests {
             trigger_ret1_addr: 0x0800_005C,
             req_change_tab_addr: 0x0800_0010,
             pss_config_menu_addr: Some(0x0800_0020),
+            cam3d_hook_addr: None,
+            shoot_hook_addr: None,
             cave_addr: 0x0800_0100,
-            mailbox_addr: 0x0800_04C0,
+            mailbox_addr: 0x0800_0560,
         });
 
         // Strict direct call falls back when heartbeat is stale
@@ -1798,30 +2032,30 @@ mod tests {
         );
         let mut cmd = [0u8; 4];
         let mut arg0 = [0u8; 4];
-        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut cmd);
-        mem.read_bytes(0x0800_04C0 + MB_ARG0, &mut arg0);
+        mem.read_bytes(0x0800_0560 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_0560 + MB_ARG0, &mut arg0);
         assert_eq!(u32::from_le_bytes(cmd), CMD_SET_TAB);
         assert_eq!(u32::from_le_bytes(arg0), 3);
 
         // Clear mailbox & test try_open_save with pending resume
-        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_save(&mut mem, true),
             DirectResult::Handled(Some("[HOOK] Direct Save"))
         );
-        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_0560 + MB_CMD, &mut cmd);
         assert_eq!(u32::from_le_bytes(cmd), CMD_FIELD_EVENT);
 
         // Test generalized CMD_FIELD_EVENT entry points (X-Menu slots, Y key-item, ST Regimens, ST Party)
         hook.frames_since_heartbeat = 0;
         hook.last_field_menu_ptr = 0x0810_0000;
-        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_xmenu_submenu(&mut mem, 0, true),
             DirectResult::Handled(Some("[HOOK] Direct Pokédex"))
         );
         let mut b = [0u8; 16];
-        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), CMD_FIELD_EVENT);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x020);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0);
@@ -1830,12 +2064,12 @@ mod tests {
             pack_field_event_arg2(0, 52, 0xFF)
         );
 
-        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_x_menu(&mut mem, false, "[HOOK] Direct X-Menu"),
             DirectResult::Handled(Some("[HOOK] Direct X-Menu"))
         );
-        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x1);
         assert_eq!(
             u32::from_le_bytes(b[12..16].try_into().unwrap()),
@@ -1843,26 +2077,26 @@ mod tests {
         );
 
         // Super Training Regimens & Party require cur_state == 41
-        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
         assert_eq!(hook.try_open_super_training_regimens(&mut mem), DirectResult::Fallback);
         hook.last_cur_state = 41;
         assert_eq!(
             hook.try_open_super_training_regimens(&mut mem),
             DirectResult::Handled(Some("[HOOK] Direct Super Training Regimens"))
         );
-        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x4000);
         assert_eq!(
             u32::from_le_bytes(b[12..16].try_into().unwrap()),
             pack_field_event_arg2(0xFF, 0xFF, 0)
         );
 
-        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_super_training_party(&mut mem),
             DirectResult::Handled(Some("[HOOK] Direct Super Training Party"))
         );
-        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x1000);
 
         // Live heartbeat tests PSS subproc dispatch (60..=64)
@@ -1875,12 +2109,12 @@ mod tests {
             (64, CMD_PSS_VIA_MENU, 1, 0, 3),
         ];
         for (act, ec, ea0, ea1, ea2) in expected {
-            mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+            mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
             assert!(matches!(
                 hook.try_pss_subproc(&mut mem, act),
                 DirectResult::Handled(Some(_))
             ));
-            mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+            mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
             assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), ec);
             assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), ea0);
             assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), ea1);

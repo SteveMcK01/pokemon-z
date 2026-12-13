@@ -991,8 +991,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         !one_screen.x_menu_open()
                             && eff_scene != one_screen::SceneKind::TownMap
                             && eff_scene != one_screen::SceneKind::StrInput
+                            && eff_scene != one_screen::SceneKind::PhotoReview
                             && !eff_scene.is_sheet3_scene()
-                            && !eff_scene.is_dual_bottom_primary(),
+                            && !eff_scene.is_dual_bottom_primary()
+                            && !eff_scene.is_dual_top_stack(),
                     );
                     touch_ctrl.set_arena_stick_only(arena_mode);
                     let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
@@ -1021,8 +1023,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             !one_screen.x_menu_open()
                                 && eff_scene != one_screen::SceneKind::TownMap
                                 && eff_scene != one_screen::SceneKind::StrInput
+                                && eff_scene != one_screen::SceneKind::PhotoReview
                                 && !eff_scene.is_sheet3_scene()
-                                && !eff_scene.is_dual_bottom_primary(),
+                                && !eff_scene.is_dual_bottom_primary()
+                                && !eff_scene.is_dual_top_stack(),
                         );
                         touch_ctrl.set_arena_stick_only(arena_mode);
                         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
@@ -2014,8 +2018,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             touch_ctrl.set_rail_visible(
                 !one_screen.x_menu_open()
                     && eff_scene != one_screen::SceneKind::TownMap
+                    && eff_scene != one_screen::SceneKind::PhotoReview
                     && !eff_scene.is_sheet3_scene()
-                    && !eff_scene.is_dual_bottom_primary(),
+                    && !eff_scene.is_dual_bottom_primary()
+                    && !eff_scene.is_dual_top_stack(),
             );
             touch_ctrl.set_arena_stick_only(
                 eff_scene == one_screen::SceneKind::SuperTrainingArena

@@ -14,6 +14,7 @@ static PENDING_PSS_SHORTCUT: AtomicU8 = AtomicU8::new(0); // 1=O-Powers, 2=HoloC
 static AMIE_STITCHED: AtomicBool = AtomicBool::new(false);
 static ARENA_TOP_HUD: AtomicBool = AtomicBool::new(true);
 static DUAL_PREVIEW_EXPANDED: AtomicBool = AtomicBool::new(false);
+static SALON_COLOR_TAB: AtomicBool = AtomicBool::new(false);
 static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
 static SAVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -178,6 +179,12 @@ pub enum SceneKind {
     CaptureRegister,
     HoloCasterArchive,
     HoloCasterPlayback,
+    PhotoViewfinder,
+    PhotoReview,
+    PrVideoTimeline,
+    PrVideoAssetEditor,
+    SalonHairstyle,
+    SalonHairColor,
 }
 
 impl SceneKind {
@@ -205,6 +212,12 @@ impl SceneKind {
             Self::CaptureRegister => 19,
             Self::HoloCasterArchive => 20,
             Self::HoloCasterPlayback => 21,
+            Self::PhotoViewfinder => 22,
+            Self::PhotoReview => 23,
+            Self::PrVideoTimeline => 24,
+            Self::PrVideoAssetEditor => 25,
+            Self::SalonHairstyle => 26,
+            Self::SalonHairColor => 27,
         }
     }
 
@@ -224,7 +237,23 @@ impl SceneKind {
     }
 
     pub fn is_dual_bottom_primary(self) -> bool {
-        matches!(self, Self::ShopSell | Self::Wardrobe | Self::HoloCasterArchive)
+        matches!(
+            self,
+            Self::ShopSell
+                | Self::Wardrobe
+                | Self::HoloCasterArchive
+                | Self::PrVideoAssetEditor
+        )
+    }
+
+    pub fn is_dual_top_stack(self) -> bool {
+        matches!(
+            self,
+            Self::PhotoViewfinder
+                | Self::PrVideoTimeline
+                | Self::SalonHairstyle
+                | Self::SalonHairColor
+        )
     }
 }
 
@@ -330,6 +359,14 @@ pub fn dual_preview_expanded() -> bool {
     DUAL_PREVIEW_EXPANDED.load(Ordering::Acquire)
 }
 
+pub fn set_salon_color_tab(color: bool) {
+    SALON_COLOR_TAB.store(color, Ordering::Release);
+}
+
+pub fn salon_color_tab() -> bool {
+    SALON_COLOR_TAB.load(Ordering::Acquire)
+}
+
 pub fn publish_town_map_rect(x: i32, y: i32, w: i32, h: i32, ww: i32, wh: i32) {
     TOWN_MAP_RECT_X.store(x, Ordering::Release);
     TOWN_MAP_RECT_Y.store(y, Ordering::Release);
@@ -350,7 +387,11 @@ pub fn sync_scene_rects(desired: &Advanced, ww: u32, wh: u32, eff_scene: SceneKi
     if eff_scene.is_split_left_43() {
         let (rx, ry, rw, rh) = compute_custom_bottom_rect(desired, ww, wh);
         publish_town_map_rect(rx, ry, rw, rh, ww as i32, wh as i32);
-    } else if eff_scene == SceneKind::Amie || eff_scene.is_dual_bottom_primary() {
+    } else if eff_scene == SceneKind::Amie
+        || eff_scene.is_dual_bottom_primary()
+        || eff_scene.is_dual_top_stack()
+    {
+        let dual_scene = eff_scene.is_dual_bottom_primary() || eff_scene.is_dual_top_stack();
         let places = crate::geometry::places(desired, ww, wh, false);
         if let Some((v, _)) = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom) {
             publish_town_map_rect(
@@ -361,10 +402,10 @@ pub fn sync_scene_rects(desired: &Advanced, ww: u32, wh: u32, eff_scene: SceneKi
                 ww as i32,
                 wh as i32,
             );
-        } else if eff_scene.is_dual_bottom_primary() {
+        } else if dual_scene {
             publish_town_map_rect(0, 0, 0, 0, ww as i32, wh as i32);
         }
-        if eff_scene.is_dual_bottom_primary() {
+        if dual_scene {
             if let Some((v, _)) = places
                 .iter()
                 .find(|(_, sh)| matches!(*sh, zakuro_gpu::Shown::Top | zakuro_gpu::Shown::Both))
@@ -466,7 +507,10 @@ fn normalize_cro_name(name: &str) -> String {
 fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
     let mut has_strinput = false;
     let mut has_capture_register = false;
+    let mut has_photo_viewer = false;
     let mut has_hologram_mail = false;
+    let mut has_promotion = false;
+    let mut has_salon = false;
     let mut has_lang = false;
     let mut has_intro = false;
     let mut has_starter = false;
@@ -511,6 +555,8 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             has_strinput = true;
         } else if name == "dllcaptureregister" {
             has_capture_register = true;
+        } else if name == "dllphotoviewer" {
+            has_photo_viewer = true;
         } else if name == "dlllangselect" {
             has_lang = true;
         } else if name == "dllintro" {
@@ -537,18 +583,17 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             has_amie = true;
         } else if name == "dllhologrammail" {
             has_hologram_mail = true;
+        } else if name == "dllpromotion" {
+            has_promotion = true;
         } else if name == "dllpssiconselect" {
             flags |= CRO_FLAG_DUAL_FULLSCREEN;
             has_menu = true;
-        } else if matches!(
-            name.as_str(),
-            "dllpssassistpower" | "dllpromotion"
-        ) || name.starts_with("dllpss")
-        {
+        } else if name == "dllpssassistpower" || name.starts_with("dllpss") {
             has_pss = true;
-        } else if matches!(name.as_str(), "dllkisekae" | "dllsalon")
+        } else if name == "dllsalon" || name.starts_with("dllsalon") {
+            has_salon = true;
+        } else if name == "dllkisekae"
             || name.starts_with("dllkisekae")
-            || name.starts_with("dllsalon")
             || name.starts_with("dllboutique")
         {
             has_wardrobe = true;
@@ -575,7 +620,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllstartmenu"
                 | "dllnumberinput"
                 | "dlldialogcommon"
-                | "dllphotoviewer"
                 | "dllpokeviewer"
                 | "dllgift"
                 | "dllgts"
@@ -610,8 +654,14 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::StrInput
     } else if has_capture_register {
         SceneKind::CaptureRegister
+    } else if has_photo_viewer {
+        SceneKind::PhotoReview
     } else if has_hologram_mail {
         SceneKind::HoloCasterArchive
+    } else if has_promotion {
+        SceneKind::PrVideoTimeline
+    } else if has_salon {
+        SceneKind::SalonHairstyle
     } else if has_battle {
         SceneKind::Battle
     } else if has_lang {
@@ -692,6 +742,7 @@ impl OneScreenState {
         crate::pokexy_strinput_hook::reset_strinput_state();
         crate::pokexy_intro_hook::reset_intro_state();
         crate::pokexy_facility_hook::reset_facility_state();
+        crate::pokexy_field_hook::reset_camera3d_state();
         PENDING_RAW_BOTTOM.store(-1, Ordering::Release);
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
@@ -700,6 +751,7 @@ impl OneScreenState {
         AMIE_STITCHED.store(false, Ordering::Release);
         ARENA_TOP_HUD.store(true, Ordering::Release);
         DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+        SALON_COLOR_TAB.store(false, Ordering::Release);
         LIVE_UI_STATE_BITS.store(0, Ordering::Release);
         LIVE_CRO_FLAGS.store(0, Ordering::Release);
         SAVE_DIALOG_ACTIVE.store(false, Ordering::Release);
@@ -717,6 +769,11 @@ impl OneScreenState {
 
     pub fn effective_scene(&self) -> SceneKind {
         if self.scene == SceneKind::Overworld {
+            match crate::pokexy_field_hook::camera3d_state() {
+                1 => return SceneKind::PhotoViewfinder,
+                2 => return SceneKind::PhotoReview,
+                _ => {}
+            }
             match sheet3_mode() {
                 1 => SceneKind::PssOffline,
                 2 => SceneKind::Amie,
@@ -727,6 +784,12 @@ impl OneScreenState {
             && (crate::pokexy_facility_hook::is_hologram_playing() || dual_preview_expanded())
         {
             SceneKind::HoloCasterPlayback
+        } else if self.scene == SceneKind::PrVideoTimeline
+            && crate::pokexy_facility_hook::promotion_edit_mode() == 1
+        {
+            SceneKind::PrVideoAssetEditor
+        } else if self.scene == SceneKind::SalonHairstyle && salon_color_tab() {
+            SceneKind::SalonHairColor
         } else {
             self.scene
         }
@@ -795,8 +858,14 @@ impl OneScreenState {
             if matches!(new_scene, SceneKind::Overworld | SceneKind::Battle) {
                 PROFILE_APP_ACTIVE.store(false, Ordering::Release);
             }
-            if !new_scene.is_dual_bottom_primary() {
+            if !new_scene.is_dual_bottom_primary() && !new_scene.is_dual_top_stack() {
                 DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+            }
+            if !matches!(
+                new_scene,
+                SceneKind::SalonHairstyle | SceneKind::SalonHairColor
+            ) {
+                SALON_COLOR_TAB.store(false, Ordering::Release);
             }
             self.manual_override = None;
             self.battle_pad_override = None;
@@ -829,6 +898,12 @@ impl OneScreenState {
                 | SceneKind::CaptureRegister
                 | SceneKind::HoloCasterArchive
                 | SceneKind::HoloCasterPlayback
+                | SceneKind::PhotoViewfinder
+                | SceneKind::PhotoReview
+                | SceneKind::PrVideoTimeline
+                | SceneKind::PrVideoAssetEditor
+                | SceneKind::SalonHairstyle
+                | SceneKind::SalonHairColor
                 | SceneKind::PssOffline
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
@@ -937,7 +1012,8 @@ impl OneScreenState {
             SceneKind::EggHatch
             | SceneKind::Evolution
             | SceneKind::CaptureRegister
-            | SceneKind::HoloCasterPlayback => false,
+            | SceneKind::HoloCasterPlayback
+            | SceneKind::PhotoReview => false,
             SceneKind::Battle
             | SceneKind::StrInput
             | SceneKind::LangSelect
@@ -953,7 +1029,12 @@ impl OneScreenState {
             | SceneKind::PssOffline
             | SceneKind::ShopSell
             | SceneKind::Wardrobe
-            | SceneKind::HoloCasterArchive => true,
+            | SceneKind::HoloCasterArchive
+            | SceneKind::PhotoViewfinder
+            | SceneKind::PrVideoTimeline
+            | SceneKind::PrVideoAssetEditor
+            | SceneKind::SalonHairstyle
+            | SceneKind::SalonHairColor => true,
         }
     }
 }
@@ -1034,6 +1115,34 @@ pub fn effective_display(
         return out;
     }
 
+    if scene.is_dual_top_stack() && cfg.native_gen6_ui {
+        if dual_preview_expanded()
+            || (scene == SceneKind::PrVideoTimeline
+                && crate::pokexy_facility_hook::promotion_edit_mode() == 2)
+        {
+            out.layout = Layout::TopOnly;
+            out.swap_screens = false;
+            return out;
+        }
+        out.layout = Layout::Custom;
+        out.swap_screens = false;
+        let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
+        let top_size = ((0.60 * (5.0 / 3.0) / aspect) * 100.0)
+            .clamp(36.0, 96.0)
+            .round() as i32;
+        let top_x = ((100 - top_size) / 2).max(0);
+        out.top_x = top_x;
+        out.top_y = 6;
+        out.top_size = top_size;
+        let bot_size = ((0.28 * (4.0 / 3.0) / aspect) * 100.0)
+            .clamp(16.0, 56.0)
+            .round() as i32;
+        out.bottom_x = 2;
+        out.bottom_y = 69;
+        out.bottom_size = bot_size;
+        return out;
+    }
+
     if let Some(target_aspect) = aspect_override {
         out.top_width = (240.0 * target_aspect).clamp(200.0, 640.0);
     }
@@ -1069,6 +1178,7 @@ pub fn effective_display(
             | SceneKind::Evolution
             | SceneKind::CaptureRegister
             | SceneKind::HoloCasterPlayback
+            | SceneKind::PhotoReview
     ) && cfg.native_gen6_ui
     {
         out.layout = Layout::TopOnly;
@@ -1523,7 +1633,15 @@ mod tests {
         );
         assert_eq!(
             classify_scene(["DllField", "DllSalon.cro"]),
-            SceneKind::Wardrobe
+            SceneKind::SalonHairstyle
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllPhotoViewer.cro"]),
+            SceneKind::PhotoReview
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllPromotion.cro"]),
+            SceneKind::PrVideoTimeline
         );
         assert_eq!(
             classify_scene(["DllField", "DllZukan.cro"]),
@@ -2239,6 +2357,71 @@ mod tests {
         let bits = ui_state_bits();
         let decoded = ((bits >> 4) & 0xF) | (((bits >> 21) & 0x3) << 4);
         assert_eq!(decoded, 19);
+        st.reset();
+    }
+
+    #[test]
+    fn sheet9_creative_studio_layouts_classify_and_stack_cleanly() {
+        let base = Advanced::default();
+        let cfg = PokeZConfig::default();
+
+        let mut st = OneScreenState::default();
+        st.update_cros(["DllField", "DllPromotion.cro"], true);
+        assert_eq!(st.effective_scene(), SceneKind::PrVideoTimeline);
+        assert_eq!(st.effective_scene().code(), 24);
+        assert!(st.bottom_visible(&cfg));
+        assert!(!st.effective_touch_visible(&cfg));
+
+        st.update_cros(["DllField", "DllSalon.cro"], true);
+        assert_eq!(st.effective_scene(), SceneKind::SalonHairstyle);
+        assert_eq!(st.effective_scene().code(), 26);
+        set_salon_color_tab(true);
+        assert_eq!(st.effective_scene(), SceneKind::SalonHairColor);
+        assert_eq!(st.effective_scene().code(), 27);
+        assert!(!st.effective_touch_visible(&cfg));
+
+        st.update_cros(["DllField", "DllPhotoViewer.cro"], true);
+        assert_eq!(st.effective_scene(), SceneKind::PhotoReview);
+        assert_eq!(st.effective_scene().code(), 23);
+        assert!(!st.bottom_visible(&cfg));
+        assert!(!st.effective_touch_visible(&cfg));
+
+        // Verify 70/30 stack does not overlap Top (5:3) and Bottom (4:3) on Fold & 20:9 phones
+        for scene in [
+            SceneKind::PhotoViewfinder,
+            SceneKind::PrVideoTimeline,
+            SceneKind::SalonHairstyle,
+            SceneKind::SalonHairColor,
+        ] {
+            DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+            for (ww, wh) in [(2208u32, 1768u32), (2400u32, 1080u32)] {
+                let d = effective_display(&base, ww, wh, &cfg, true, None, scene, false);
+                assert_eq!(d.layout, Layout::Custom);
+                assert!(!d.swap_screens);
+                let places = crate::geometry::places(&d, ww, wh, false);
+                let top_v = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Top).unwrap().0;
+                let bot_v = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom).unwrap().0;
+                assert!(
+                    top_v.y + top_v.height <= bot_v.y + 2.0,
+                    "{scene:?} on {ww}x{wh}: top_bottom={} should clear bot_top={}",
+                    top_v.y + top_v.height,
+                    bot_v.y
+                );
+            }
+            assert!(toggle_dual_preview_expanded());
+            let exp = effective_display(&base, 2208, 1768, &cfg, true, None, scene, false);
+            assert_eq!(exp.layout, Layout::TopOnly);
+            DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
+        }
+
+        // PrVideoAssetEditor uses 60/40 horizontal split
+        let ast = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::PrVideoAssetEditor, false);
+        assert_eq!(ast.layout, Layout::Custom);
+        let places = crate::geometry::places(&ast, 2208, 1768, false);
+        let top_v = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Top).unwrap().0;
+        let bot_v = places.iter().find(|(_, sh)| *sh == zakuro_gpu::Shown::Bottom).unwrap().0;
+        assert!(bot_v.x + bot_v.width <= top_v.x + 1.0);
+
         st.reset();
     }
 }

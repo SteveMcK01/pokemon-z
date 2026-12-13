@@ -156,6 +156,41 @@ pub fn is_hologram_playing() -> bool {
     HOLO_PLAYBACK_ACTIVE.load(Ordering::Acquire)
 }
 
+// ── DllPromotion.cro (Screens 47 & 48) ──────────────────────────────────────
+const PROMO_CODE_SIZE: usize = 0x80;
+const PROMO_MAILBOX_SIZE: usize = 0x20;
+const PROMO_TOTAL_CAVE: usize = PROMO_CODE_SIZE + PROMO_MAILBOX_SIZE; // 0xA0
+const PROMO_HOOK_OFFSET: usize = 0x1C; // `ldrb r0, [r0, #0x4c]`
+const PROMO_DISPLACED_INSN: u32 = 0xE5D0_004C;
+
+const PROMO_UPDATE_SIG: [(u32, u32); 12] = [
+    (0xE92D_43F0, 0xFFFF_FFFF), // push {r4..r9, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (0xE3A0_8002, 0xFFFF_FFFF), // mov r8, #2
+    (0xE3A0_7001, 0xFFFF_FFFF), // mov r7, #1
+    (0xE3A0_6000, 0xFFFF_FFFF), // mov r6, #0
+    (0xED2D_8B02, 0xFFFF_FFFF), // vpush {d8}
+    (0xE24D_DF67, 0xFFFF_FFFF), // sub sp, sp, #412
+    (PROMO_DISPLACED_INSN, 0xFFFF_FFFF), // ldrb r0, [r0, #0x4c] <-- HOOK SITE (+0x1C)
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+    (0xE350_0001, 0xFFFF_FFFF), // cmp r0, #1
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+];
+
+static PROMO_EDIT_STATE: AtomicU8 = AtomicU8::new(0);
+static PROMO_EDIT_CATEGORY: AtomicU8 = AtomicU8::new(0);
+
+/// Returns live PR Video Studio edit mode from `DllPromotion.cro`:
+/// `0` = Timeline / default, `1` = Asset Editor, `2` = Playback.
+pub fn promotion_edit_mode() -> u8 {
+    PROMO_EDIT_STATE.load(Ordering::Acquire)
+}
+
+pub fn promotion_edit_category() -> u8 {
+    PROMO_EDIT_CATEGORY.load(Ordering::Acquire)
+}
+
 // ── Shared state & command bridge ───────────────────────────────────────────
 
 pub const FACILITY_NONE: u8 = 0;
@@ -231,6 +266,8 @@ fn pop_cmd() -> Option<PendingFacilityCmd> {
 pub fn reset_facility_state() {
     ACTIVE_FACILITY_KIND.store(FACILITY_NONE, Ordering::Release);
     HOLO_PLAYBACK_ACTIVE.store(false, Ordering::Release);
+    PROMO_EDIT_STATE.store(0, Ordering::Release);
+    PROMO_EDIT_CATEGORY.store(0, Ordering::Release);
     if let Ok(mut guard) = FACILITY_BRIDGE.lock() {
         if let Some(state) = guard.as_mut() {
             state.snapshot = FacilitySnapshot::default();
@@ -950,6 +987,78 @@ pub fn build_hologrammail_trampoline(sites: &HologramMailHookSites) -> Option<Ve
     Some(w)
 }
 
+// ── 5. DllPromotion.cro Scanner & Trampoline (Screens 47 & 48) ──────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromotionHookSites {
+    pub hook_addr: u32,
+    pub resume_addr: u32,
+    pub cave_addr: u32,
+    pub mailbox_addr: u32,
+}
+
+pub fn scan_dllpromotion_hook(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Result<PromotionHookSites, &'static str> {
+    let (code_rel, text_limit, cave_rel) =
+        cro_text_and_cave(cro_base, cro_buf, seg1_addr, PROMO_TOTAL_CAVE)?;
+    let sig_rel =
+        find_masked_sig(cro_buf, code_rel, text_limit, &PROMO_UPDATE_SIG).ok_or("sig-promo")?;
+    let hook_addr = cro_base.wrapping_add((sig_rel + PROMO_HOOK_OFFSET) as u32);
+    let cave_addr = cro_base.wrapping_add(cave_rel as u32);
+    Ok(PromotionHookSites {
+        hook_addr,
+        resume_addr: hook_addr.wrapping_add(4),
+        cave_addr,
+        mailbox_addr: cave_addr.wrapping_add(PROMO_CODE_SIZE as u32),
+    })
+}
+
+pub fn build_promotion_trampoline(sites: &PromotionHookSites) -> Option<Vec<u32>> {
+    let mut w = Vec::<u32>::new();
+    let emit = |w: &mut Vec<u32>, insn: u32| -> usize {
+        let idx = w.len();
+        w.push(insn);
+        idx
+    };
+    let addr_at = |idx: usize| sites.cave_addr.wrapping_add((idx * 4) as u32);
+
+    // Save {r1, r2, r3} so r0 (EditScene*) stays completely untouched for PROMO_DISPLACED_INSN.
+    emit(&mut w, 0xE92D_000E); // push {r1, r2, r3}
+    let ldr_mb = emit(&mut w, 0xE1A0_0000); // ldr r2, [pc, #lit_mb]
+    emit(&mut w, 0xE592_1000); // ldr r1, [r2, #0]
+    emit(&mut w, 0xE281_1001); // add r1, r1, #1
+    emit(&mut w, 0xE582_1000); // str r1, [r2, #0]
+    emit(&mut w, 0xE582_4010); // str r4, [r2, #0x10] (MB_WORK_PTR = EditScene*)
+
+    // MB_AUX0 (+0x14) = substate ([r4, #0x36]) | (outer_state ([r4, #0x4c]) << 8)
+    emit(&mut w, 0xE5D4_1036); // ldrb r1, [r4, #0x36]
+    emit(&mut w, 0xE5D4_304C); // ldrb r3, [r4, #0x4c]
+    emit(&mut w, 0xE181_1403); // orr r1, r1, r3, lsl #8
+    emit(&mut w, 0xE582_1014); // str r1, [r2, #0x14]
+
+    // MB_AUX1 (+0x18) = edit_category ([r4, #0x44])
+    emit(&mut w, 0xE594_1044); // ldr r1, [r4, #0x44]
+    emit(&mut w, 0xE582_1018); // str r1, [r2, #0x18]
+
+    emit(&mut w, 0xE8BD_000E); // pop {r1, r2, r3}
+    emit(&mut w, PROMO_DISPLACED_INSN); // ldrb r0, [r0, #0x4c]
+    let b_ret = emit(&mut w, 0xEA00_0000);
+
+    let lit_mb = w.len();
+    emit(&mut w, sites.mailbox_addr);
+
+    w[ldr_mb] = encode_ldr_pc(2, addr_at(ldr_mb), addr_at(lit_mb))?;
+    w[b_ret] = encode_arm_branch(addr_at(b_ret), sites.resume_addr, false)?;
+
+    if w.len() * 4 > PROMO_CODE_SIZE {
+        return None;
+    }
+    Some(w)
+}
+
 // ── Per-CRO state managers ──────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -1004,11 +1113,24 @@ struct HologramMailHookState {
 }
 
 #[derive(Default)]
+struct PromotionHookState {
+    cro_base: Option<u32>,
+    installed: bool,
+    sites: Option<PromotionHookSites>,
+    last_hb: u32,
+    stale_frames: u8,
+    outer_state: u8,
+    substate: u8,
+    category: u8,
+}
+
+#[derive(Default)]
 pub struct FacilityHookSuite {
     oboe: OboeHookState,
     omoidashi: OmoidashiHookState,
     bps: BpsHookState,
     holo: HologramMailHookState,
+    promo: PromotionHookState,
 }
 
 impl FacilityHookSuite {
@@ -1330,6 +1452,88 @@ impl FacilityHookSuite {
             }
         }
 
+        // 5. DllPromotion.cro (Screens 47 & 48: Timeline vs Asset Editor vs Playback)
+        let dll_promo = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllPromotion"))
+            .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+        match dll_promo {
+            None => {
+                if self.promo.cro_base.is_some() {
+                    self.promo = PromotionHookState::default();
+                }
+                PROMO_EDIT_STATE.store(0, Ordering::Release);
+                PROMO_EDIT_CATEGORY.store(0, Ordering::Release);
+            }
+            Some((cro_base, cro_size, seg1_addr)) => {
+                if self.promo.cro_base != Some(cro_base) {
+                    self.promo.cro_base = Some(cro_base);
+                    self.promo.installed = false;
+                    self.promo.sites = None;
+                    let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+                    if let Ok(sites) = scan_dllpromotion_hook(cro_base, &cro_buf, seg1_addr) {
+                        if let Some(code) = build_promotion_trampoline(&sites) {
+                            if let Some(branch) =
+                                encode_arm_branch(sites.hook_addr, sites.cave_addr, false)
+                            {
+                                if system.memory.is_readable(sites.hook_addr, 4)
+                                    && system
+                                        .memory
+                                        .is_readable(sites.cave_addr, PROMO_TOTAL_CAVE as u32)
+                                    && zero_range(
+                                        &mut system.memory,
+                                        sites.mailbox_addr,
+                                        PROMO_MAILBOX_SIZE,
+                                    )
+                                    && write_u32_slice(&mut system.memory, sites.cave_addr, &code)
+                                    && system.memory.write32_privileged(sites.hook_addr, branch)
+                                {
+                                    self.promo.installed = true;
+                                    self.promo.sites = Some(sites);
+                                    dirty.push(("DllPromotion".to_owned(), cro_base));
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.promo.installed {
+                    if let Some(sites) = self.promo.sites {
+                        let hb = read_u32_mem(&mut system.memory, sites.mailbox_addr + MB_HEARTBEAT)
+                            .unwrap_or(0);
+                        let aux0 = read_u32_mem(&mut system.memory, sites.mailbox_addr + MB_AUX0)
+                            .unwrap_or(0);
+                        let aux1 = read_u32_mem(&mut system.memory, sites.mailbox_addr + MB_AUX1)
+                            .unwrap_or(0);
+                        if hb != self.promo.last_hb {
+                            self.promo.last_hb = hb;
+                            self.promo.stale_frames = 0;
+                            self.promo.substate = (aux0 & 0xFF) as u8;
+                            self.promo.outer_state = ((aux0 >> 8) & 0xFF) as u8;
+                            self.promo.category = (aux1 & 0xFF) as u8;
+                        } else {
+                            self.promo.stale_frames = self.promo.stale_frames.saturating_add(1);
+                        }
+                    }
+                }
+                let edit_mode = if self.promo.installed
+                    && self.promo.stale_frames < STALE_HB_THRESHOLD
+                    && self.promo.outer_state == 0
+                {
+                    match self.promo.substate {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                PROMO_EDIT_STATE.store(edit_mode, Ordering::Release);
+                PROMO_EDIT_CATEGORY.store(self.promo.category, Ordering::Release);
+            }
+        }
+
         // Dispatch pending commands
         while let Some(cmd) = pop_cmd() {
             match cmd {
@@ -1634,6 +1838,30 @@ mod tests {
         assert_eq!(sites.hook_addr, base + (upd_off + HOLO_HOOK_OFFSET) as u32);
         let words = build_hologrammail_trampoline(&sites).expect("trampoline builds");
         assert!(words.len() * 4 <= HOLO_CODE_SIZE);
+        assert_eq!(words[words.len() - 1], sites.mailbox_addr);
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.cave_addr + ((words.len() - 2) as u32) * 4,
+                words[words.len() - 2]
+            ),
+            sites.resume_addr
+        );
+        assert_armv6k_only(&words[..words.len() - 1]);
+    }
+
+    #[test]
+    fn scans_and_builds_dllpromotion_trampoline() {
+        let base = 0x0084_0000u32;
+        let mut buf = make_synthetic_cro(base, 0x132F8, 0x14000, 0x16000);
+        let upd_off = 0x12130;
+        for (i, &(w, _)) in PROMO_UPDATE_SIG.iter().enumerate() {
+            write_u32_le(&mut buf, upd_off + i * 4, w);
+        }
+        let sites = scan_dllpromotion_hook(base, &buf, Some(base + 0x14000))
+            .expect("DllPromotion scan should succeed");
+        assert_eq!(sites.hook_addr, base + (upd_off + PROMO_HOOK_OFFSET) as u32);
+        let words = build_promotion_trampoline(&sites).expect("trampoline builds");
+        assert!(words.len() * 4 <= PROMO_CODE_SIZE);
         assert_eq!(words[words.len() - 1], sites.mailbox_addr);
         assert_eq!(
             decode_arm_branch_target(

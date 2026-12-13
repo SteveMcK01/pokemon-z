@@ -1153,6 +1153,18 @@ impl FieldAndBattleController {
                     self.macro_queue.clear();
                     self.macro_queue.extend(build_touch_tap_macro((16, 16)));
                 }
+                33 => {
+                    self.enqueue_button_tap(PadState::Y);
+                }
+                34 => {
+                    self.enqueue_button_tap(PadState::L);
+                }
+                35 => {
+                    self.enqueue_button_tap(PadState::R);
+                }
+                36 => {
+                    self.enqueue_button_tap(PadState::X);
+                }
                 40..=45 => {
                     crate::one_screen::mark_x_menu_submenu_launched();
                     crate::one_screen::request_x_menu_open(false);
@@ -1406,6 +1418,12 @@ impl FieldAndBattleController {
                     } else {
                         "Returned to Interactive Split View".to_owned()
                     });
+                }
+                81 => {
+                    crate::one_screen::set_salon_color_tab(false);
+                }
+                82 => {
+                    crate::one_screen::set_salon_color_tab(true);
                 }
                 51 if !in_battle => {
                     let was_x_open = crate::one_screen::is_x_menu_open_live();
