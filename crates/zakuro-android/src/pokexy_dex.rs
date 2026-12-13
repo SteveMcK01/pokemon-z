@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 9;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 10;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -368,6 +368,8 @@ pub struct DexCache {
     pub items: Vec<String>,
     #[serde(default)]
     pub item_descs: Vec<String>,
+    #[serde(default)]
+    pub move_descs: Vec<String>,
     pub zone_names: Vec<String>,
     #[serde(default)]
     pub loc_names: Vec<String>,
@@ -630,6 +632,39 @@ fn clean_dex_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn find_move_descriptions(gametext: &[u8], text_idx: &GarcIndex) -> Vec<String> {
+    let start = 5usize;
+    let end = text_idx.entries().len().min(35);
+    for entry_id in start..end {
+        if entry_id == TEXT_MOVES {
+            continue;
+        }
+        let Some(raw) = text_idx.entry_slice(gametext, entry_id) else {
+            continue;
+        };
+        let Ok(lines) = parse_text_file(raw) else {
+            continue;
+        };
+        if lines.len() < 600 {
+            continue;
+        }
+        let l1 = clean_dex_line(&lines[1]);
+        let l52 = clean_dex_line(&lines[52]);
+        if l1.chars().count() >= 24
+            && l52.chars().count() >= 24
+            && l1.contains(' ')
+            && l52.contains(' ')
+        {
+            return lines
+                .into_iter()
+                .take(640)
+                .map(|s| clean_dex_line(&s))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 fn find_item_descriptions(gametext: &[u8], text_idx: &GarcIndex) -> Vec<String> {
     let start = 85usize;
     let end = text_idx.entries().len().min(125);
@@ -730,6 +765,7 @@ pub fn extract_dex_cache_from_buffers(
     let loc_names = load_text_entry(rom.gametext, &text_idx, TEXT_LOCATIONS);
     let species_names = load_text_entry(rom.gametext, &text_idx, TEXT_SPECIES);
     let item_names = load_text_entry(rom.gametext, &text_idx, TEXT_ITEMS);
+    let move_descs = find_move_descriptions(rom.gametext, &text_idx);
     let item_descs = find_item_descriptions(rom.gametext, &text_idx);
     let (dex_categories, dex_flavors) =
         find_dex_category_and_flavor(rom.gametext, &text_idx, title_id);
@@ -990,6 +1026,7 @@ pub fn extract_dex_cache_from_buffers(
         abilities: ability_names.into_iter().take(200).collect(),
         items: item_names.into_iter().take(760).collect(),
         item_descs,
+        move_descs,
         zone_names,
         loc_names,
         moves: moves_out,
@@ -1088,6 +1125,11 @@ mod tests {
         text_entries[TEXT_SPECIES] = build_test_text_file(&["---", "Bulbasaur", "Ivysaur"]);
         text_entries[TEXT_ITEMS] = build_test_text_file(&["---", "Potion"]);
 
+        let mut move_desc_lines = vec!["A standard attack used during Pokémon battles."; 625];
+        move_desc_lines[1] = "The target is physically pounded with a long tail or a foreleg, etc.";
+        move_desc_lines[52] = "The target is attacked with small flames. This may also leave the target with a burn.";
+        text_entries[14] = build_test_text_file(&move_desc_lines);
+
         let mut item_desc_lines = vec!["A useful item carried in the Trainer's Bag."; 720];
         item_desc_lines[1] = "The best Poké Ball with the ultimate level of performance.";
         item_desc_lines[17] = "A spray-type medicine for treating wounds. It restores HP by 20 points.";
@@ -1178,6 +1220,10 @@ mod tests {
         assert_eq!(
             cache.item_descs.get(17).map(String::as_str),
             Some("A spray-type medicine for treating wounds. It restores HP by 20 points.")
+        );
+        assert_eq!(
+            cache.move_descs.get(52).map(String::as_str),
+            Some("The target is attacked with small flames. This may also leave the target with a burn.")
         );
 
         assert_eq!(cache.species.len(), 2);

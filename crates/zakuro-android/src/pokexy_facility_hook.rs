@@ -13,7 +13,7 @@ use crate::pokexy_battle_hook::{encode_arm_branch, encode_arm_cond_branch};
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
@@ -131,6 +131,31 @@ const BPS_UPDATE_SIG: [(u32, u32); 6] = [
     (0xEA00_0000, 0xFF00_0000), // b <ret1>
 ];
 
+// ── DllHologramMail.cro (Screens 43 & 44) ───────────────────────────────────
+const HOLO_CODE_SIZE: usize = 0xC0;
+const HOLO_MAILBOX_SIZE: usize = 0x20;
+const HOLO_TOTAL_CAVE: usize = HOLO_CODE_SIZE + HOLO_MAILBOX_SIZE; // 0xE0
+const HOLO_HOOK_OFFSET: usize = 0x08; // `ldr r0, [r0, #0x40]`
+const HOLO_DISPLACED_INSN: u32 = 0xE590_0040;
+
+const HOLO_UPDATE_SIG: [(u32, u32); 9] = [
+    (0xE92D_4010, 0xFFFF_FFFF), // push {r4, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (HOLO_DISPLACED_INSN, 0xFFFF_FFFF), // ldr r0, [r0, #0x40] <-- HOOK SITE (+0x08)
+    (0xEB00_0000, 0xFF00_0000), // bl ParentView::Update
+    (0xE1A0_0004, 0xFFFF_FFFF), // mov r0, r4
+    (0xEB00_0000, 0xFF00_0000), // bl Proc::UpdateState
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x13A0_0001, 0xFFFF_FFFF), // movne r0, #1
+    (0xE8BD_8010, 0xFFFF_FFFF), // pop {r4, pc}
+];
+
+static HOLO_PLAYBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_hologram_playing() -> bool {
+    HOLO_PLAYBACK_ACTIVE.load(Ordering::Acquire)
+}
+
 // ── Shared state & command bridge ───────────────────────────────────────────
 
 pub const FACILITY_NONE: u8 = 0;
@@ -205,6 +230,7 @@ fn pop_cmd() -> Option<PendingFacilityCmd> {
 
 pub fn reset_facility_state() {
     ACTIVE_FACILITY_KIND.store(FACILITY_NONE, Ordering::Release);
+    HOLO_PLAYBACK_ACTIVE.store(false, Ordering::Release);
     if let Ok(mut guard) = FACILITY_BRIDGE.lock() {
         if let Some(state) = guard.as_mut() {
             state.snapshot = FacilitySnapshot::default();
@@ -848,6 +874,82 @@ pub fn build_bps_trampoline(sites: &BpsHookSites) -> Option<Vec<u32>> {
     Some(w)
 }
 
+// ── 4. DllHologramMail.cro Scanner & Trampoline (Screens 43 & 44) ───────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HologramMailHookSites {
+    pub hook_addr: u32,
+    pub resume_addr: u32,
+    pub cave_addr: u32,
+    pub mailbox_addr: u32,
+}
+
+pub fn scan_dllhologrammail_hook(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Result<HologramMailHookSites, &'static str> {
+    let (code_rel, text_limit, cave_rel) =
+        cro_text_and_cave(cro_base, cro_buf, seg1_addr, HOLO_TOTAL_CAVE)?;
+    let sig_rel = find_masked_sig(cro_buf, code_rel, text_limit, &HOLO_UPDATE_SIG)
+        .ok_or("sig-holo")?;
+    let hook_addr = cro_base.wrapping_add((sig_rel + HOLO_HOOK_OFFSET) as u32);
+    let cave_addr = cro_base.wrapping_add(cave_rel as u32);
+    Ok(HologramMailHookSites {
+        hook_addr,
+        resume_addr: hook_addr.wrapping_add(4),
+        cave_addr,
+        mailbox_addr: cave_addr.wrapping_add(HOLO_CODE_SIZE as u32),
+    })
+}
+
+pub fn build_hologrammail_trampoline(sites: &HologramMailHookSites) -> Option<Vec<u32>> {
+    let mut w = Vec::<u32>::new();
+    let emit = |w: &mut Vec<u32>, insn: u32| -> usize {
+        let idx = w.len();
+        w.push(insn);
+        idx
+    };
+    let addr_at = |idx: usize| sites.cave_addr.wrapping_add((idx * 4) as u32);
+
+    emit(&mut w, 0xE92D_0027); // push {r0, r1, r2, r5}
+    let ldr_mb = emit(&mut w, 0xE1A0_0000); // ldr r5, [pc, #lit_mb]
+    emit(&mut w, 0xE595_1000); // ldr r1, [r5, #0]
+    emit(&mut w, 0xE281_1001); // add r1, r1, #1
+    emit(&mut w, 0xE585_1000); // str r1, [r5, #0]
+
+    // init_mode ([r4, #0x3C] -> byte at +0): 0 = direct playback, 1 = archive
+    emit(&mut w, 0xE3A0_1001); // mov r1, #1
+    emit(&mut w, 0xE594_003C); // ldr r0, [r4, #0x3c]
+    emit(&mut w, 0xE350_0000); // cmp r0, #0
+    emit(&mut w, 0x15D0_1000); // ldrbne r1, [r0]
+    emit(&mut w, 0xE585_1004); // str r1, [r5, #4]
+
+    // is_playing ([r4, #0x40] -> ParentView +0x90 -> LocalHologramView +0xCD)
+    emit(&mut w, 0xE3A0_2000); // mov r2, #0
+    emit(&mut w, 0xE594_0040); // ldr r0, [r4, #0x40]
+    emit(&mut w, 0xE350_0000); // cmp r0, #0
+    emit(&mut w, 0x1590_0090); // ldrne r0, [r0, #0x90]
+    emit(&mut w, 0x1350_0000); // cmpne r0, #0
+    emit(&mut w, 0x15D0_20CD); // ldrbne r2, [r0, #0xcd]
+    emit(&mut w, 0xE585_2008); // str r2, [r5, #8]
+
+    emit(&mut w, 0xE8BD_0027); // pop {r0, r1, r2, r5}
+    emit(&mut w, HOLO_DISPLACED_INSN); // ldr r0, [r0, #0x40]
+    let b_ret = emit(&mut w, 0xEA00_0000);
+
+    let lit_mb = w.len();
+    emit(&mut w, sites.mailbox_addr);
+
+    w[ldr_mb] = encode_ldr_pc(5, addr_at(ldr_mb), addr_at(lit_mb))?;
+    w[b_ret] = encode_arm_branch(addr_at(b_ret), sites.resume_addr, false)?;
+
+    if w.len() * 4 > HOLO_CODE_SIZE {
+        return None;
+    }
+    Some(w)
+}
+
 // ── Per-CRO state managers ──────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -891,10 +993,22 @@ struct BpsHookState {
 }
 
 #[derive(Default)]
+struct HologramMailHookState {
+    cro_base: Option<u32>,
+    installed: bool,
+    sites: Option<HologramMailHookSites>,
+    last_hb: u32,
+    stale_frames: u8,
+    init_mode: u32,
+    is_playing: bool,
+}
+
+#[derive(Default)]
 pub struct FacilityHookSuite {
     oboe: OboeHookState,
     omoidashi: OmoidashiHookState,
     bps: BpsHookState,
+    holo: HologramMailHookState,
 }
 
 impl FacilityHookSuite {
@@ -1143,6 +1257,79 @@ impl FacilityHookSuite {
             }
         }
 
+        // 4. DllHologramMail.cro (Screens 43 & 44: Archive vs Live Playback detection)
+        let dll_holo = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllHologramMail"))
+            .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+        match dll_holo {
+            None => {
+                if self.holo.cro_base.is_some() {
+                    self.holo = HologramMailHookState::default();
+                }
+                HOLO_PLAYBACK_ACTIVE.store(false, Ordering::Release);
+            }
+            Some((cro_base, cro_size, seg1_addr)) => {
+                if self.holo.cro_base != Some(cro_base) {
+                    self.holo.cro_base = Some(cro_base);
+                    self.holo.installed = false;
+                    self.holo.sites = None;
+                    self.holo.init_mode = 1;
+                    self.holo.is_playing = false;
+                    let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+                    if let Ok(sites) = scan_dllhologrammail_hook(cro_base, &cro_buf, seg1_addr) {
+                        if let Some(code) = build_hologrammail_trampoline(&sites) {
+                            if let Some(branch) =
+                                encode_arm_branch(sites.hook_addr, sites.cave_addr, false)
+                            {
+                                if system.memory.is_readable(sites.hook_addr, 4)
+                                    && system
+                                        .memory
+                                        .is_readable(sites.cave_addr, HOLO_TOTAL_CAVE as u32)
+                                    && zero_range(
+                                        &mut system.memory,
+                                        sites.mailbox_addr,
+                                        HOLO_MAILBOX_SIZE,
+                                    )
+                                    && write_u32_slice(&mut system.memory, sites.cave_addr, &code)
+                                    && system.memory.write32_privileged(sites.hook_addr, branch)
+                                {
+                                    self.holo.installed = true;
+                                    self.holo.sites = Some(sites);
+                                    dirty.push(("DllHologramMail".to_owned(), cro_base));
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.holo.installed {
+                    if let Some(sites) = self.holo.sites {
+                        let hb = read_u32_mem(&mut system.memory, sites.mailbox_addr)
+                            .unwrap_or(0);
+                        let init_mode =
+                            read_u32_mem(&mut system.memory, sites.mailbox_addr + 0x04)
+                                .unwrap_or(1);
+                        let playing = read_u32_mem(&mut system.memory, sites.mailbox_addr + 0x08)
+                            .unwrap_or(0);
+                        if hb != self.holo.last_hb {
+                            self.holo.last_hb = hb;
+                            self.holo.stale_frames = 0;
+                            self.holo.init_mode = init_mode;
+                            self.holo.is_playing = playing != 0;
+                        } else {
+                            self.holo.stale_frames = self.holo.stale_frames.saturating_add(1);
+                        }
+                    }
+                }
+                let live_playing = self.holo.installed
+                    && self.holo.stale_frames < STALE_HB_THRESHOLD
+                    && (self.holo.is_playing || self.holo.init_mode == 0);
+                HOLO_PLAYBACK_ACTIVE.store(live_playing, Ordering::Release);
+            }
+        }
+
         // Dispatch pending commands
         while let Some(cmd) = pop_cmd() {
             match cmd {
@@ -1159,7 +1346,11 @@ impl FacilityHookSuite {
                                     .memory
                                     .write32_privileged(sites.mailbox_addr + MB_CMD, OBOE_CMD_FORGET);
                             if ok {
-                                toasts.push("[HOOK] Direct 5-Move Replace".to_owned());
+                                toasts.push(if self.oboe.new_move == 0 {
+                                    "[HOOK] Direct Move Deleter".to_owned()
+                                } else {
+                                    "[HOOK] Direct 5-Move Replace".to_owned()
+                                });
                             }
                         }
                     }
@@ -1233,11 +1424,11 @@ impl FacilityHookSuite {
             }
         }
 
-        // Priority: WazaOboe (child) > WazaOmoidashi > BattlePartySelect
+        // Priority: WazaOboe (child or Move Deleter) > WazaOmoidashi > BattlePartySelect
         let oboe_live = self.oboe.installed
             && self.oboe.stale_frames < STALE_HB_THRESHOLD
             && !self.oboe.finished
-            && self.oboe.new_move > 0;
+            && (self.oboe.new_move > 0 || self.oboe.moves.iter().any(|&m| m > 0));
         let omoi_live = self.omoidashi.installed
             && self.omoidashi.stale_frames < STALE_HB_THRESHOLD
             && !self.omoidashi.moves.is_empty();
@@ -1419,6 +1610,30 @@ mod tests {
         assert_eq!(sites.hook_addr, base + (upd_off + BPS_HOOK_OFFSET) as u32);
         let words = build_bps_trampoline(&sites).expect("trampoline builds");
         assert!(words.len() * 4 <= BPS_CODE_SIZE);
+        assert_eq!(words[words.len() - 1], sites.mailbox_addr);
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.cave_addr + ((words.len() - 2) as u32) * 4,
+                words[words.len() - 2]
+            ),
+            sites.resume_addr
+        );
+        assert_armv6k_only(&words[..words.len() - 1]);
+    }
+
+    #[test]
+    fn scans_and_builds_dllhologrammail_trampoline() {
+        let base = 0x0080_0000u32;
+        let mut buf = make_synthetic_cro(base, 0x4E80, 0x5000, 0x7000);
+        let upd_off = 0x180 + 0x26E8;
+        for (i, &(w, _)) in HOLO_UPDATE_SIG.iter().enumerate() {
+            write_u32_le(&mut buf, upd_off + i * 4, w);
+        }
+        let sites = scan_dllhologrammail_hook(base, &buf, Some(base + 0x5000))
+            .expect("DllHologramMail scan should succeed");
+        assert_eq!(sites.hook_addr, base + (upd_off + HOLO_HOOK_OFFSET) as u32);
+        let words = build_hologrammail_trampoline(&sites).expect("trampoline builds");
+        assert!(words.len() * 4 <= HOLO_CODE_SIZE);
         assert_eq!(words[words.len() - 1], sites.mailbox_addr);
         assert_eq!(
             decode_arm_branch_target(

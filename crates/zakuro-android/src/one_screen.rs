@@ -176,6 +176,8 @@ pub enum SceneKind {
     EggHatch,
     Evolution,
     CaptureRegister,
+    HoloCasterArchive,
+    HoloCasterPlayback,
 }
 
 impl SceneKind {
@@ -201,6 +203,8 @@ impl SceneKind {
             Self::EggHatch => 17,
             Self::Evolution => 18,
             Self::CaptureRegister => 19,
+            Self::HoloCasterArchive => 20,
+            Self::HoloCasterPlayback => 21,
         }
     }
 
@@ -220,7 +224,7 @@ impl SceneKind {
     }
 
     pub fn is_dual_bottom_primary(self) -> bool {
-        matches!(self, Self::ShopSell | Self::Wardrobe)
+        matches!(self, Self::ShopSell | Self::Wardrobe | Self::HoloCasterArchive)
     }
 }
 
@@ -462,6 +466,7 @@ fn normalize_cro_name(name: &str) -> String {
 fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
     let mut has_strinput = false;
     let mut has_capture_register = false;
+    let mut has_hologram_mail = false;
     let mut has_lang = false;
     let mut has_intro = false;
     let mut has_starter = false;
@@ -530,7 +535,9 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             || name.starts_with("dllkawaigari")
         {
             has_amie = true;
-        } else if matches!(name.as_str(), "dllhologrammail" | "dllpssiconselect") {
+        } else if name == "dllhologrammail" {
+            has_hologram_mail = true;
+        } else if name == "dllpssiconselect" {
             flags |= CRO_FLAG_DUAL_FULLSCREEN;
             has_menu = true;
         } else if matches!(
@@ -603,6 +610,8 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::StrInput
     } else if has_capture_register {
         SceneKind::CaptureRegister
+    } else if has_hologram_mail {
+        SceneKind::HoloCasterArchive
     } else if has_battle {
         SceneKind::Battle
     } else if has_lang {
@@ -714,6 +723,10 @@ impl OneScreenState {
                 3 => SceneKind::SuperTrainingHub,
                 _ => SceneKind::Overworld,
             }
+        } else if self.scene == SceneKind::HoloCasterArchive
+            && (crate::pokexy_facility_hook::is_hologram_playing() || dual_preview_expanded())
+        {
+            SceneKind::HoloCasterPlayback
         } else {
             self.scene
         }
@@ -814,6 +827,8 @@ impl OneScreenState {
                 | SceneKind::EggHatch
                 | SceneKind::Evolution
                 | SceneKind::CaptureRegister
+                | SceneKind::HoloCasterArchive
+                | SceneKind::HoloCasterPlayback
                 | SceneKind::PssOffline
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
@@ -919,7 +934,10 @@ impl OneScreenState {
             SceneKind::Overworld | SceneKind::Cutscene => {
                 self.x_peek || (eff == SceneKind::Overworld && is_save_dialog_active())
             }
-            SceneKind::EggHatch | SceneKind::Evolution | SceneKind::CaptureRegister => false,
+            SceneKind::EggHatch
+            | SceneKind::Evolution
+            | SceneKind::CaptureRegister
+            | SceneKind::HoloCasterPlayback => false,
             SceneKind::Battle
             | SceneKind::StrInput
             | SceneKind::LangSelect
@@ -934,7 +952,8 @@ impl OneScreenState {
             | SceneKind::AmieMinigame
             | SceneKind::PssOffline
             | SceneKind::ShopSell
-            | SceneKind::Wardrobe => true,
+            | SceneKind::Wardrobe
+            | SceneKind::HoloCasterArchive => true,
         }
     }
 }
@@ -1046,7 +1065,10 @@ pub fn effective_display(
 
     if matches!(
         scene,
-        SceneKind::EggHatch | SceneKind::Evolution | SceneKind::CaptureRegister
+        SceneKind::EggHatch
+            | SceneKind::Evolution
+            | SceneKind::CaptureRegister
+            | SceneKind::HoloCasterPlayback
     ) && cfg.native_gen6_ui
     {
         out.layout = Layout::TopOnly;
@@ -1551,11 +1573,10 @@ mod tests {
             classify_scene(["DllField", "DllPssAssistPower.cro"]),
             SceneKind::PssOffline
         );
-        for module in ["DllHologramMail.cro", "DllPssIconSelect.cro"] {
-            let (scene, flags) = inspect_cros(["DllField", module]);
-            assert_eq!(scene, SceneKind::Menu);
-            assert_ne!(flags & CRO_FLAG_DUAL_FULLSCREEN, 0);
-        }
+        let (pss_scene, pss_flags) = inspect_cros(["DllField", "DllPssIconSelect.cro"]);
+        assert_eq!(pss_scene, SceneKind::Menu);
+        assert_ne!(pss_flags & CRO_FLAG_DUAL_FULLSCREEN, 0);
+        assert_eq!(classify_scene(["DllField", "DllHologramMail.cro"]), SceneKind::HoloCasterArchive);
         assert_eq!(
             classify_scene(["DllShinkaDemo"]),
             SceneKind::Evolution
@@ -2023,9 +2044,9 @@ mod tests {
         let (px, py, pw, ph) = compute_custom_bottom_rect(&tm_phone, 2400, 1080);
         assert!(px == 0 && py > 60 && pw > 850 && px + pw <= 1050 && py + ph < 850);
 
-        // Holo Caster (DllHologramMail) & Profile (DllPssIconSelect): Stacked on Fold, side-by-side on wide phone
+        // Profile (DllPssIconSelect): Stacked on Fold, side-by-side on wide phone
         let mut dual_st = OneScreenState::default();
-        dual_st.update_cros(["DllField", "DllHologramMail.cro"], true);
+        dual_st.update_cros(["DllField", "DllPssIconSelect.cro"], true);
         assert_eq!(dual_st.scene(), SceneKind::Menu);
         assert_ne!(live_cro_flags() & CRO_FLAG_DUAL_FULLSCREEN, 0);
         let dual_fold = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::Menu, false);
@@ -2035,6 +2056,23 @@ mod tests {
         assert_eq!(dual_wide.layout, Layout::Custom);
         assert_eq!((dual_wide.top_x, dual_wide.top_size, dual_wide.bottom_x, dual_wide.bottom_size), (1, 55, 57, 42));
         dual_st.reset();
+
+        // Holo Caster (DllHologramMail): Archive (60/40 split) & Playback (TopOnly) with zero touch clutter
+        let mut holo_st = OneScreenState::default();
+        holo_st.update_cros(["DllField", "DllHologramMail.cro"], true);
+        assert_eq!(holo_st.effective_scene(), SceneKind::HoloCasterArchive);
+        assert_eq!(holo_st.effective_scene().code(), 20);
+        assert!(holo_st.bottom_visible(&cfg));
+        assert!(!holo_st.effective_touch_visible(&cfg));
+        let holo_arch = effective_display(&base, 2208, 1768, &cfg, true, None, SceneKind::HoloCasterArchive, false);
+        assert_eq!(holo_arch.layout, Layout::Custom);
+        let _ = toggle_dual_preview_expanded();
+        assert_eq!(holo_st.effective_scene(), SceneKind::HoloCasterPlayback);
+        assert_eq!(holo_st.effective_scene().code(), 21);
+        let holo_play = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::HoloCasterPlayback, false);
+        assert_eq!(holo_play.layout, Layout::TopOnly);
+        assert!(!holo_st.effective_touch_visible(&cfg));
+        holo_st.reset();
 
         // Save dialog in Overworld: full-screen BottomOnly with touch controls hidden, reverts cleanly
         let mut save_st = OneScreenState::default();
