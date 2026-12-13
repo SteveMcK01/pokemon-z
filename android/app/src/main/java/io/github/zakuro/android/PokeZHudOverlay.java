@@ -2229,14 +2229,14 @@ final class PokeZHudOverlay {
         LinearLayout stack = new LinearLayout(activity);
         stack.setOrientation(LinearLayout.VERTICAL);
 
-        // 8 offline-first Classic Side Menu items
+        // 9 offline-first Classic Side Menu items
         String[] labels = {
             "Pokédex", "Pokémon", "Bag", "Trainer Card",
-            "Save", "Pokémon-Amie", "Super Training", "Options"
+            "Save", "PSS", "Pokémon-Amie", "Super Training", "Options"
         };
         int[] iconIds = {
             PokeZTheme.ICON_POKEDEX, PokeZTheme.ICON_POKEBALL, PokeZTheme.ICON_BAG, PokeZTheme.ICON_TRAINER_CARD,
-            PokeZTheme.ICON_SAVE, PokeZTheme.ICON_AMIE, PokeZTheme.ICON_SUPER_TRAINING, PokeZTheme.ICON_SETTINGS
+            PokeZTheme.ICON_SAVE, PokeZTheme.ICON_PSS, PokeZTheme.ICON_AMIE, PokeZTheme.ICON_SUPER_TRAINING, PokeZTheme.ICON_SETTINGS
         };
         Runnable[] actions = {
             () -> { if (hostActions != null) hostActions.openMenuHub(1, true); },
@@ -2244,6 +2244,7 @@ final class PokeZHudOverlay {
             () -> { if (hostActions != null) hostActions.openMenuHub(2, true); },
             () -> { if (hostActions != null) hostActions.openMenuHub(4, true); },
             () -> { if (hostActions != null) hostActions.openMenuHub(4, true); },
+            () -> PokeZCompanion.nativeUiAction(48),
             () -> PokeZCompanion.nativeUiAction(49),
             () -> PokeZCompanion.nativeUiAction(50),
             () -> {
@@ -2258,8 +2259,8 @@ final class PokeZHudOverlay {
             rowBtn.setOrientation(LinearLayout.HORIZONTAL);
             rowBtn.setGravity(Gravity.CENTER_VERTICAL);
             rowBtn.setBackground(PokeZTheme.kalosSideMenuBtn(activity));
-            rowBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-            rowBtn.setMinimumHeight(dp(48));
+            rowBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
+            rowBtn.setMinimumHeight(dp(44));
             rowBtn.setOnClickListener(v -> act.run());
 
             View ic = PokeZTheme.iconView(activity, iconIds[i], 24, 0xffffffff);
@@ -2272,13 +2273,13 @@ final class PokeZHudOverlay {
             rowBtn.addView(lbl, new LinearLayout.LayoutParams(0, -2, 1f));
 
             LinearLayout.LayoutParams rlp = xMenuHmOpen
-                    ? new LinearLayout.LayoutParams(-1, dp(48))
+                    ? new LinearLayout.LayoutParams(-1, dp(44))
                     : new LinearLayout.LayoutParams(-1, 0, 1f);
-            if (i > 0) rlp.topMargin = dp(xMenuHmOpen ? 6 : 8);
+            if (i > 0) rlp.topMargin = dp(xMenuHmOpen ? 5 : 6);
             stack.addView(rowBtn, rlp);
         }
 
-        // Compact Kalos Z Utility Row: PC Box | Wardrobe | PSS | HM
+        // Compact Kalos Z Utility Row: PC Box | Wardrobe | HM
         LinearLayout utilRow = new LinearLayout(activity);
         utilRow.setOrientation(LinearLayout.HORIZONTAL);
         utilRow.setPadding(0, dp(10), 0, 0);
@@ -2286,18 +2287,15 @@ final class PokeZHudOverlay {
             if (hostActions != null) hostActions.openMenuHub(3, true);
         });
         pcBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
-        pcBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
+        pcBtn.setPadding(dp(6), dp(10), dp(6), dp(10));
+        pcBtn.setSingleLine(true);
         TextView wardBtn = actionPill("Wardrobe", KALOS_NAVY, 0xff3b82f6, () -> {
             PokeZCompanion.nativeUiAction(46);
             if (hostActions != null) hostActions.openWardrobe();
         });
         wardBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
-        wardBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
-        TextView pssBtn = actionPill("PSS", KALOS_NAVY, 0xfff59e0b, () -> {
-            PokeZCompanion.nativeUiAction(48);
-        });
-        pssBtn.setBackground(PokeZTheme.glossButton(activity, 0xffb45309, 0xff78350f, 0xfffbbf24, 8));
-        pssBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
+        wardBtn.setPadding(dp(6), dp(10), dp(6), dp(10));
+        wardBtn.setSingleLine(true);
         TextView hmBtn = actionPill(xMenuHmOpen ? "HM ▲" : "HM ▾",
                 xMenuHmOpen ? KALOS_BLUE : 0xff1e293b, 0xff38bdf8, () -> {
                     xMenuHmOpen = !xMenuHmOpen;
@@ -2305,16 +2303,14 @@ final class PokeZHudOverlay {
                 });
         hmBtn.setBackground(PokeZTheme.glossButton(activity,
                 xMenuHmOpen ? 0xff2563eb : 0xff1e3a8a, 0xff162954, 0xff38bdf8, 8));
-        hmBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
-        utilRow.addView(pcBtn, new LinearLayout.LayoutParams(0, -2, 1f));
-        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
-        wlp.setMarginStart(dp(4));
+        hmBtn.setPadding(dp(6), dp(10), dp(6), dp(10));
+        hmBtn.setSingleLine(true);
+        utilRow.addView(pcBtn, new LinearLayout.LayoutParams(0, -2, 1.0f));
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1.35f);
+        wlp.setMarginStart(dp(5));
         utilRow.addView(wardBtn, wlp);
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
-        plp.setMarginStart(dp(4));
-        utilRow.addView(pssBtn, plp);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, -2, 0.8f);
-        hlp.setMarginStart(dp(4));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, -2, 0.85f);
+        hlp.setMarginStart(dp(5));
         utilRow.addView(hmBtn, hlp);
         stack.addView(utilRow);
 
