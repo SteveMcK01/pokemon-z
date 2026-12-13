@@ -919,7 +919,7 @@ final class PokeZMenuHub {
         return sb.toString();
     }
 
-    private int[] computeStats6(JSONObject mon, JSONObject spObj) {
+    static int[] computeStats6(JSONObject mon, JSONObject spObj) {
         int lv = Math.max(1, mon.optInt("level", 1));
         JSONArray bs = spObj != null ? spObj.optJSONArray("stats") : null;
         JSONArray ivs = mon.optJSONArray("ivs");

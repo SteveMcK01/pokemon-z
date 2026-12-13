@@ -1644,9 +1644,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
         let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
-        active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, ww / wh);
         let in_battle_scene = one_screen.scene() == one_screen::SceneKind::Battle;
         let in_battle = in_battle_scene || pokexy_live::live_in_battle();
+        let win_aspect = ww / wh;
+        let cam_target_aspect = if in_battle
+            && pz_cfg.one_screen_mode
+            && pz_cfg.native_gen6_ui
+            && !one_screen.bottom_visible(&pz_cfg)
+            && win_aspect < 1.55
+        {
+            (win_aspect / 0.770).clamp(5.0 / 3.0, 2.20)
+        } else {
+            win_aspect
+        };
+        active_aspect = aspect_patcher.sync(&mut system.memory, want_fs, cam_target_aspect);
         if in_battle_scene
             && pz_cfg.one_screen_mode
             && pz_cfg.native_gen6_ui

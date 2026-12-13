@@ -441,14 +441,16 @@ final class PokeZSprites {
 
             dotPaint.setStyle(Paint.Style.FILL);
 
+            Typeface tf = PokeZTheme.font(ctx, 800);
             labelPaint.setColor(0xff7dd3fc);
-            labelPaint.setTextSize(11.5f * d);
-            labelPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            labelPaint.setTextSize(12.5f * d);
+            labelPaint.setTypeface(tf != null ? tf : Typeface.DEFAULT_BOLD);
             labelPaint.setTextAlign(Paint.Align.CENTER);
 
             valuePaint.setColor(0xfff8fafc);
-            valuePaint.setTextSize(13f * d);
-            valuePaint.setTypeface(Typeface.DEFAULT_BOLD);
+            valuePaint.setTextSize(14.5f * d);
+            valuePaint.setTypeface(tf != null ? tf : Typeface.DEFAULT_BOLD);
+            valuePaint.setFontFeatureSettings("tnum");
             valuePaint.setTextAlign(Paint.Align.CENTER);
         }
 
@@ -495,7 +497,9 @@ final class PokeZSprites {
             float d = getResources().getDisplayMetrics().density;
             float cx = w * 0.5f;
             float cy = h * 0.5f;
-            float radius = Math.min(w * 0.28f, h * 0.30f);
+            float maxRx = Math.max(24f * d, w * 0.5f - 54f * d);
+            float maxRy = Math.max(24f * d, h * 0.5f - 36f * d);
+            float radius = Math.min(maxRx, maxRy);
 
             // Translucent dark backdrop hex inside outer ring + 4 concentric hexagonal rings
             for (int ring = 4; ring >= 1; ring--) {
@@ -525,7 +529,7 @@ final class PokeZSprites {
                 float sin = (float) Math.sin(ang);
                 canvas.drawLine(cx, cy, cx + cos * radius, cy + sin * radius, spokePaint);
 
-                float dist = radius + (i == 0 || i == 3 ? 21f : 28f) * d;
+                float dist = radius + (i == 0 || i == 3 ? 22f : 30f) * d;
                 float lx = cx + cos * dist;
                 float ly = cy + sin * dist;
                 String lbl = labels[i];

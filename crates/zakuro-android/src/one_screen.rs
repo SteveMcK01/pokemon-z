@@ -1098,19 +1098,19 @@ pub fn effective_display(
         out.layout = Layout::Custom;
         out.swap_screens = false;
         let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
-        let bot_size = ((0.80 / (0.75 * aspect)) * 100.0)
-            .min(62.0)
-            .clamp(36.0, 62.0)
+        let bot_size = ((0.86 / (0.75 * aspect)) * 100.0)
+            .min(66.0)
+            .clamp(36.0, 66.0)
             .round() as i32;
         out.bottom_x = 0;
-        out.bottom_y = 9;
+        out.bottom_y = 7;
         out.bottom_size = bot_size;
-        let right_x = (bot_size + 2).min(66);
-        let avail_w = (100 - right_x - 2).max(24);
-        let top_size = avail_w.min(36);
+        let right_x = (bot_size + 1).min(68);
+        let avail_w = (100 - right_x - 1).max(24);
+        let top_size = avail_w.min(34);
         let top_x = right_x + (avail_w - top_size) / 2;
         out.top_x = top_x;
-        out.top_y = 14;
+        out.top_y = 11;
         out.top_size = top_size;
         return out;
     }
@@ -1233,7 +1233,7 @@ pub fn effective_display(
         let window_aspect = w / h;
         let top_aspect = out.top_width / 240.0;
         if in_battle && cfg.native_gen6_ui && window_aspect < top_aspect - 0.02 {
-            let top_size = ((0.72 * top_aspect / window_aspect) * 100.0)
+            let top_size = ((0.770 * top_aspect / window_aspect) * 100.0)
                 .floor()
                 .clamp(70.0, 100.0) as i32;
             out.layout = Layout::Custom;
@@ -2112,14 +2112,23 @@ mod tests {
         assert!((battle_places[0].0.y - 0.0).abs() < 0.01);
         assert_eq!(crate::geometry::touch(&battle_fold, 2160, 1848, 1080.0, 1600.0), None);
 
-        // Battle on wider Fold inner screen (2208x1768) caps top height to <=72% to clear the lower battle tray
+        // Battle on wider Fold inner screen (2208x1768) fills full width and fits above lower battle tray
         let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::Battle, false);
         assert_eq!(battle_wide_fold.layout, Layout::Custom);
-        assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (2, 0, 96));
+        assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (0, 0, 100));
         let wide_fold_places = crate::geometry::places(&battle_wide_fold, 2208, 1768, false);
         assert_eq!(wide_fold_places.len(), 1);
         assert!((wide_fold_places[0].0.y - 0.0).abs() < 0.01);
-        assert!(wide_fold_places[0].0.height <= 1768.0 * 0.725);
+        assert!((wide_fold_places[0].0.width - 2208.0).abs() < 0.01);
+        assert!(wide_fold_places[0].0.height <= 1768.0 * 0.770);
+
+        // Battle with dynamic camera aspect matching Fold upper 77% fills 100% width with zero side pillarbox
+        let cam_aspect = 1024.0 / (773.0 * 0.770);
+        let battle_fold_cam = effective_display(&base, 1024, 773, &cfg, false, Some(cam_aspect), SceneKind::Battle, false);
+        assert_eq!((battle_fold_cam.top_x, battle_fold_cam.top_y, battle_fold_cam.top_size), (0, 0, 100));
+        let cam_places = crate::geometry::places(&battle_fold_cam, 1024, 773, false);
+        assert!((cam_places[0].0.width - 1024.0).abs() < 0.01);
+        assert!(cam_places[0].0.height <= 773.0 * 0.772);
 
         // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
         let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, SceneKind::Battle, false);
