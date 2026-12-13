@@ -1861,11 +1861,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         let pose = pokexy_live::live_player_pose();
+        let suppress_overworld_3d =
+            in_battle || one_screen.effective_scene() != one_screen::SceneKind::Overworld;
         let a_pressed = (configured.buttons.bits() & 1) != 0;
         let mut instances = Vec::with_capacity(7);
-        if let Some(f_inst) =
-            follower.step_frame(system.gpu.scene3d_stats(), &pz_cfg, in_battle, a_pressed)
-        {
+        if let Some(f_inst) = follower.step_frame(
+            system.gpu.scene3d_stats(),
+            &pz_cfg,
+            suppress_overworld_3d,
+            a_pressed,
+        ) {
             instances.push(f_inst);
         }
         let mut move_x = configured.circle_x;
@@ -1892,7 +1897,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             follower.library_mut(),
             pose,
             &pz_cfg,
-            in_battle,
+            suppress_overworld_3d,
             player_input_xz,
             patcher.wild_hook_status(),
         );
@@ -1911,7 +1916,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         let hint = match pose {
-            Some(p) if !instances.is_empty() && !in_battle => zakuro_gpu::scene3d::Scene3DCameraHint {
+            Some(p) if !instances.is_empty() && !suppress_overworld_3d => zakuro_gpu::scene3d::Scene3DCameraHint {
                 player_world_pos: [p.world_x, p.world_y, p.world_z],
                 enabled: true,
             },

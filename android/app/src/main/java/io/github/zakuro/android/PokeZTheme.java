@@ -995,6 +995,14 @@ final class PokeZTheme {
         return iconView(ctx, ICON_BAG_LARGE, sizeDp, KALOS_GOLD);
     }
 
+    static ImageView emptyPartyPokeballView(Context ctx, int sizeDp) {
+        Drawable custom = optionalResDrawable(ctx, "ui_empty_party_pokeball");
+        if (custom != null) {
+            return iconView(ctx, custom.mutate(), sizeDp);
+        }
+        return iconView(ctx, new EmptyPartyPokeballDrawable(), sizeDp);
+    }
+
     static ImageView megaOrbView(Context ctx, int sizeDp, boolean armed) {
         Drawable orb = optionalResDrawable(ctx, "ui_icon_mega");
         if (orb == null) {
@@ -3413,5 +3421,67 @@ final class PokeZTheme {
         @Override public void setAlpha(int alpha) {}
         @Override public void setColorFilter(ColorFilter colorFilter) {}
         @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    /** Shaded matte open Poké Ball vector emblem for empty party slots (fallback until custom PNG). */
+    private static final class EmptyPartyPokeballDrawable extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rf = new RectF();
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            if (b.width() <= 0 || b.height() <= 0) return;
+            float size = Math.min(b.width(), b.height());
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY() + size * 0.08f;
+            float r = size * 0.34f;
+
+            // Lower recessed half-sphere cradle
+            rf.set(cx - r, cy - r, cx + r, cy + r);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(cx, cy - r * 0.2f, cx, cy + r,
+                    0xff253957, 0xff111c2e, Shader.TileMode.CLAMP));
+            canvas.drawArc(rf, 0f, 180f, true, paint);
+            paint.setShader(null);
+
+            // Inner dark cradle opening ellipse
+            rf.set(cx - r, cy - r * 0.28f, cx + r, cy + r * 0.28f);
+            paint.setColor(0xff09111f);
+            canvas.drawOval(rf, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.5f, size * 0.032f));
+            paint.setColor(0xff3b5275);
+            canvas.drawOval(rf, paint);
+
+            // Tilted hinged open upper lid (soft muted red-slate)
+            canvas.save();
+            canvas.rotate(-28f, cx - r * 0.72f, cy - r * 0.04f);
+            rf.set(cx - r, cy - r * 1.12f, cx + r, cy + r * 0.88f);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(cx - r, cy - r, cx + r, cy,
+                    0xff5e2c3e, 0xff2c1a28, Shader.TileMode.CLAMP));
+            canvas.drawArc(rf, 180f, 180f, true, paint);
+            paint.setShader(null);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.4f, size * 0.03f));
+            paint.setColor(0xff783c52);
+            canvas.drawArc(rf, 180f, 180f, true, paint);
+            canvas.restore();
+
+            // Center silver latch button on front cradle rim
+            float btnR = r * 0.24f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff142238);
+            canvas.drawCircle(cx, cy + r * 0.10f, btnR * 1.28f, paint);
+            paint.setColor(0xff475f82);
+            canvas.drawCircle(cx, cy + r * 0.10f, btnR, paint);
+            paint.setColor(0xff2a3d5a);
+            canvas.drawCircle(cx, cy + r * 0.10f, btnR * 0.52f, paint);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 }

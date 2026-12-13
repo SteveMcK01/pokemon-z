@@ -1176,16 +1176,16 @@ final class PokeZMenuHub {
                     row.addView(card, clp);
                 } else {
                     LinearLayout emptyCard = new LinearLayout(activity);
-                    emptyCard.setOrientation(LinearLayout.HORIZONTAL);
+                    emptyCard.setOrientation(LinearLayout.VERTICAL);
                     emptyCard.setGravity(Gravity.CENTER);
                     emptyCard.setMinimumHeight(dp(106));
-                    emptyCard.setPadding(dp(10), dp(16), dp(10), dp(16));
+                    emptyCard.setPadding(dp(10), dp(12), dp(10), dp(12));
                     emptyCard.setBackground(PokeZTheme.recessedSlot(activity, 14));
-                    View ring = PokeZTheme.iconView(activity, PokeZTheme.ICON_UNCAUGHT_RING, 26, 0xff334155);
-                    LinearLayout.LayoutParams rlp = (LinearLayout.LayoutParams) ring.getLayoutParams();
-                    rlp.setMarginEnd(dp(8));
-                    emptyCard.addView(ring, rlp);
-                    emptyCard.addView(txt("Empty Slot", 12, 0xff475569, true));
+                    ImageView ball = PokeZTheme.emptyPartyPokeballView(activity, 52);
+                    LinearLayout.LayoutParams rlp = (LinearLayout.LayoutParams) ball.getLayoutParams();
+                    rlp.bottomMargin = dp(4);
+                    emptyCard.addView(ball, rlp);
+                    emptyCard.addView(txt("Empty Slot", 12, 0xff64748b, true));
 
                     LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -1, 1f);
                     if (c > 0) elp.setMarginStart(dp(10));
@@ -2080,80 +2080,88 @@ final class PokeZMenuHub {
         gridPane.addView(hdrDiv, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
 
         ScrollView gScroll = new ScrollView(activity);
+        gScroll.setFillViewport(true);
         gScroll.setClipToPadding(false);
         gScroll.setPadding(dp(10), dp(10), dp(10), dp(10));
         LinearLayout gridCol = new LinearLayout(activity);
         gridCol.setOrientation(LinearLayout.VERTICAL);
         int cols = wide ? 5 : 4;
-        int minCells = wide ? 20 : 12;
+        int minRows = wide ? 6 : 4;
+        int minCells = cols * minRows;
         int totalCells = Math.max(minCells, ((shownItems.size() + cols - 1) / cols) * cols);
+        int totalRows = totalCells / cols;
+        boolean stretchRows = (totalRows == minRows);
+        int cellH = wide ? dp(90) : dp(84);
         if (shownItems.isEmpty()) {
-            TextView emptyTv = txt("This pocket is empty.", 13f, 0xff64748b, true);
-            emptyTv.setPadding(dp(6), dp(12), dp(6), dp(12));
+            TextView emptyTv = txt("This pocket is empty.", 12.5f, 0xff64748b, true);
+            emptyTv.setPadding(dp(6), dp(4), dp(6), dp(8));
             gridCol.addView(emptyTv);
-        } else {
-            for (int r = 0; r < totalCells / cols; r++) {
-                LinearLayout row = new LinearLayout(activity);
-                if (r > 0) row.setPadding(0, dp(7), 0, 0);
-                for (int c = 0; c < cols; c++) {
-                    int idx = r * cols + c;
-                    if (idx < shownItems.size()) {
-                        JSONObject it = shownItems.get(idx);
-                        final int iid = it.optInt("id");
-                        final int iqty = it.optInt("qty");
-                        boolean sel = iid == bagSelectedItemId;
-                        boolean isReg = registeredItems.contains(iid);
+        }
+        for (int r = 0; r < totalRows; r++) {
+            LinearLayout row = new LinearLayout(activity);
+            if (r > 0) row.setPadding(0, dp(7), 0, 0);
+            for (int c = 0; c < cols; c++) {
+                int idx = r * cols + c;
+                if (idx < shownItems.size()) {
+                    JSONObject it = shownItems.get(idx);
+                    final int iid = it.optInt("id");
+                    final int iqty = it.optInt("qty");
+                    boolean sel = iid == bagSelectedItemId;
+                    boolean isReg = registeredItems.contains(iid);
 
-                        FrameLayout cell = new FrameLayout(activity);
-                        cell.setMinimumHeight(dp(84));
-                        cell.setPadding(dp(4), dp(4), dp(4), dp(4));
-                        cell.setBackground(PokeZTheme.glassPanel(activity,
-                                sel ? 0xffdbeafe : 0xffffffff,
-                                sel ? 0xffeff6ff : 0xffeff4fa,
-                                sel ? 0xff2563eb : (isReg ? 0xff3b82f6 : 0xffc8d6e5),
-                                sel ? 2 : 1, 10));
+                    FrameLayout cell = new FrameLayout(activity);
+                    cell.setMinimumHeight(cellH);
+                    cell.setPadding(dp(4), dp(4), dp(4), dp(4));
+                    cell.setBackground(PokeZTheme.glassPanel(activity,
+                            sel ? 0xffdbeafe : 0xffffffff,
+                            sel ? 0xffeff6ff : 0xffeff4fa,
+                            sel ? 0xff2563eb : (isReg ? 0xff3b82f6 : 0xffc8d6e5),
+                            sel ? 2 : 1, 10));
 
-                        ImageView iconIv = isPokeballId(iid)
-                                ? PokeZSprites.pokeballIconView(activity, iid, 52)
-                                : PokeZSprites.itemIconView(activity, iid, 52);
-                        FrameLayout.LayoutParams icLp = new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER);
-                        cell.addView(iconIv, icLp);
+                    ImageView iconIv = isPokeballId(iid)
+                            ? PokeZSprites.pokeballIconView(activity, iid, 54)
+                            : PokeZSprites.itemIconView(activity, iid, 54);
+                    FrameLayout.LayoutParams icLp = new FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER);
+                    cell.addView(iconIv, icLp);
 
-                        if (bagPocket != 5 && bagPocket != 3) {
-                            TextView qtyBadge = txt("×" + iqty, 10.5f, 0xffffffff, true);
-                            qtyBadge.setPadding(dp(5), dp(1), dp(5), dp(1));
-                            qtyBadge.setBackground(boxBg(0xff1e293b, 0, 0, 5));
-                            FrameLayout.LayoutParams qLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
-                            qLp.setMargins(0, 0, dp(3), dp(3));
-                            cell.addView(qtyBadge, qLp);
-                        }
-                        if (isReg) {
-                            TextView regMark = txt("★", 9.5f, 0xffffffff, true);
-                            regMark.setPadding(dp(4), dp(1), dp(4), dp(1));
-                            regMark.setBackground(boxBg(0xff2563eb, 0, 0, 5));
-                            FrameLayout.LayoutParams rLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-                            rLp.setMargins(0, dp(3), dp(3), 0);
-                            cell.addView(regMark, rLp);
-                        }
-
-                        cell.setOnClickListener(v -> {
-                            bagSelectedItemId = iid;
-                            renderTab();
-                        });
-                        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(84), 1f);
-                        if (c > 0) clp.setMarginStart(dp(7));
-                        row.addView(cell, clp);
-                    } else {
-                        View emptyCell = new View(activity);
-                        emptyCell.setBackground(PokeZTheme.glassPanel(activity,
-                                0xffe2eaf4, 0xffe2eaf4, 0xffd1dce8, 1, 10));
-                        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, dp(84), 1f);
-                        if (c > 0) elp.setMarginStart(dp(7));
-                        row.addView(emptyCell, elp);
+                    if (bagPocket != 5 && bagPocket != 3) {
+                        TextView qtyBadge = txt("×" + iqty, 10.5f, 0xffffffff, true);
+                        qtyBadge.setPadding(dp(5), dp(1), dp(5), dp(1));
+                        qtyBadge.setBackground(boxBg(0xff1e293b, 0, 0, 5));
+                        FrameLayout.LayoutParams qLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+                        qLp.setMargins(0, 0, dp(3), dp(3));
+                        cell.addView(qtyBadge, qLp);
                     }
+                    if (isReg) {
+                        TextView regMark = txt("★", 9.5f, 0xffffffff, true);
+                        regMark.setPadding(dp(4), dp(1), dp(4), dp(1));
+                        regMark.setBackground(boxBg(0xff2563eb, 0, 0, 5));
+                        FrameLayout.LayoutParams rLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+                        rLp.setMargins(0, dp(3), dp(3), 0);
+                        cell.addView(regMark, rLp);
+                    }
+
+                    cell.setOnClickListener(v -> {
+                        bagSelectedItemId = iid;
+                        renderTab();
+                    });
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, stretchRows ? -1 : cellH, 1f);
+                    if (c > 0) clp.setMarginStart(dp(7));
+                    row.addView(cell, clp);
+                } else {
+                    View emptyCell = new View(activity);
+                    emptyCell.setMinimumHeight(cellH);
+                    emptyCell.setBackground(PokeZTheme.glassPanel(activity,
+                            0xffe2eaf4, 0xffe2eaf4, 0xffd1dce8, 1, 10));
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, stretchRows ? -1 : cellH, 1f);
+                    if (c > 0) elp.setMarginStart(dp(7));
+                    row.addView(emptyCell, elp);
                 }
-                gridCol.addView(row);
             }
+            LinearLayout.LayoutParams rlp = (stretchRows && !shownItems.isEmpty())
+                    ? new LinearLayout.LayoutParams(-1, 0, 1f)
+                    : new LinearLayout.LayoutParams(-1, stretchRows ? 0 : -2, stretchRows ? 1f : 0f);
+            gridCol.addView(row, rlp);
         }
         gScroll.addView(gridCol);
         gridPane.addView(gScroll, wide
@@ -2537,16 +2545,16 @@ final class PokeZMenuHub {
                     row.addView(card, clp);
                 } else {
                     LinearLayout emptyCard = new LinearLayout(activity);
-                    emptyCard.setOrientation(LinearLayout.HORIZONTAL);
+                    emptyCard.setOrientation(LinearLayout.VERTICAL);
                     emptyCard.setGravity(Gravity.CENTER);
                     emptyCard.setMinimumHeight(dp(106));
-                    emptyCard.setPadding(dp(10), dp(16), dp(10), dp(16));
+                    emptyCard.setPadding(dp(10), dp(12), dp(10), dp(12));
                     emptyCard.setBackground(PokeZTheme.recessedSlot(activity, 14));
-                    View ring = PokeZTheme.iconView(activity, PokeZTheme.ICON_UNCAUGHT_RING, 26, 0xff334155);
-                    LinearLayout.LayoutParams rlp = (LinearLayout.LayoutParams) ring.getLayoutParams();
-                    rlp.setMarginEnd(dp(8));
-                    emptyCard.addView(ring, rlp);
-                    emptyCard.addView(txt("Empty Slot", 12, 0xff475569, true));
+                    ImageView ball = PokeZTheme.emptyPartyPokeballView(activity, 52);
+                    LinearLayout.LayoutParams rlp = (LinearLayout.LayoutParams) ball.getLayoutParams();
+                    rlp.bottomMargin = dp(4);
+                    emptyCard.addView(ball, rlp);
+                    emptyCard.addView(txt("Empty Slot", 12, 0xff64748b, true));
 
                     LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -1, 1f);
                     if (c > 0) elp.setMarginStart(dp(10));

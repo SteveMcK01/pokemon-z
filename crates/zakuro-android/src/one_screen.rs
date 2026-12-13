@@ -1233,10 +1233,13 @@ pub fn effective_display(
         let window_aspect = w / h;
         let top_aspect = out.top_width / 240.0;
         if in_battle && cfg.native_gen6_ui && window_aspect < top_aspect - 0.02 {
+            let top_size = ((0.72 * top_aspect / window_aspect) * 100.0)
+                .floor()
+                .clamp(70.0, 100.0) as i32;
             out.layout = Layout::Custom;
-            out.top_x = 0;
+            out.top_x = ((100 - top_size) / 2).max(0);
             out.top_y = 0;
-            out.top_size = 100;
+            out.top_size = top_size;
             out.bottom_x = 0;
             out.bottom_y = 0;
             out.bottom_size = 0;
@@ -2109,14 +2112,14 @@ mod tests {
         assert!((battle_places[0].0.y - 0.0).abs() < 0.01);
         assert_eq!(crate::geometry::touch(&battle_fold, 2160, 1848, 1080.0, 1600.0), None);
 
-        // Battle on wider Fold inner screen (2208x1768) keeps full-width edge-to-edge (no pillarboxes) flush at top
+        // Battle on wider Fold inner screen (2208x1768) caps top height to <=72% to clear the lower battle tray
         let battle_wide_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::Battle, false);
         assert_eq!(battle_wide_fold.layout, Layout::Custom);
-        assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (0, 0, 100));
+        assert_eq!((battle_wide_fold.top_x, battle_wide_fold.top_y, battle_wide_fold.top_size), (2, 0, 96));
         let wide_fold_places = crate::geometry::places(&battle_wide_fold, 2208, 1768, false);
         assert_eq!(wide_fold_places.len(), 1);
         assert!((wide_fold_places[0].0.y - 0.0).abs() < 0.01);
-        assert!((wide_fold_places[0].0.width - 2208.0).abs() < 0.01);
+        assert!(wide_fold_places[0].0.height <= 1768.0 * 0.725);
 
         // Battle on 20:9 wide phone -> no vertical letterbox, keeps TopOnly
         let battle_wide = effective_display(&base, 2400, 1080, &cfg, false, None, SceneKind::Battle, false);
