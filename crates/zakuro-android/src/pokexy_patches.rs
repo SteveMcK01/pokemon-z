@@ -401,6 +401,8 @@ pub struct PokeZPatcher {
     battle_hook: crate::pokexy_battle_hook::BattleHook,
     field_hook: crate::pokexy_field_hook::FieldHook,
     boot_skip: crate::pokexy_field_hook::BootSkipHook,
+    strinput_hook: crate::pokexy_strinput_hook::StrInputHook,
+    hook_toast: Option<String>,
 }
 
 impl PokeZPatcher {
@@ -432,6 +434,10 @@ impl PokeZPatcher {
 
     pub fn take_boot_skip_toast(&mut self) -> Option<String> {
         self.boot_skip.take_toast()
+    }
+
+    pub fn take_hook_toast(&mut self) -> Option<String> {
+        self.hook_toast.take()
     }
 
     pub fn poll_battle_hook_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
@@ -917,6 +923,18 @@ impl PokeZPatcher {
             {
                 cro_dirty.push(dirty);
             }
+        }
+        let (str_dirty, str_toast) = self.strinput_hook.sync_before_frame(system);
+        if let Some(dirty) = str_dirty {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
+            }
+        }
+        if str_toast.is_some() {
+            self.hook_toast = str_toast;
         }
 
         if let Some(lib) = system.recompiled.as_mut() {

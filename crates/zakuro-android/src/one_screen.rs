@@ -159,6 +159,7 @@ pub enum SceneKind {
     PssOffline,
     ShopSell,
     Wardrobe,
+    StrInput,
 }
 
 impl SceneKind {
@@ -176,6 +177,7 @@ impl SceneKind {
             Self::PssOffline => 9,
             Self::ShopSell => 10,
             Self::Wardrobe => 11,
+            Self::StrInput => 12,
         }
     }
 
@@ -429,6 +431,7 @@ fn normalize_cro_name(name: &str) -> String {
 }
 
 fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
+    let mut has_strinput = false;
     let mut has_battle = false;
     let mut has_town_map = false;
     let mut has_st_arena = false;
@@ -463,7 +466,9 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         {
             flags |= CRO_FLAG_OTHER_SUBMENU;
         }
-        if name == "dllbattle" || name == "dllcolosseum" {
+        if name == "dllstrinput" {
+            has_strinput = true;
+        } else if name == "dllbattle" || name == "dllcolosseum" {
             has_battle = true;
         } else if name == "dllsparring" {
             has_st_arena = true;
@@ -511,7 +516,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllreport"
                 | "dllgameclearsave"
                 | "dllstartmenu"
-                | "dllstrinput"
                 | "dllnumberinput"
                 | "dlldialogcommon"
                 | "dllpoke3select"
@@ -550,7 +554,9 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         }
     }
 
-    let scene = if has_battle {
+    let scene = if has_strinput {
+        SceneKind::StrInput
+    } else if has_battle {
         SceneKind::Battle
     } else if has_st_arena {
         SceneKind::SuperTrainingArena
@@ -615,6 +621,7 @@ impl Default for OneScreenState {
 impl OneScreenState {
     pub fn reset(&mut self) {
         *self = Self::default();
+        crate::pokexy_strinput_hook::reset_strinput_state();
         PENDING_RAW_BOTTOM.store(-1, Ordering::Release);
         PENDING_X_MENU.store(-1, Ordering::Release);
         PENDING_X_SUBMENU_LAUNCHED.store(false, Ordering::Release);
@@ -738,6 +745,7 @@ impl OneScreenState {
                 | SceneKind::PssOffline
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
+                | SceneKind::StrInput
         ) && cfg.one_screen_mode
             && cfg.native_gen6_ui
         {
@@ -823,7 +831,7 @@ impl OneScreenState {
             SceneKind::Overworld | SceneKind::Cutscene => {
                 self.x_peek || (eff == SceneKind::Overworld && is_save_dialog_active())
             }
-            SceneKind::Battle => !(cfg.one_screen_mode && cfg.native_gen6_ui),
+            SceneKind::Battle | SceneKind::StrInput => !(cfg.one_screen_mode && cfg.native_gen6_ui),
             SceneKind::BootOrTitle
             | SceneKind::Menu
             | SceneKind::TownMap
@@ -960,6 +968,21 @@ pub fn effective_display(
     }
 
     let in_battle = scene == SceneKind::Battle || crate::pokexy_live::live_in_battle();
+
+    if scene == SceneKind::StrInput && cfg.native_gen6_ui && !sub_visible {
+        let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
+        let top_size = ((0.44 * (5.0 / 3.0) / aspect) * 100.0)
+            .clamp(38.0, 92.0)
+            .round() as i32;
+        let top_x = ((100 - top_size) / 2).max(0);
+        out.layout = Layout::Custom;
+        out.swap_screens = false;
+        out.top_x = top_x;
+        out.top_y = 2;
+        out.top_size = top_size;
+        out.bottom_size = 0;
+        return out;
+    }
 
     if !sub_visible {
         let w = ww.max(1) as f32;
@@ -1923,6 +1946,20 @@ mod tests {
         assert!(!is_profile_app_active());
         assert!(prof_st.effective_touch_visible(&cfg));
         prof_st.reset();
+
+        // DllStrInput (Screen 32 Android IME): wins even when DllBattle is also loaded (Catch & Nickname),
+        // hides raw bottom + touch controls, and keeps top 5:3 display centered in the upper ~44%.
+        let mut str_st = OneScreenState::default();
+        str_st.update_cros(["DllBattle.cro", "DllStrInput.cro"], true);
+        assert_eq!(str_st.scene(), SceneKind::StrInput);
+        assert!(!str_st.bottom_visible(&cfg));
+        assert!(!str_st.effective_touch_visible(&cfg));
+        let str_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::StrInput, false);
+        assert_eq!(str_fold.layout, Layout::Custom);
+        assert_eq!(str_fold.bottom_size, 0);
+        assert_eq!(str_fold.top_y, 2);
+        assert!(str_fold.top_size >= 50 && str_fold.top_x > 10);
+        str_st.reset();
     }
 
     #[test]

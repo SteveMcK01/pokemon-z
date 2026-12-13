@@ -2,7 +2,7 @@
 
 use crate::{
     pokexy_cry, pokexy_custom_boy, pokexy_fashion, pokexy_field, pokexy_live, pokexy_map,
-    pokexy_pc, pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_types,
+    pokexy_pc, pokexy_save, pokexy_sm_anim, pokexy_sprites, pokexy_strinput_hook, pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
@@ -732,4 +732,30 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZFashionDialog_nativeSm
     };
     let cache_path = pokexy_sm_anim::default_cache_path(Path::new(&dir_str));
     return_json(env, &pokexy_sm_anim::status_json(&cache_path))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeStrInputStateJson(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+) -> jstring {
+    return_json(env, &pokexy_strinput_hook::strinput_state_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeStrInputConfirm(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    text: JString<'_>,
+) {
+    let val: String = env.get_string(&text).map(Into::into).unwrap_or_default();
+    pokexy_strinput_hook::request_strinput_confirm(val);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeStrInputCancel(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_strinput_hook::request_strinput_cancel();
 }

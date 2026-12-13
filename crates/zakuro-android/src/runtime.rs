@@ -989,6 +989,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     touch_ctrl.set_rail_visible(
                         !one_screen.x_menu_open()
                             && eff_scene != one_screen::SceneKind::TownMap
+                            && eff_scene != one_screen::SceneKind::StrInput
                             && !eff_scene.is_sheet3_scene()
                             && !eff_scene.is_dual_bottom_primary(),
                     );
@@ -1018,6 +1019,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         touch_ctrl.set_rail_visible(
                             !one_screen.x_menu_open()
                                 && eff_scene != one_screen::SceneKind::TownMap
+                                && eff_scene != one_screen::SceneKind::StrInput
                                 && !eff_scene.is_sheet3_scene()
                                 && !eff_scene.is_dual_bottom_primary(),
                         );
@@ -1913,6 +1915,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         system.gpu.set_scene3d(hint, instances);
         patcher.sync_before_frame(system, &pz_cfg, in_battle, wild_cmd);
         if let Some(msg) = patcher.take_boot_skip_toast() {
+            platform::message(app, &msg);
+        }
+        if let Some(msg) = patcher.take_hook_toast() {
             platform::message(app, &msg);
         }
         if benchmark_frames == 0 {

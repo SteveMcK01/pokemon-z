@@ -2,6 +2,8 @@ package io.github.zakuro.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -9,13 +11,23 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.text.Editable;
+import android.text.InputFilter;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.SparseArray;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -128,6 +140,8 @@ final class PokeZHudOverlay {
     private int battleTickCount = 0;
     private boolean xMenuHmOpen = false;
     private float pipSwipeStartX = 0f;
+    private Dialog strInputDialog = null;
+    private int lastStrInputSessionId = 0;
 
     PokeZHudOverlay(Activity activity, String titleId, HostActions hostActions) {
         this.activity = activity;
@@ -305,6 +319,9 @@ final class PokeZHudOverlay {
             renderXMenu();
             renderRepelBanner();
             pollTownMapAndSync(true);
+            pollStrInput();
+        } else if (uiSceneCode == 12 || strInputDialog != null) {
+            pollStrInput();
         } else if (uiSceneCode >= 5) {
             boolean liveChanged = false;
             if ((uiSceneCode == 7 || uiSceneCode == 8 || uiSceneCode == 10 || uiSceneCode == 11)
@@ -1236,7 +1253,8 @@ final class PokeZHudOverlay {
     private void renderBattleDock() {
         battleRoot.removeAllViews();
         boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
-        if (!inBattle) {
+        if (!inBattle || uiSceneCode == 12) {
+            battleRoot.setBackground(null);
             battleRoot.setBackground(null);
             syncBattleDockWindow(false);
             battleRoot.setVisibility(View.GONE);
@@ -2110,7 +2128,7 @@ final class PokeZHudOverlay {
     private void renderXMenu() {
         xMenuRoot.removeAllViews();
         boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
-        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || !uiXMenuOpen || inBattle || uiRawBottomVisible || uiInTownMap || !dexReady) {
+        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || !uiXMenuOpen || inBattle || uiRawBottomVisible || uiInTownMap || uiSceneCode == 12 || !dexReady) {
             xMenuRoot.setVisibility(View.GONE);
             syncTouchable(xMenuRoot, false);
             return;
@@ -2317,7 +2335,7 @@ final class PokeZHudOverlay {
     private void renderRepelBanner() {
         repelRoot.removeAllViews();
         boolean inBattle = lastLiveObj != null && lastLiveObj.optBoolean("in_battle");
-        if (cfg.repelMode != 1 || inBattle || uiInTownMap || lastLiveObj == null || !lastLiveObj.optBoolean("repel_prompt")) {
+        if (cfg.repelMode != 1 || inBattle || uiInTownMap || uiSceneCode == 12 || lastLiveObj == null || !lastLiveObj.optBoolean("repel_prompt")) {
             repelRoot.setVisibility(View.GONE);
             syncTouchable(repelRoot, false);
             return;
@@ -2527,7 +2545,7 @@ final class PokeZHudOverlay {
         townMapRightRoot.removeAllViews();
         townMapBottomRoot.removeAllViews();
 
-        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || uiSceneCode < 5) {
+        if (!cfg.oneScreenMode || !cfg.nativeGen6Ui || uiSceneCode < 5 || uiSceneCode == 12) {
             hideAllSheet3Panels();
             return;
         }
@@ -4086,5 +4104,216 @@ final class PokeZHudOverlay {
                 canvas.drawCircle(sx, sy, dens * 8f, selInnerPaint);
             }
         }
+    }
+
+    private void pollStrInput() {
+        String raw = PokeZCompanion.nativeStrInputStateJson();
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            JSONObject obj = new JSONObject(raw);
+            boolean active = obj.optBoolean("active", false);
+            int sessionId = obj.optInt("session_id", 0);
+            if (!active || uiRawBottomVisible || !cfg.oneScreenMode || !cfg.nativeGen6Ui) {
+                if (strInputDialog != null) {
+                    dismissStrInputOverlay();
+                }
+                return;
+            }
+            if (sessionId > 0 && sessionId != lastStrInputSessionId) {
+                lastStrInputSessionId = sessionId;
+                showStrInputOverlay(
+                        obj.optString("prompt_title", "ENTER NAME"),
+                        obj.optString("prompt_subtitle", "Enter text"),
+                        obj.optString("initial_text", ""),
+                        Math.max(1, Math.min(16, obj.optInt("max_len", 12))),
+                        obj.optInt("mode", 3));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    void dismissStrInputOverlay() {
+        Dialog d = strInputDialog;
+        strInputDialog = null;
+        if (d != null) {
+            try {
+                if (d.isShowing()) d.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void showStrInputOverlay(String promptTitle, String promptSubtitle, String initialText, int maxLen, int mode) {
+        dismissStrInputOverlay();
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+
+        Dialog dialog = new Dialog(activity);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCancelable(false);
+
+        FrameLayout outer = new FrameLayout(activity);
+        outer.setPadding(dp(12), dp(4), dp(12), dp(8));
+
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        // Header row: Title + Subtitle on left | Counter pill on right
+        LinearLayout hdrRow = new LinearLayout(activity);
+        hdrRow.setOrientation(LinearLayout.HORIZONTAL);
+        hdrRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout titleWrap = new LinearLayout(activity);
+        titleWrap.setOrientation(LinearLayout.HORIZONTAL);
+        titleWrap.setGravity(Gravity.CENTER_VERTICAL);
+        TextView titleTv = txt(promptTitle, 13, 0xffffffff, true);
+        TextView subTv = txt("  ·  " + promptSubtitle, 11.5f, 0xff93c5fd, false);
+        titleWrap.addView(titleTv);
+        titleWrap.addView(subTv);
+        hdrRow.addView(titleWrap, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        String seed = initialText == null ? "" : initialText;
+        TextView countTv = txt(seed.length() + " / " + maxLen, 11, 0xff7dd3fc, true);
+        countTv.setPadding(dp(8), dp(2), dp(8), dp(2));
+        countTv.setBackground(PokeZTheme.recessedSlot(activity, 8));
+        hdrRow.addView(countTv);
+        card.addView(hdrRow);
+
+        // Styled EditText input field
+        EditText edit = new EditText(activity);
+        edit.setSingleLine(true);
+        edit.setText(seed);
+        edit.setSelection(edit.getText().length());
+        edit.setTextColor(0xffffffff);
+        edit.setHintTextColor(0xff64748b);
+        edit.setHint(promptSubtitle);
+        edit.setTextSize(17f);
+        edit.setTypeface(Typeface.DEFAULT_BOLD);
+        edit.setBackground(boxBg(0xff0b172a, 0xff38bdf8, 1, 10));
+        edit.setPadding(dp(12), dp(8), dp(12), dp(8));
+        edit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLen)});
+        edit.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+
+        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(-1, -2);
+        editLp.topMargin = dp(8);
+        editLp.bottomMargin = dp(8);
+        card.addView(edit, editLp);
+
+        Runnable hideIme = () -> {
+            try {
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+            } catch (Exception ignored) {
+            }
+        };
+        Runnable doConfirm = () -> {
+            String val = edit.getText() == null ? "" : edit.getText().toString();
+            hideIme.run();
+            PokeZCompanion.nativeStrInputConfirm(val);
+            dismissStrInputOverlay();
+        };
+        Runnable doCancel = () -> {
+            hideIme.run();
+            PokeZCompanion.nativeStrInputCancel();
+            dismissStrInputOverlay();
+        };
+
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                countTv.setText(s.length() + " / " + maxLen);
+            }
+        });
+        edit.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_UP)) {
+                doConfirm.run();
+                return true;
+            }
+            return false;
+        });
+
+        // Sheet 6 Toolbar: CANCEL (B) | DEFAULT | <spacer> | CONFIRM (A)
+        LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView cancelBtn = txt("CANCEL (B)", 11.5f, 0xffffffff, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 8));
+        cancelBtn.setOnClickListener(v -> doCancel.run());
+        bar.addView(cancelBtn);
+
+        TextView defaultBtn = txt("DEFAULT", 11.5f, 0xffffffff, true);
+        defaultBtn.setGravity(Gravity.CENTER);
+        defaultBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        defaultBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xfffbbf24, 0xffd97706, 0xff92400e, 0xfffde68a, 8));
+        defaultBtn.setOnClickListener(v -> {
+            String defText = !seed.isEmpty() ? seed : (mode == 0 ? "Calem" : "");
+            if (defText.length() > maxLen) defText = defText.substring(0, maxLen);
+            edit.setText(defText);
+            edit.setSelection(edit.getText().length());
+        });
+        LinearLayout.LayoutParams defLp = new LinearLayout.LayoutParams(-2, -2);
+        defLp.setMarginStart(dp(8));
+        bar.addView(defaultBtn, defLp);
+
+        bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
+
+        TextView confirmBtn = txt("✓ CONFIRM (A)", 11.5f, 0xffffffff, true);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+        confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
+        confirmBtn.setOnClickListener(v -> doConfirm.run());
+        bar.addView(confirmBtn);
+
+        card.addView(bar);
+
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(dp(760), Math.max(dp(300), screenW - dp(24)));
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER_HORIZONTAL);
+        outer.addView(card, clp);
+
+        dialog.setContentView(outer);
+        dialog.setOnKeyListener((d, code, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_UP) return false;
+            if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK) {
+                doCancel.run();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_BUTTON_START) {
+                doConfirm.run();
+                return true;
+            }
+            return false;
+        });
+
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(0));
+            w.setGravity(Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+            WindowManager.LayoutParams wlp = w.getAttributes();
+            wlp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            wlp.dimAmount = 0.0f;
+            w.setAttributes(wlp);
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        }
+
+        strInputDialog = dialog;
+        dialog.show();
+        edit.requestFocus();
+        edit.post(() -> {
+            try {
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT);
+            } catch (Exception ignored) {
+            }
+        });
     }
 }

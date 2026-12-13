@@ -76,6 +76,9 @@ final class PokeZCompanion {
     static native void nativeRequestBattleMoveTarget(int slot, boolean wantMega, int targetPos);
     static native int nativeUiStateBits();
     static native void nativeSetRawBottomScreen(boolean show);
+    static native String nativeStrInputStateJson();
+    static native void nativeStrInputConfirm(String text);
+    static native void nativeStrInputCancel();
     static native void nativeUiAction(int actionCode);
     static native int[] nativeTownMapState();
     static native void nativeBottomTouchTap(int x, int y);
