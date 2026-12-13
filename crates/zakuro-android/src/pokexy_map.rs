@@ -140,7 +140,7 @@ pub fn unpack_mini(data: &[u8], expected_magic: [u8; 2]) -> Option<Vec<&[u8]>> {
     Some(out)
 }
 
-/// Maps 4-byte Gen 6 GR tile permission tuple `[b0, b1, b2, b3]` into compact terrain class IDs (`0..=21`).
+/// Maps 4-byte Gen 6 GR tile permission tuple `[b0, b1, b2, b3]` into compact terrain class IDs (`0..=24`).
 pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
     if b0 == 0x21 && b3 == 0x01 {
         return 0; // Blocked/void outer (upgraded to Wall 2 when bordering walkable terrain)
@@ -162,12 +162,14 @@ pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
         0x04 | 0x2D | 0x33 | 0x34 | 0x91 => 16,       // Ice / snow
         0x69 | 0x6A | 0x6C | 0x8A | 0x8B | 0x8C | 0x93 => 17, // Stairs / grind rail
         0xD4 | 0xD5 | 0xDB | 0xDD => 18,              // PC / Mart / Interactive terminal
-        0xE7..=0xEF => 21,                            // Street prop / bench / sign post
+        0xE7..=0xEF => 21,                            // Street prop / wooden park bench
         _ => {
             if matches!(b2, 0x0E | 0x0F | 0x3A | 0x3B) {
                 8
             } else if b2 == 0x05 {
                 15
+            } else if b0 == 0x28 && b3 == 0x00 {
+                23 // Plaza mosaic stonework / ornamental plaza border
             } else if (b0 == 0x60 || b0 == 0x68) && b3 == 0x00 {
                 20 // Elevated bridge / overpass path
             } else if (b0 & 1) != 0 {
@@ -176,6 +178,82 @@ pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
                 1 // Walkable ground / path
             }
         }
+    }
+}
+
+/// Scans a Gen 6 `coll` 3D collision mesh subfile (`GR sub[2]`) for sloped stair/ramp triangles
+/// and marks matching walkable ground tiles as `17` (Stairs N-S) or `22` (Stairs E-W).
+fn mark_coll_stairs(
+    coll: &[u8],
+    grid: &mut [u8],
+    gw: usize,
+    gh: usize,
+    chunk_origin_x: usize,
+    chunk_origin_y: usize,
+) {
+    if coll.len() < 0x50 || &coll[0..4] != b"coll" {
+        return;
+    }
+    let f32_at = |off: usize| -> f32 {
+        f32::from_le_bytes([coll[off], coll[off + 1], coll[off + 2], coll[off + 3]])
+    };
+    let mut v_start = None;
+    let mut o = 0x20usize;
+    while o + 48 <= coll.len() {
+        if f32_at(o + 12) == 1.0 && f32_at(o + 28) == 1.0 && f32_at(o + 44) == 1.0 {
+            v_start = Some(o);
+            break;
+        }
+        o += 16;
+    }
+    let Some(mut cur) = v_start else {
+        return;
+    };
+    while cur + 48 <= coll.len() {
+        let w0 = f32_at(cur + 12);
+        let w1 = f32_at(cur + 28);
+        let w2 = f32_at(cur + 44);
+        if w0 == 1.0 && w1 == 1.0 && w2 == 1.0 {
+            let (x0, y0, z0) = (f32_at(cur), f32_at(cur + 4), f32_at(cur + 8));
+            let (x1, y1, z1) = (f32_at(cur + 16), f32_at(cur + 20), f32_at(cur + 24));
+            let (x2, y2, z2) = (f32_at(cur + 32), f32_at(cur + 36), f32_at(cur + 40));
+            let dy = y0.max(y1).max(y2) - y0.min(y1).min(y2);
+            if dy >= 8.0 && dy.is_finite() {
+                let e1 = (x1 - x0, y1 - y0, z1 - z0);
+                let e2 = (x2 - x0, y2 - y0, z2 - z0);
+                let nx = e1.1 * e2.2 - e1.2 * e2.1;
+                let ny = e1.2 * e2.0 - e1.0 * e2.2;
+                let nz = e1.0 * e2.1 - e1.1 * e2.0;
+                let ln = (nx * nx + ny * ny + nz * nz).sqrt();
+                if ln > 1e-3 {
+                    let uny = (ny / ln).abs();
+                    if uny > 0.35 && uny < 0.985 {
+                        let minx = x0.min(x1).min(x2);
+                        let maxx = x0.max(x1).max(x2);
+                        let minz = z0.min(z1).min(z2);
+                        let maxz = z0.max(z1).max(z2);
+                        let tx0 = (((minx + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                        let tx1 = (((maxx + 360.0 - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+                        let tz0 = (((minz + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                        let tz1 = (((maxz + 360.0 - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+                        let stair_tid = if nx.abs() > nz.abs() { 22 } else { 17 };
+                        for tz in tz0..=tz1 {
+                            for tx in tx0..=tx1 {
+                                let gx = chunk_origin_x + tx as usize;
+                                let gy = chunk_origin_y + tz as usize;
+                                if gx < gw && gy < gh {
+                                    let idx = gy * gw + gx;
+                                    if matches!(grid[idx], 1 | 23) {
+                                        grid[idx] = stair_tid;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur += 48;
     }
 }
 
@@ -483,18 +561,34 @@ fn parse_zone_entities(
         };
         cur += 0x14;
         let script = u16::from_le_bytes([rec[0], rec[1]]);
+        let u2 = u16::from_le_bytes([rec[2], rec[3]]);
         let x = u16::from_le_bytes([rec[8], rec[9]]);
         let y = u16::from_le_bytes([rec[10], rec[11]]);
+        let fw = u16::from_le_bytes([rec[12], rec[13]]).max(1);
+        let fh = u16::from_le_bytes([rec[14], rec[15]]).max(1);
         if x < 1024 && y < 1024 && script != 0 {
-            let kind = if script >= 8000 { "Hidden" } else { "Interact" };
-            let target = if script >= 8000 { &mut *items } else { &mut *npcs };
-            target.push(MapPoint {
-                x,
-                y,
-                script,
-                model: 0,
-                kind,
-            });
+            if script >= 8000 {
+                items.push(MapPoint {
+                    x,
+                    y,
+                    script,
+                    model: 0,
+                    kind: "Hidden",
+                });
+            } else {
+                let kind = if fw >= 2 || fh >= 2 || u2 == 4 {
+                    "Billboard"
+                } else {
+                    "Sign"
+                };
+                npcs.push(MapPoint {
+                    x,
+                    y,
+                    script,
+                    model: fw,
+                    kind,
+                });
+            }
         }
     }
 
@@ -778,6 +872,119 @@ pub fn extract_zone_map_from_garcs_centered(
                     grid[gy * gw + gx] = classify_xy_tile(t[0], t[1], t[2], t[3]);
                 }
             }
+            if let Some(coll) = gr.get(2) {
+                mark_coll_stairs(
+                    coll,
+                    &mut grid,
+                    gw,
+                    gh,
+                    (cx - cx0) * 40,
+                    (cy - cy0) * 40,
+                );
+            }
+        }
+    }
+
+    // Outdoor Lamp Post & Plaza Fountain detection (before 5-ring tree dilation)
+    if !cur_is_indoor {
+        let raw_grid = grid.clone();
+        let is_walkable_plaza = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24);
+        let is_walkable_cardinal = |v: u8| matches!(v, 1 | 20 | 23);
+        let mut visited = vec![false; gw * gh];
+        let mut queue = Vec::new();
+        let mut comp = Vec::new();
+        let mut border_seen = Vec::new();
+
+        for sy in 1..gh.saturating_sub(1) {
+            for sx in 1..gw.saturating_sub(1) {
+                let start = sy * gw + sx;
+                if visited[start] || !matches!(raw_grid[start], 0 | 2) {
+                    continue;
+                }
+                let n = raw_grid[(sy - 1) * gw + sx];
+                let s = raw_grid[(sy + 1) * gw + sx];
+                let w = raw_grid[sy * gw + sx - 1];
+                let e = raw_grid[sy * gw + sx + 1];
+                if is_walkable_cardinal(n)
+                    && is_walkable_cardinal(s)
+                    && is_walkable_cardinal(w)
+                    && is_walkable_cardinal(e)
+                {
+                    visited[start] = true;
+                    grid[start] = 24; // Isolated 1x1 town lamp post
+                    continue;
+                }
+
+                // BFS blocked island for Plaza Fountain detection
+                queue.clear();
+                comp.clear();
+                border_seen.clear();
+                queue.push((sx, sy));
+                visited[start] = true;
+                let mut touches_edge = false;
+                let mut surrounded = true;
+                let mut mosaic_borders = 0usize;
+                let mut min_cx = sx;
+                let mut max_cx = sx;
+                let mut min_cy = sy;
+                let mut max_cy = sy;
+
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let (cx, cy) = queue[head];
+                    head += 1;
+                    comp.push((cx, cy));
+                    min_cx = min_cx.min(cx);
+                    max_cx = max_cx.max(cx);
+                    min_cy = min_cy.min(cy);
+                    max_cy = max_cy.max(cy);
+                    if cx == 0 || cy == 0 || cx + 1 >= gw || cy + 1 >= gh {
+                        touches_edge = true;
+                        continue;
+                    }
+                    for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
+                        let nidx = ny * gw + nx;
+                        let nv = raw_grid[nidx];
+                        if matches!(nv, 0 | 2) {
+                            if !visited[nidx] {
+                                visited[nidx] = true;
+                                queue.push((nx, ny));
+                            }
+                        } else if !is_walkable_plaza(nv) {
+                            surrounded = false;
+                        }
+                    }
+                    for dy in -1..=1isize {
+                        for dx in -1..=1isize {
+                            let nidx = ((cy as isize + dy) as usize) * gw + ((cx as isize + dx) as usize);
+                            if raw_grid[nidx] == 23 && !border_seen.contains(&nidx) {
+                                border_seen.push(nidx);
+                                mosaic_borders += 1;
+                            }
+                        }
+                    }
+                }
+
+                if !touches_edge
+                    && surrounded
+                    && (9..=36).contains(&comp.len())
+                    && mosaic_borders >= 2
+                {
+                    for &(fx, fy) in &comp {
+                        grid[fy * gw + fx] = 23;
+                    }
+                    let span = ((max_cx - min_cx + 1).max(max_cy - min_cy + 1)) as u16;
+                    let center_x = (base_tile_x + (min_cx + max_cx) / 2) as u16;
+                    let center_y = (base_tile_y + (min_cy + max_cy) / 2) as u16;
+                    npcs.push(MapPoint {
+                        x: center_x,
+                        y: center_y,
+                        script: span,
+                        model: 0,
+                        kind: "Fountain",
+                    });
+                }
+            }
         }
     }
 
@@ -803,16 +1010,18 @@ pub fn extract_zone_map_from_garcs_centered(
         }
     }
 
-    // Paint green lawn foundations (19) beneath outdoor building footprints
+    // Paint green lawn foundations (19) matching true outdoor building footprints
     if !cur_is_indoor {
         for w in &warps {
-            if !matches!(w.kind, "Center" | "Gym" | "Mart" | "Lab" | "Gate" | "Door") {
-                continue;
-            }
+            let (rx, ry_top) = match w.kind {
+                "Center" | "Mart" | "Gate" | "Lab" => (2isize, -3isize),
+                "Door" | "Gym" => (3isize, -4isize),
+                _ => continue,
+            };
             let lwx = w.x.floor() as isize - base_tile_x as isize;
             let lwy = w.y.floor() as isize - base_tile_y as isize;
-            for dy in -2..=0isize {
-                for dx in -1..=1isize {
+            for dy in ry_top..=0isize {
+                for dx in -rx..=rx {
                     let gx = lwx + dx;
                     let gy = lwy + dy;
                     if gx >= 0 && gx < gw as isize && gy >= 0 && gy < gh as isize {
@@ -1223,5 +1432,98 @@ mod tests {
         assert!(zone_is_indoor(&master[6 * 56..7 * 56]));
         assert_eq!(classify_xy_tile(0x21, 0x00, 0x00, 0xEE), 21);
         assert_eq!(classify_xy_tile(0x60, 0x00, 0x00, 0x00), 20);
+        assert_eq!(classify_xy_tile(0x28, 0x00, 0x00, 0x00), 23);
+    }
+
+    #[test]
+    fn detects_coll_stairs_lamp_posts_plaza_fountains_and_billboards() {
+        // Synthetic coll subfile with 1 sloped E-W stair triangle, 1 flat triangle, and 1 wall triangle
+        let mut coll = Vec::new();
+        coll.extend_from_slice(b"coll");
+        coll.extend_from_slice(&vec![0u8; 0x20 - 4]); // 0x20 header
+        let push_tri = |buf: &mut Vec<u8>, v: [[f32; 3]; 3]| {
+            for p in v {
+                for &c in &p {
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+        };
+        // E-W stair spanning local tiles x=11..12, z=4..6 (cx = -162..-126, y rises 0..36)
+        push_tri(&mut coll, [[-162.0, 0.0, -288.0], [-126.0, 36.0, -288.0], [-126.0, 36.0, -252.0]]);
+        // Flat floor (ignored)
+        push_tri(&mut coll, [[-108.0, 0.0, -288.0], [-72.0, 0.0, -288.0], [-72.0, 0.0, -252.0]]);
+        // Vertical wall (ignored: uny == 0)
+        push_tri(&mut coll, [[-54.0, 0.0, -288.0], [-54.0, 36.0, -288.0], [-54.0, 36.0, -252.0]]);
+
+        let mut grid = vec![1u8; 40 * 40];
+        mark_coll_stairs(&coll, &mut grid, 40, 40, 0, 0);
+        assert_eq!(grid[4 * 40 + 11], 22);
+        assert_eq!(grid[5 * 40 + 12], 22);
+        assert_eq!(grid[4 * 40 + 14], 1);
+        assert_eq!(grid[4 * 40 + 17], 1);
+
+        // Synthetic 40x40 Santalune plaza with 1x1 lamp post (10,10), 3x3 fountain ringed by mosaic (28,0,0,0),
+        // plus Billboard (w=2, h=1) and Sign (w=1, h=1) furniture
+        let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        for y in 0..40usize {
+            for x in 0..40usize {
+                if (6..=22).contains(&x) && (6..=22).contains(&y) {
+                    if x == 10 && y == 10 {
+                        gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0x01]); // Isolated 1x1 lamp post
+                    } else if (15..=17).contains(&x) && (15..=17).contains(&y) {
+                        gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0x01]); // 3x3 Fountain island
+                    } else if (x == 14 || x == 18) && (y == 14 || y == 18) {
+                        gr0.extend_from_slice(&[0x28, 0x00, 0x00, 0x00]); // Plaza mosaic corners
+                    } else {
+                        gr0.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]); // Walkable street
+                    }
+                } else {
+                    gr0.extend_from_slice(&[0x21, 0x00, 0x00, 0x01]);
+                }
+            }
+        }
+        let map_gr = build_test_garc(&[&pack_mini(*b"GR", &[&gr0])]);
+        let mut mm0 = vec![0u8; 10];
+        mm0[4..6].copy_from_slice(&1u16.to_le_bytes());
+        mm0[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let map_matrix = build_test_garc(&[&pack_mini(*b"MM", &[&mm0])]);
+
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        ent.extend_from_slice(&[2, 0, 0, 0]);
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        // Furn 0: Billboard (script 11, w=2, h=1)
+        let mut f0 = [0u8; 0x14];
+        f0[0..2].copy_from_slice(&11u16.to_le_bytes());
+        f0[2..4].copy_from_slice(&4u16.to_le_bytes());
+        f0[8..10].copy_from_slice(&12u16.to_le_bytes());
+        f0[10..12].copy_from_slice(&12u16.to_le_bytes());
+        f0[12..14].copy_from_slice(&2u16.to_le_bytes());
+        f0[14..16].copy_from_slice(&1u16.to_le_bytes());
+        ent.extend_from_slice(&f0);
+        // Furn 1: Sign (script 14, w=1, h=1)
+        let mut f1 = [0u8; 0x14];
+        f1[0..2].copy_from_slice(&14u16.to_le_bytes());
+        f1[8..10].copy_from_slice(&13u16.to_le_bytes());
+        f1[10..12].copy_from_slice(&12u16.to_le_bytes());
+        f1[12..14].copy_from_slice(&1u16.to_le_bytes());
+        f1[14..16].copy_from_slice(&1u16.to_le_bytes());
+        ent.extend_from_slice(&f1);
+
+        let zd0 = [0u8; 0x38];
+        let zo0 = pack_mini(*b"ZO", &[&zd0, &ent]);
+        let encdata = build_test_garc(&[&zo0, &vec![0u8; 0x38]]);
+        let names = vec!["Santalune City".to_owned()];
+        let snap = extract_zone_map_from_garcs_centered(0, &encdata, &map_matrix, &map_gr, &names, None)
+            .expect("extract plaza");
+
+        assert_eq!(snap.tile_at(10, 10), 24);
+        assert_eq!(snap.tile_at(16, 16), 23);
+        assert!(snap.npcs.iter().any(|n| n.kind == "Fountain" && n.x == 16 && n.y == 16));
+        assert!(snap.npcs.iter().any(|n| n.kind == "Billboard" && n.model == 2));
+        assert!(snap.npcs.iter().any(|n| n.kind == "Sign" && n.model == 1));
     }
 }
