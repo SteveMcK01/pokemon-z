@@ -170,6 +170,7 @@ pub struct LiveHudSnapshot {
     pub config_raw: u32,
     pub play_hours: Option<u16>,
     pub play_minutes: Option<u8>,
+    pub pending_learn_move_id: u16,
     pub caught_ids: Vec<u16>,
     pub seen_ids: Vec<u16>,
 }
@@ -728,6 +729,7 @@ pub fn live_hud_json() -> String {
         "config_raw": 2,
         "play_hours": null,
         "play_minutes": null,
+        "pending_learn_move_id": 0,
     })
     .to_string()
 }
@@ -2331,6 +2333,7 @@ impl LiveZoneTracker {
             config_raw: config_raw_opt.unwrap_or(2),
             play_hours,
             play_minutes,
+            pending_learn_move_id: crate::pokexy_battle_hook::pending_learn_move_id(),
             caught_ids,
             seen_ids,
         };

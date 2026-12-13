@@ -13,6 +13,8 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.TextUtils;
@@ -36,6 +38,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -98,7 +101,9 @@ final class PokeZHudOverlay {
     private final SparseArray<JSONObject> zoneById = new SparseArray<>();
     private final SparseArray<String> zoneNames = new SparseArray<>();
     private final SparseArray<String> itemNames = new SparseArray<>();
+    private final SparseArray<String> itemDescs = new SparseArray<>();
     private final SparseArray<String> abilityNames = new SparseArray<>();
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private final Set<Integer> caughtSet = new HashSet<>();
     private final Set<Integer> seenSet = new HashSet<>();
     private volatile boolean dexReady = false;
@@ -170,6 +175,13 @@ final class PokeZHudOverlay {
     private int battlePartySelectedIdx = 0;
     private boolean battlePartySummaryOpen = false;
     private String lastBattlePartyKey = "";
+    private Dialog battleBagDialog = null;
+    private int battleBagPocket = 0; // 0=HP/PP, 1=Status, 2=Balls, 3=Battle Items
+    private int battleBagSelectedItemId = -1;
+    private int battleBagTargetMode = 0; // 0=Browse, 1=Party Picker, 2=Move PP Picker
+    private int battleBagTargetSlot = 0;
+    private JSONObject lastBattleBagObj = null;
+    private String lastBattleBagKey = "";
 
     PokeZHudOverlay(Activity activity, String titleId, HostActions hostActions) {
         this.activity = activity;
@@ -310,9 +322,13 @@ final class PokeZHudOverlay {
                     battlePartyOpen = true;
                     battleDeckCollapsed = false;
                     battlePartySummaryOpen = false;
+                    battlePartySelectedIdx = pickFirstConsciousBenchIdx(lastLiveObj);
+                    dismissBattleBagOverlay();
                 } else if (nextPrompt == 0 && (prevPrompt == 3 || prevPrompt == 4)) {
                     battlePartyOpen = false;
                     dismissBattlePartyOverlay();
+                } else if (nextPrompt != 0) {
+                    dismissBattleBagOverlay();
                 }
             }
             if (sceneCode != 8) {
@@ -323,16 +339,18 @@ final class PokeZHudOverlay {
                 lastTownTouchSeq = -1;
             }
             uiInTownMap = nextTownMap;
-            if (!nextInBattle || uiRawBottomVisible) {
+            if (!nextInBattle || uiRawBottomVisible || sceneCode == 12 || sceneCode == 19) {
                 megaArmed = false;
                 battlePartyOpen = false;
                 dismissBattlePartyOverlay();
+                dismissBattleBagOverlay();
             }
             if (!nextInBattle) {
                 battleDeckCollapsed = false;
                 battleTickCount = 0;
                 uiBattlePromptState = 0;
                 dismissBattlePartyOverlay();
+                dismissBattleBagOverlay();
             }
             if (!nextXMenu) {
                 xMenuHmOpen = false;
@@ -349,7 +367,7 @@ final class PokeZHudOverlay {
             renderPip();
             renderBattleTopBar();
             renderBattleDock();
-            if (nextInBattle && !uiRawBottomVisible && sceneCode != 12
+            if (nextInBattle && !uiRawBottomVisible && sceneCode != 12 && sceneCode != 19
                     && (nextPrompt == 3 || nextPrompt == 4 || battlePartyDialog != null)) {
                 showBattlePartyOverlay();
             }
@@ -529,6 +547,7 @@ final class PokeZHudOverlay {
                 SparseArray<JSONObject> znMap = new SparseArray<>();
                 SparseArray<String> nameMap = new SparseArray<>();
                 SparseArray<String> itemMap = new SparseArray<>();
+                SparseArray<String> descMap = new SparseArray<>();
                 SparseArray<String> ablMap = new SparseArray<>();
 
                 JSONArray spArr = root.optJSONArray("species");
@@ -564,6 +583,12 @@ final class PokeZHudOverlay {
                         itemMap.put(i, items.optString(i, ""));
                     }
                 }
+                JSONArray descs = root.optJSONArray("item_descs");
+                if (descs != null) {
+                    for (int i = 0; i < descs.length(); i++) {
+                        descMap.put(i, descs.optString(i, ""));
+                    }
+                }
                 JSONArray abls = root.optJSONArray("abilities");
                 if (abls != null) {
                     for (int i = 0; i < abls.length(); i++) {
@@ -596,6 +621,8 @@ final class PokeZHudOverlay {
                     for (int i = 0; i < nameMap.size(); i++) zoneNames.put(nameMap.keyAt(i), nameMap.valueAt(i));
                     itemNames.clear();
                     for (int i = 0; i < itemMap.size(); i++) itemNames.put(itemMap.keyAt(i), itemMap.valueAt(i));
+                    itemDescs.clear();
+                    for (int i = 0; i < descMap.size(); i++) itemDescs.put(descMap.keyAt(i), descMap.valueAt(i));
                     abilityNames.clear();
                     for (int i = 0; i < ablMap.size(); i++) abilityNames.put(ablMap.keyAt(i), ablMap.valueAt(i));
                     caughtSet.clear();
@@ -663,15 +690,25 @@ final class PokeZHudOverlay {
     }
 
     private void syncBattleDockWindow(boolean fullWidth) {
+        syncBattleDockWindow(fullWidth, false, 0);
+    }
+
+    private void syncBattleDockWindow(boolean fullWidth, boolean alignRight, int bottomMarginDp) {
         if (!(battleRoot.getLayoutParams() instanceof WindowManager.LayoutParams) || !battleRoot.isAttachedToWindow()) {
             return;
         }
         WindowManager.LayoutParams lp = (WindowManager.LayoutParams) battleRoot.getLayoutParams();
-        int wantWidth = fullWidth ? -1 : -2;
-        int wantGravity = Gravity.BOTTOM | (fullWidth ? Gravity.FILL_HORIZONTAL : Gravity.CENTER_HORIZONTAL);
-        if (lp.width != wantWidth || lp.gravity != wantGravity) {
+        int wantWidth = alignRight ? -2 : (fullWidth ? -1 : -2);
+        int wantGravity = alignRight
+                ? (Gravity.BOTTOM | Gravity.END)
+                : (Gravity.BOTTOM | (fullWidth ? Gravity.FILL_HORIZONTAL : Gravity.CENTER_HORIZONTAL));
+        int wantX = alignRight ? dp(18) : 0;
+        int wantY = alignRight ? dp(bottomMarginDp) : 0;
+        if (lp.width != wantWidth || lp.gravity != wantGravity || lp.x != wantX || lp.y != wantY) {
             lp.width = wantWidth;
             lp.gravity = wantGravity;
+            lp.x = wantX;
+            lp.y = wantY;
             try {
                 activity.getWindowManager().updateViewLayout(battleRoot, lp);
             } catch (RuntimeException ignored) {
@@ -1307,10 +1344,9 @@ final class PokeZHudOverlay {
     private void renderBattleDock() {
         battleRoot.removeAllViews();
         boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
-        if (!inBattle || uiSceneCode == 12) {
+        if (!inBattle || uiSceneCode == 12 || uiSceneCode == 19 || uiFacilityKind == 1) {
             battleRoot.setBackground(null);
-            battleRoot.setBackground(null);
-            syncBattleDockWindow(false);
+            syncBattleDockWindow(false, false, 0);
             battleRoot.setVisibility(View.GONE);
             syncTouchable(battleRoot, false);
             return;
@@ -1319,8 +1355,113 @@ final class PokeZHudOverlay {
         boolean eidosMode = cfg.oneScreenMode && cfg.nativeGen6Ui;
         if (!eidosMode) {
             battleRoot.setBackground(null);
-            syncBattleDockWindow(false);
+            syncBattleDockWindow(false, false, 0);
             renderLegacyBattleDock();
+            return;
+        }
+
+        // Screens 33 & 37: Floating lower-right Archetype A Shift / Move Learn / Give Up Prompts (deck hidden)
+        if (!uiRawBottomVisible && (uiBattlePromptState == 1 || uiBattlePromptState == 2
+                || uiBattlePromptState == 6 || uiBattlePromptState == 7)) {
+            battleRoot.setBackground(null);
+            android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+            float aspect = (float) dm.widthPixels / Math.max(1, dm.heightPixels);
+            int bottomMarginDp = (dm.widthPixels >= dp(520) && aspect >= 1.55f) ? 74 : 24;
+            syncBattleDockWindow(false, true, bottomMarginDp);
+
+            int cardWidthDp = (uiBattlePromptState == 6 || uiBattlePromptState == 7) ? 292
+                    : (uiBattlePromptState == 1 ? 256 : 248);
+            LinearLayout card = new LinearLayout(activity);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(PokeZTheme.glassPanel(activity, 0xf2112240, 0xf6081224, 0xbb38bdf8, 1, 13));
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+            if (uiBattlePromptState == 6 || uiBattlePromptState == 7) {
+                int pendingMv = lastLiveObj != null ? lastLiveObj.optInt("pending_learn_move_id", 0) : 0;
+                if (pendingMv > 0) {
+                    JSONObject mvMeta = (dexReady && pendingMv > 0) ? moveById.get(pendingMv) : null;
+                    String mvName = mvMeta != null ? mvMeta.optString("name", "Move #" + pendingMv) : ("Move #" + pendingMv);
+                    int mvType = mvMeta != null ? mvMeta.optInt("t", 0) : 0;
+                    int mvCat = mvMeta != null ? mvMeta.optInt("cat", 1) : 1;
+                    int pwr = mvMeta != null ? mvMeta.optInt("pwr", 0) : 0;
+                    int acc = mvMeta != null ? mvMeta.optInt("acc", 0) : 0;
+                    int pp = mvMeta != null ? mvMeta.optInt("pp", 0) : 0;
+                    int tCol = (mvType >= 0 && mvType < TYPE_COLORS.length) ? TYPE_COLORS[mvType] : KALOS_BLUE;
+                    String tShort = (mvType >= 0 && mvType < TYPE_SHORT.length) ? TYPE_SHORT[mvType] : "---";
+
+                    LinearLayout mvCard = new LinearLayout(activity);
+                    mvCard.setOrientation(LinearLayout.VERTICAL);
+                    mvCard.setBackground(PokeZTheme.battleMoveCard(activity, tCol));
+                    mvCard.setPadding(dp(9), dp(7), dp(9), dp(7));
+
+                    LinearLayout mvTop = new LinearLayout(activity);
+                    mvTop.setOrientation(LinearLayout.HORIZONTAL);
+                    mvTop.setGravity(Gravity.CENTER_VERTICAL);
+                    View emblem = PokeZTheme.typeEmblemView(activity, mvType, 18);
+                    LinearLayout.LayoutParams elp = (LinearLayout.LayoutParams) emblem.getLayoutParams();
+                    elp.setMarginEnd(dp(6));
+                    mvTop.addView(emblem, elp);
+                    TextView nmTv = txt(mvName, 12.5f, 0xffffffff, true);
+                    nmTv.setSingleLine(true);
+                    nmTv.setEllipsize(TextUtils.TruncateAt.END);
+                    mvTop.addView(nmTv, new LinearLayout.LayoutParams(0, -2, 1f));
+                    mvTop.addView(badge(tShort, 0x88081224));
+                    ImageView catIv = PokeZTheme.moveCategoryIconView(activity, mvCat, 13);
+                    LinearLayout.LayoutParams cilp = (LinearLayout.LayoutParams) catIv.getLayoutParams();
+                    cilp.setMarginStart(dp(3));
+                    mvTop.addView(catIv, cilp);
+                    mvCard.addView(mvTop);
+
+                    TextView stTv = txt(
+                            "POW " + (pwr > 0 ? pwr : "—")
+                                    + "  ·  ACC " + (acc > 0 ? acc : "—")
+                                    + "  ·  PP " + (pp > 0 ? (pp + "/" + pp) : "—"),
+                            10f, 0xffe2e8f0, true);
+                    stTv.setPadding(0, dp(3), 0, 0);
+                    mvCard.addView(stTv);
+
+                    LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(-1, -2);
+                    mclp.bottomMargin = dp(6);
+                    card.addView(mvCard, mclp);
+                }
+                card.addView(txt(uiBattlePromptState == 6
+                                ? "Replace a move?"
+                                : "Give up on learning this move?",
+                        11.5f, 0xfff8fafc, true));
+            } else {
+                card.addView(txt(uiBattlePromptState == 1 ? "Switch Pokémon?" : "Confirm choice?",
+                        11.5f, 0xfff8fafc, true));
+            }
+
+            String yesLbl = uiBattlePromptState == 1 ? "SWITCH POKÉMON  (A)"
+                    : uiBattlePromptState == 6 ? "YES — REPLACE  (A)"
+                    : uiBattlePromptState == 7 ? "YES — GIVE UP  (A)"
+                    : "YES  (A)";
+            TextView yesBtn = actionPill(yesLbl, 0xff16a34a, 0xff86efac,
+                    () -> PokeZCompanion.nativeUiAction(77));
+            yesBtn.setGravity(Gravity.CENTER);
+            yesBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+            yesBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
+            LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(-1, -2);
+            ylp.topMargin = dp(7);
+            card.addView(yesBtn, ylp);
+
+            String noLbl = uiBattlePromptState == 1 ? "KEEP FIGHTING  (B)"
+                    : uiBattlePromptState == 6 ? "NO — KEEP MOVES  (B)"
+                    : uiBattlePromptState == 7 ? "NO — LEARN IT  (B)"
+                    : "NO  (B)";
+            TextView noBtn = actionPill(noLbl, 0xff1d4ed8, 0xff93c5fd,
+                    () -> PokeZCompanion.nativeUiAction(78));
+            noBtn.setGravity(Gravity.CENTER);
+            noBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+            noBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+            nlp.topMargin = dp(6);
+            card.addView(noBtn, nlp);
+
+            battleRoot.addView(card, new LinearLayout.LayoutParams(dp(cardWidthDp), -2));
+            battleRoot.setVisibility(View.VISIBLE);
+            syncTouchable(battleRoot, true);
             return;
         }
 
@@ -1404,43 +1545,6 @@ final class PokeZHudOverlay {
         dock.setPadding(dp(10), dp(4), dp(10), dp(4));
 
         boolean hasBalls = balls != null && balls.length() > 0;
-
-        // 0. Screen 33: Floating lower-right Archetype A Shift Card ("Will you switch your Pokémon?")
-        if (uiBattlePromptState == 1) {
-            LinearLayout shiftWrap = new LinearLayout(activity);
-            shiftWrap.setOrientation(LinearLayout.HORIZONTAL);
-            shiftWrap.setGravity(Gravity.END);
-            shiftWrap.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
-
-            LinearLayout shiftCard = new LinearLayout(activity);
-            shiftCard.setOrientation(LinearLayout.VERTICAL);
-            shiftCard.setBackground(PokeZTheme.glassPanel(activity, 0xf2112240, 0xf6081224, 0xbb38bdf8, 1, 12));
-            shiftCard.setPadding(dp(11), dp(8), dp(11), dp(8));
-
-            shiftCard.addView(txt("Switch Pokémon before next foe?", 11f, 0xfff8fafc, true));
-            TextView yesBtn = actionPill("SWITCH POKÉMON (A)", 0xff16a34a, 0xff86efac,
-                    () -> PokeZCompanion.nativeUiAction(77));
-            yesBtn.setGravity(Gravity.CENTER);
-            yesBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
-            yesBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
-            LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(-1, -2);
-            ylp.topMargin = dp(6);
-            shiftCard.addView(yesBtn, ylp);
-
-            TextView noBtn = actionPill("KEEP FIGHTING (B)", 0xff1d4ed8, 0xff93c5fd,
-                    () -> PokeZCompanion.nativeUiAction(78));
-            noBtn.setGravity(Gravity.CENTER);
-            noBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
-            noBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
-            nlp.topMargin = dp(5);
-            shiftCard.addView(noBtn, nlp);
-
-            shiftWrap.addView(shiftCard, new LinearLayout.LayoutParams(dp(236), -2));
-            LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(-1, -2);
-            srlp.bottomMargin = dp(6);
-            dock.addView(shiftWrap, srlp);
-        }
 
         // 1. Expanded Combat Command Deck (Screen 34 opens fullscreen via POKÉMON / Forced/Shift hook)
         {
@@ -1545,7 +1649,12 @@ final class PokeZHudOverlay {
         cmdRow.setPadding(0, dp(4), 0, 0);
         LinearLayout bagBtn = glossCmdBtn("BAG", PokeZTheme.ICON_BAG,
                 0xfffbbf24, 0xffe67e22, 0xffb45309, 0xfffef08a,
-                () -> PokeZCompanion.nativeUiAction(20));
+                () -> {
+                    battleBagTargetMode = 0;
+                    lastBattleBagKey = "";
+                    PokeZCompanion.nativeRequestLiveBag();
+                    showBattleBagOverlay(0);
+                });
         LinearLayout partyBtn = glossCmdBtn("POKÉMON", PokeZTheme.ICON_POKEBALL,
                 0xff4ade80, 0xff16a34a, 0xff15803d, 0xffbbf7d0, () -> {
                     battlePartySelectedIdx = 0;
@@ -2493,8 +2602,8 @@ final class PokeZHudOverlay {
             renderAmieMinigameOverlay(dm.widthPixels, dm.heightPixels);
             return;
         }
-        if (uiSceneCode == 17 || uiSceneCode == 18) {
-            renderArchetypeACinematicOverlay(uiSceneCode == 17, dm.widthPixels, dm.heightPixels);
+        if (uiSceneCode == 17 || uiSceneCode == 18 || uiSceneCode == 19) {
+            renderArchetypeACinematicOverlay(uiSceneCode == 17 || uiSceneCode == 19, dm.widthPixels, dm.heightPixels);
             return;
         }
         int mapX = Math.max(0, lastTownMapRect[0]);
@@ -5143,7 +5252,7 @@ final class PokeZHudOverlay {
         });
         rightCol.addView(forgetBtn, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView cancelBtn = txt("KEEP OLD MOVES  (B)", 12.5f, 0xffffffff, true);
+        TextView cancelBtn = txt("CANCEL  (B)", 12.5f, 0xffffffff, true);
         cancelBtn.setGravity(Gravity.CENTER);
         cancelBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
         cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 10));
@@ -5756,5 +5865,641 @@ final class PokeZHudOverlay {
         });
         d.show();
         battlePartyDialog = d;
+    }
+
+    private int pickFirstConsciousBenchIdx(JSONObject liveObj) {
+        JSONArray party = liveObj != null ? liveObj.optJSONArray("party") : null;
+        if (party != null) {
+            for (int i = 1; i < party.length(); i++) {
+                JSONObject mon = party.optJSONObject(i);
+                if (mon != null && !mon.optBoolean("is_egg") && mon.optInt("hp") > 0) {
+                    return i;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static boolean isPokeballId(int id) {
+        return (id >= 1 && id <= 16) || (id >= 492 && id <= 500) || id == 576;
+    }
+
+    private static boolean isBattleHpPpRestoreId(int id) {
+        switch (id) {
+            case 17: case 23: case 24: case 25: case 26:
+            case 28: case 29: case 30: case 31: case 32:
+            case 33: case 34: case 35: case 37: case 38:
+            case 39: case 40: case 41: case 44: case 154:
+            case 155: case 158: case 504:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isBattleStatusRestoreId(int id) {
+        switch (id) {
+            case 18: case 19: case 20: case 21: case 22:
+            case 23: case 27: case 36: case 42: case 54:
+            case 149: case 150: case 151: case 152: case 153:
+            case 156: case 157: case 591: case 708: case 709:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isReviveItemId(int id) {
+        return id == 28 || id == 29 || id == 37;
+    }
+
+    private static boolean isSingleMovePpRestoreId(int id) {
+        return id == 38 || id == 39 || id == 154;
+    }
+
+    void dismissBattleBagOverlay() {
+        lastBattleBagKey = "";
+        battleBagTargetMode = 0;
+        Dialog d = battleBagDialog;
+        battleBagDialog = null;
+        if (d != null) {
+            try {
+                if (d.isShowing()) d.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Screen 35: Full-Screen 3-Column Adapted In-Battle Bag + Target Party & Move PP Pickers. */
+    private void showBattleBagOverlay(int retryCount) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        if (retryCount > 0 && (battleBagDialog == null || !battleBagDialog.isShowing())) return;
+
+        String rawBag = PokeZCompanion.nativeLiveBagJson();
+        if (rawBag != null && !rawBag.isEmpty()) {
+            try {
+                lastBattleBagObj = new JSONObject(rawBag);
+            } catch (Exception ignored) {
+            }
+        }
+        boolean bagReady = lastBattleBagObj != null && lastBattleBagObj.optBoolean("valid");
+        if (!bagReady && retryCount < 6) {
+            handler.postDelayed(() -> showBattleBagOverlay(retryCount + 1), 140L);
+        }
+
+        if (battleBagTargetMode == 1) {
+            renderBattleBagPartyTargetModal();
+            return;
+        }
+        if (battleBagTargetMode == 2) {
+            renderBattleBagMovePpModal();
+            return;
+        }
+
+        String[] pocketLabels = {"HP / PP Restore", "Status Restore", "Poké Balls", "Battle Items"};
+        List<JSONObject> shownItems = new ArrayList<>();
+        if (bagReady) {
+            if (battleBagPocket == 0 || battleBagPocket == 1) {
+                for (String arrKey : new String[]{"medicine", "berries"}) {
+                    JSONArray arr = lastBattleBagObj.optJSONArray(arrKey);
+                    if (arr == null) continue;
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject it = arr.optJSONObject(i);
+                        if (it == null) continue;
+                        int id = it.optInt("id");
+                        if (it.optInt("qty") <= 0) continue;
+                        if (battleBagPocket == 0 && isBattleHpPpRestoreId(id)) shownItems.add(it);
+                        else if (battleBagPocket == 1 && isBattleStatusRestoreId(id)) shownItems.add(it);
+                    }
+                }
+            } else {
+                JSONArray arr = lastBattleBagObj.optJSONArray("items");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject it = arr.optJSONObject(i);
+                        if (it == null) continue;
+                        int id = it.optInt("id");
+                        if (it.optInt("qty") <= 0) continue;
+                        if (battleBagPocket == 2 && isPokeballId(id)) shownItems.add(it);
+                        else if (battleBagPocket == 3 && id >= 55 && id <= 65) shownItems.add(it);
+                    }
+                }
+            }
+        }
+
+        int selQty = 0;
+        boolean found = false;
+        for (JSONObject it : shownItems) {
+            if (it.optInt("id") == battleBagSelectedItemId) {
+                found = true;
+                selQty = it.optInt("qty");
+                break;
+            }
+        }
+        if (!found && !shownItems.isEmpty()) {
+            battleBagSelectedItemId = shownItems.get(0).optInt("id");
+            selQty = shownItems.get(0).optInt("qty");
+        } else if (!found) {
+            battleBagSelectedItemId = -1;
+        }
+
+        String key = "bag:" + (bagReady ? 1 : 0) + ":" + battleBagPocket + ":"
+                + battleBagSelectedItemId + ":" + shownItems.size() + ":" + selQty
+                + ":" + (lastBattleBagObj != null ? lastBattleBagObj.toString().hashCode() : 0)
+                + ":" + (lastLiveObj != null ? lastLiveObj.hashCode() : 0);
+        if (key.equals(lastBattleBagKey) && battleBagDialog != null && battleBagDialog.isShowing()) {
+            return;
+        }
+        lastBattleBagKey = key;
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
+
+        // Top Header
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout hdrTitleCol = new LinearLayout(activity);
+        hdrTitleCol.setOrientation(LinearLayout.VERTICAL);
+        hdrTitleCol.addView(txt("BATTLE BAG", 16f, 0xffffffff, true));
+        hdrTitleCol.addView(txt("Select an item to use this turn", 11f, 0xff93c5fd, false));
+        hdr.addView(hdrTitleCol, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView backTop = txt("← Back to Battle  (B)", 12f, 0xffffffff, true);
+        backTop.setPadding(dp(12), dp(7), dp(12), dp(7));
+        backTop.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
+        backTop.setOnClickListener(v -> dismissBattleBagOverlay());
+        hdr.addView(backTop);
+        root.addView(hdr);
+
+        LinearLayout outer = new LinearLayout(activity);
+        outer.setOrientation(LinearLayout.HORIZONTAL);
+        outer.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0x7738bdf8, 1, 14));
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        olp.topMargin = dp(10);
+
+        // 1. Left Rail: Kalos Satchel + 4 Combat Pocket Chevron Tabs
+        int[] pIcons = {PokeZTheme.ICON_AMIE, PokeZTheme.ICON_RUN, PokeZTheme.ICON_POKEBALL, PokeZTheme.ICON_MEGA};
+        LinearLayout leftRail = new LinearLayout(activity);
+        leftRail.setOrientation(LinearLayout.VERTICAL);
+        leftRail.setPadding(0, dp(10), 0, dp(10));
+        leftRail.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0xff1c355c, 0xff112442}));
+
+        LinearLayout satchelWrap = new LinearLayout(activity);
+        satchelWrap.setGravity(Gravity.CENTER);
+        satchelWrap.setPadding(dp(10), dp(8), dp(10), dp(12));
+        satchelWrap.addView(PokeZTheme.bagSatchelView(activity, 98));
+        leftRail.addView(satchelWrap);
+
+        for (int i = 0; i < pocketLabels.length; i++) {
+            final int pi = i;
+            boolean psel = (battleBagPocket == i);
+            LinearLayout tab = new LinearLayout(activity);
+            tab.setOrientation(LinearLayout.HORIZONTAL);
+            tab.setGravity(Gravity.CENTER_VERTICAL);
+            tab.setPadding(dp(11), dp(10), dp(psel ? 16 : 10), dp(10));
+            tab.setBackground(PokeZTheme.bagPocketTab(activity, psel));
+            View ic = PokeZTheme.iconView(activity, pIcons[i], 16, psel ? 0xffffffff : 0xff93c5fd);
+            LinearLayout.LayoutParams ilp = (LinearLayout.LayoutParams) ic.getLayoutParams();
+            ilp.setMarginEnd(dp(8));
+            tab.addView(ic, ilp);
+            TextView tv = txt(pocketLabels[i], psel ? 12.5f : 12f, psel ? 0xffffffff : 0xffcbd5e1, true);
+            tv.setSingleLine(true);
+            tv.setEllipsize(TextUtils.TruncateAt.END);
+            tab.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
+            tab.setOnClickListener(v -> {
+                battleBagPocket = pi;
+                battleBagSelectedItemId = -1;
+                lastBattleBagKey = "";
+                showBattleBagOverlay(0);
+            });
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-1, -2);
+            tlp.setMarginStart(dp(psel ? 8 : 10));
+            tlp.setMarginEnd(dp(psel ? 0 : 12));
+            if (i > 0) tlp.topMargin = dp(8);
+            leftRail.addView(tab, tlp);
+        }
+        outer.addView(leftRail, new LinearLayout.LayoutParams(dp(174), -1));
+
+        // 2. Middle Dark Glass Combat Item Grid
+        LinearLayout gridPane = new LinearLayout(activity);
+        gridPane.setOrientation(LinearLayout.VERTICAL);
+        gridPane.setPadding(dp(12), dp(12), dp(12), dp(12));
+        gridPane.setBackgroundColor(0xff0c1a30);
+
+        ScrollView gScroll = new ScrollView(activity);
+        LinearLayout gCol = new LinearLayout(activity);
+        gCol.setOrientation(LinearLayout.VERTICAL);
+        if (!bagReady) {
+            gCol.addView(txt("Reading live Battle Bag…", 13f, 0xff93c5fd, true));
+        } else if (shownItems.isEmpty()) {
+            gCol.addView(txt("No items available in " + pocketLabels[battleBagPocket] + ".", 13f, 0xff94a3b8, true));
+        } else {
+            int cols = activity.getResources().getDisplayMetrics().widthPixels >= dp(900) ? 4 : 3;
+            int rows = (shownItems.size() + cols - 1) / cols;
+            for (int r = 0; r < rows; r++) {
+                LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                if (r > 0) row.setPadding(0, dp(8), 0, 0);
+                for (int c = 0; c < cols; c++) {
+                    int idx = r * cols + c;
+                    if (idx < shownItems.size()) {
+                        JSONObject it = shownItems.get(idx);
+                        final int iid = it.optInt("id");
+                        final int iqty = it.optInt("qty");
+                        boolean isSel = (iid == battleBagSelectedItemId);
+                        String nm = itemNames.get(iid);
+                        if (nm == null || nm.isEmpty()) nm = "Item #" + iid;
+
+                        FrameLayout tile = new FrameLayout(activity);
+                        tile.setBackground(PokeZTheme.glassPanel(activity,
+                                isSel ? 0xff1e3a5f : 0xff142642,
+                                isSel ? 0xff112340 : 0xff0b172b,
+                                isSel ? 0xff38bdf8 : 0x55475569,
+                                isSel ? 2 : 1, 10));
+                        tile.setPadding(dp(6), dp(6), dp(6), dp(6));
+
+                        LinearLayout tileInner = new LinearLayout(activity);
+                        tileInner.setOrientation(LinearLayout.VERTICAL);
+                        tileInner.setGravity(Gravity.CENTER);
+                        ImageView iv = isPokeballId(iid)
+                                ? PokeZSprites.pokeballIconView(activity, iid, 46)
+                                : PokeZSprites.itemIconView(activity, iid, 46);
+                        tileInner.addView(iv, new LinearLayout.LayoutParams(dp(46), dp(46)));
+                        TextView nmTv = txt(nm, 10.5f, 0xfff8fafc, isSel);
+                        nmTv.setGravity(Gravity.CENTER);
+                        nmTv.setSingleLine(true);
+                        nmTv.setEllipsize(TextUtils.TruncateAt.END);
+                        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+                        nlp.topMargin = dp(4);
+                        tileInner.addView(nmTv, nlp);
+                        tile.addView(tileInner, new FrameLayout.LayoutParams(-1, -1));
+
+                        TextView qBadge = txt("×" + iqty, 10f, 0xffffffff, true);
+                        qBadge.setPadding(dp(5), dp(1), dp(5), dp(1));
+                        qBadge.setBackground(boxBg(0xcc0f172a, 0x6638bdf8, 1, 5));
+                        FrameLayout.LayoutParams qLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+                        tile.addView(qBadge, qLp);
+
+                        tile.setOnClickListener(v -> {
+                            battleBagSelectedItemId = iid;
+                            lastBattleBagKey = "";
+                            showBattleBagOverlay(0);
+                        });
+                        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, dp(90), 1f);
+                        if (c > 0) clp.setMarginStart(dp(8));
+                        row.addView(tile, clp);
+                    } else {
+                        View empty = new View(activity);
+                        empty.setBackground(PokeZTheme.recessedSlot(activity, 10));
+                        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, dp(90), 1f);
+                        if (c > 0) elp.setMarginStart(dp(8));
+                        row.addView(empty, elp);
+                    }
+                }
+                gCol.addView(row);
+            }
+        }
+        gScroll.addView(gCol);
+        gridPane.addView(gScroll, new LinearLayout.LayoutParams(-1, -1));
+        outer.addView(gridPane, new LinearLayout.LayoutParams(0, -1, 1.48f));
+
+        View div = new View(activity);
+        div.setBackgroundColor(0x4438bdf8);
+        outer.addView(div, new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1));
+
+        // 3. Right Inspector: Item Showcase + Active Pokémon Card + USE (A) / CANCEL (B)
+        LinearLayout right = new LinearLayout(activity);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setPadding(dp(14), dp(12), dp(14), dp(12));
+        right.setBackgroundColor(0xff10223e);
+
+        if (battleBagSelectedItemId > 0) {
+            final int chosenId = battleBagSelectedItemId;
+            String selNm = itemNames.get(chosenId);
+            if (selNm == null || selNm.isEmpty()) selNm = "Item #" + chosenId;
+            String selDesc = itemDescs.get(chosenId);
+            if (selDesc == null || selDesc.isEmpty()) {
+                selDesc = battleBagPocket == 2
+                        ? "Throw this Poké Ball to catch a wild Pokémon."
+                        : "Use this item during the current battle turn.";
+            }
+
+            LinearLayout heroBox = new LinearLayout(activity);
+            heroBox.setOrientation(LinearLayout.VERTICAL);
+            heroBox.setGravity(Gravity.CENTER);
+            heroBox.setPadding(dp(12), dp(12), dp(12), dp(12));
+            heroBox.setBackground(PokeZTheme.recessedSlot(activity, 12));
+            heroBox.addView(isPokeballId(chosenId)
+                    ? PokeZSprites.pokeballIconView(activity, chosenId, 76)
+                    : PokeZSprites.itemIconView(activity, chosenId, 76));
+            TextView hName = txt(selNm, 17f, 0xffffffff, true);
+            hName.setPadding(0, dp(6), 0, 0);
+            heroBox.addView(hName);
+            heroBox.addView(txt("In Bag: ×" + selQty, 12f, 0xff7dd3fc, true));
+            right.addView(heroBox);
+
+            TextView descTv = txt(selDesc, 12.5f, 0xffcbd5e1, false);
+            descTv.setPadding(0, dp(10), 0, dp(8));
+            right.addView(descTv);
+        } else {
+            right.addView(txt("Select an item", 14f, 0xff94a3b8, true));
+        }
+
+        right.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+        // Active Pokémon Banner
+        JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
+        JSONObject activeMon = (party != null && party.length() > 0) ? party.optJSONObject(0) : null;
+        if (activeMon != null) {
+            int sp = activeMon.optInt("species");
+            JSONObject spObj = speciesById.get(sp);
+            String mNm = spObj != null ? spObj.optString("name", "#" + sp) : ("#" + sp);
+            int hp = activeMon.optInt("hp");
+            int hpMax = Math.max(1, activeMon.optInt("hp_max", 1));
+            int lv = activeMon.optInt("level", 1);
+
+            LinearLayout actBox = new LinearLayout(activity);
+            actBox.setOrientation(LinearLayout.VERTICAL);
+            actBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+            actBox.setBackground(PokeZTheme.glassPanel(activity, 0xff16294a, 0xff0d182d, 0x7738bdf8, 1, 10));
+            actBox.addView(txt("Active: " + mNm, 12f, 0xffffffff, true));
+            actBox.addView(txt("Lv." + lv + "  ·  " + hp + "/" + hpMax + " HP", 11f, 0xffbae6fd, false));
+            LinearLayout hpW = new LinearLayout(activity);
+            hpW.setPadding(0, dp(4), 0, 0);
+            hpW.addView(makeHpBar(hp, hpMax, 5));
+            actBox.addView(hpW);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
+            alp.bottomMargin = dp(10);
+            right.addView(actBox, alp);
+        }
+
+        boolean canUse = (battleBagSelectedItemId > 0 && selQty > 0);
+        TextView useBtn = txt("USE  (A)", 13.5f, 0xffffffff, true);
+        useBtn.setGravity(Gravity.CENTER);
+        useBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+        if (canUse) {
+            final int chosenId = battleBagSelectedItemId;
+            final int actOrigSlot = activeMon != null ? Math.max(0, Math.min(5, activeMon.optInt("slot", 1) - 1)) : 0;
+            useBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xfffbbf24, 0xffe67e22, 0xff92400e, 0xfffef08a, 10));
+            useBtn.setOnClickListener(v -> {
+                if (isPokeballId(chosenId)) {
+                    dismissBattleBagOverlay();
+                    PokeZCompanion.nativeQuickThrowBall(chosenId);
+                } else if (chosenId >= 55 && chosenId <= 65) {
+                    dismissBattleBagOverlay();
+                    PokeZCompanion.nativeRequestBattleItem(chosenId, actOrigSlot, 0);
+                } else {
+                    battleBagTargetMode = 1;
+                    lastBattleBagKey = "";
+                    showBattleBagOverlay(0);
+                }
+            });
+        } else {
+            useBtn.setAlpha(0.45f);
+            useBtn.setBackground(PokeZTheme.glassPanel(activity, 0xff1e293b, 0xff0f172a, 0xff475569, 1, 10));
+        }
+        right.addView(useBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView cancelBtn = txt("CANCEL  (B)", 12.5f, 0xffffffff, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 10));
+        cancelBtn.setOnClickListener(v -> dismissBattleBagOverlay());
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(-1, -2);
+        cblp.topMargin = dp(7);
+        right.addView(cancelBtn, cblp);
+
+        outer.addView(right, new LinearLayout.LayoutParams(0, -1, 0.98f));
+        root.addView(outer, olp);
+        showBattleBagFullscreenDialog(root);
+    }
+
+    private void renderBattleBagPartyTargetModal() {
+        final int itemId = battleBagSelectedItemId;
+        String itemNm = itemNames.get(itemId);
+        if (itemNm == null || itemNm.isEmpty()) itemNm = "Item #" + itemId;
+        boolean needRevive = isReviveItemId(itemId);
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView backBtn = txt("← Back to Bag", 12f, 0xffffffff, true);
+        backBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        backBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
+        backBtn.setOnClickListener(v -> {
+            battleBagTargetMode = 0;
+            lastBattleBagKey = "";
+            showBattleBagOverlay(0);
+        });
+        hdr.addView(backBtn);
+        ImageView itIv = PokeZSprites.itemIconView(activity, itemId, 30);
+        LinearLayout.LayoutParams iilp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        iilp.setMarginStart(dp(10));
+        iilp.setMarginEnd(dp(8));
+        hdr.addView(itIv, iilp);
+        hdr.addView(txt("Use " + itemNm + " — Tap a Pokémon", 15f, 0xffffffff, true),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView cBtn = txt("CANCEL  (B)", 12f, 0xffffffff, true);
+        cBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        cBtn.setBackground(PokeZTheme.glassPanel(activity, 0xff1e293b, 0xff0f172a, 0xff64748b, 1, 9));
+        cBtn.setOnClickListener(v -> {
+            battleBagTargetMode = 0;
+            lastBattleBagKey = "";
+            showBattleBagOverlay(0);
+        });
+        hdr.addView(cBtn);
+        root.addView(hdr);
+
+        JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
+        int pLen = party != null ? party.length() : 0;
+
+        LinearLayout grid = new LinearLayout(activity);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(dp(10), dp(10), dp(10), dp(10));
+        grid.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        glp.topMargin = dp(10);
+
+        for (int r = 0; r < 2; r++) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            if (r > 0) row.setPadding(0, dp(10), 0, 0);
+            for (int c = 0; c < 3; c++) {
+                int idx = r * 3 + c;
+                if (party != null && idx < pLen) {
+                    JSONObject mon = party.optJSONObject(idx);
+                    boolean isEgg = mon != null && mon.optBoolean("is_egg");
+                    int sp = mon != null ? mon.optInt("species") : 0;
+                    int hp = mon != null ? mon.optInt("hp") : 0;
+                    int hpMax = mon != null ? Math.max(1, mon.optInt("hp_max", 1)) : 1;
+                    int origSlot = mon != null ? Math.max(0, Math.min(5, mon.optInt("slot", idx + 1) - 1)) : idx;
+                    boolean validTarget = !isEgg && (needRevive ? hp == 0 : hp > 0);
+                    JSONObject spObj = speciesById.get(sp);
+                    int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
+                    int typeC = (t1 >= 0 && t1 < TYPE_COLORS.length) ? TYPE_COLORS[t1] : KALOS_BLUE;
+                    String mName = isEgg ? "Egg" : (spObj != null ? spObj.optString("name", "#" + sp) : ("#" + sp));
+
+                    LinearLayout card = new LinearLayout(activity);
+                    card.setOrientation(LinearLayout.VERTICAL);
+                    card.setPadding(dp(12), dp(10), dp(12), dp(10));
+                    card.setBackground(PokeZTheme.glassPanel(activity,
+                            validTarget ? 0xff162d50 : 0xff141c2c,
+                            validTarget ? 0xff0d1a31 : 0xff0b101b,
+                            validTarget ? 0xff38bdf8 : 0xff334155,
+                            validTarget ? 1 : 1, 12));
+                    if (!validTarget) card.setAlpha(0.45f);
+
+                    LinearLayout topR = new LinearLayout(activity);
+                    topR.setOrientation(LinearLayout.HORIZONTAL);
+                    topR.setGravity(Gravity.CENTER_VERTICAL);
+                    topR.addView(PokeZSprites.pokemonIconView(activity, isEgg ? 0 : sp, 48, typeC));
+                    LinearLayout meta = new LinearLayout(activity);
+                    meta.setOrientation(LinearLayout.VERTICAL);
+                    meta.setPadding(dp(8), 0, 0, 0);
+                    meta.addView(txt(mName, 14f, 0xffffffff, true));
+                    meta.addView(txt(isEgg ? "EGG" : ("Lv." + mon.optInt("level") + "  ·  " + hp + "/" + hpMax + " HP"),
+                            11.5f, 0xffcbd5e1, false));
+                    topR.addView(meta, new LinearLayout.LayoutParams(0, -2, 1f));
+                    card.addView(topR);
+
+                    if (!isEgg) {
+                        LinearLayout hlp = new LinearLayout(activity);
+                        hlp.setPadding(0, dp(8), 0, dp(4));
+                        hlp.addView(makeHpBar(hp, hpMax, 6));
+                        card.addView(hlp);
+                    }
+                    card.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+                    LinearLayout bRow = new LinearLayout(activity);
+                    bRow.setGravity(Gravity.END);
+                    if (idx == 0 && !isEgg && hp > 0) bRow.addView(badge("IN BATTLE", 0xff15803d));
+                    else if (!isEgg && hp == 0) bRow.addView(badge(needRevive ? "REVIVABLE" : "FNT", needRevive ? 0xfff59e0b : 0xffdc2626));
+                    else if (validTarget) bRow.addView(badge("TAP TO USE", 0xff0284c7));
+                    card.addView(bRow);
+
+                    if (validTarget) {
+                        card.setOnClickListener(v -> {
+                            if (isSingleMovePpRestoreId(itemId)) {
+                                battleBagTargetSlot = idx;
+                                battleBagTargetMode = 2;
+                                lastBattleBagKey = "";
+                                showBattleBagOverlay(0);
+                            } else {
+                                dismissBattleBagOverlay();
+                                PokeZCompanion.nativeRequestBattleItem(itemId, origSlot, 0);
+                            }
+                        });
+                    }
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) clp.setMarginStart(dp(10));
+                    row.addView(card, clp);
+                } else {
+                    LinearLayout empty = new LinearLayout(activity);
+                    empty.setGravity(Gravity.CENTER);
+                    empty.setBackground(PokeZTheme.recessedSlot(activity, 12));
+                    empty.addView(txt("Empty", 12f, 0xff475569, true));
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) elp.setMarginStart(dp(10));
+                    row.addView(empty, elp);
+                }
+            }
+            grid.addView(row, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
+        root.addView(grid, glp);
+        showBattleBagFullscreenDialog(root);
+    }
+
+    private void renderBattleBagMovePpModal() {
+        final int itemId = battleBagSelectedItemId;
+        String itemNm = itemNames.get(itemId);
+        if (itemNm == null || itemNm.isEmpty()) itemNm = "Item #" + itemId;
+        JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
+        JSONObject mon = (party != null && battleBagTargetSlot >= 0 && battleBagTargetSlot < party.length())
+                ? party.optJSONObject(battleBagTargetSlot) : null;
+        int origSlot = mon != null ? Math.max(0, Math.min(5, mon.optInt("slot", battleBagTargetSlot + 1) - 1)) : 0;
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView backBtn = txt("← Back to Pokémon", 12f, 0xffffffff, true);
+        backBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        backBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
+        backBtn.setOnClickListener(v -> {
+            battleBagTargetMode = 1;
+            lastBattleBagKey = "";
+            showBattleBagOverlay(0);
+        });
+        hdr.addView(backBtn);
+        hdr.addView(txt("   Restore PP with " + itemNm + " — Choose a move", 15f, 0xffffffff, true),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        root.addView(hdr);
+
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(14), dp(14), dp(14), dp(14));
+        list.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        llp.topMargin = dp(10);
+
+        JSONArray mvs = mon != null ? mon.optJSONArray("moves") : null;
+        for (int m = 0; m < 4; m++) {
+            final int mvSlot = m;
+            int mvId = (mvs != null && m < mvs.length()) ? mvs.optInt(m, 0) : 0;
+            if (mvId <= 0) continue;
+            LinearLayout row = buildFacilityMoveRow(mvId, false, "RESTORE PP", () -> {
+                dismissBattleBagOverlay();
+                PokeZCompanion.nativeRequestBattleItem(itemId, origSlot, mvSlot);
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            if (m > 0) rlp.topMargin = dp(8);
+            list.addView(row, rlp);
+        }
+        root.addView(list, llp);
+        showBattleBagFullscreenDialog(root);
+    }
+
+    private void showBattleBagFullscreenDialog(View root) {
+        Dialog prev = battleBagDialog;
+        battleBagDialog = null;
+        if (prev != null) {
+            try {
+                if (prev.isShowing()) prev.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        Dialog d = PokeZTheme.createFullscreenDialog(activity, root, 0xee070f1d);
+        d.setCancelable(true);
+        d.setOnKeyListener((dlg, code, ev) -> {
+            if (ev.getAction() == KeyEvent.ACTION_UP
+                    && (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)) {
+                if (battleBagTargetMode == 2) {
+                    battleBagTargetMode = 1;
+                    lastBattleBagKey = "";
+                    showBattleBagOverlay(0);
+                } else if (battleBagTargetMode == 1) {
+                    battleBagTargetMode = 0;
+                    lastBattleBagKey = "";
+                    showBattleBagOverlay(0);
+                } else {
+                    dismissBattleBagOverlay();
+                }
+                return true;
+            }
+            return false;
+        });
+        d.show();
+        battleBagDialog = d;
     }
 }

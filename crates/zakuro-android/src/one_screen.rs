@@ -175,6 +175,7 @@ pub enum SceneKind {
     AmieMinigame,
     EggHatch,
     Evolution,
+    CaptureRegister,
 }
 
 impl SceneKind {
@@ -199,6 +200,7 @@ impl SceneKind {
             Self::AmieMinigame => 16,
             Self::EggHatch => 17,
             Self::Evolution => 18,
+            Self::CaptureRegister => 19,
         }
     }
 
@@ -459,6 +461,7 @@ fn normalize_cro_name(name: &str) -> String {
 
 fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, u32) {
     let mut has_strinput = false;
+    let mut has_capture_register = false;
     let mut has_lang = false;
     let mut has_intro = false;
     let mut has_starter = false;
@@ -501,6 +504,8 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         }
         if name == "dllstrinput" {
             has_strinput = true;
+        } else if name == "dllcaptureregister" {
+            has_capture_register = true;
         } else if name == "dlllangselect" {
             has_lang = true;
         } else if name == "dllintro" {
@@ -565,7 +570,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dlldialogcommon"
                 | "dllphotoviewer"
                 | "dllpokeviewer"
-                | "dllcaptureregister"
                 | "dllgift"
                 | "dllgts"
                 | "dllfriendentry"
@@ -597,6 +601,8 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
 
     let scene = if has_strinput {
         SceneKind::StrInput
+    } else if has_capture_register {
+        SceneKind::CaptureRegister
     } else if has_battle {
         SceneKind::Battle
     } else if has_lang {
@@ -807,6 +813,7 @@ impl OneScreenState {
                 | SceneKind::AmieMinigame
                 | SceneKind::EggHatch
                 | SceneKind::Evolution
+                | SceneKind::CaptureRegister
                 | SceneKind::PssOffline
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
@@ -912,7 +919,7 @@ impl OneScreenState {
             SceneKind::Overworld | SceneKind::Cutscene => {
                 self.x_peek || (eff == SceneKind::Overworld && is_save_dialog_active())
             }
-            SceneKind::EggHatch | SceneKind::Evolution => false,
+            SceneKind::EggHatch | SceneKind::Evolution | SceneKind::CaptureRegister => false,
             SceneKind::Battle
             | SceneKind::StrInput
             | SceneKind::LangSelect
@@ -1037,7 +1044,11 @@ pub fn effective_display(
         return out;
     }
 
-    if matches!(scene, SceneKind::EggHatch | SceneKind::Evolution) && cfg.native_gen6_ui {
+    if matches!(
+        scene,
+        SceneKind::EggHatch | SceneKind::Evolution | SceneKind::CaptureRegister
+    ) && cfg.native_gen6_ui
+    {
         out.layout = Layout::TopOnly;
         out.swap_screens = false;
         return out;
@@ -2151,5 +2162,45 @@ mod tests {
         // White text pixel is full opaque premultiplied white
         let glyph_i = ((11 * cw + 20) * 4) as usize;
         assert_eq!(&rgba[glyph_i..glyph_i + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn capture_register_screen36_overrides_battle_and_hides_pad() {
+        let mut st = OneScreenState::default();
+        let cfg = PokeZConfig::default();
+        st.update_cros(["DllBattle.cro", "DllCaptureRegister.cro"], true);
+        assert_eq!(st.scene(), SceneKind::CaptureRegister);
+        assert_eq!(st.scene().code(), 19);
+        assert!(!st.bottom_visible(&cfg));
+        assert!(!st.effective_touch_visible(&cfg));
+        let disp = effective_display(
+            &Advanced::default(),
+            2208,
+            1768,
+            &cfg,
+            false,
+            None,
+            SceneKind::CaptureRegister,
+            false,
+        );
+        assert_eq!(disp.layout, Layout::TopOnly);
+
+        publish_ui_state(
+            true,
+            false,
+            false,
+            false,
+            SceneKind::CaptureRegister,
+            false,
+            false,
+            false,
+            false,
+            false,
+            0,
+        );
+        let bits = ui_state_bits();
+        let decoded = ((bits >> 4) & 0xF) | (((bits >> 21) & 0x3) << 4);
+        assert_eq!(decoded, 19);
+        st.reset();
     }
 }

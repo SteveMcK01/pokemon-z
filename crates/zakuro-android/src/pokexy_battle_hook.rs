@@ -17,8 +17,16 @@ use crate::pokexy_live::{
 };
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use crate::pokexy_save::{parse_live_ram_party_slot, LIVE_PARTY_SLOT_LEN};
+use std::sync::atomic::{AtomicU16, Ordering};
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
+
+static PENDING_LEARN_MOVE_ID: AtomicU16 = AtomicU16::new(0);
+
+/// Live pending move ID when `DllBattle` is asking a Move Learn / Give Up Yes/No prompt (`0` otherwise).
+pub fn pending_learn_move_id() -> u16 {
+    PENDING_LEARN_MOVE_ID.load(Ordering::Acquire)
+}
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
@@ -105,6 +113,33 @@ const BTL_SHIFT_YESNO_CALL_SIG: [(u32, u32); 10] = [
     (0xEB00_0000, 0xFF00_0000),
     (0xE5DD_0004, 0xFFFF_FFFF),
     (0xE350_0000, 0xFFFF_FFFF),
+];
+
+const BTL_LEARN_YESNO_CALL_SIG: [(u32, u32); 9] = [
+    (0xE594_00C8, 0xFFFF_FFFF), // ldr r0, [r4, #0xc8]
+    (0xE28D_100C, 0xFFFF_FFFF), // add r1, sp, #12
+    (0xEB00_0000, 0xFF00_0000), // bl WaitYesNo
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0 <-- return addr (+0x0C)
+    (0xE320_F000, 0xFFFF_FFFF), // nop
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE5DD_000C, 0xFFFF_FFFF), // ldrb r0, [sp, #0xc]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x13A0_000A, 0xFFFF_FFFF), // movne r0, #10
+];
+
+const BTL_GIVEUP_YESNO_CALL_SIG: [(u32, u32); 12] = [
+    (0xE594_00C8, 0xFFFF_FFFF), // ldr r0, [r4, #0xc8]
+    (0xE1A0_100D, 0xFFFF_FFFF), // mov r1, sp
+    (0xEB00_0000, 0xFF00_0000), // bl WaitYesNo
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0 <-- return addr (+0x0C)
+    (0xE320_F000, 0xFFFF_FFFF), // nop
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE5DD_0000, 0xFFFF_FFFF), // ldrb r0, [sp]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x0A00_0004, 0xFFFF_FFFF), // beq +0x18
+    (0xE594_00C8, 0xFFFF_FFFF), // ldr r0, [r4, #0xc8]
+    (0xEB00_0000, 0xFF00_0000), // bl ...
+    (0xE3A0_0005, 0xFFFF_FFFF), // mov r0, #5
 ];
 
 const BTL_WAIT_POKELIST_SIG: [(u32, u32); 10] = [
@@ -294,6 +329,9 @@ pub struct BattleHookSites {
     pub yesno_hook_addr: Option<u32>,
     pub yesno_resume_addr: Option<u32>,
     pub shift_yesno_ret_addr: Option<u32>,
+    pub learn_yesno_ret_addr: Option<u32>,
+    pub giveup_yesno_ret_addr: Option<u32>,
+    pub learn_rec_lit_addr: Option<u32>,
     pub pokelist_hook_addr: Option<u32>,
     pub pokelist_resume_addr: Option<u32>,
     pub wait_end_pokelist_addr: Option<u32>,
@@ -470,6 +508,29 @@ pub fn scan_dllbattle_hook_diag(
         find_masked_sig(cro_buf, code_rel, text_limit, &BTL_SHIFT_YESNO_CALL_SIG)
             .map(|rel| cro_base.wrapping_add((rel + 0x0C) as u32));
 
+    let learn_yesno_ret_addr =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_LEARN_YESNO_CALL_SIG)
+            .map(|rel| cro_base.wrapping_add((rel + 0x0C) as u32));
+
+    let giveup_sig_rel = find_masked_sig(cro_buf, code_rel, text_limit, &BTL_GIVEUP_YESNO_CALL_SIG);
+    let giveup_yesno_ret_addr = giveup_sig_rel.map(|rel| cro_base.wrapping_add((rel + 0x0C) as u32));
+    let learn_rec_lit_addr = giveup_sig_rel.and_then(|g_rel| {
+        let mut delta = 0x30usize;
+        while delta < 0x80 && g_rel + delta + 8 <= text_limit {
+            let w0 = read_u32_le(cro_buf, g_rel + delta)?;
+            let w1 = read_u32_le(cro_buf, g_rel + delta + 4)?;
+            if (w0 & 0xFFFF_F000) == 0xE59F_0000 && w1 == 0xE1D0_10B2 {
+                let imm = (w0 & 0xFFF) as usize;
+                let lit_rel = g_rel + delta + 8 + imm;
+                if lit_rel + 4 <= text_limit {
+                    return Some(cro_base.wrapping_add(lit_rel as u32));
+                }
+            }
+            delta += 4;
+        }
+        None
+    });
+
     let wait_end_pokelist_addr =
         find_masked_sig(cro_buf, code_rel, text_limit, &BTL_WAIT_END_POKELIST_SIG)
             .map(|rel| cro_base.wrapping_add(rel as u32));
@@ -509,6 +570,9 @@ pub fn scan_dllbattle_hook_diag(
         yesno_hook_addr,
         yesno_resume_addr,
         shift_yesno_ret_addr,
+        learn_yesno_ret_addr,
+        giveup_yesno_ret_addr,
+        learn_rec_lit_addr,
         pokelist_hook_addr,
         pokelist_resume_addr,
         wait_end_pokelist_addr,
@@ -958,6 +1022,7 @@ impl Default for BattleHook {
 
 impl BattleHook {
     pub fn reset(&mut self) {
+        PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
         *self = Self::default();
     }
 
@@ -989,7 +1054,7 @@ impl BattleHook {
     }
 
     /// Current live sub-prompt state exposed in `ui_state_bits` bits `16..=18`:
-    /// `0=none, 1=Shift Yes/No, 2=Other Yes/No, 3=Forced Switch, 4=Shift Switch, 5=Voluntary PokeList`.
+    /// `0=none, 1=Shift Yes/No, 2=Other Yes/No, 3=Forced Switch, 4=Shift Switch, 5=Voluntary PokeList, 6=Move Learn Yes/No, 7=Give Up Learn Yes/No`.
     pub fn prompt_state_code(&self) -> u8 {
         let Some(sites) = self.sites else {
             return 0;
@@ -997,6 +1062,10 @@ impl BattleHook {
         if self.is_yesno_live() {
             if Some(self.last_yesno_lr) == sites.shift_yesno_ret_addr {
                 1
+            } else if Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr {
+                6
+            } else if Some(self.last_yesno_lr) == sites.giveup_yesno_ret_addr {
+                7
             } else {
                 2
             }
@@ -1014,6 +1083,7 @@ impl BattleHook {
     }
 
     fn clear_module(&mut self) {
+        PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
         self.dllbattle_base = None;
         self.sites = None;
         self.installed = false;
@@ -1331,6 +1401,21 @@ impl BattleHook {
         } else {
             self.frames_since_pokelist_hb = self.frames_since_pokelist_hb.saturating_add(1);
         }
+
+        let is_learn_yn = self.is_yesno_live()
+            && (Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr
+                || Some(self.last_yesno_lr) == sites.giveup_yesno_ret_addr);
+        let live_learn_mv = if is_learn_yn {
+            sites
+                .learn_rec_lit_addr
+                .and_then(|lit| Self::read_u32(mem, lit))
+                .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
+                .filter(|&mv| mv <= 621)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        PENDING_LEARN_MOVE_ID.store(live_learn_mv, Ordering::Release);
 
         if ack_seq != self.last_ack_seq {
             self.last_ack_seq = ack_seq;
@@ -1808,6 +1893,9 @@ mod tests {
         sub_item: u32,
         yesno_hook: u32,
         shift_yesno_ret: u32,
+        learn_yesno_ret: u32,
+        giveup_yesno_ret: u32,
+        learn_rec_lit: u32,
         pokelist_hook: u32,
         wait_end_pokelist: u32,
         forced_switch_ret: u32,
@@ -1840,6 +1928,9 @@ mod tests {
         let sub_item_addr = base + (code_rel + 0x000234) as u32;
         let yesno_sig_off = code_rel + 0x073AB8;
         let shift_yn_sig_off = code_rel + 0x00E264;
+        let learn_yn_sig_off = code_rel + 0x004F9C;
+        let giveup_yn_sig_off = code_rel + 0x0051B0;
+        let learn_rec_lit_off = code_rel + 0x00524C;
         let pokelist_sig_off = code_rel + 0x0710A0;
         let wait_end_pl_off = code_rel + 0x0439C0;
         let forced_sw_off = code_rel + 0x06F334;
@@ -1865,6 +1956,10 @@ mod tests {
 
             write_sig(&mut buf, yesno_sig_off, &BTL_WAIT_YESNO_SIG);
             write_sig(&mut buf, shift_yn_sig_off, &BTL_SHIFT_YESNO_CALL_SIG);
+            write_sig(&mut buf, learn_yn_sig_off, &BTL_LEARN_YESNO_CALL_SIG);
+            write_sig(&mut buf, giveup_yn_sig_off, &BTL_GIVEUP_YESNO_CALL_SIG);
+            write_u32_le(&mut buf, giveup_yn_sig_off + 0x54, 0xE59F_0040);
+            write_u32_le(&mut buf, giveup_yn_sig_off + 0x58, 0xE1D0_10B2);
             write_sig(&mut buf, pokelist_sig_off, &BTL_WAIT_POKELIST_SIG);
             write_sig(&mut buf, wait_end_pl_off, &BTL_WAIT_END_POKELIST_SIG);
             write_sig(&mut buf, forced_sw_off, &BTL_FORCED_SWITCH_CALL_SIG);
@@ -1880,6 +1975,9 @@ mod tests {
             sub_item: sub_item_addr,
             yesno_hook: base + (yesno_sig_off + 0x08) as u32,
             shift_yesno_ret: base + (shift_yn_sig_off + 0x0C) as u32,
+            learn_yesno_ret: base + (learn_yn_sig_off + 0x0C) as u32,
+            giveup_yesno_ret: base + (giveup_yn_sig_off + 0x0C) as u32,
+            learn_rec_lit: base + learn_rec_lit_off as u32,
             pokelist_hook: base + (pokelist_sig_off + 0x0C) as u32,
             wait_end_pokelist: base + wait_end_pl_off as u32,
             forced_switch_ret: base + (forced_sw_off + 0x08) as u32,
@@ -2142,11 +2240,31 @@ mod tests {
         mem.write32_privileged(sites.mailbox_addr + MB_YESNO_LR, info.shift_yesno_ret);
         hook.sync_after_frame(&mut mem);
         assert_eq!(hook.prompt_state_code(), 1);
+        assert_eq!(pending_learn_move_id(), 0);
         assert!(matches!(hook.try_battle_yesno(&mut mem, true), DirectResult::Handled(_)));
         assert_eq!(BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_YESNO_CMD), Some(1));
 
+        // 4b. Move Learn & Give Up Learning Move Yes/No detection + pending move ID read
+        assert_eq!(sites.learn_yesno_ret_addr, Some(info.learn_yesno_ret));
+        assert_eq!(sites.giveup_yesno_ret_addr, Some(info.giveup_yesno_ret));
+        assert_eq!(sites.learn_rec_lit_addr, Some(info.learn_rec_lit));
+        let learn_rec_ptr = base + 0x000D_1000;
+        mem.write32_privileged(info.learn_rec_lit, learn_rec_ptr);
+        mem.write32_privileged(learn_rec_ptr, (52u32 << 16) | 1u32); // move ID = 52 (Ember) at +2
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_HB, 6);
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_LR, info.learn_yesno_ret);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.prompt_state_code(), 6);
+        assert_eq!(pending_learn_move_id(), 52);
+
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_HB, 7);
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_LR, info.giveup_yesno_ret);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.prompt_state_code(), 7);
+        assert_eq!(pending_learn_move_id(), 52);
+
         // 5. Forced switch & Shift switch + cancel via WaitPokeList
-        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_HB, 5);
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_HB, 7);
         hook.frames_since_yesno_hb = 10;
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_HB, 3);
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_OUT, out_struct);
