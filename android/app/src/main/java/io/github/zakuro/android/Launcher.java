@@ -1060,6 +1060,10 @@ public final class Launcher extends Activity {
         scroll.addView(centerWrap);
         shell.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         rootHost.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+        PokeZTheme.applyTreeFont(this, shell);
+        PokeZTheme.applyTextShadow(this, importBtn);
+        PokeZTheme.makeClickablesInteractive(shell);
+        PokeZTheme.animateDialogEnter(centerWrap);
         importBtn.requestFocus();
     }
 
@@ -1182,6 +1186,13 @@ public final class Launcher extends Activity {
         continuePlayBtn.setBackground(PokeZTheme.battleGlossCmd(this, 0xff38bdf8, 0xff2563eb, 0xff1d4ed8, 0xffbae6fd, 10));
         continuePlayBtn.setOnClickListener(v -> play(activeId, SaveManager.findMainSaveFile(this, activeId).isFile()));
         continuePlayBtn.setFocusedByDefault(true);
+        PokeZTheme.applyTextShadow(this, continuePlayBtn);
+        android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator.ofFloat(
+                continuePlayBtn, "alpha", 1f, 0.86f);
+        pulse.setDuration(1150);
+        pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+        pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+        pulse.start();
         primaryCtaBtn = continuePlayBtn;
         continueCard.addView(continuePlayBtn, new LinearLayout.LayoutParams(-1, -2));
 
@@ -1233,6 +1244,9 @@ public final class Launcher extends Activity {
         shell.addView(bottomDeck);
         rootHost.addView(shell, new FrameLayout.LayoutParams(-1, -1));
 
+        PokeZTheme.applyTreeFont(this, shell);
+        PokeZTheme.makeClickablesInteractive(shell);
+        PokeZTheme.animateDialogEnter(bottomDeck);
         continuePlayBtn.requestFocus();
         loadMainMenuSaveAsync(activeId);
     }
@@ -1248,7 +1262,8 @@ public final class Launcher extends Activity {
         b.setMinimumHeight(dp(44));
         b.setBackground(bg);
         b.setOnClickListener(v -> onClick.run());
-        return b;
+        PokeZTheme.applyTextShadow(this, b);
+        return PokeZTheme.makeInteractive(b);
     }
 
     private FrameLayout iconTileButton(int iconId, int tint, String desc, Runnable onClick) {

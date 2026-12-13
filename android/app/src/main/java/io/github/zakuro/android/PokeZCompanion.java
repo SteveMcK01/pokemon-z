@@ -378,6 +378,9 @@ final class PokeZCompanion {
         styleTabs();
         loadDataAsync();
         renderTab();
+        PokeZTheme.applyTreeFont(activity, root);
+        PokeZTheme.makeClickablesInteractive(root);
+        PokeZTheme.animateDialogEnter(root);
     }
 
     private void selectTab(int idx) {
@@ -592,6 +595,8 @@ final class PokeZCompanion {
         if (activeTab == TAB_POKEDEX && isWideFold()) {
             lcdViewport.addView(bodyHost, new LinearLayout.LayoutParams(-1, -1));
             renderDexTab();
+            PokeZTheme.applyTreeFont(activity, bodyHost);
+            PokeZTheme.makeClickablesInteractive(bodyHost);
             return;
         }
 
@@ -609,6 +614,8 @@ final class PokeZCompanion {
                 renderGameplayOptionsTab();
                 break;
         }
+        PokeZTheme.applyTreeFont(activity, bodyHost);
+        PokeZTheme.makeClickablesInteractive(bodyHost);
     }
 
     private void pollZoneMapAsync(int retries) {
@@ -1115,12 +1122,24 @@ final class PokeZCompanion {
     private void showRouteBrowserDialog() {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(10), dp(16), dp(8));
+        box.setBackground(PokeZTheme.glassPanel(activity, 0xf6132544, 0xfa091426, 0x9938bdf8, 1, 14));
+        box.setPadding(dp(18), dp(14), dp(18), dp(14));
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText("Browse Kalos Wild Routes (" + allZones.size() + ")");
+        titleTv.setTextColor(0xffffffff);
+        PokeZTheme.applyFont(activity, titleTv, 15.5f, true);
+        PokeZTheme.applyTextShadow(activity, titleTv);
+        titleTv.setPadding(0, 0, 0, dp(8));
+        box.addView(titleTv);
 
         EditText qBox = new EditText(activity);
         qBox.setHint("Filter Kalos route or Pokémon name...");
-        qBox.setTextColor(p.ink);
-        qBox.setHintTextColor(p.muted);
+        qBox.setTextColor(0xfff1f5f9);
+        qBox.setHintTextColor(0xff94a3b8);
+        PokeZTheme.applyFont(activity, qBox, 13f, false);
+        qBox.setBackground(PokeZTheme.glassPanel(activity, 0xff0b1628, 0xff091220, 0x6660a5fa, 1, 9));
+        qBox.setPadding(dp(12), dp(8), dp(12), dp(8));
         qBox.setSingleLine(true);
         qBox.setFocusable(true);
         qBox.setFocusableInTouchMode(true);
@@ -1134,7 +1153,7 @@ final class PokeZCompanion {
         slp.topMargin = dp(8);
         box.addView(listScroll, slp);
 
-        final AlertDialog[] dlgRef = new AlertDialog[1];
+        final android.app.Dialog[] dlgRef = new android.app.Dialog[1];
         Runnable rebuild = () -> {
             listCol.removeAllViews();
             String q = qBox.getText().toString().trim().toLowerCase(Locale.ROOT);
@@ -1177,16 +1196,25 @@ final class PokeZCompanion {
                 b.setText(loc + "  ·  " + nEntries + " encounters");
                 b.setAllCaps(false);
                 b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                b.setBackground(p.button(Palette.SECONDARY));
-                b.setTextColor(p.label(p.ink));
+                b.setStateListAnimator(null);
+                b.setMinimumHeight(dp(40));
+                b.setPadding(dp(12), dp(8), dp(12), dp(8));
+                b.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a5f, 0xff132743, 0x6638bdf8, 9));
+                b.setTextColor(0xfff1f5f9);
+                PokeZTheme.applyFont(activity, b, 13f, false);
+                PokeZTheme.makeInteractive(b);
                 b.setOnClickListener(v -> {
                     radarBrowseZoneId = zid;
                     radarMethodFilter = 0;
                     if (dlgRef[0] != null) dlgRef[0].dismiss();
                     renderTab();
                 });
-                listCol.addView(b);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+                blp.bottomMargin = dp(5);
+                listCol.addView(b, blp);
             }
+            PokeZTheme.applyTreeFont(activity, listCol);
+            PokeZTheme.makeClickablesInteractive(listCol);
         };
         qBox.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -1195,14 +1223,34 @@ final class PokeZCompanion {
         });
         rebuild.run();
 
-        AlertDialog d = new AlertDialog.Builder(activity, p.dialogTheme())
-                .setTitle("Browse Kalos Wild Routes (" + allZones.size() + ")")
-                .setView(box)
-                .setNegativeButton("Close", null)
-                .create();
+        Button closeBtn = new Button(activity);
+        closeBtn.setText("Close");
+        closeBtn.setAllCaps(false);
+        closeBtn.setStateListAnimator(null);
+        closeBtn.setTextColor(0xffffffff);
+        PokeZTheme.applyFont(activity, closeBtn, 13f, true);
+        PokeZTheme.applyTextShadow(activity, closeBtn);
+        closeBtn.setMinimumHeight(dp(40));
+        closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a5f, 0xff11233b, 0xff4b7cb0, 9));
+        PokeZTheme.makeInteractive(closeBtn);
+        closeBtn.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.topMargin = dp(10);
+        box.addView(closeBtn, clp);
+
+        android.app.Dialog d = new android.app.Dialog(activity);
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        d.setContentView(box);
         dlgRef[0] = d;
         d.show();
-        p.dialog(d, false);
+        if (d.getWindow() != null) {
+            d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
+            int dlgW = Math.min(dp(500), (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.86f));
+            d.getWindow().setLayout(dlgW, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        PokeZTheme.animateDialogEnter(box);
     }
 
     private String resolveZoneName(int zoneId) {
@@ -1297,6 +1345,8 @@ final class PokeZCompanion {
             int y = scroll.getScrollY();
             scrollHost.removeAllViews();
             populateGameplayOptions(scrollHost, onPickSaveFolder, onResetSaveFolder);
+            PokeZTheme.applyTreeFont(activity, scrollHost);
+            PokeZTheme.makeClickablesInteractive(scrollHost);
             scroll.post(() -> scroll.scrollTo(0, y));
         };
         rebuild.run();
@@ -1320,6 +1370,9 @@ final class PokeZCompanion {
         });
         dialog.show();
         PokeZTheme.applyFullscreenWindow(dialog.getWindow(), 0x99040a14);
+        PokeZTheme.applyTreeFont(activity, modal);
+        PokeZTheme.makeClickablesInteractive(modal);
+        PokeZTheme.animateDialogEnter(modal);
     }
 
     private void renderGameplayOptionsTab() {
@@ -1673,12 +1726,8 @@ final class PokeZCompanion {
         Switch sw = new Switch(activity);
         sw.setChecked(checked);
         sw.setEnabled(enabled);
-        sw.setThumbTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{0xff60a5fa, 0xff94a3b8}));
-        sw.setTrackTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{0xff1d4ed8, 0xff334155}));
+        PokeZTheme.styleKalosSwitch(activity, sw);
+        if (!enabled) sw.setAlpha(0.45f);
         if (enabled) {
             sw.setOnCheckedChangeListener((b, isChecked) -> onChanged.accept(isChecked));
             row.setOnClickListener(v -> sw.toggle());

@@ -255,16 +255,24 @@ final class PokeZMenuHub {
     private TextView txt(String s, float sp, int color, boolean bold) {
         TextView tv = new TextView(activity);
         tv.setText(s);
-        tv.setTextSize(sp);
         tv.setTextColor(color);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        PokeZTheme.applyFont(activity, tv, sp, bold);
+        if (bold && sp >= 11.5f && (color & 0x00FFFFFF) == 0x00FFFFFF) {
+            PokeZTheme.applyTextShadow(activity, tv);
+        }
         return tv;
     }
 
     private TextView badge(String s, int color) {
-        TextView tv = txt(s, 9, 0xffffffff, true);
+        TextView tv = txt(s, 10.5f, 0xffffffff, true);
         tv.setPadding(dp(6), dp(2), dp(6), dp(2));
-        tv.setBackground(boxBg(color, 0, 0, 5));
+        tv.setBackground(PokeZTheme.glossButton(
+                activity,
+                blendArgb(color, 0xffffffff, 0.14f),
+                blendArgb(color, 0xff000000, 0.24f),
+                0x55ffffff,
+                5));
+        PokeZTheme.applyTextShadow(activity, tv);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.setMarginEnd(dp(4));
         tv.setLayoutParams(lp);
@@ -300,21 +308,23 @@ final class PokeZMenuHub {
     }
 
     private TextView pillBtn(String s, int bg, int stroke, Runnable onClick) {
-        TextView tv = txt(s, 11, 0xffffffff, true);
+        TextView tv = txt(s, 12.5f, 0xffffffff, true);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(10), dp(7), dp(10), dp(7));
         tv.setBackground(boxBg(bg, stroke, 1, 8));
+        PokeZTheme.applyTextShadow(activity, tv);
         if (onClick != null) tv.setOnClickListener(v -> onClick.run());
-        return tv;
+        return PokeZTheme.makeInteractive(tv);
     }
 
     private TextView glossBtn(String s, int topC, int botC, int strokeC, Runnable onClick) {
-        TextView tv = txt(s, 11, 0xffffffff, true);
+        TextView tv = txt(s, 12.5f, 0xffffffff, true);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         tv.setBackground(PokeZTheme.glossButton(activity, topC, botC, strokeC, 9));
+        PokeZTheme.applyTextShadow(activity, tv);
         if (onClick != null) tv.setOnClickListener(v -> onClick.run());
-        return tv;
+        return PokeZTheme.makeInteractive(tv);
     }
 
     private LinearLayout cardPanel(int padDp) {
@@ -329,7 +339,7 @@ final class PokeZMenuHub {
     private void open() {
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(PokeZTheme.BG_CANVAS);
+        root.setBackground(PokeZTheme.kalosBackdrop(activity, 0xff0b172c, 0xff060e1c, 0xff38bdf8));
         root.setPadding(dp(10), dp(8), dp(10), dp(8));
 
         // Glossy Header bar
@@ -471,6 +481,7 @@ final class PokeZMenuHub {
         });
         dialog.show();
         PokeZTheme.applyFullscreenWindow(dialog.getWindow(), PokeZTheme.BG_CANVAS);
+        PokeZTheme.animateDialogEnter(root);
         Window w = dialog.getWindow();
         if (w != null) {
             w.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -972,6 +983,8 @@ final class PokeZMenuHub {
                 renderTrainerAndSaveScreen09();
                 break;
         }
+        PokeZTheme.applyTreeFont(activity, bodyHost);
+        PokeZTheme.makeClickablesInteractive(bodyHost);
     }
 
     private static int blendArgb(int baseColor, int tintColor, float frac) {
@@ -1386,17 +1399,23 @@ final class PokeZMenuHub {
     private void showGiveItemPicker(int partySlot, int curHeldItem) {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundColor(BG_PANEL);
-        box.setPadding(dp(12), dp(12), dp(12), dp(12));
-        box.addView(txt("Give or Take Held Item", 15, 0xffffffff, true));
+        box.setBackground(PokeZTheme.glassPanel(activity, 0xf6132544, 0xfa091426, 0x9938bdf8, 1, 14));
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+        TextView hdrTv = txt("Give or Take Held Item", 16, 0xffffffff, true);
+        PokeZTheme.applyTextShadow(activity, hdrTv);
+        box.addView(hdrTv);
 
         ScrollView sc = new ScrollView(activity);
+        sc.setVerticalFadingEdgeEnabled(true);
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
         sc.addView(list);
-        box.addView(sc, new LinearLayout.LayoutParams(-1, dp(320)));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(-1, dp(320));
+        scLp.topMargin = dp(10);
+        box.addView(sc, scLp);
 
-        final AlertDialog picker = new AlertDialog.Builder(activity).setView(box).create();
+        final android.app.Dialog picker = new android.app.Dialog(activity);
+        picker.requestWindowFeature(Window.FEATURE_NO_TITLE);
         if (curHeldItem > 0) {
             TextView takeBtn = pillBtn("Take Held Item Back (" + itemName(curHeldItem) + ")", 0xff7f1d1d, 0xfff87171, () -> {
                 PokeZCompanion.nativeSetPartyHeldItem(partySlot, 0);
@@ -1420,25 +1439,40 @@ final class PokeZMenuHub {
                 if (id <= 0 || qty <= 0) continue;
                 LinearLayout row = new LinearLayout(activity);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(8), dp(6), dp(8), dp(6));
-                row.setBackground(boxBg(BG_CARD, STROKE_SUB, 1, 8));
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                row.setBackground(PokeZTheme.glossButton(activity, 0xff182e52, 0xff11213d, 0x6638bdf8, 9));
                 row.addView(PokeZSprites.itemIconView(activity, id, 28));
-                row.addView(txt(" " + itemName(id) + " ×" + qty, 12, 0xffffffff, false),
+                row.addView(txt(" " + itemName(id) + " ×" + qty, 13.5f, 0xffffffff, true),
                         new LinearLayout.LayoutParams(0, -2, 1f));
                 row.setOnClickListener(v -> {
                     PokeZCompanion.nativeSetPartyHeldItem(partySlot, id);
                     picker.dismiss();
                     refreshLiveHudLater(120L);
                 });
+                PokeZTheme.makeInteractive(row);
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-                rlp.bottomMargin = dp(4);
+                rlp.bottomMargin = dp(6);
                 list.addView(row, rlp);
             }
         }
         if (list.getChildCount() == 0) {
-            list.addView(txt("Bag pouches still loading — open Bag tab once first.", 12, 0xff94a3b8, false));
+            list.addView(txt("Bag pouches still loading — open Bag tab once first.", 13, 0xff94a3b8, false));
+        }
+
+        TextView closeBtn = glossBtn("CANCEL", 0xff334155, 0xff1e293b, 0xff64748b, picker::dismiss);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.topMargin = dp(10);
+        box.addView(closeBtn, clp);
+
+        picker.setContentView(box);
+        Window w = picker.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0));
+            int dlgW = Math.min(dp(460), Math.round(activity.getResources().getDisplayMetrics().widthPixels * 0.86f));
+            w.setLayout(dlgW, ViewGroup.LayoutParams.WRAP_CONTENT);
         }
         picker.show();
+        PokeZTheme.animateDialogEnter(box);
     }
 
     // =========================================================================
@@ -1625,9 +1659,21 @@ final class PokeZMenuHub {
         String otDisplay = (otName == null || otName.isEmpty()) ? "Trainer" : otName;
         String idDisplay = tid > 0 ? String.format(Locale.ROOT, "%05d", tid) : "—";
 
-        metaCol.addView(txt("Nature: " + natName, 12f, 0xffffffff, true));
-        metaCol.addView(txt("Ability: " + abilityName(mon.optInt("ability")), 12f, 0xffbae6fd, true));
-        metaCol.addView(txt("OT/ID: " + otDisplay + " / " + idDisplay, 11.5f, 0xffcbd5e1, false));
+        int plusIdx = nat / 5;
+        int minusIdx = nat % 5;
+        String[] shortStats = {"Atk", "Def", "Spd", "SpA", "SpD"};
+        LinearLayout natRow = new LinearLayout(activity);
+        natRow.setGravity(Gravity.CENTER_VERTICAL);
+        natRow.addView(txt("Nature: " + natName + "  ", 12.5f, 0xffffffff, true));
+        if (nat >= 0 && nat < 25 && plusIdx != minusIdx) {
+            natRow.addView(txt("↑" + shortStats[plusIdx], 11.5f, 0xfffb7185, true));
+            natRow.addView(txt("  ↓" + shortStats[minusIdx], 11.5f, 0xff38bdf8, true));
+        } else {
+            natRow.addView(txt("(Neutral)", 11f, 0xff94a3b8, false));
+        }
+        metaCol.addView(natRow);
+        metaCol.addView(txt("Ability: " + abilityName(mon.optInt("ability")), 12.5f, 0xffbae6fd, true));
+        metaCol.addView(txt("OT/ID: " + otDisplay + " / " + idDisplay, 12f, 0xffcbd5e1, false));
 
         int heldId = mon.optInt("held_item");
         LinearLayout heldLine = new LinearLayout(activity);
@@ -2808,7 +2854,7 @@ final class PokeZMenuHub {
                         }
                     }
 
-                    final GradientDrawable cellBg = makePcCellDrawable(mon != null, sel, moveSrc, hasFilter && match, false);
+                    final android.graphics.drawable.Drawable cellBg = makePcCellDrawable(mon != null, sel, moveSrc, hasFilter && match, false);
                     LinearLayout cell = new LinearLayout(activity);
                     cell.setOrientation(LinearLayout.VERTICAL);
                     cell.setGravity(Gravity.CENTER);
@@ -3391,7 +3437,7 @@ final class PokeZMenuHub {
                 : new LinearLayout.LayoutParams(-1, -2));
     }
 
-    private GradientDrawable makePcCellDrawable(
+    private android.graphics.drawable.Drawable makePcCellDrawable(
             boolean occupied, boolean selected, boolean moveSrc, boolean queryMatch, boolean dragOver) {
         int topC = dragOver ? 0xffdbeafe : (selected ? 0xffeff6ff : (occupied ? 0xffffffff : 0xffe4ecf5));
         int botC = dragOver ? 0xffbfdbfe : (selected ? 0xffdbeafe : (occupied ? 0xfff1f6fc : 0xffdbe4f0));
@@ -3444,9 +3490,13 @@ final class PokeZMenuHub {
         };
         final int[] scopes = {pcBoxIdx, pcBoxIdx, pcBoxIdx, pcBoxIdx, -1, -1, -1, -1};
         final int[] modes = {0, 1, 2, 3, 0, 1, 2, 3};
-        new AlertDialog.Builder(activity)
-                .setTitle("Sort PC Storage")
-                .setItems(labels, (dlg, which) -> {
+        PokeZTheme.showKalosChoiceDialog(
+                activity,
+                "Sort PC Storage",
+                "Box " + bNum + " · Organize Boxes by Pokédex, Level, or Shiny",
+                labels,
+                -1,
+                which -> {
                     pcMoveSourceBox = -1;
                     pcMoveSourceSlot = -1;
                     pcSwapPartySourceIdx = -1;
@@ -3454,9 +3504,7 @@ final class PokeZMenuHub {
                     pcSelectedSlot = -1;
                     PokeZCompanion.nativePcSort(scopes[which], pcBoxIdx, modes[which]);
                     pollPcAsync(0);
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+                });
     }
 
     private void showBoxJumpDialog() {
@@ -3466,18 +3514,19 @@ final class PokeZMenuHub {
             int cnt = (counts != null && i < counts.length()) ? counts.optInt(i, 0) : 0;
             items[i] = "Box " + (i + 1) + ": PC Storage  (" + cnt + "/30)";
         }
-        new AlertDialog.Builder(activity)
-                .setTitle("Select PC Storage Box")
-                .setSingleChoiceItems(items, pcBoxIdx, (dlg, which) -> {
+        PokeZTheme.showKalosChoiceDialog(
+                activity,
+                "Select PC Storage Box",
+                "Jump directly to any of 31 storage boxes",
+                items,
+                pcBoxIdx,
+                which -> {
                     pcBoxIdx = which;
                     pcSelectedSlot = -1;
                     pcSelectedPartyIdx = -1;
-                    dlg.dismiss();
                     PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
                     pollPcAsync(0);
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+                });
     }
 
     // =========================================================================

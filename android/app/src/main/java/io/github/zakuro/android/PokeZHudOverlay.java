@@ -668,16 +668,24 @@ final class PokeZHudOverlay {
     private TextView txt(String s, float sp, int color, boolean bold) {
         TextView tv = new TextView(activity);
         tv.setText(s);
-        tv.setTextSize(sp);
         tv.setTextColor(color);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        PokeZTheme.applyFont(activity, tv, sp, bold);
+        if (bold && sp >= 11.5f && (color & 0x00FFFFFF) == 0x00FFFFFF) {
+            PokeZTheme.applyTextShadow(activity, tv);
+        }
         return tv;
     }
 
     private TextView badge(String s, int color) {
-        TextView tv = txt(s, 9, 0xffffffff, true);
-        tv.setPadding(dp(5), dp(1), dp(5), dp(1));
-        tv.setBackground(boxBg(color, 0, 0, 4));
+        TextView tv = txt(s, 10.5f, 0xffffffff, true);
+        tv.setPadding(dp(6), dp(2), dp(6), dp(2));
+        tv.setBackground(PokeZTheme.glossButton(
+                activity,
+                blendColor(color, 0xffffffff, 0.14f),
+                blendColor(color, 0xff000000, 0.24f),
+                0x55ffffff,
+                5));
+        PokeZTheme.applyTextShadow(activity, tv);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.setMarginEnd(dp(3));
         tv.setLayoutParams(lp);
@@ -841,6 +849,7 @@ final class PokeZHudOverlay {
             glp.setMarginStart(dp(6));
             utilRow.addView(gearBtn, glp);
             pipRoot.addView(utilRow);
+            PokeZTheme.makeClickablesInteractive(pipRoot);
             lastPipShellState = 100;
             return;
         }
@@ -948,6 +957,7 @@ final class PokeZHudOverlay {
         expandedRow.addView(shell, shlp);
         expandedRow.addView(rightCol);
         pipRoot.addView(expandedRow);
+        PokeZTheme.makeClickablesInteractive(pipRoot);
     }
 
     private void updatePipMapHeader() {
@@ -1343,14 +1353,15 @@ final class PokeZHudOverlay {
     }
 
     private TextView actionPill(String label, int bg, int border, Runnable onTap) {
-        TextView tv = txt(label, 10, 0xffffffff, true);
+        TextView tv = txt(label, 12f, 0xffffffff, true);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(dp(9), dp(5), dp(9), dp(5));
-        tv.setBackground(boxBg(bg, border, border != 0 ? 1 : 0, 7));
+        tv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        tv.setBackground(boxBg(bg, border, border != 0 ? 1 : 0, 8));
+        PokeZTheme.applyTextShadow(activity, tv);
         if (onTap != null) {
             tv.setOnClickListener(v -> onTap.run());
         }
-        return tv;
+        return PokeZTheme.makeInteractive(tv);
     }
 
     private void renderBattleDock() {
@@ -1583,7 +1594,7 @@ final class PokeZHudOverlay {
             milp.setMarginEnd(dp(5));
             megaPill.addView(megaIc, milp);
             TextView megaTv = txt(megaArmed ? "MEGA ARMED" : "Mega Evolution",
-                    9f, megaArmed ? 0xfffef08a : 0xffffffff, true);
+                    10.5f, megaArmed ? 0xfffef08a : 0xffffffff, true);
             megaTv.setShadowLayer(2f, 0f, dp(1), 0xaa000000);
             megaPill.addView(megaTv);
             megaPill.setOnClickListener(v -> {
@@ -1688,6 +1699,7 @@ final class PokeZHudOverlay {
 
         battleRoot.addView(dock, new LinearLayout.LayoutParams(dockW, -2));
         battleRoot.setVisibility(View.VISIBLE);
+        PokeZTheme.makeClickablesInteractive(battleRoot);
         syncTouchable(battleRoot, true);
     }
 
@@ -1742,10 +1754,10 @@ final class PokeZHudOverlay {
             LinearLayout contentCol = new LinearLayout(activity);
             contentCol.setOrientation(LinearLayout.VERTICAL);
 
-            TextView nm = txt(mvName, 11f, 0xffffffff, true);
+            TextView nm = txt(mvName, 13f, 0xffffffff, true);
             nm.setSingleLine(true);
             nm.setEllipsize(TextUtils.TruncateAt.END);
-            nm.setShadowLayer(2f, 0f, dp(1), 0xbb000000);
+            PokeZTheme.applyTextShadow(activity, nm);
             contentCol.addView(nm);
 
             LinearLayout meta = new LinearLayout(activity);
@@ -2185,6 +2197,7 @@ final class PokeZHudOverlay {
             syncTouchable(xMenuRoot, false);
             return;
         }
+        boolean wasHidden = xMenuRoot.getVisibility() != View.VISIBLE;
 
         // Sheet 1 #02 & Sheet 4: Full-height docked right Classic Side Menu over 40% dimmed overworld scrim
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
@@ -2267,20 +2280,17 @@ final class PokeZHudOverlay {
             if (hostActions != null) hostActions.openMenuHub(3, true);
         });
         pcBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
-        pcBtn.setTextSize(11f);
         pcBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
         TextView wardBtn = actionPill("Wardrobe", KALOS_NAVY, 0xff3b82f6, () -> {
             PokeZCompanion.nativeUiAction(46);
             if (hostActions != null) hostActions.openWardrobe();
         });
         wardBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a8a, 0xff162954, 0xff60a5fa, 8));
-        wardBtn.setTextSize(11f);
         wardBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
         TextView pssBtn = actionPill("PSS", KALOS_NAVY, 0xfff59e0b, () -> {
             PokeZCompanion.nativeUiAction(48);
         });
         pssBtn.setBackground(PokeZTheme.glossButton(activity, 0xffb45309, 0xff78350f, 0xfffbbf24, 8));
-        pssBtn.setTextSize(11f);
         pssBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
         TextView hmBtn = actionPill(xMenuHmOpen ? "HM ▲" : "HM ▾",
                 xMenuHmOpen ? KALOS_BLUE : 0xff1e293b, 0xff38bdf8, () -> {
@@ -2289,7 +2299,6 @@ final class PokeZHudOverlay {
                 });
         hmBtn.setBackground(PokeZTheme.glossButton(activity,
                 xMenuHmOpen ? 0xff2563eb : 0xff1e3a8a, 0xff162954, 0xff38bdf8, 8));
-        hmBtn.setTextSize(11f);
         hmBtn.setPadding(dp(4), dp(10), dp(4), dp(10));
         utilRow.addView(pcBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -2324,8 +2333,8 @@ final class PokeZHudOverlay {
                         PokeZCompanion.nativeUseFieldMove(hmIds[idx]);
                         if (hmIds[idx] == 19) PokeZCompanion.nativeUiAction(41);
                     });
-                    b.setTextSize(9);
-                    b.setPadding(dp(3), dp(4), dp(3), dp(4));
+                    PokeZTheme.applyFont(activity, b, 10.5f, true);
+                    b.setPadding(dp(3), dp(5), dp(3), dp(5));
                     LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, -2, 1f);
                     if (c > 0) blp.setMarginStart(dp(3));
                     hmRow.addView(b, blp);
@@ -2342,7 +2351,7 @@ final class PokeZHudOverlay {
         TextView closeBtn = actionPill("Ⓑ  Close Menu", 0xff1e293b, 0x887dd3fc,
                 () -> PokeZCompanion.nativeUiAction(46));
         closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xff28426b, 0xff162742, 0x887dd3fc, 10));
-        closeBtn.setTextSize(13.5f);
+        PokeZTheme.applyFont(activity, closeBtn, 14f, true);
         closeBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
         clp.topMargin = dp(10);
@@ -2351,6 +2360,10 @@ final class PokeZHudOverlay {
         container.addView(drawer, new LinearLayout.LayoutParams(drawerW, -1));
         xMenuRoot.addView(container, new LinearLayout.LayoutParams(-1, -1));
         xMenuRoot.setVisibility(View.VISIBLE);
+        PokeZTheme.makeClickablesInteractive(xMenuRoot);
+        if (wasHidden) {
+            PokeZTheme.animateDrawerSlideIn(drawer);
+        }
         syncTouchable(xMenuRoot, true);
     }
 
@@ -2450,6 +2463,7 @@ final class PokeZHudOverlay {
 
         repelRoot.addView(pill);
         repelRoot.setVisibility(View.VISIBLE);
+        PokeZTheme.makeClickablesInteractive(repelRoot);
         syncTouchable(repelRoot, true);
     }
 
@@ -2540,6 +2554,9 @@ final class PokeZHudOverlay {
         }
         if (forceRender || rectChanged || touchChanged) {
             renderTownMapOverlay();
+            PokeZTheme.makeClickablesInteractive(townMapTopRoot);
+            PokeZTheme.makeClickablesInteractive(townMapRightRoot);
+            PokeZTheme.makeClickablesInteractive(townMapBottomRoot);
         }
     }
 
@@ -5502,6 +5519,8 @@ final class PokeZHudOverlay {
         outer.addView(card, clp);
 
         dialog.setContentView(outer);
+        PokeZTheme.applyTreeFont(activity, card);
+        PokeZTheme.makeClickablesInteractive(card);
         dialog.setOnKeyListener((d, code, event) -> {
             if (event.getAction() != KeyEvent.ACTION_UP) return false;
             if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK) {
@@ -5617,6 +5636,8 @@ final class PokeZHudOverlay {
         int cardW = Math.min(dp(780), Math.max(dp(300), screenW - dp(24)));
         outer.addView(card, new FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER_HORIZONTAL));
         dialog.setContentView(outer);
+        PokeZTheme.applyTreeFont(activity, card);
+        PokeZTheme.makeClickablesInteractive(card);
 
         Window w = dialog.getWindow();
         if (w != null) {

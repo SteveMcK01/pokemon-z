@@ -77,7 +77,7 @@ grep -qx 'lib/arm64-v8a/libzakuro_android.so' "$work/entries"
 if [[ -n "${LLVM_ZIP:-}" ]]; then
     grep -qx 'lib/arm64-v8a/libzakuro_llvm.so' "$work/entries"
 fi
-if grep '^assets/' "$work/entries" | grep -Ev '^assets/(licenses/[^/]+\.txt|llvm-include/[^/]+)$'; then
+if grep '^assets/' "$work/entries" | grep -Ev '^assets/(licenses/[^/]+\.txt|llvm-include/[^/]+|fonts/[^/]+\.ttf)$'; then
     echo 'Unexpected bundled assets' >&2; exit 1
 fi
 for library in libadrenotools.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do

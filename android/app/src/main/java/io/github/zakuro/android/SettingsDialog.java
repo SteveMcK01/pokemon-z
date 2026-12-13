@@ -547,6 +547,9 @@ final class SettingsDialog {
 
         styleTabs();
         fillRoot(rootRows);
+        PokeZTheme.applyTreeFont(activity, modal);
+        PokeZTheme.makeClickablesInteractive(modal);
+        PokeZTheme.animateDialogEnter(modal);
         focusFirst(rootRows);
     }
 
@@ -558,6 +561,8 @@ final class SettingsDialog {
         if (rootRows != null) {
             rootRows.removeAllViews();
             fillRoot(rootRows);
+            PokeZTheme.applyTreeFont(activity, rootRows);
+            PokeZTheme.makeClickablesInteractive(rootRows);
         }
     }
 
@@ -581,9 +586,11 @@ final class SettingsDialog {
     private TextView glassText(String msg, float sp, int color, boolean bold) {
         TextView tv = new TextView(activity);
         tv.setText(msg);
-        tv.setTextSize(sp);
         tv.setTextColor(color);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        PokeZTheme.applyFont(activity, tv, sp, bold);
+        if (bold && (color == 0xffffffff || color == 0xfff8fafc)) {
+            PokeZTheme.applyTextShadow(activity, tv);
+        }
         return tv;
     }
 
@@ -626,12 +633,8 @@ final class SettingsDialog {
         Switch sw = new Switch(activity);
         sw.setChecked(checked);
         sw.setEnabled(enabled);
-        sw.setThumbTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{0xffe0f2fe, 0xff94a3b8}));
-        sw.setTrackTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
-                new int[]{0xff0284c7, 0xff334155}));
+        PokeZTheme.styleKalosSwitch(activity, sw);
+        if (!enabled) sw.setAlpha(0.45f);
         return sw;
     }
 
@@ -1403,10 +1406,10 @@ final class SettingsDialog {
         return LosslessImport.ready(activity.getFilesDir()) ? "Shaders imported. They apply to every game with Frame generation on." : "Not imported yet. Copy Lossless.dll from your own Lossless Scaling folder to this device and choose it here. It is translated on the device and the app keeps no copy of the file.";
     }
     private Switch toggle(String label, boolean checked) {
-        Switch view = new Switch(activity); view.setText(label); view.setTextColor(p.ink); view.setTextSize(16);
+        Switch view = new Switch(activity); view.setText(label); view.setTextColor(p.ink);
+        PokeZTheme.applyFont(activity, view, 15f, false);
         view.setMinHeight(dp(56)); view.setPadding(dp(8), dp(8), dp(8), dp(8)); view.setChecked(checked); focusRing(view);
-        view.setThumbTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}}, new int[]{p.accent, p.muted}));
-        view.setTrackTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}}, new int[]{0x73000000 | (p.accent & 0xffffff), p.border})); return view;
+        PokeZTheme.styleKalosSwitch(activity, view); return view;
     }
     private static String label(GameSettings.Setting setting, String value) {
         return (setting.key.equals("layout") || setting.key.equals("background")) && value.equals("custom") ? "Custom" : label(value);

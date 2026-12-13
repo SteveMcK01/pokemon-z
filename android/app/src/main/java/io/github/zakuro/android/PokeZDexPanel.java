@@ -270,19 +270,24 @@ final class PokeZDexPanel {
     private TextView txt(String s, float sp, int color, boolean bold) {
         TextView tv = new TextView(activity);
         tv.setText(s);
-        tv.setTextSize(sp);
         tv.setTextColor(color);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        PokeZTheme.applyFont(activity, tv, sp, bold);
+        if (bold && sp >= 11.5f && (color & 0x00FFFFFF) == 0x00FFFFFF) {
+            PokeZTheme.applyTextShadow(activity, tv);
+        }
         return tv;
     }
 
     private TextView badge(String s, int color) {
-        TextView tv = txt(s, 9, 0xffffffff, true);
+        TextView tv = txt(s, 10.5f, 0xffffffff, true);
         tv.setPadding(dp(6), dp(2), dp(6), dp(2));
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(color);
-        d.setCornerRadius(dp(5));
-        tv.setBackground(d);
+        tv.setBackground(PokeZTheme.glossButton(
+                activity,
+                blendArgb(color, 0xffffffff, 0.14f),
+                blendArgb(color, 0xff000000, 0.24f),
+                0x55ffffff,
+                5));
+        PokeZTheme.applyTextShadow(activity, tv);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.setMarginEnd(dp(4));
         tv.setLayoutParams(lp);
@@ -290,7 +295,7 @@ final class PokeZDexPanel {
     }
 
     private TextView pillBtn(String s, int bg, int stroke, Runnable onClick) {
-        TextView tv = txt(s, 11, 0xffffffff, true);
+        TextView tv = txt(s, 12.5f, 0xffffffff, true);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(10), dp(7), dp(10), dp(7));
         GradientDrawable d = new GradientDrawable();
@@ -298,17 +303,19 @@ final class PokeZDexPanel {
         d.setCornerRadius(dp(8));
         d.setStroke(dp(1), stroke);
         tv.setBackground(d);
+        PokeZTheme.applyTextShadow(activity, tv);
         if (onClick != null) tv.setOnClickListener(v -> onClick.run());
-        return tv;
+        return PokeZTheme.makeInteractive(tv);
     }
 
     private TextView glossBtn(String s, int topC, int botC, int strokeC, Runnable onClick) {
-        TextView tv = txt(s, 11, 0xffffffff, true);
+        TextView tv = txt(s, 12.5f, 0xffffffff, true);
         tv.setGravity(Gravity.CENTER);
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         tv.setBackground(PokeZTheme.glossButton(activity, topC, botC, strokeC, 9));
+        PokeZTheme.applyTextShadow(activity, tv);
         if (onClick != null) tv.setOnClickListener(v -> onClick.run());
-        return tv;
+        return PokeZTheme.makeInteractive(tv);
     }
 
     private LinearLayout cardPanel(int padDp) {
@@ -531,7 +538,7 @@ final class PokeZDexPanel {
                     row.setPadding(dp(7), dp(6), dp(7), dp(6));
                     ImageView ic = PokeZSprites.pokemonIconView(activity, 0, 30, KALOS_BLUE);
                     row.addView(ic);
-                    TextView tv = txt("", 11.5f, 0xffffffff, false);
+                    TextView tv = txt("", 13f, 0xffffffff, false);
                     tv.setSingleLine(true);
                     tv.setEllipsize(TextUtils.TruncateAt.END);
                     row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -558,7 +565,7 @@ final class PokeZDexPanel {
                         sel ? KALOS_CYAN : 0xff1e293b, 1, 8));
                 PokeZSprites.bindPokemonIcon(vh.icon, sid, tc);
                 vh.label.setText(String.format(Locale.ROOT, " #%03d %s", sid, nm));
-                vh.label.setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                vh.label.setTypeface(PokeZTheme.font(activity, sel ? 800 : 600));
                 if (caught) {
                     vh.statusIcon.setVisibility(View.VISIBLE);
                     android.graphics.drawable.Drawable ballD = PokeZTheme.optionalResDrawable(activity, "pokeball_hd_4");
@@ -667,6 +674,8 @@ final class PokeZDexPanel {
         host.addView(columns, wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
                 : new LinearLayout.LayoutParams(-1, -2));
+        PokeZTheme.applyTreeFont(activity, host);
+        PokeZTheme.makeClickablesInteractive(host);
     }
 
     private void populateDetail(LinearLayout host, int sid) {
@@ -714,8 +723,8 @@ final class PokeZDexPanel {
                     focusedZone = null;
                     requestRender();
                 });
-        openEntryBtn.setTextSize(10.5f);
-        openEntryBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
+        PokeZTheme.applyFont(activity, openEntryBtn, 12f, true);
+        openEntryBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
         heroTop.addView(openEntryBtn);
         heroStage.addView(heroTop);
 
@@ -741,7 +750,7 @@ final class PokeZDexPanel {
                 activity, sid, activeForm, effectiveShiny, 142, yawDeg, tint);
         modelClickWrap.addView(model3dIv);
         TextView tapHint = txt(fullUnlocked ? "Tap 3D model for Full Entry" : "Tap 3D model for Seen Entry",
-                9.5f, 0xbb93c5fd, true);
+                11f, 0xbb93c5fd, true);
         tapHint.setGravity(Gravity.CENTER);
         tapHint.setPadding(0, dp(2), 0, dp(4));
         modelClickWrap.addView(tapHint);
@@ -811,8 +820,8 @@ final class PokeZDexPanel {
 
                 LinearLayout statsHdr = new LinearLayout(activity);
                 statsHdr.setGravity(Gravity.CENTER_VERTICAL);
-                statsHdr.addView(txt("Base Stats", 11.5f, KALOS_CYAN, true), new LinearLayout.LayoutParams(0, -2, 1f));
-                statsHdr.addView(txt("BST " + bst, 11f, 0xffffffff, true));
+                statsHdr.addView(txt("Base Stats", 13f, KALOS_CYAN, true), new LinearLayout.LayoutParams(0, -2, 1f));
+                statsHdr.addView(txt("BST " + bst, 12.5f, 0xffffffff, true));
                 statsCard.addView(statsHdr);
 
                 for (int idx : order) {
@@ -820,13 +829,13 @@ final class PokeZDexPanel {
                     LinearLayout sr = new LinearLayout(activity);
                     sr.setGravity(Gravity.CENTER_VERTICAL);
                     sr.setPadding(0, dp(3), 0, dp(2));
-                    TextView sl = txt(sNames[idx], 10.5f, 0xffcbd5e1, true);
-                    sr.addView(sl, new LinearLayout.LayoutParams(dp(58), -2));
-                    sr.addView(PokeZTheme.statBarView(activity, val, 180, barTop[idx], barBot[idx], 7),
-                            new LinearLayout.LayoutParams(0, dp(7), 1f));
-                    TextView sv = txt(String.valueOf(val), 10.5f, 0xffffffff, true);
+                    TextView sl = txt(sNames[idx], 12f, 0xffcbd5e1, true);
+                    sr.addView(sl, new LinearLayout.LayoutParams(dp(64), -2));
+                    sr.addView(PokeZTheme.statBarView(activity, val, 180, barTop[idx], barBot[idx], 8),
+                            new LinearLayout.LayoutParams(0, dp(8), 1f));
+                    TextView sv = txt(String.valueOf(val), 12f, 0xffffffff, true);
                     sv.setGravity(Gravity.END);
-                    sr.addView(sv, new LinearLayout.LayoutParams(dp(30), -2));
+                    sr.addView(sv, new LinearLayout.LayoutParams(dp(34), -2));
                     statsCard.addView(sr);
                 }
             }
@@ -874,27 +883,27 @@ final class PokeZDexPanel {
                 metaSb.append("Abilities: ").append(abList);
             }
             if (metaSb.length() > 0) {
-                TextView metaTv = txt(metaSb.toString(), 11f, 0xffbae6fd, false);
+                TextView metaTv = txt(metaSb.toString(), 12.5f, 0xffbae6fd, false);
                 metaTv.setPadding(0, dp(4), 0, 0);
                 loreCard.addView(metaTv);
             }
 
             if (!flavor.isEmpty()) {
-                TextView flTv = txt(flavor, 13f, 0xfff1f5f9, false);
+                TextView flTv = txt(flavor, 14f, 0xfff1f5f9, false);
                 flTv.setLineSpacing(dp(3), 1.0f);
-                flTv.setPadding(0, dp(5), 0, 0);
+                flTv.setPadding(0, dp(6), 0, 0);
                 loreCard.addView(flTv);
             } else {
                 TextView flTv = txt(String.format(Locale.ROOT,
                         "Catch Rate: %d · Egg Hatch: %d cycles", sp.optInt("catch_rate", 45), sp.optInt("hatch", 20)),
-                        12f, 0xffcbd5e1, false);
-                flTv.setPadding(0, dp(5), 0, 0);
+                        13f, 0xffcbd5e1, false);
+                flTv.setPadding(0, dp(6), 0, 0);
                 loreCard.addView(flTv);
             }
         } else {
             TextView flTv = txt(
                     "Unregistered Data — Catch " + name + " to unlock its Kalos Pokédex lore, height, weight, and abilities.",
-                    12f, 0xffcbd5e1, false);
+                    13.5f, 0xffcbd5e1, false);
             flTv.setLineSpacing(dp(3), 1.0f);
             flTv.setPadding(0, dp(6), 0, 0);
             loreCard.addView(flTv);
@@ -956,6 +965,8 @@ final class PokeZDexPanel {
             host.addView(loreCard, lcp);
             host.addView(habCard, hcp);
         }
+        PokeZTheme.applyTreeFont(activity, host);
+        PokeZTheme.makeClickablesInteractive(host);
     }
 
     private void renderEntrySummary(LinearLayout host, boolean wide, List<JSONObject> navPool) {
@@ -996,7 +1007,6 @@ final class PokeZDexPanel {
             entrySummaryMode = false;
             requestRender();
         });
-        backDexBtn.setTextSize(12);
         topHdr.addView(backDexBtn);
 
         TextView idNameTv = txt(String.format(Locale.ROOT, "  #%03d %s ", sid, name), 19, 0xffffffff, true);
@@ -1343,10 +1353,10 @@ final class PokeZDexPanel {
         hdrRow.setGravity(Gravity.CENTER_VERTICAL);
         hdrRow.setBackgroundColor(0xcc0e2240);
         hdrRow.setPadding(dp(10), dp(6), dp(10), dp(6));
-        hdrRow.addView(txt("Location", 10.5f, 0xff93c5fd, true), new LinearLayout.LayoutParams(0, -2, 1.15f));
-        hdrRow.addView(txt("Method", 10.5f, 0xff93c5fd, true), new LinearLayout.LayoutParams(0, -2, 1.35f));
-        hdrRow.addView(txt("Lv.", 10.5f, 0xff93c5fd, true), new LinearLayout.LayoutParams(dp(56), -2));
-        TextView chHdr = txt("Chance", 10.5f, 0xff93c5fd, true);
+        hdrRow.addView(txt("Location", 11.5f, 0xff93c5fd, true), new LinearLayout.LayoutParams(0, -2, 1.15f));
+        hdrRow.addView(txt("Method", 11.5f, 0xff93c5fd, true), new LinearLayout.LayoutParams(0, -2, 1.35f));
+        hdrRow.addView(txt("Lv.", 11.5f, 0xff93c5fd, true), new LinearLayout.LayoutParams(dp(56), -2));
+        TextView chHdr = txt("Chance", 11.5f, 0xff93c5fd, true);
         chHdr.setGravity(Gravity.END);
         hdrRow.addView(chHdr, new LinearLayout.LayoutParams(dp(56), -2));
         tableBox.addView(hdrRow);
@@ -1472,6 +1482,8 @@ final class PokeZDexPanel {
         host.addView(split, wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
                 : new LinearLayout.LayoutParams(-1, -2));
+        PokeZTheme.applyTreeFont(activity, host);
+        PokeZTheme.makeClickablesInteractive(host);
     }
 
     private LinearLayout buildEvolutionNode(int sid, boolean isCurrent) {

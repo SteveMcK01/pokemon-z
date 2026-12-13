@@ -458,6 +458,9 @@ final class PokeZFashionDialog {
         });
         dialog.show();
         PokeZTheme.applyFullscreenWindow(dialog.getWindow(), PokeZTheme.BG_CANVAS);
+        PokeZTheme.applyTreeFont(activity, root);
+        PokeZTheme.makeClickablesInteractive(root);
+        PokeZTheme.animateDialogEnter(root);
 
         renderVisualsCardOnly();
         refreshSnapshot();
@@ -510,6 +513,8 @@ final class PokeZFashionDialog {
     private void renderVisualsCardOnly() {
         bodyHost.removeAllViews();
         addVisualsAndTextureCard();
+        PokeZTheme.applyTreeFont(activity, bodyHost);
+        PokeZTheme.makeClickablesInteractive(bodyHost);
     }
 
     private void renderAll() {
@@ -537,6 +542,8 @@ final class PokeZFashionDialog {
         }
 
         addVisualsAndTextureCard();
+        PokeZTheme.applyTreeFont(activity, bodyHost);
+        PokeZTheme.makeClickablesInteractive(bodyHost);
     }
 
     private void addPresetsCard() {

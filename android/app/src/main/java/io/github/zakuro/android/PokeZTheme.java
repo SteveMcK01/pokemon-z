@@ -23,24 +23,35 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 /**
  * Pure-Android Canvas/GradientDrawable visual theme & crisp vector icon kit for Pokémon Z.
@@ -88,8 +99,304 @@ final class PokeZTheme {
 
     private static final Map<String, Bitmap> RES_BMP_CACHE = new HashMap<>();
     private static final Set<String> RES_BMP_MISSING = new HashSet<>();
+    private static final Set<View> INTERACTIVE_VIEWS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private static volatile boolean FONTS_INIT = false;
+    private static Typeface FONT_MEDIUM = null;
+    private static Typeface FONT_BOLD = null;
+    private static Typeface FONT_EXTRABOLD = null;
+
+    interface ChoiceCallback {
+        void onPick(int index);
+    }
 
     private PokeZTheme() {}
+
+    static boolean isLargeFoldScreen(Context ctx) {
+        return ctx != null && ctx.getResources().getConfiguration().smallestScreenWidthDp >= 580;
+    }
+
+    static Typeface font(Context ctx, int weight) {
+        if (!FONTS_INIT && ctx != null) {
+            synchronized (PokeZTheme.class) {
+                if (!FONTS_INIT) {
+                    try {
+                        FONT_MEDIUM = new Typeface.Builder(ctx.getAssets(), "fonts/Nunito-Variable.ttf")
+                                .setFontVariationSettings("'wght' 600")
+                                .build();
+                        FONT_BOLD = new Typeface.Builder(ctx.getAssets(), "fonts/Nunito-Variable.ttf")
+                                .setFontVariationSettings("'wght' 750")
+                                .build();
+                        FONT_EXTRABOLD = new Typeface.Builder(ctx.getAssets(), "fonts/Nunito-Variable.ttf")
+                                .setFontVariationSettings("'wght' 850")
+                                .build();
+                    } catch (Throwable ignored) {
+                        FONT_MEDIUM = null;
+                        FONT_BOLD = null;
+                        FONT_EXTRABOLD = null;
+                    }
+                    FONTS_INIT = true;
+                }
+            }
+        }
+        if (weight >= 800 && FONT_EXTRABOLD != null) return FONT_EXTRABOLD;
+        if (weight >= 700 && FONT_BOLD != null) return FONT_BOLD;
+        if (FONT_MEDIUM != null) return FONT_MEDIUM;
+        return weight >= 700 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT;
+    }
+
+    static float scaleSp(Context ctx, float baseSp) {
+        if (baseSp < 8f) return baseSp;
+        if (isLargeFoldScreen(ctx)) {
+            if (baseSp <= 11.5f) return Math.max(11.5f, baseSp * 1.18f);
+            if (baseSp <= 15.0f) return baseSp * 1.12f;
+            return baseSp * 1.05f;
+        }
+        return Math.max(10.5f, baseSp);
+    }
+
+    static void applyFont(Context ctx, TextView tv, float sp, boolean bold) {
+        if (tv == null) return;
+        float scaled = scaleSp(ctx, sp);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, scaled);
+        int w = bold ? (scaled >= 16f ? 850 : 750) : 600;
+        tv.setTypeface(font(ctx, w));
+        tv.setFontFeatureSettings("tnum");
+    }
+
+    static void applyTextShadow(Context ctx, TextView tv) {
+        if (ctx == null || tv == null) return;
+        float d = ctx.getResources().getDisplayMetrics().density;
+        tv.setShadowLayer(Math.max(1.5f, 1.5f * d), 0f, Math.max(1f, 1.0f * d), 0xb8040914);
+    }
+
+    static void applyTreeFont(Context ctx, View root) {
+        if (ctx == null || root == null) return;
+        if (root instanceof TextView) {
+            TextView tv = (TextView) root;
+            Typeface cur = tv.getTypeface();
+            boolean bold = cur != null && cur.isBold();
+            boolean italic = cur != null && cur.isItalic();
+            float dens = Math.max(1f, ctx.getResources().getDisplayMetrics().scaledDensity);
+            float sp = tv.getTextSize() / dens;
+            Typeface target = font(ctx, bold ? (sp >= 15f ? 850 : 750) : 600);
+            if (italic) {
+                target = Typeface.create(target, Typeface.ITALIC);
+            }
+            tv.setTypeface(target);
+            tv.setFontFeatureSettings("tnum");
+        } else if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                applyTreeFont(ctx, vg.getChildAt(i));
+            }
+        }
+    }
+
+    static <T extends View> T makeInteractive(T v) {
+        if (v == null || v instanceof EditText || v instanceof SeekBar || v instanceof Switch) {
+            return v;
+        }
+        if (!INTERACTIVE_VIEWS.add(v)) {
+            return v;
+        }
+        v.setOnTouchListener((view, ev) -> {
+            if (!view.isEnabled()) return false;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                view.animate().cancel();
+                view.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.90f).setDuration(60).start();
+                try {
+                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                } catch (Throwable ignored) {
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                view.animate().cancel();
+                view.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(110).start();
+            }
+            return false;
+        });
+        return v;
+    }
+
+    static void makeClickablesInteractive(View root) {
+        if (root == null || root instanceof EditText || root instanceof SeekBar || root instanceof Switch) {
+            return;
+        }
+        if (root.hasOnClickListeners()) {
+            makeInteractive(root);
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                makeClickablesInteractive(vg.getChildAt(i));
+            }
+        }
+    }
+
+    static void animateDialogEnter(View v) {
+        if (v == null) return;
+        v.setAlpha(0f);
+        v.setScaleX(0.97f);
+        v.setScaleY(0.97f);
+        v.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(140)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+    }
+
+    static void animateDrawerSlideIn(View v) {
+        if (v == null || v.getContext() == null) return;
+        v.setAlpha(0f);
+        v.setTranslationX(dp(v.getContext(), 64));
+        v.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(150)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+    }
+
+    static Drawable kalosBackdrop(Context ctx, int topColor, int botColor, int accentColor) {
+        return new KalosBackdropDrawable(ctx.getResources().getDisplayMetrics().density, topColor, botColor, accentColor);
+    }
+
+    static void styleKalosSwitch(Context ctx, Switch sw) {
+        if (ctx == null || sw == null) return;
+        float d = ctx.getResources().getDisplayMetrics().density;
+        int trackW = Math.round(44 * d);
+        int trackH = Math.round(24 * d);
+        int thumbSz = Math.round(20 * d);
+
+        GradientDrawable trackOn = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xff0ea5e9, 0xff0284c7});
+        trackOn.setCornerRadius(trackH * 0.5f);
+        trackOn.setStroke(Math.max(1, Math.round(1.2f * d)), 0xff7dd3fc);
+        trackOn.setSize(trackW, trackH);
+
+        GradientDrawable trackOff = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xff1e293b, 0xff0f172a});
+        trackOff.setCornerRadius(trackH * 0.5f);
+        trackOff.setStroke(Math.max(1, Math.round(1.2f * d)), 0xff475569);
+        trackOff.setSize(trackW, trackH);
+
+        StateListDrawable track = new StateListDrawable();
+        track.addState(new int[]{android.R.attr.state_checked}, trackOn);
+        track.addState(new int[]{}, trackOff);
+
+        GradientDrawable thumbOn = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xffffffff, 0xffe0f2fe});
+        thumbOn.setShape(GradientDrawable.OVAL);
+        thumbOn.setStroke(Math.max(1, Math.round(1.4f * d)), 0xff38bdf8);
+        thumbOn.setSize(thumbSz, thumbSz);
+
+        GradientDrawable thumbOff = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xffcbd5e1, 0xff94a3b8});
+        thumbOff.setShape(GradientDrawable.OVAL);
+        thumbOff.setStroke(Math.max(1, Math.round(1f * d)), 0xff475569);
+        thumbOff.setSize(thumbSz, thumbSz);
+
+        StateListDrawable thumb = new StateListDrawable();
+        thumb.addState(new int[]{android.R.attr.state_checked}, thumbOn);
+        thumb.addState(new int[]{}, thumbOff);
+
+        sw.setTrackDrawable(track);
+        sw.setThumbDrawable(thumb);
+        sw.setShowText(false);
+    }
+
+    static Dialog showKalosChoiceDialog(
+            Activity activity, String title, String subtitle, String[] items, int checkedIndex, ChoiceCallback onPick) {
+        Dialog dlg = new Dialog(activity);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(activity, 18), dp(activity, 16), dp(activity, 18), dp(activity, 14));
+        root.setBackground(glassPanel(activity, 0xf6132544, 0xfa091426, 0x9938bdf8, 1, 14));
+
+        TextView titleTv = new TextView(activity);
+        titleTv.setText(title);
+        titleTv.setTextColor(0xfff8fafc);
+        applyFont(activity, titleTv, 16f, true);
+        applyTextShadow(activity, titleTv);
+        root.addView(titleTv);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subTv = new TextView(activity);
+            subTv.setText(subtitle);
+            subTv.setTextColor(0xff93c5fd);
+            applyFont(activity, subTv, 12f, false);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
+            slp.topMargin = dp(activity, 2);
+            root.addView(subTv, slp);
+        }
+
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setVerticalFadingEdgeEnabled(true);
+        LinearLayout listCol = new LinearLayout(activity);
+        listCol.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(listCol);
+
+        for (int i = 0; i < items.length; i++) {
+            final int idx = i;
+            boolean active = (i == checkedIndex);
+            TextView row = new TextView(activity);
+            row.setText(active ? "✓  " + items[i] : items[i]);
+            row.setTextColor(active ? 0xffffffff : 0xffe2e8f0);
+            applyFont(activity, row, 13.5f, active);
+            if (active) applyTextShadow(activity, row);
+            row.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+            row.setBackground(active
+                    ? glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff7dd3fc, 9)
+                    : glossButton(activity, 0xff182e52, 0xff11213d, 0x66475569, 9));
+            makeInteractive(row);
+            row.setOnClickListener(v -> {
+                dlg.dismiss();
+                if (onPick != null) onPick.onPick(idx);
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            rlp.bottomMargin = dp(activity, 6);
+            listCol.addView(row, rlp);
+        }
+
+        int maxH = Math.round(activity.getResources().getDisplayMetrics().heightPixels * 0.58f);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(-1, items.length > 8 ? maxH : -2);
+        scLp.topMargin = dp(activity, 12);
+        root.addView(scroll, scLp);
+
+        TextView cancelBtn = new TextView(activity);
+        cancelBtn.setText("CANCEL");
+        cancelBtn.setTextColor(0xffe2e8f0);
+        cancelBtn.setGravity(Gravity.CENTER);
+        applyFont(activity, cancelBtn, 12.5f, true);
+        applyTextShadow(activity, cancelBtn);
+        cancelBtn.setPadding(dp(activity, 14), dp(activity, 9), dp(activity, 14), dp(activity, 9));
+        cancelBtn.setBackground(glossButton(activity, 0xff334155, 0xff1e293b, 0xff64748b, 9));
+        makeInteractive(cancelBtn);
+        cancelBtn.setOnClickListener(v -> dlg.dismiss());
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.topMargin = dp(activity, 8);
+        root.addView(cancelBtn, clp);
+
+        dlg.setContentView(root);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int dlgW = Math.min(dp(activity, 460), Math.round(activity.getResources().getDisplayMetrics().widthPixels * 0.88f));
+            w.setLayout(dlgW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        }
+        dlg.show();
+        animateDialogEnter(root);
+        return dlg;
+    }
 
     static Drawable optionalResDrawable(Context ctx, String name) {
         if (ctx == null || name == null || name.isEmpty()) return null;
@@ -128,7 +435,7 @@ final class PokeZTheme {
         return Math.round(v * ctx.getResources().getDisplayMetrics().density);
     }
 
-    static GradientDrawable glassPanel(Context ctx, int topColor, int botColor, int strokeColor, int strokeDp, int radiusDp) {
+    static Drawable glassPanel(Context ctx, int topColor, int botColor, int strokeColor, int strokeDp, int radiusDp) {
         GradientDrawable d = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{topColor, botColor});
@@ -136,16 +443,33 @@ final class PokeZTheme {
         if (strokeDp > 0) {
             d.setStroke(dp(ctx, strokeDp), strokeColor);
         }
-        return d;
+        if (radiusDp < 6) {
+            return d;
+        }
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x1effffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, Math.max(1, radiusDp - 1)));
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{d, sheen});
+        int ins = Math.max(1, dp(ctx, Math.max(1, strokeDp)));
+        ld.setLayerInset(1, ins, ins, ins, dp(ctx, 18));
+        return ld;
     }
 
-    static GradientDrawable glossButton(Context ctx, int brightTop, int darkBot, int strokeColor, int radiusDp) {
+    static Drawable glossButton(Context ctx, int brightTop, int darkBot, int strokeColor, int radiusDp) {
         GradientDrawable d = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{brightTop, darkBot});
         d.setCornerRadius(dp(ctx, radiusDp));
-        d.setStroke(dp(ctx, 1), strokeColor);
-        return d;
+        d.setStroke(Math.max(1, dp(ctx, 1.1f)), strokeColor);
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x38ffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, Math.max(1, radiusDp - 1)));
+        LayerDrawable ld = new LayerDrawable(new Drawable[]{d, sheen});
+        int ins = Math.max(1, dp(ctx, 1));
+        ld.setLayerInset(1, ins, ins, ins, dp(ctx, 12));
+        return ld;
     }
 
     static GradientDrawable lightBevelButton(Context ctx, int topColor, int botColor, int strokeColor, int radiusDp) {
@@ -422,6 +746,8 @@ final class PokeZTheme {
     }
 
     static Dialog createFullscreenDialog(Activity activity, View content, int bgColor) {
+        applyTreeFont(activity, content);
+        makeClickablesInteractive(content);
         Dialog d = new Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         d.setContentView(content, new ViewGroup.LayoutParams(
@@ -468,7 +794,11 @@ final class PokeZTheme {
         View fill = new View(ctx);
         GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{topColor, botColor});
         fd.setCornerRadius(dp(ctx, heightDp));
-        fill.setBackground(fd);
+        GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x55ffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, heightDp));
+        LayerDrawable fld = new LayerDrawable(new Drawable[]{fd, sheen});
+        fld.setLayerInset(1, 0, 0, 0, Math.max(1, hPx / 2));
+        fill.setBackground(fld);
         track.addView(fill, new LinearLayout.LayoutParams(0, hPx, frac));
         if (frac < 1f) {
             track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - frac));
@@ -487,7 +817,11 @@ final class PokeZTheme {
         View fill = new View(ctx);
         GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xff0284c7, 0xff38bdf8});
         fd.setCornerRadius(dp(ctx, heightDp));
-        fill.setBackground(fd);
+        GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x4cffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, heightDp));
+        LayerDrawable fld = new LayerDrawable(new Drawable[]{fd, sheen});
+        fld.setLayerInset(1, 0, 0, 0, Math.max(1, hPx / 2));
+        fill.setBackground(fld);
         track.addView(fill, new LinearLayout.LayoutParams(0, hPx, clamped));
         if (clamped < 1f) {
             track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - clamped));
@@ -506,7 +840,11 @@ final class PokeZTheme {
         View fill = new View(ctx);
         GradientDrawable fd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xffdb2777, 0xfff472b6});
         fd.setCornerRadius(dp(ctx, heightDp));
-        fill.setBackground(fd);
+        GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x4cffffff, 0x00ffffff});
+        sheen.setCornerRadius(dp(ctx, heightDp));
+        LayerDrawable fld = new LayerDrawable(new Drawable[]{fd, sheen});
+        fld.setLayerInset(1, 0, 0, 0, Math.max(1, hPx / 2));
+        fill.setBackground(fld);
         track.addView(fill, new LinearLayout.LayoutParams(0, hPx, clamped));
         if (clamped < 1f) {
             track.addView(new View(ctx), new LinearLayout.LayoutParams(0, hPx, 1f - clamped));
@@ -2881,6 +3219,66 @@ final class PokeZTheme {
                     new int[]{0x00040914, 0xc8040914}, null, Shader.TileMode.CLAMP));
             canvas.drawRect(0, h * 0.55f, w, h, paint);
             paint.setShader(null);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(ColorFilter colorFilter) {}
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
+    }
+
+    private static final class KalosBackdropDrawable extends Drawable {
+        private final float density;
+        private final int topColor;
+        private final int botColor;
+        private final int accentColor;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        KalosBackdropDrawable(float density, int topColor, int botColor, int accentColor) {
+            this.density = density;
+            this.topColor = topColor;
+            this.botColor = botColor;
+            this.accentColor = accentColor;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            if (w <= 0f || h <= 0f) return;
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(0, 0, 0, h,
+                    new int[]{topColor, botColor}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Soft top-right radial halo
+            int glowCol = (accentColor & 0x00FFFFFF) | 0x22000000;
+            paint.setShader(new RadialGradient(w * 0.85f, h * 0.12f, Math.max(w, h) * 0.55f,
+                    new int[]{glowCol, 0x00000000}, null, Shader.TileMode.CLAMP));
+            canvas.drawRect(b, paint);
+            paint.setShader(null);
+
+            // Subtle Kalos diagonal tech lattice
+            float step = Math.max(22f, 26f * density);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(0.8f, 0.8f * density));
+            paint.setColor(0x0a7dd3fc);
+            for (float x = -h; x < w + h; x += step) {
+                canvas.drawLine(x, 0, x + h * 0.55f, h, paint);
+            }
+
+            // Faint stylized Poké Ball watermark in lower-right
+            float pr = Math.min(w, h) * 0.28f;
+            float cx = w * 0.88f;
+            float cy = h * 0.86f;
+            paint.setColor(0x0bffffff);
+            paint.setStrokeWidth(Math.max(3f, 5f * density));
+            canvas.drawCircle(cx, cy, pr, paint);
+            canvas.drawCircle(cx, cy, pr * 0.30f, paint);
+            canvas.drawLine(cx - pr, cy, cx - pr * 0.30f, cy, paint);
+            canvas.drawLine(cx + pr * 0.30f, cy, cx + pr, cy, paint);
         }
 
         @Override public void setAlpha(int alpha) {}
