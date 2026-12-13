@@ -11,6 +11,7 @@ import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import org.json.JSONArray;
@@ -46,6 +47,9 @@ final class PokeZMapView extends View {
         0xffbae6fd, // 16 Ice / Snow
         0xff64748b, // 17 Stairs / Rail
         0xffef4444, // 18 PC / Mart / Special
+        0xff4b6b4f, // 19 Building Lawn
+        0xff92400e, // 20 Wooden Bridge / Elevated Path
+        0xffa8a29e, // 21 Town Bench / Street Prop
     };
 
     private static final int BIOME_OUTDOOR = 0;
@@ -136,10 +140,10 @@ final class PokeZMapView extends View {
         pathPaint.setColor(0xfffacc15);
         pathPaint.setStrokeWidth(dp(2));
         pathPaint.setPathEffect(new DashPathEffect(new float[]{dp(6), dp(4)}, 0));
-        tilePaint.setFilterBitmap(false);
+        tilePaint.setFilterBitmap(true);
         tilePaint.setAntiAlias(false);
-        tilePaint.setDither(false);
-        this.zoom = dp(14);
+        tilePaint.setDither(true);
+        this.zoom = dp(24);
     }
 
     private void ensureAtlases() {
@@ -172,6 +176,24 @@ final class PokeZMapView extends View {
         c.drawBitmap(bmp, tmpSrc, tmpRect, p);
     }
 
+    private void drawAtlasQuadrant(Canvas c, Bitmap bmp, int cols, int rows, int col, int row,
+            int worldX, int worldY, float l, float t, float r, float b, Paint p) {
+        if (bmp == null) return;
+        int cw = bmp.getWidth() / cols;
+        int ch = bmp.getHeight() / rows;
+        int cellL = col * cw + 2;
+        int cellT = row * ch + 2;
+        int qw = (cw - 4) / 2;
+        int qh = (ch - 4) / 2;
+        int qx = worldX & 1;
+        int qy = worldY & 1;
+        int sl = cellL + qx * qw;
+        int st = cellT + qy * qh;
+        tmpSrc.set(sl, st, sl + qw, st + qh);
+        tmpRect.set(l, t, r, b);
+        c.drawBitmap(bmp, tmpSrc, tmpRect, p);
+    }
+
     private float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
     }
@@ -183,7 +205,7 @@ final class PokeZMapView extends View {
     void setMiniMode(boolean mini) {
         this.miniMode = mini;
         if (mini) {
-            this.zoom = dp(9);
+            this.zoom = dp(15);
             this.panX = 0f;
             this.panY = 0f;
             this.initializedCenter = true;
@@ -200,7 +222,7 @@ final class PokeZMapView extends View {
     }
 
     void zoomBy(float factor) {
-        zoom = Math.max(dp(4), Math.min(dp(32), zoom * factor));
+        zoom = Math.max(dp(8), Math.min(dp(48), zoom * factor));
         invalidate();
     }
 
@@ -243,7 +265,7 @@ final class PokeZMapView extends View {
         invalidate();
     }
 
-    private void classifyZoneBiome(String rawName) {
+    private void classifyZoneBiome(String rawName, boolean forceIndoor) {
         zoneName = rawName == null ? "" : rawName;
         String lower = zoneName.toLowerCase(Locale.ROOT);
         isWoodIndoor = containsAny(lower, "house", "home", "room", "cafe", "café", "hotel", "salon", "boutique");
@@ -251,7 +273,7 @@ final class PokeZMapView extends View {
 
         if (containsAny(lower, "lab", "power plant", "factory", "team flare")) {
             zoneBiome = BIOME_LAB;
-        } else if (containsAny(lower, "center", "mart", "boutique", "house", "home", "room", "1f", "2f",
+        } else if (forceIndoor || containsAny(lower, "center", "mart", "boutique", "house", "home", "room", "1f", "2f",
                 "b1", "f1", "f2", "floor", "gym", "salon", "cafe", "café", "hotel", "studio", "gate",
                 "castle", "palace", "hall", "museum", "library", "office", "restaurant", "shop",
                 "emporium", "maison", "institute", "station", "inside", "interior")) {
@@ -293,7 +315,7 @@ final class PokeZMapView extends View {
             invalidate();
             return;
         }
-        classifyZoneBiome(map.optString("name", ""));
+        classifyZoneBiome(map.optString("name", ""), map.optBoolean("is_indoor", false));
         originX = map.optInt("origin_x");
         originY = map.optInt("origin_y");
         mapW = Math.max(0, map.optInt("width"));
@@ -351,8 +373,9 @@ final class PokeZMapView extends View {
                         "NPC", npc.optString("kind", "NPC") + " #" + npc.optInt("script"), 0xffcbd5e1));
             }
         }
+        Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
         if (!initializedCenter) {
-            zoom = dp(miniMode ? 9 : 14);
+            zoom = dp(miniMode ? 15 : 24);
             panX = 0f;
             panY = 0f;
             initializedCenter = true;
@@ -395,35 +418,60 @@ final class PokeZMapView extends View {
     }
 
     private void drawTerrainTile(Canvas canvas, int x, int y, int tid, float l, float t, float r, float b) {
+        int wx = originX + x;
+        int wy = originY + y;
         if (bmpTerrainA != null && bmpTerrainB != null) {
             Bitmap sheet = bmpTerrainA;
             int col = 0;
             int row = 0;
             boolean flipV = false;
+            boolean quadrant = false;
+            boolean drawBenchProp = false;
             switch (tid) {
                 case 1:
+                case 21:
+                    drawBenchProp = (tid == 21);
                     if (zoneBiome == BIOME_LAB) {
                         sheet = bmpTerrainB; col = 1; row = 3; // Metal grate/lab
                     } else if (zoneBiome == BIOME_INDOOR) {
                         if (isWoodIndoor) {
                             sheet = bmpTerrainB; col = 2; row = 3; // Wooden floor
+                            quadrant = true;
                         } else {
                             col = 3; row = 3; // Indoor checkered tile
+                            quadrant = true;
                         }
                     } else if (zoneBiome == BIOME_CAVE) {
                         col = 3; row = 2; // Cave rock floor
+                        quadrant = true;
                     } else if (zoneBiome == BIOME_SNOW) {
                         col = 1; row = 3; // Snow
-                    } else if (isWaterBridgeTile(x, y)) {
+                        quadrant = true;
+                    } else if (!drawBenchProp && isWaterBridgeTile(x, y)) {
                         sheet = bmpTerrainB; col = 1; row = 0; // Wooden bridge
                     } else if (zoneBiome == BIOME_AUTUMN) {
                         sheet = bmpTerrainB;
                         col = isMarshZone ? 0 : 2;
                         row = isMarshZone ? 2 : 1; // Marsh/puddle or Autumn leaves
+                        quadrant = true;
                     } else if (zoneBiome == BIOME_TOWN) {
                         col = 1; row = 0; // Cobblestone
+                        quadrant = true;
                     } else {
                         col = 0; row = 0; // Lush green grass
+                        quadrant = true;
+                    }
+                    break;
+                case 19:
+                    col = 0; row = 0; // Building lawn grass
+                    quadrant = true;
+                    break;
+                case 20:
+                    if (zoneBiome == BIOME_TOWN) {
+                        col = 1; row = 0; // Elevated town stone path
+                        quadrant = true;
+                    } else {
+                        sheet = bmpTerrainB; col = 1; row = 0; // Wooden bridge
                     }
                     break;
                 case 2:
@@ -431,16 +479,18 @@ final class PokeZMapView extends View {
                         sheet = bmpTerrainB; col = 3; row = 2; // Indoor dark boundary wall
                     } else if (zoneBiome == BIOME_CAVE || zoneBiome == BIOME_SNOW) {
                         sheet = bmpTerrainB; col = 2; row = 0; // Cliff rock
+                        quadrant = true;
                     } else if (zoneBiome == BIOME_AUTUMN) {
                         sheet = bmpTerrainB; col = 3; row = 1; // Autumn trees
-                    } else if (zoneBiome == BIOME_TOWN) {
-                        sheet = bmpTerrainB; col = 3; row = 0; // Hedge maze
+                        quadrant = true;
                     } else {
-                        col = 2; row = 0; // Dense trees
+                        col = 2; row = 0; // Dense lush trees (used for towns & routes alike)
+                        quadrant = true;
                     }
                     break;
                 case 3:
                     col = 3; row = 0; // Tall grass
+                    quadrant = true;
                     break;
                 case 4:
                     if (isMarshZone) {
@@ -448,6 +498,7 @@ final class PokeZMapView extends View {
                     } else {
                         col = 0; row = 1; // Deep / very tall grass
                     }
+                    quadrant = true;
                     break;
                 case 5:
                     col = 1; row = 1; // Yellow flowers
@@ -460,6 +511,7 @@ final class PokeZMapView extends View {
                     break;
                 case 8:
                     col = 0; row = 2; // Water / Surf
+                    quadrant = true;
                     break;
                 case 9:
                     col = 1; row = 2; // Waterfall
@@ -479,15 +531,18 @@ final class PokeZMapView extends View {
                     break;
                 case 14:
                     col = 3; row = 2; // Cave rock floor
+                    quadrant = true;
                     break;
                 case 15:
                     col = 0; row = 3; // Sand
+                    quadrant = true;
                     break;
                 case 16:
                     if (zoneBiome == BIOME_CAVE) {
                         sheet = bmpTerrainB; col = 1; row = 2; // Ice sheet
                     } else {
                         col = 1; row = 3; // Snow
+                        quadrant = true;
                     }
                     break;
                 case 17:
@@ -502,6 +557,7 @@ final class PokeZMapView extends View {
                     break;
                 default:
                     sheet = bmpTerrainB; col = 0; row = 0; // Dirt
+                    quadrant = true;
                     break;
             }
             if (flipV) {
@@ -509,8 +565,22 @@ final class PokeZMapView extends View {
                 canvas.scale(1f, -1f, (l + r) * 0.5f, (t + b) * 0.5f);
                 drawAtlasCell(canvas, sheet, 4, 4, col, row, l, t, r, b, 2, tilePaint);
                 canvas.restore();
+            } else if (quadrant) {
+                drawAtlasQuadrant(canvas, sheet, 4, 4, col, row, wx, wy, l, t, r, b, tilePaint);
             } else {
                 drawAtlasCell(canvas, sheet, 4, 4, col, row, l, t, r, b, 2, tilePaint);
+            }
+            if (drawBenchProp) {
+                float pw = (r - l) * 0.64f;
+                float ph = (b - t) * 0.34f;
+                float cx = (l + r) * 0.5f;
+                float cy = (t + b) * 0.5f;
+                tmpRect.set(cx - pw * 0.5f, cy - ph * 0.5f, cx + pw * 0.5f, cy + ph * 0.5f);
+                fillPaint.setColor(0xff92400e);
+                canvas.drawRoundRect(tmpRect, Math.max(2f, ph * 0.25f), Math.max(2f, ph * 0.25f), fillPaint);
+                strokePaint.setColor(0xff451a03);
+                strokePaint.setStrokeWidth(Math.max(1f, zoom * 0.06f));
+                canvas.drawRoundRect(tmpRect, Math.max(2f, ph * 0.25f), Math.max(2f, ph * 0.25f), strokePaint);
             }
             return;
         }
@@ -607,12 +677,12 @@ final class PokeZMapView extends View {
             }
         }
 
-        // Pass 3: Buildings, Exits, Trainers, Items & NPCs
+        // Pass 3: Buildings, Exits, Trainers, Items & NPCs (pois pre-sorted by Y for painter's overlap)
         float rad = Math.max(dp(3), zoom * 0.34f);
-        float bldgSize = Math.min(dp(54), Math.max(dp(miniMode ? 18 : 22), zoom * 2.3f));
-        float pinSize = Math.max(dp(miniMode ? 13 : 16), zoom * 1.15f);
-        float itemSize = Math.max(dp(miniMode ? 11 : 14), zoom * 0.95f);
-        float exitSize = Math.max(dp(miniMode ? 12 : 15), zoom * 1.05f);
+        float bldgSize = Math.min(dp(miniMode ? 52 : 88), Math.max(dp(miniMode ? 28 : 42), zoom * 2.8f));
+        float pinSize = Math.max(dp(miniMode ? 15 : 20), zoom * 1.05f);
+        float itemSize = Math.max(dp(miniMode ? 13 : 16), zoom * 0.85f);
+        float exitSize = Math.max(dp(miniMode ? 14 : 18), zoom * 0.92f);
         boolean indoorMap = zoneBiome == BIOME_INDOOR || zoneBiome == BIOME_LAB;
 
         for (Poi poi : pois) {
@@ -643,8 +713,8 @@ final class PokeZMapView extends View {
                             px + exitSize * 0.55f, py + exitSize * 0.55f, 0, spritePaint);
                 } else if ("Lab".equals(exitKind)) {
                     drawAtlasCell(canvas, bmpIcons, 4, 3, 3, 2,
-                            px - bldgSize * 0.5f, py - bldgSize * 0.78f,
-                            px + bldgSize * 0.5f, py + bldgSize * 0.22f, 0, spritePaint);
+                            px - bldgSize * 0.5f, py - bldgSize * 0.80f,
+                            px + bldgSize * 0.5f, py + bldgSize * 0.20f, 0, spritePaint);
                 } else {
                     int bCol;
                     int bRow;
@@ -657,8 +727,8 @@ final class PokeZMapView extends View {
                         default: bCol = 2; bRow = 0; break; // Kalos House
                     }
                     drawAtlasCell(canvas, bmpBuildings, 3, 2, bCol, bRow,
-                            px - bldgSize * 0.5f, py - bldgSize * 0.78f,
-                            px + bldgSize * 0.5f, py + bldgSize * 0.22f, 0, spritePaint);
+                            px - bldgSize * 0.5f, py - bldgSize * 0.80f,
+                            px + bldgSize * 0.5f, py + bldgSize * 0.20f, 0, spritePaint);
                 }
                 continue;
             }
@@ -708,7 +778,7 @@ final class PokeZMapView extends View {
         if (hasPlayer) {
             float px = baseLeft + (playerX - originX + 0.5f) * zoom;
             float py = baseTop + (playerY - originY + 0.5f) * zoom;
-            float arrowSize = Math.max(dp(16), zoom * 1.45f);
+            float arrowSize = Math.max(dp(miniMode ? 18 : 22), zoom * 1.15f);
             fillPaint.setColor(0x5538bdf8);
             canvas.drawCircle(px, py, arrowSize * 0.52f, fillPaint);
             if (bmpIcons != null) {

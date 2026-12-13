@@ -1226,8 +1226,9 @@ impl FieldHook {
         )
     }
 
-    /// Triggers the registered Y key-item event (`[r4+0xA4] |= 0x1`) directly on overworld idle.
-    pub fn try_trigger_y_key_item(
+    /// Opens the X-Menu bar (`[r4+0xA4] |= 0x1`) directly on overworld idle.
+    #[allow(dead_code)]
+    pub fn try_open_x_menu(
         &mut self,
         mem: &mut Memory,
         allow_pending_resume: bool,
@@ -1831,8 +1832,8 @@ mod tests {
 
         mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
         assert_eq!(
-            hook.try_trigger_y_key_item(&mut mem, false, "[HOOK] Direct Town Map"),
-            DirectResult::Handled(Some("[HOOK] Direct Town Map"))
+            hook.try_open_x_menu(&mut mem, false, "[HOOK] Direct X-Menu"),
+            DirectResult::Handled(Some("[HOOK] Direct X-Menu"))
         );
         mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x1);

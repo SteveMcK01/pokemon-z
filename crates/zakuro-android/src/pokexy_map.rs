@@ -47,6 +47,7 @@ pub struct MapPoint {
 pub struct ZoneMapSnapshot {
     pub zone_id: u16,
     pub name: String,
+    pub is_indoor: bool,
     pub map_matrix: u16,
     pub origin_x: u16,
     pub origin_y: u16,
@@ -60,7 +61,7 @@ pub struct ZoneMapSnapshot {
 }
 
 impl ZoneMapSnapshot {
-    /// Decodes the compact terrain class ID (`0..=18`) at tile `(tx, ty)`, or `0` if out of bounds.
+    /// Decodes the compact terrain class ID (`0..=21`) at tile `(tx, ty)`, or `0` if out of bounds.
     pub fn tile_at(&self, tx: i32, ty: i32) -> u8 {
         let rx = tx - self.origin_x as i32;
         let ry = ty - self.origin_y as i32;
@@ -139,7 +140,7 @@ pub fn unpack_mini(data: &[u8], expected_magic: [u8; 2]) -> Option<Vec<&[u8]>> {
     Some(out)
 }
 
-/// Maps 4-byte Gen 6 GR tile permission tuple `[b0, b1, b2, b3]` into compact terrain class IDs (`0..=18`).
+/// Maps 4-byte Gen 6 GR tile permission tuple `[b0, b1, b2, b3]` into compact terrain class IDs (`0..=21`).
 pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
     if b0 == 0x21 && b3 == 0x01 {
         return 0; // Blocked/void outer (upgraded to Wall 2 when bordering walkable terrain)
@@ -159,13 +160,16 @@ pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
         0x24 => 14,                                   // Cave floor
         0x02 | 0x07 => 15,                            // Sand / deep sand
         0x04 | 0x2D | 0x33 | 0x34 | 0x91 => 16,       // Ice / snow
-        0x69 | 0x6A | 0x6C | 0x8B | 0x8C | 0x93 => 17, // Stairs / grind rail
-        0xD5 | 0xDB | 0xDD => 18,                     // PC / Mart / Interactive terminal
+        0x69 | 0x6A | 0x6C | 0x8A | 0x8B | 0x8C | 0x93 => 17, // Stairs / grind rail
+        0xD4 | 0xD5 | 0xDB | 0xDD => 18,              // PC / Mart / Interactive terminal
+        0xE7..=0xEF => 21,                            // Street prop / bench / sign post
         _ => {
             if matches!(b2, 0x0E | 0x0F | 0x3A | 0x3B) {
                 8
             } else if b2 == 0x05 {
                 15
+            } else if (b0 == 0x60 || b0 == 0x68) && b3 == 0x00 {
+                20 // Elevated bridge / overpass path
             } else if (b0 & 1) != 0 {
                 2 // Solid wall / obstacle
             } else {
@@ -311,11 +315,153 @@ fn dir_from_npc(face_dir: u16, deg: f32) -> u8 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ZoneMeta {
+    mtype: u8,
+    area: u16,
+    mat: u16,
+    bgm0: u16,
+}
+
+fn zone_meta(zd: &[u8]) -> Option<ZoneMeta> {
+    if zd.len() < 0x1E {
+        return None;
+    }
+    Some(ZoneMeta {
+        mtype: zd[0],
+        area: u16::from_le_bytes([zd[2], zd[3]]),
+        mat: u16::from_le_bytes([zd[4], zd[5]]),
+        bgm0: u16::from_le_bytes([zd[8], zd[9]]),
+    })
+}
+
+fn zone_is_indoor(zd: &[u8]) -> bool {
+    let Some(m) = zone_meta(zd) else {
+        return false;
+    };
+    m.mtype == 3
+        || m.mat == 49
+        || m.mat == 124
+        || m.mat == 125
+        || matches!(m.bgm0, 16 | 17 | 18 | 38 | 39 | 69 | 71)
+}
+
+fn zone_facility_suffix(zd: &[u8]) -> Option<&'static str> {
+    let m = zone_meta(zd)?;
+    if m.mat == 49 || m.bgm0 == 16 {
+        Some("Pokémon Center")
+    } else if m.bgm0 == 17 {
+        Some("Gym")
+    } else if m.area == 73 || m.bgm0 == 38 {
+        Some("Boutique")
+    } else if m.area == 72 || m.bgm0 == 39 {
+        Some("Coiffure Clips")
+    } else if m.area == 99 || m.bgm0 == 69 {
+        Some("Café / Shop")
+    } else if m.bgm0 == 71 || m.mat == 124 || m.mat == 125 {
+        Some("Gate")
+    } else if m.bgm0 == 18 || m.area == 101 {
+        Some("Sycamore Pokémon Lab")
+    } else {
+        None
+    }
+}
+
+fn enrich_indoor_zone_name(base: String, zd: &[u8]) -> String {
+    let Some(fac) = zone_facility_suffix(zd) else {
+        return base;
+    };
+    let lower = base.to_ascii_lowercase();
+    let already = match fac {
+        "Pokémon Center" => lower.contains("center"),
+        "Gym" => lower.contains("gym"),
+        "Boutique" => lower.contains("boutique") || lower.contains("shop"),
+        "Coiffure Clips" => lower.contains("coiffure") || lower.contains("salon"),
+        "Café / Shop" => lower.contains("café") || lower.contains("cafe") || lower.contains("shop"),
+        "Gate" => lower.contains("gate"),
+        "Sycamore Pokémon Lab" => lower.contains("lab"),
+        _ => false,
+    };
+    if already || base.starts_with("Kalos Zone #") {
+        base
+    } else {
+        format!("{base} · {fac}")
+    }
+}
+
+fn classify_warp_with_zonedata(
+    dest_zone: u16,
+    dest_name: &str,
+    cur_mat: u16,
+    cur_name: &str,
+    zonedata: Option<&[u8]>,
+) -> (&'static str, String) {
+    let dz_zd = zonedata.and_then(|zd| {
+        let start = (dest_zone as usize).checked_mul(56)?;
+        let end = start.checked_add(56)?;
+        zd.get(start..end)
+    });
+    if let Some(m) = dz_zd.and_then(zone_meta) {
+        if m.mat == 49 || m.bgm0 == 16 {
+            return ("Center", "Pokémon Center".to_owned());
+        }
+        if m.bgm0 == 17 {
+            let label = if dest_name.to_ascii_lowercase().contains("gym") {
+                dest_name.to_owned()
+            } else {
+                format!("{dest_name} Gym")
+            };
+            return ("Gym", label);
+        }
+        if m.area == 73 || m.bgm0 == 38 {
+            return ("Mart", "Boutique".to_owned());
+        }
+        if m.area == 72 || m.bgm0 == 39 {
+            return ("Mart", "Coiffure Clips".to_owned());
+        }
+        if m.area == 99 || m.bgm0 == 69 {
+            return ("Mart", "Café / Shop".to_owned());
+        }
+        if m.bgm0 == 71 || m.mat == 124 || m.mat == 125 {
+            let label = if dest_name.to_ascii_lowercase().contains("gate") {
+                dest_name.to_owned()
+            } else {
+                format!("{dest_name} Gate")
+            };
+            return ("Gate", label);
+        }
+        if m.bgm0 == 18 || m.area == 101 {
+            return ("Lab", "Sycamore Pokémon Lab".to_owned());
+        }
+    }
+
+    let name_kind = classify_warp_kind(dest_name);
+    if matches!(name_kind, "Center" | "Gym" | "Mart" | "Lab" | "Gate" | "Cave") {
+        return (name_kind, dest_name.to_owned());
+    }
+
+    if let Some(m) = dz_zd.and_then(zone_meta) {
+        if m.mtype == 3 && m.mat != cur_mat {
+            let label = if dest_name == cur_name {
+                format!("{dest_name} House")
+            } else {
+                dest_name.to_owned()
+            };
+            return ("Door", label);
+        }
+    }
+
+    (name_kind, dest_name.to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_zone_entities(
     data: &[u8],
+    cur_mat: u16,
+    cur_name: &str,
     zonedata: Option<&[u8]>,
     zone_names: &[String],
+    loc_names: &[String],
     warps: &mut Vec<MapWarp>,
     trainers: &mut Vec<MapTrainer>,
     items: &mut Vec<MapPoint>,
@@ -410,8 +556,9 @@ fn parse_zone_entities(
         if !(0.0..1024.0).contains(&tx) || !(0.0..1024.0).contains(&ty) {
             continue;
         }
-        let dest_name = zone_display_name(dest_zone, None, zonedata, zone_names, &[]);
-        let kind = classify_warp_kind(&dest_name);
+        let raw_dest_name = zone_display_name(dest_zone, None, zonedata, zone_names, loc_names);
+        let (kind, dest_name) =
+            classify_warp_with_zonedata(dest_zone, &raw_dest_name, cur_mat, cur_name, zonedata);
         warps.push(MapWarp {
             x: tx,
             y: ty,
@@ -467,6 +614,14 @@ pub fn extract_zone_map_from_garcs_centered(
         return None;
     }
     let matrix_id = u16::from_le_bytes([zd_entry[4], zd_entry[5]]);
+    let cur_is_indoor = zone_is_indoor(zd_entry);
+    let loc_names = cached_loc_names();
+    let base_name = zone_display_name(zone_id, Some(zd_entry), zonedata.as_deref(), zone_names, &loc_names);
+    let name = if cur_is_indoor {
+        enrich_indoor_zone_name(base_name, zd_entry)
+    } else {
+        base_name
+    };
 
     let mut warps = Vec::new();
     let mut trainers = Vec::new();
@@ -475,8 +630,11 @@ pub fn extract_zone_map_from_garcs_centered(
     if let Some(ent_bytes) = zo.get(1) {
         parse_zone_entities(
             ent_bytes,
+            matrix_id,
+            &name,
             zonedata.as_deref(),
             zone_names,
+            &loc_names,
             &mut warps,
             &mut trainers,
             &mut items,
@@ -623,19 +781,47 @@ pub fn extract_zone_map_from_garcs_centered(
         }
     }
 
-    // Border wall pass: convert void cells directly adjacent to walkable terrain into solid cliff/wall outlines (2)
-    let orig = grid.clone();
-    for y in 0..gh {
-        for x in 0..gw {
-            if orig[y * gw + x] != 0 {
+    // Border & outdoor forest/cliff dilation pass:
+    // - Indoor maps: 1-tile boundary wall around walkable space
+    // - Outdoor towns/routes/caves: 5-ring BFS dilation so surrounding walls/forests fill naturally
+    let rings = if cur_is_indoor { 1 } else { 5 };
+    for _ in 0..rings {
+        let snap_grid = grid.clone();
+        for y in 0..gh {
+            for x in 0..gw {
+                if snap_grid[y * gw + x] != 0 {
+                    continue;
+                }
+                let has_neighbor = (x > 0 && snap_grid[y * gw + x - 1] != 0)
+                    || (x + 1 < gw && snap_grid[y * gw + x + 1] != 0)
+                    || (y > 0 && snap_grid[(y - 1) * gw + x] != 0)
+                    || (y + 1 < gh && snap_grid[(y + 1) * gw + x] != 0);
+                if has_neighbor {
+                    grid[y * gw + x] = 2;
+                }
+            }
+        }
+    }
+
+    // Paint green lawn foundations (19) beneath outdoor building footprints
+    if !cur_is_indoor {
+        for w in &warps {
+            if !matches!(w.kind, "Center" | "Gym" | "Mart" | "Lab" | "Gate" | "Door") {
                 continue;
             }
-            let has_floor = (x > 0 && !matches!(orig[y * gw + x - 1], 0 | 2))
-                || (x + 1 < gw && !matches!(orig[y * gw + x + 1], 0 | 2))
-                || (y > 0 && !matches!(orig[(y - 1) * gw + x], 0 | 2))
-                || (y + 1 < gh && !matches!(orig[(y + 1) * gw + x], 0 | 2));
-            if has_floor {
-                grid[y * gw + x] = 2;
+            let lwx = w.x.floor() as isize - base_tile_x as isize;
+            let lwy = w.y.floor() as isize - base_tile_y as isize;
+            for dy in -2..=0isize {
+                for dx in -1..=1isize {
+                    let gx = lwx + dx;
+                    let gy = lwy + dy;
+                    if gx >= 0 && gx < gw as isize && gy >= 0 && gy < gh as isize {
+                        let cell = &mut grid[(gy as usize) * gw + (gx as usize)];
+                        if matches!(*cell, 0 | 2) {
+                            *cell = 19;
+                        }
+                    }
+                }
             }
         }
     }
@@ -698,11 +884,10 @@ pub fn extract_zone_map_from_garcs_centered(
         }
     }
 
-    let loc_names = cached_loc_names();
-    let name = zone_display_name(zone_id, Some(zd_entry), zonedata.as_deref(), zone_names, &loc_names);
     Some(ZoneMapSnapshot {
         zone_id,
         name,
+        is_indoor: cur_is_indoor,
         map_matrix: matrix_id,
         origin_x: (base_tile_x + min_x) as u16,
         origin_y: (base_tile_y + min_y) as u16,
@@ -990,5 +1175,53 @@ mod tests {
         assert_eq!(classify_warp_kind("Route 3"), "Route");
         assert_eq!(classify_warp_kind("Aquacorde Town"), "Route");
         assert_eq!(classify_warp_kind("Player's House"), "Door");
+    }
+
+    #[test]
+    fn classifies_santalune_building_warps_from_zonedata_bgm_and_matrix() {
+        let mut master = vec![0u8; 56 * 8];
+        let mut set_zd = |idx: usize, mtype: u8, area: u16, mat: u16, bgm0: u16| {
+            let s = idx * 56;
+            master[s] = mtype;
+            master[s + 2..s + 4].copy_from_slice(&area.to_le_bytes());
+            master[s + 4..s + 6].copy_from_slice(&mat.to_le_bytes());
+            master[s + 8..s + 10].copy_from_slice(&bgm0.to_le_bytes());
+        };
+        set_zd(1, 0, 61, 49, 16);   // Pokémon Center
+        set_zd(2, 3, 62, 50, 17);   // Santalune Gym
+        set_zd(3, 3, 73, 52, 38);   // Boutique
+        set_zd(4, 0, 153, 124, 71); // Route Gatehouse
+        set_zd(5, 3, 101, 132, 18); // Sycamore Lab
+        set_zd(6, 3, 111, 118, 8);  // Kalos House
+
+        assert_eq!(
+            classify_warp_with_zonedata(1, "Santalune City", 1, "Santalune City", Some(&master)),
+            ("Center", "Pokémon Center".to_owned())
+        );
+        assert_eq!(
+            classify_warp_with_zonedata(2, "Santalune City", 1, "Santalune City", Some(&master)),
+            ("Gym", "Santalune City Gym".to_owned())
+        );
+        assert_eq!(
+            classify_warp_with_zonedata(3, "Santalune City", 1, "Santalune City", Some(&master)),
+            ("Mart", "Boutique".to_owned())
+        );
+        assert_eq!(
+            classify_warp_with_zonedata(4, "Santalune City", 1, "Santalune City", Some(&master)),
+            ("Gate", "Santalune City Gate".to_owned())
+        );
+        assert_eq!(
+            classify_warp_with_zonedata(5, "Lumiose City", 1, "Lumiose City", Some(&master)),
+            ("Lab", "Sycamore Pokémon Lab".to_owned())
+        );
+        assert_eq!(
+            classify_warp_with_zonedata(6, "Santalune City", 1, "Santalune City", Some(&master)),
+            ("Door", "Santalune City House".to_owned())
+        );
+
+        assert!(zone_is_indoor(&master[56..112]));
+        assert!(zone_is_indoor(&master[6 * 56..7 * 56]));
+        assert_eq!(classify_xy_tile(0x21, 0x00, 0x00, 0xEE), 21);
+        assert_eq!(classify_xy_tile(0x60, 0x00, 0x00, 0x00), 20);
     }
 }

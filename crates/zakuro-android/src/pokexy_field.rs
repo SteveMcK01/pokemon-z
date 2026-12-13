@@ -1469,31 +1469,8 @@ impl FieldAndBattleController {
                             TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
                             crate::one_screen::request_x_menu_open(false);
                             self.macro_queue.clear();
-                            match field_hook.try_trigger_y_key_item(
-                                mem,
-                                was_x_open,
-                                "[HOOK] Direct Town Map",
-                            ) {
-                                DirectResult::Handled(msg) => {
-                                    if was_x_open {
-                                        self.macro_queue.extend(build_button_tap_macro(PadState::B));
-                                    }
-                                    toast = msg.map(str::to_owned);
-                                }
-                                DirectResult::HandledMsg(msg) => {
-                                    if was_x_open {
-                                        self.macro_queue.extend(build_button_tap_macro(PadState::B));
-                                    }
-                                    toast = Some(msg);
-                                }
-                                DirectResult::Fallback => {
-                                    self.macro_queue.extend(build_y_key_item_macro(was_x_open));
-                                    toast = Some(format!(
-                                        "[MACRO: {}] Opening Kalos Town Map…",
-                                        field_hook.last_fallback_detail()
-                                    ));
-                                }
-                            }
+                            self.macro_queue.extend(build_y_key_item_macro(was_x_open));
+                            toast = Some("Opening Kalos Town Map…".to_owned());
                         } else {
                             log::warn!(
                                 "ItemInfo6.SelectItems scan failed (delta=0x{:X}); cannot auto-press Y for Town Map",
