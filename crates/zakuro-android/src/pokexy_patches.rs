@@ -408,6 +408,15 @@ impl PokeZPatcher {
         *self = Self::default();
     }
 
+    pub fn hooks(
+        &self,
+    ) -> (
+        &crate::pokexy_battle_hook::BattleHook,
+        &crate::pokexy_field_hook::FieldHook,
+    ) {
+        (&self.battle_hook, &self.field_hook)
+    }
+
     pub fn hooks_mut(
         &mut self,
     ) -> (

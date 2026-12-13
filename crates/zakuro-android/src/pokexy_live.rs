@@ -2399,6 +2399,32 @@ fn refresh_bag_snapshot(mem: &mut zakuro_core::memory::Memory, in_battle: bool) 
     }
 }
 
+pub fn live_bag_has_item(mem: &mut zakuro_core::memory::Memory, item_id: u16) -> bool {
+    if item_id == 0 {
+        return false;
+    }
+    let delta = live_ram_delta();
+    for pouch in [0u8, 1u8, 3u8] {
+        let Some((base, slots)) = pouch_meta(pouch) else {
+            continue;
+        };
+        let addr = addr_with_delta(base, delta);
+        let len = slots * 4;
+        if !mem.is_readable(addr, len as u32) {
+            continue;
+        }
+        let mut raw = vec![0u8; len];
+        mem.read_bytes(addr, &mut raw);
+        let Some(items) = parse_pouch_slice(&raw, slots) else {
+            continue;
+        };
+        if items.iter().any(|it| it.id == item_id && it.qty > 0) {
+            return true;
+        }
+    }
+    false
+}
+
 fn pouch_meta(pouch: u8) -> Option<(u32, usize)> {
     match pouch {
         0 => Some((ITEMS_POUCH_ADDR, ITEMS_POUCH_SLOTS)),

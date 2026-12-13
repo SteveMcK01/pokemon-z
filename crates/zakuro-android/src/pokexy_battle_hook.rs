@@ -1,18 +1,19 @@
 //! Direct ARM32 runtime hook for Pokémon X/Y `DllBattle.cro` action selection.
 //!
-//! Dynamically scans the loaded `DllBattle.cro` module for verified `SelAct_Root_WaitActionSelect`,
-//! `SelAct_NextPoke`, and `BtlClient::CheckMoveLegal` ARM32 instruction signatures, plants a small
-//! position-independent ARM32 trampoline and 32-byte mailbox in the page-aligned zero tail of
-//! `DllBattle.cro` `.text`, and dispatches Moves, Mega Evolution, Poké Balls, Party Switches, and
-//! Run directly in 1 frame with zero touch macros. Whenever the signature is unavailable or native
-//! target selection is needed (e.g. Double/Triple/Horde), every entry point returns
-//! `DirectResult::Fallback` so existing touch macros handle the action safely.
+//! Dynamically scans the loaded `DllBattle.cro` module for verified ARM32 instruction signatures
+//! across root action selection (`SelAct_Root_WaitActionSelect`), Yes/No prompts (`WaitYesNo`),
+//! and Party Switch screens (`WaitPokeList`), plants position-independent ARM32 trampolines and
+//! an 80-byte mailbox in the page-aligned zero tail of `DllBattle.cro` `.text`, and dispatches
+//! Moves (including explicit Multi-Battle targets), Mega Evolution, Poké Balls, In-Battle Bag
+//! items (with native `BagSave::SubItem`), Voluntary/Forced/Shift Party Switches, Yes/No prompts,
+//! and Run directly in 1 frame with zero touch macros. Whenever a site is unavailable, entry
+//! points return `DirectResult::Fallback` so existing touch macros handle the action safely.
 
 #![allow(dead_code)]
 
 use crate::pokexy_live::{
-    addr_with_delta, count_item_in_items_pouch, is_pokeball_item, live_ram_delta, PARTY_BASE_ADDR,
-    STRIDE_PARTY_RAM,
+    addr_with_delta, count_item_in_items_pouch, is_pokeball_item, live_bag_has_item,
+    live_ram_delta, PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
 };
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use crate::pokexy_save::{parse_live_ram_party_slot, LIVE_PARTY_SLOT_LEN};
@@ -22,9 +23,15 @@ use zakuro_core::System;
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
 
-const CAVE_SIZE: usize = 0x1C0;
-const MAILBOX_SIZE: usize = 0x20;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x1E0
+const CAVE_ROOT_OFF: usize = 0x000;
+const CAVE_ROOT_SIZE: usize = 0x240;
+const CAVE_YESNO_OFF: usize = 0x240;
+const CAVE_YESNO_SIZE: usize = 0x080;
+const CAVE_POKELIST_OFF: usize = 0x2C0;
+const CAVE_POKELIST_SIZE: usize = 0x0A0;
+const MAILBOX_OFF: usize = 0x360;
+const MAILBOX_SIZE: usize = 0x050;
+const TOTAL_CAVE_BYTES: usize = MAILBOX_OFF + MAILBOX_SIZE; // 0x3B0
 
 // Masked ARM32 instruction signatures `(word, mask)` inside `DllBattle.cro` `.text`:
 const BTL_WAIT_ACT_SIG: [(u32, u32); 10] = [
@@ -62,6 +69,94 @@ const BTL_CHECK_LEGAL_SIG: [(u32, u32); 6] = [
     (0xE1A0_5003, 0xFFFF_FFFF), // mov r5, r3
 ];
 
+const BTL_BAG_SUB_ITEM_SIG: [(u32, u32); 7] = [
+    (0xE5D0_3815, 0xFFFF_FFFF), // ldrb r3, [r0, #0x815]
+    (0xE153_0002, 0xFFFF_FFFF), // cmp  r3, r2
+    (0x1A00_0003, 0xFF00_0000), // bne  <any>
+    (0xE590_3000, 0xFFFF_FFFF), // ldr  r3, [r0]
+    (0xE59C_0080, 0xFFFF_FFFF), // ldr  r0, [r12, #0x80]
+    (0xE3A0_2001, 0xFFFF_FFFF), // mov  r2, #1
+    (0xEB00_0000, 0xFF00_0000), // bl   BagSave::SubItem
+];
+
+const BTL_WAIT_YESNO_SIG: [(u32, u32); 12] = [
+    (0xE595_0190, 0xFFFF_FFFF), // ldr  r0, [r5, #0x190]
+    (0xEB00_0000, 0xFF00_0000), // bl   PollYesNo
+    (0xE1B0_6000, 0xFFFF_FFFF), // movs r6, r0  <-- hook (+0x08)
+    (0x0A00_0000, 0xFF00_0000), // beq  ...     <-- resume (+0x0C)
+    (0xE595_5190, 0xFFFF_FFFF),
+    (0xE595_0240, 0xFFFF_FFFF),
+    (0xE350_0000, 0xFFFF_FFFF),
+    (0x0A00_0000, 0xFF00_0000),
+    (0xE590_1000, 0xFFFF_FFFF),
+    (0xE591_1004, 0xFFFF_FFFF),
+    (0xE12F_FF31, 0xFFFF_FFFF),
+    (0xE585_7240, 0xFFFF_FFFF),
+];
+
+const BTL_SHIFT_YESNO_CALL_SIG: [(u32, u32); 10] = [
+    (0xE594_00C8, 0xFFFF_FFFF),
+    (0xE28D_1004, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000), // bl WaitYesNo
+    (0xE350_0000, 0xFFFF_FFFF), // <-- return addr (+0x0C)
+    (0xE320_F000, 0xFFFF_FFFF),
+    (0x0A00_0000, 0xFF00_0000),
+    (0xE594_00C8, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE5DD_0004, 0xFFFF_FFFF),
+    (0xE350_0000, 0xFFFF_FFFF),
+];
+
+const BTL_WAIT_POKELIST_SIG: [(u32, u32); 10] = [
+    (0xE594_0190, 0xFFFF_FFFF), // ldr r0, [r4, #0x190]
+    (0xE594_1764, 0xFFFF_FFFF), // ldr r1, [r4, #0x764]
+    (0xEB00_0000, 0xFF00_0000), // bl  PollPokeList
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0 <-- hook (+0x0C)
+    (0x0A00_0000, 0xFF00_0000), // beq ...    <-- resume (+0x10)
+    (0xE594_0190, 0xFFFF_FFFF),
+    (0xE280_0D05, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE3A0_0001, 0xFFFF_FFFF),
+    (0xE8BD_8010, 0xFFFF_FFFF),
+];
+
+const BTL_WAIT_END_POKELIST_SIG: [(u32, u32); 10] = [
+    (0xE92D_4070, 0xFFFF_FFFF), // push {r4, r5, r6, lr}
+    (0xE1A0_5000, 0xFFFF_FFFF),
+    (0xE590_1190, 0xFFFF_FFFF),
+    (0xE3A0_0000, 0xFFFF_FFFF),
+    (0xE281_4D05, 0xFFFF_FFFF),
+    (0xE581_0190, 0xFFFF_FFFF),
+    (0xE5C1_01B3, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE594_003C, 0xFFFF_FFFF),
+    (0xE3A0_1001, 0xFFFF_FFFF),
+];
+
+const BTL_FORCED_SWITCH_CALL_SIG: [(u32, u32); 9] = [
+    (0xE594_00C8, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000), // bl WaitPokeList
+    (0xE350_0000, 0xFFFF_FFFF), // <-- return addr (+0x08)
+    (0xE320_F000, 0xFFFF_FFFF),
+    (0x0A00_0000, 0xFF00_0000),
+    (0xE5D4_00A0, 0xFFFF_FFFF),
+    (0xE1A0_5004, 0xFFFF_FFFF),
+    (0xE284_4F93, 0xFFFF_FFFF),
+    (0xE5D4_1019, 0xFFFF_FFFF),
+];
+
+const BTL_SHIFT_POKELIST_CALL_SIG: [(u32, u32); 9] = [
+    (0xE594_00C8, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000), // bl WaitPokeList
+    (0xE350_0000, 0xFFFF_FFFF), // <-- return addr (+0x08)
+    (0xE320_F000, 0xFFFF_FFFF),
+    (0x0A00_0000, 0xFF00_0000),
+    (0xE5D4_0267, 0xFFFF_FFFF),
+    (0xE350_0000, 0xFFFF_FFFF),
+    (0x1A00_0000, 0xFF00_0000),
+    (0xE5D4_1265, 0xFFFF_FFFF),
+];
+
 // Mailbox word offsets (bytes relative to `mailbox_addr`):
 const MB_HEARTBEAT: u32 = 0x00;
 const MB_CLIENT_PTR: u32 = 0x04;
@@ -71,12 +166,25 @@ const MB_FLAGS: u32 = 0x10;
 const MB_WAZA_ID: u32 = 0x14;
 const MB_ACK_SEQ: u32 = 0x18;
 const MB_LAST_STATUS: u32 = 0x1C;
+const MB_YESNO_HB: u32 = 0x20;
+const MB_YESNO_LR: u32 = 0x24;
+const MB_YESNO_CMD: u32 = 0x28;
+const MB_POKELIST_HB: u32 = 0x30;
+const MB_POKELIST_BTLV: u32 = 0x34;
+const MB_POKELIST_OUT: u32 = 0x38;
+const MB_POKELIST_LR: u32 = 0x3C;
+const MB_POKELIST_CMD: u32 = 0x40;
+const MB_POKELIST_WORD: u32 = 0x44;
 
 const CMD_NONE: u32 = 0;
 const CMD_ACTION: u32 = 1;
-const FLAG_CHECK_LEGAL: u32 = 1;
-const FLAG_MEGA_EVO: u32 = 2;
-const FLAG_BALL_THROWN: u32 = 4;
+const FLAG_CHECK_LEGAL: u32 = 1 << 0;
+const FLAG_MEGA_EVO: u32 = 1 << 1;
+const FLAG_BALL_THROWN: u32 = 1 << 2;
+const FLAG_SUB_ITEM: u32 = 1 << 3;
+
+const YESNO_REPLACED_WORD: u32 = 0xE1B0_6000; // movs r6, r0
+const POKELIST_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
 
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
@@ -182,8 +290,27 @@ pub struct BattleHookSites {
     pub next_poke_addr: u32,
     pub check_legal_addr: u32,
     pub cancel_act_addr: u32,
+    pub bag_sub_item_addr: Option<u32>,
+    pub yesno_hook_addr: Option<u32>,
+    pub yesno_resume_addr: Option<u32>,
+    pub shift_yesno_ret_addr: Option<u32>,
+    pub pokelist_hook_addr: Option<u32>,
+    pub pokelist_resume_addr: Option<u32>,
+    pub wait_end_pokelist_addr: Option<u32>,
+    pub forced_switch_ret_addr: Option<u32>,
+    pub shift_pokelist_ret_addr: Option<u32>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
+}
+
+impl BattleHookSites {
+    pub fn yesno_cave_addr(&self) -> u32 {
+        self.cave_addr.wrapping_add(CAVE_YESNO_OFF as u32)
+    }
+
+    pub fn pokelist_cave_addr(&self) -> u32 {
+        self.cave_addr.wrapping_add(CAVE_POKELIST_OFF as u32)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,9 +398,9 @@ pub fn scan_dllbattle_hook_diag(
     }
     let cancel_act_addr =
         decode_arm_branch_target(cro_base.wrapping_add(cancel_bl_rel as u32), cancel_bl_word);
-    if cancel_act_addr < cro_base.wrapping_add(code_rel as u32)
-        || cancel_act_addr >= cro_base.wrapping_add(text_limit as u32)
-    {
+    let text_start_va = cro_base.wrapping_add(code_rel as u32);
+    let text_end_va = cro_base.wrapping_add(text_limit as u32);
+    if cancel_act_addr < text_start_va || cancel_act_addr >= text_end_va {
         return Err("sig-cancel");
     }
 
@@ -301,12 +428,76 @@ pub fn scan_dllbattle_hook_diag(
     let next_poke_addr = cro_base.wrapping_add(next_poke_rel as u32);
     let check_legal_addr = cro_base.wrapping_add(check_legal_rel as u32);
     let cave_addr = cro_base.wrapping_add(cave_rel as u32);
-    let mailbox_addr = cave_addr.wrapping_add(CAVE_SIZE as u32);
+    let mailbox_addr = cave_addr.wrapping_add(MAILBOX_OFF as u32);
 
     encode_arm_branch(hook_addr, cave_addr, false).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, check_legal_addr, true).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, cancel_act_addr, true).ok_or("branch-range")?;
     encode_arm_branch(cave_addr, resume_addr, false).ok_or("branch-range")?;
+
+    let bag_sub_item_addr = find_masked_sig(cro_buf, code_rel, text_limit, &BTL_BAG_SUB_ITEM_SIG)
+        .and_then(|rel| {
+            let bl_rel = rel + 0x18;
+            let bl_word = read_u32_le(cro_buf, bl_rel)?;
+            let target = decode_arm_branch_target(cro_base.wrapping_add(bl_rel as u32), bl_word);
+            if target >= text_start_va
+                && target < text_end_va
+                && encode_arm_branch(cave_addr, target, true).is_some()
+            {
+                Some(target)
+            } else {
+                None
+            }
+        });
+
+    let (yesno_hook_addr, yesno_resume_addr) =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_WAIT_YESNO_SIG)
+            .and_then(|rel| {
+                let h = cro_base.wrapping_add((rel + 0x08) as u32);
+                let r = h.wrapping_add(4);
+                let yn_cave = cave_addr.wrapping_add(CAVE_YESNO_OFF as u32);
+                if encode_arm_branch(h, yn_cave, false).is_some()
+                    && encode_arm_branch(yn_cave, r, false).is_some()
+                {
+                    Some((Some(h), Some(r)))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((None, None));
+
+    let shift_yesno_ret_addr =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_SHIFT_YESNO_CALL_SIG)
+            .map(|rel| cro_base.wrapping_add((rel + 0x0C) as u32));
+
+    let wait_end_pokelist_addr =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_WAIT_END_POKELIST_SIG)
+            .map(|rel| cro_base.wrapping_add(rel as u32));
+
+    let (pokelist_hook_addr, pokelist_resume_addr) = wait_end_pokelist_addr
+        .and_then(|end_addr| {
+            let rel = find_masked_sig(cro_buf, code_rel, text_limit, &BTL_WAIT_POKELIST_SIG)?;
+            let h = cro_base.wrapping_add((rel + 0x0C) as u32);
+            let r = h.wrapping_add(4);
+            let pl_cave = cave_addr.wrapping_add(CAVE_POKELIST_OFF as u32);
+            if encode_arm_branch(h, pl_cave, false).is_some()
+                && encode_arm_branch(pl_cave, end_addr, true).is_some()
+                && encode_arm_branch(pl_cave, r, false).is_some()
+            {
+                Some((Some(h), Some(r)))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((None, None));
+
+    let forced_switch_ret_addr =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_FORCED_SWITCH_CALL_SIG)
+            .map(|rel| cro_base.wrapping_add((rel + 0x08) as u32));
+
+    let shift_pokelist_ret_addr =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_SHIFT_POKELIST_CALL_SIG)
+            .map(|rel| cro_base.wrapping_add((rel + 0x08) as u32));
 
     Ok(BattleHookSites {
         hook_addr,
@@ -314,13 +505,22 @@ pub fn scan_dllbattle_hook_diag(
         next_poke_addr,
         check_legal_addr,
         cancel_act_addr,
+        bag_sub_item_addr,
+        yesno_hook_addr,
+        yesno_resume_addr,
+        shift_yesno_ret_addr,
+        pokelist_hook_addr,
+        pokelist_resume_addr,
+        wait_end_pokelist_addr,
+        forced_switch_ret_addr,
+        shift_pokelist_ret_addr,
         cave_addr,
         mailbox_addr,
     })
 }
 
 /// Scans a mapped `DllBattle.cro` prefix starting at `cro_base` for the direct battle command
-/// hook sites and an empty `.text` tail cave before `seg[1]` for the ARM32 trampoline and mailbox.
+/// hook sites and an empty `.text` tail cave before `seg[1]` for the ARM32 trampolines and mailbox.
 pub fn scan_dllbattle_hook(
     cro_base: u32,
     cro_buf: &[u8],
@@ -336,7 +536,40 @@ enum FixupKind {
     LdrLiteral(u32, usize), // rd, target label index
 }
 
-/// Assembles the ARM32 trampoline placed at `sites.cave_addr`.
+fn finalize_trampoline(
+    base_addr: u32,
+    max_bytes: usize,
+    mut insns: Vec<u32>,
+    labels: &[usize],
+    fixups: Vec<(usize, FixupKind)>,
+) -> Option<Vec<u32>> {
+    if insns.len() * 4 > max_bytes {
+        return None;
+    }
+    for (idx, kind) in fixups {
+        let src = base_addr.wrapping_add((idx * 4) as u32);
+        match kind {
+            FixupKind::CondBranch(cond, lbl) => {
+                let dst = base_addr.wrapping_add((labels[lbl] * 4) as u32);
+                insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
+            }
+            FixupKind::AbsBranch(dst, link) => {
+                insns[idx] = encode_arm_branch(src, dst, link)?;
+            }
+            FixupKind::LdrLiteral(rd, lbl) => {
+                let dst = base_addr.wrapping_add((labels[lbl] * 4) as u32);
+                let off = dst.checked_sub(src.wrapping_add(8))?;
+                if off >= 4096 || rd > 15 {
+                    return None;
+                }
+                insns[idx] = 0xE59F_0000 | (rd << 12) | off;
+            }
+        }
+    }
+    Some(insns)
+}
+
+/// Assembles the root action ARM32 trampoline placed at `sites.cave_addr`.
 pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     const L_PASSTHROUGH: usize = 0;
     const L_MARK_OK_PASS: usize = 1;
@@ -347,10 +580,12 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     const L_LIT_NEXT_POKE: usize = 6;
     const L_SKIP_CANCEL_ACT: usize = 7;
     const L_SKIP_CANCEL_MENU: usize = 8;
+    const L_DONE_SUB_ITEM: usize = 9;
+    const L_SKIP_SUB_ITEM: usize = 10;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(112);
-    let mut labels = [0usize; 9];
-    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(16);
+    let mut insns: Vec<u32> = Vec::with_capacity(136);
+    let mut labels = [0usize; 11];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(24);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
         fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
@@ -454,6 +689,50 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     insns.push(0xE5C4_209F); // strb r2, [r4, #0x9f]
 
     labels[L_SKIP_BALL] = insns.len();
+    if let Some(sub_item_addr) = sites.bag_sub_item_addr {
+        // Consume 1 item cleanly via BagSave::SubItem(bag_save*, item_id, 1, btl_main) when FLAG_SUB_ITEM is set
+        insns.push(0xE313_0008); // tst r3, #8 (FLAG_SUB_ITEM)
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SKIP_SUB_ITEM);
+        insns.push(0xE92D_000A); // push {r1, r3} (8-byte aligned)
+        insns.push(0xE591_100C); // ldr r1, [r1, #0x0c] (word0)
+        insns.push(0xE1A0_13A1); // lsr r1, r1, #7
+        insns.push(0xE1A0_1801); // lsl r1, r1, #16 (ARMv6-safe u16 mask)
+        insns.push(0xE1A0_1821); // lsr r1, r1, #16
+        insns.push(0xE5D4_2094); // ldrb r2, [r4, #0x94]
+        insns.push(0xE352_0000); // cmp r2, #0
+        emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE_SUB_ITEM);
+        insns.push(0xE594_0000); // ldr r0, [r4] (btl_main)
+        insns.push(0xE350_0000); // cmp r0, #0
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_DONE_SUB_ITEM);
+        insns.push(0xE5D4_2090); // ldrb r2, [r4, #0x90] (my_client_id)
+        insns.push(0xE5D0_C815); // ldrb r12, [r0, #0x815] (primary_client_id)
+        insns.push(0xE152_000C); // cmp r2, r12
+        emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE_SUB_ITEM);
+        insns.push(0xE5D4_20BD); // ldrb r2, [r4, #0xbd] (pos_idx)
+        insns.push(0xE084_2102); // add r2, r4, r2, lsl #2
+        insns.push(0xE1C2_17BC); // strh r1, [r2, #0x7c] (reserved item_id)
+        insns.push(0xE3A0_3000); // mov r3, #0
+        insns.push(0xE5C2_307E); // strb r3, [r2, #0x7e] (sub_param=0)
+        insns.push(0xE590_C010); // ldr r12, [r0, #0x10] (setup)
+        insns.push(0xE35C_0000); // cmp r12, #0
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_DONE_SUB_ITEM);
+        insns.push(0xE5DC_304B); // ldrb r3, [r12, #0x4b] (comm_mode)
+        insns.push(0xE353_0001); // cmp r3, #1
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_DONE_SUB_ITEM);
+        insns.push(0xE590_3000); // ldr r3, [r0] (btl_main field preserved by vanilla)
+        insns.push(0xE59C_0080); // ldr r0, [r12, #0x80] (bag_save*)
+        insns.push(0xE350_0000); // cmp r0, #0
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_DONE_SUB_ITEM);
+        insns.push(0xE3A0_2001); // mov r2, #1
+        fixups.push((insns.len(), FixupKind::AbsBranch(sub_item_addr, true)));
+        insns.push(0);
+        labels[L_DONE_SUB_ITEM] = insns.len();
+        insns.push(0xE8BD_000A); // pop {r1, r3}
+    } else {
+        labels[L_DONE_SUB_ITEM] = insns.len();
+    }
+    labels[L_SKIP_SUB_ITEM] = insns.len();
+
     // Cleanly close active ActionSelect so SelAct_NextPoke's WaitEndActionSelect sees ui_state == 0.
     insns.push(0xE594_00C8); // ldr r0, [r4, #0xc8] (btlv)
     insns.push(0xE350_0000); // cmp r0, #0
@@ -509,32 +788,128 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     labels[L_LIT_NEXT_POKE] = insns.len();
     insns.push(sites.next_poke_addr);
 
-    if insns.len() * 4 > CAVE_SIZE {
-        return None;
-    }
+    finalize_trampoline(sites.cave_addr, CAVE_ROOT_SIZE, insns, &labels, fixups)
+}
 
-    for (idx, kind) in fixups {
-        let src = sites.cave_addr.wrapping_add((idx * 4) as u32);
-        match kind {
-            FixupKind::CondBranch(cond, lbl) => {
-                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
-                insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
-            }
-            FixupKind::AbsBranch(dst, link) => {
-                insns[idx] = encode_arm_branch(src, dst, link)?;
-            }
-            FixupKind::LdrLiteral(rd, lbl) => {
-                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
-                let off = dst.checked_sub(src.wrapping_add(8))?;
-                if off >= 4096 || rd > 15 {
-                    return None;
-                }
-                insns[idx] = 0xE59F_0000 | (rd << 12) | off;
-            }
-        }
-    }
+/// Assembles the `WaitYesNo` ARM32 trampoline placed at `sites.yesno_cave_addr()`.
+pub fn build_yesno_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
+    let resume_addr = sites.yesno_resume_addr?;
+    let base = sites.yesno_cave_addr();
 
-    Some(insns)
+    const L_PASS: usize = 0;
+    const L_LIT_MAILBOX: usize = 1;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(24);
+    let mut labels = [0usize; 2];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(6);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+
+    fixups.push((insns.len(), FixupKind::LdrLiteral(1, L_LIT_MAILBOX)));
+    insns.push(0); // ldr r1, [pc, #lit_mb]
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASS); // bne L_PASS
+    // yesno_hb++ and caller LR ([sp, #20] from push {r4-r8, lr})
+    insns.push(0xE591_2020); // ldr r2, [r1, #0x20]
+    insns.push(0xE282_2001); // add r2, r2, #1
+    insns.push(0xE581_2020); // str r2, [r1, #0x20]
+    insns.push(0xE59D_2014); // ldr r2, [sp, #20]
+    insns.push(0xE581_2024); // str r2, [r1, #0x24]
+    // Check MB_YESNO_CMD ([r1, #0x28])
+    insns.push(0xE591_2028); // ldr r2, [r1, #0x28]
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE3A0_3000); // mov r3, #0
+    insns.push(0xE581_3028); // str r3, [r1, #0x28]
+    insns.push(0xE591_3018); // ldr r3, [r1, #0x18]
+    insns.push(0xE283_3001); // add r3, r3, #1
+    insns.push(0xE581_3018); // str r3, [r1, #0x18]
+    insns.push(0xE352_0001); // cmp r2, #1 (YES)
+    insns.push(0x03A0_0010); // moveq r0, #16
+    insns.push(0xE352_0002); // cmp r2, #2 (NO)
+    insns.push(0x03A0_0011); // moveq r0, #17
+
+    labels[L_PASS] = insns.len();
+    insns.push(YESNO_REPLACED_WORD); // movs r6, r0
+    fixups.push((insns.len(), FixupKind::AbsBranch(resume_addr, false)));
+    insns.push(0);
+
+    labels[L_LIT_MAILBOX] = insns.len();
+    insns.push(sites.mailbox_addr);
+
+    finalize_trampoline(base, CAVE_YESNO_SIZE, insns, &labels, fixups)
+}
+
+/// Assembles the `WaitPokeList` ARM32 trampoline placed at `sites.pokelist_cave_addr()`.
+pub fn build_pokelist_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
+    let resume_addr = sites.pokelist_resume_addr?;
+    let wait_end_addr = sites.wait_end_pokelist_addr?;
+    let base = sites.pokelist_cave_addr();
+
+    const L_PASS: usize = 0;
+    const L_LIT_MAILBOX: usize = 1;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(36);
+    let mut labels = [0usize; 2];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(8);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+
+    fixups.push((insns.len(), FixupKind::LdrLiteral(1, L_LIT_MAILBOX)));
+    insns.push(0); // ldr r1, [pc, #lit_mb]
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASS); // bne L_PASS
+    // pokelist_hb++, btlv (r4), out_struct ([r4, #0x764]), caller LR ([sp, #4] from push {r4, lr})
+    insns.push(0xE591_2030); // ldr r2, [r1, #0x30]
+    insns.push(0xE282_2001); // add r2, r2, #1
+    insns.push(0xE581_2030); // str r2, [r1, #0x30]
+    insns.push(0xE581_4034); // str r4, [r1, #0x34]
+    insns.push(0xE594_2764); // ldr r2, [r4, #0x764]
+    insns.push(0xE581_2038); // str r2, [r1, #0x38]
+    insns.push(0xE59D_3004); // ldr r3, [sp, #4]
+    insns.push(0xE581_303C); // str r3, [r1, #0x3c]
+    // Check MB_POKELIST_CMD ([r1, #0x40])
+    insns.push(0xE591_3040); // ldr r3, [r1, #0x40]
+    insns.push(0xE353_0000); // cmp r3, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE3A0_C000); // mov r12, #0
+    insns.push(0xE581_C040); // str r12, [r1, #0x40]
+    insns.push(0xE591_C018); // ldr r12, [r1, #0x18]
+    insns.push(0xE28C_C001); // add r12, r12, #1
+    insns.push(0xE581_C018); // str r12, [r1, #0x18]
+    insns.push(0xE352_0000); // cmp r2, #0 (null guard on out_struct)
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS);
+    // Write out_struct: [0]=btl_party_idx, [5]=pos_idx, [0x19]=pick_count, [0x1b]=is_cancelled
+    insns.push(0xE591_3044); // ldr r3, [r1, #0x44]
+    insns.push(0xE203_C0FF); // and r12, r3, #0xff
+    insns.push(0xE5C2_C000); // strb r12, [r2, #0]
+    insns.push(0xE1A0_C423); // lsr r12, r3, #8
+    insns.push(0xE5C2_C005); // strb r12, [r2, #5]
+    insns.push(0xE1A0_C823); // lsr r12, r3, #16
+    insns.push(0xE5C2_C019); // strb r12, [r2, #0x19]
+    insns.push(0xE1A0_CC23); // lsr r12, r3, #24
+    insns.push(0xE5C2_C01B); // strb r12, [r2, #0x1b]
+    // Complete PokeList cleanly via WaitEndPokeList(btlv=r4) (SP is 8-byte aligned!) and return 1
+    insns.push(0xE1A0_0004); // mov r0, r4
+    fixups.push((insns.len(), FixupKind::AbsBranch(wait_end_addr, true)));
+    insns.push(0);
+    insns.push(0xE8BD_8010); // pop {r4, pc}
+
+    labels[L_PASS] = insns.len();
+    insns.push(POKELIST_REPLACED_WORD); // cmp r0, #0
+    fixups.push((insns.len(), FixupKind::AbsBranch(resume_addr, false)));
+    insns.push(0);
+
+    labels[L_LIT_MAILBOX] = insns.len();
+    insns.push(sites.mailbox_addr);
+
+    finalize_trampoline(base, CAVE_POKELIST_SIZE, insns, &labels, fixups)
 }
 
 pub struct BattleHook {
@@ -547,6 +922,13 @@ pub struct BattleHook {
     frames_since_heartbeat: u8,
     last_client_ptr: u32,
     last_ack_seq: u32,
+    last_yesno_hb: u32,
+    frames_since_yesno_hb: u8,
+    last_yesno_lr: u32,
+    last_pokelist_hb: u32,
+    frames_since_pokelist_hb: u8,
+    last_pokelist_out_ptr: u32,
+    last_pokelist_lr: u32,
     mega_used_in_battle: bool,
 }
 
@@ -559,9 +941,16 @@ impl Default for BattleHook {
             install_status: "no-cro",
             last_fallback_reason: "no-cro",
             last_heartbeat: 0,
-            frames_since_heartbeat: 0,
+            frames_since_heartbeat: 255,
             last_client_ptr: 0,
             last_ack_seq: 0,
+            last_yesno_hb: 0,
+            frames_since_yesno_hb: 255,
+            last_yesno_lr: 0,
+            last_pokelist_hb: 0,
+            frames_since_pokelist_hb: 255,
+            last_pokelist_out_ptr: 0,
+            last_pokelist_lr: 0,
             mega_used_in_battle: false,
         }
     }
@@ -586,15 +975,60 @@ impl BattleHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_client_ptr)
     }
 
+    pub fn is_yesno_live(&self) -> bool {
+        self.installed
+            && self.sites.and_then(|s| s.yesno_hook_addr).is_some()
+            && self.frames_since_yesno_hb <= 6
+    }
+
+    pub fn is_pokelist_live(&self) -> bool {
+        self.installed
+            && self.sites.and_then(|s| s.pokelist_hook_addr).is_some()
+            && self.frames_since_pokelist_hb <= 6
+            && (0x0010_0000..0x4000_0000).contains(&self.last_pokelist_out_ptr)
+    }
+
+    /// Current live sub-prompt state exposed in `ui_state_bits` bits `16..=18`:
+    /// `0=none, 1=Shift Yes/No, 2=Other Yes/No, 3=Forced Switch, 4=Shift Switch, 5=Voluntary PokeList`.
+    pub fn prompt_state_code(&self) -> u8 {
+        let Some(sites) = self.sites else {
+            return 0;
+        };
+        if self.is_yesno_live() {
+            if Some(self.last_yesno_lr) == sites.shift_yesno_ret_addr {
+                1
+            } else {
+                2
+            }
+        } else if self.is_pokelist_live() {
+            if Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr {
+                3
+            } else if Some(self.last_pokelist_lr) == sites.shift_pokelist_ret_addr {
+                4
+            } else {
+                5
+            }
+        } else {
+            0
+        }
+    }
+
     fn clear_module(&mut self) {
         self.dllbattle_base = None;
         self.sites = None;
         self.installed = false;
         self.install_status = "no-cro";
         self.last_heartbeat = 0;
-        self.frames_since_heartbeat = 0;
+        self.frames_since_heartbeat = 255;
         self.last_client_ptr = 0;
         self.last_ack_seq = 0;
+        self.last_yesno_hb = 0;
+        self.frames_since_yesno_hb = 255;
+        self.last_yesno_lr = 0;
+        self.last_pokelist_hb = 0;
+        self.frames_since_pokelist_hb = 255;
+        self.last_pokelist_out_ptr = 0;
+        self.last_pokelist_lr = 0;
         self.mega_used_in_battle = false;
     }
 
@@ -650,12 +1084,11 @@ impl BattleHook {
             return false;
         };
         let mb = sites.mailbox_addr;
-        let ok = mem.write32_privileged(mb + MB_WORD0, word0)
+        mem.write32_privileged(mb + MB_WORD0, word0)
             && mem.write32_privileged(mb + MB_FLAGS, flags)
             && mem.write32_privileged(mb + MB_WAZA_ID, waza_id)
             && mem.write32_privileged(mb + MB_LAST_STATUS, 0)
-            && mem.write32_privileged(mb + MB_CMD, cmd);
-        ok
+            && mem.write32_privileged(mb + MB_CMD, cmd)
     }
 
     fn mailbox_cmd_idle(&self, mem: &mut Memory) -> bool {
@@ -676,6 +1109,22 @@ impl BattleHook {
         let btl_type = Self::read_u8(mem, setup)?;
         let btl_rule = Self::read_u8(mem, setup.wrapping_add(1))?;
         Some((btl_type, btl_rule))
+    }
+
+    fn count_alive_enemies(&self, mem: &mut Memory, client: u32) -> Option<u8> {
+        let party_mgr = Self::read_u32(mem, client.wrapping_add(0x08))?;
+        let enemy_party = party_mgr.wrapping_add(32);
+        let cnt = Self::read_u8(mem, enemy_party.wrapping_add(0x18))?.min(6);
+        let mut alive = 0u8;
+        for i in 0..cnt {
+            let Some(ebpp) = Self::read_u32(mem, enemy_party.wrapping_add((i as u32) * 4)) else {
+                continue;
+            };
+            if Self::read_u16(mem, ebpp.wrapping_add(0x0E)).unwrap_or(0) > 0 {
+                alive = alive.saturating_add(1);
+            }
+        }
+        Some(alive)
     }
 
     fn has_at_least_3_badges(mem: &mut Memory) -> bool {
@@ -702,7 +1151,7 @@ impl BattleHook {
         parse_live_ram_party_slot((slot0 as usize) + 1, &buf)
     }
 
-    /// Installs the `DllBattle.cro` direct command hook once when `DllBattle` loads.
+    /// Installs the `DllBattle.cro` direct command hooks once when `DllBattle` loads.
     /// Returns `Some(("DllBattle", cro_base))` when code memory changed and AOT needs re-checking.
     pub fn sync_before_frame(&mut self, system: &mut System, in_battle: bool) -> Option<(String, u32)> {
         if !in_battle {
@@ -728,7 +1177,7 @@ impl BattleHook {
         self.dllbattle_base = Some(cro_base);
 
         let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
-        let sites = match scan_dllbattle_hook_diag(cro_base, &cro_buf, seg1_addr) {
+        let mut sites = match scan_dllbattle_hook_diag(cro_base, &cro_buf, seg1_addr) {
             Ok(s) => s,
             Err(reason) => {
                 self.install_status = reason;
@@ -757,11 +1206,55 @@ impl BattleHook {
             return None;
         }
 
+        let yesno_patch = sites.yesno_hook_addr.and_then(|hook| {
+            if Self::read_u32(&mut system.memory, hook) != Some(YESNO_REPLACED_WORD) {
+                return None;
+            }
+            let words = build_yesno_trampoline(&sites)?;
+            let branch = encode_arm_branch(hook, sites.yesno_cave_addr(), false)?;
+            Some((hook, words, branch))
+        });
+        if yesno_patch.is_none() {
+            sites.yesno_hook_addr = None;
+            sites.yesno_resume_addr = None;
+        }
+
+        let pokelist_patch = sites.pokelist_hook_addr.and_then(|hook| {
+            if Self::read_u32(&mut system.memory, hook) != Some(POKELIST_REPLACED_WORD) {
+                return None;
+            }
+            let words = build_pokelist_trampoline(&sites)?;
+            let branch = encode_arm_branch(hook, sites.pokelist_cave_addr(), false)?;
+            Some((hook, words, branch))
+        });
+        if pokelist_patch.is_none() {
+            sites.pokelist_hook_addr = None;
+            sites.pokelist_resume_addr = None;
+        }
+
         let mut ok = true;
         for (i, &w) in trampoline.iter().enumerate() {
             ok &= system
                 .memory
                 .write32_privileged(sites.cave_addr.wrapping_add((i * 4) as u32), w);
+        }
+        if let Some((hook, ref words, branch)) = yesno_patch {
+            let cave = sites.yesno_cave_addr();
+            for (i, &w) in words.iter().enumerate() {
+                ok &= system
+                    .memory
+                    .write32_privileged(cave.wrapping_add((i * 4) as u32), w);
+            }
+            ok &= system.memory.write32_privileged(hook, branch);
+        }
+        if let Some((hook, ref words, branch)) = pokelist_patch {
+            let cave = sites.pokelist_cave_addr();
+            for (i, &w) in words.iter().enumerate() {
+                ok &= system
+                    .memory
+                    .write32_privileged(cave.wrapping_add((i * 4) as u32), w);
+            }
+            ok &= system.memory.write32_privileged(hook, branch);
         }
         for i in 0..(MAILBOX_SIZE / 4) {
             ok &= system
@@ -780,15 +1273,18 @@ impl BattleHook {
         self.installed = true;
         self.install_status = "installed";
         log::info!(
-            "PokeZPatcher: installed DllBattle direct command hook at 0x{:08X} (cave=0x{:08X}, mailbox=0x{:08X})",
+            "PokeZPatcher: installed DllBattle hooks at root=0x{:08X}, yesno={:?}, pokelist={:?}, subitem={:?} (cave=0x{:08X}, mb=0x{:08X})",
             sites.hook_addr,
+            sites.yesno_hook_addr,
+            sites.pokelist_hook_addr,
+            sites.bag_sub_item_addr,
             sites.cave_addr,
             sites.mailbox_addr
         );
         Some(("DllBattle".to_owned(), cro_base))
     }
 
-    /// Reads the trampoline heartbeat and async status (e.g., move blocked by Taunt/Choice/Disable).
+    /// Reads the trampoline heartbeats and async status (e.g., move blocked by Taunt/Choice/Disable).
     pub fn sync_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
         if !self.installed {
             return None;
@@ -799,10 +1295,15 @@ impl BattleHook {
         }
         let mut raw = [0u8; MAILBOX_SIZE];
         mem.read_bytes(sites.mailbox_addr, &mut raw);
-        let heartbeat = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-        let client_ptr = u32::from_le_bytes(raw[4..8].try_into().unwrap());
-        let ack_seq = u32::from_le_bytes(raw[0x18..0x1C].try_into().unwrap());
-        let last_status = u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap());
+        let rd = |off: u32| -> u32 {
+            let o = off as usize;
+            u32::from_le_bytes(raw[o..o + 4].try_into().unwrap())
+        };
+
+        let heartbeat = rd(MB_HEARTBEAT);
+        let client_ptr = rd(MB_CLIENT_PTR);
+        let ack_seq = rd(MB_ACK_SEQ);
+        let last_status = rd(MB_LAST_STATUS);
 
         if heartbeat != self.last_heartbeat {
             self.last_heartbeat = heartbeat;
@@ -810,6 +1311,25 @@ impl BattleHook {
             self.last_client_ptr = client_ptr;
         } else {
             self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
+        }
+
+        let yn_hb = rd(MB_YESNO_HB);
+        if yn_hb != self.last_yesno_hb {
+            self.last_yesno_hb = yn_hb;
+            self.frames_since_yesno_hb = 0;
+            self.last_yesno_lr = rd(MB_YESNO_LR);
+        } else {
+            self.frames_since_yesno_hb = self.frames_since_yesno_hb.saturating_add(1);
+        }
+
+        let pl_hb = rd(MB_POKELIST_HB);
+        if pl_hb != self.last_pokelist_hb {
+            self.last_pokelist_hb = pl_hb;
+            self.frames_since_pokelist_hb = 0;
+            self.last_pokelist_out_ptr = rd(MB_POKELIST_OUT);
+            self.last_pokelist_lr = rd(MB_POKELIST_LR);
+        } else {
+            self.frames_since_pokelist_hb = self.frames_since_pokelist_hb.saturating_add(1);
         }
 
         if ack_seq != self.last_ack_seq {
@@ -821,10 +1341,22 @@ impl BattleHook {
         None
     }
 
-    pub fn try_battle_move(&mut self, mem: &mut Memory, slot: u8, want_mega: bool) -> DirectResult {
+    pub fn try_battle_move(
+        &mut self,
+        mem: &mut Memory,
+        slot: u8,
+        want_mega: bool,
+        target_pos: Option<u8>,
+    ) -> DirectResult {
         if slot >= 4 {
             self.last_fallback_reason = "slot-oob";
             return DirectResult::Fallback;
+        }
+        if let Some(pos) = target_pos {
+            if pos > 10 {
+                self.last_fallback_reason = "target-oob";
+                return DirectResult::Fallback;
+            }
         }
         if !self.check_ready(mem) {
             return DirectResult::Fallback;
@@ -834,11 +1366,14 @@ impl BattleHook {
             self.last_fallback_reason = "setup-read";
             return DirectResult::Fallback;
         };
-        // Only Single (0) and Rotation (3) auto-target without a 3DS target picker; let Double/Triple/Horde fall back.
-        if btl_rule != 0 && btl_rule != 3 {
+        let resolved_target = if btl_rule == 0 || btl_rule == 3 {
+            target_pos.unwrap_or(10) // 10 = BTL_POS_NULL auto-target in Single/Rotation
+        } else if let Some(pos) = target_pos {
+            pos
+        } else {
             self.last_fallback_reason = "rule-multi";
             return DirectResult::Fallback;
-        }
+        };
         let Some(bpp) = Self::read_u32(mem, client.wrapping_add(0x0C)) else {
             self.last_fallback_reason = "bpp-read";
             return DirectResult::Fallback;
@@ -880,7 +1415,7 @@ impl BattleHook {
             }
         }
 
-        let word0 = pack_act_fight(waza_id, 10); // 10 = BTL_POS_NULL auto-target in Single/Rotation
+        let word0 = pack_act_fight(waza_id, resolved_target);
         let flags = FLAG_CHECK_LEGAL | if allow_mega { FLAG_MEGA_EVO } else { 0 };
         if self.write_mailbox(mem, word0, flags, waza_id as u32, CMD_ACTION) {
             DirectResult::HandledMsg(format!(
@@ -910,7 +1445,13 @@ impl BattleHook {
         if btl_type != 0 {
             return DirectResult::Handled(Some("Can't throw Poké Balls in Trainer battles!"));
         }
-        if btl_rule != 0 {
+        if btl_rule == 4 {
+            if self.count_alive_enemies(mem, client).unwrap_or(2) > 1 {
+                return DirectResult::Handled(Some(
+                    "Can't throw a Poké Ball with multiple wild Pokémon!",
+                ));
+            }
+        } else if btl_rule != 0 {
             self.last_fallback_reason = "rule-multi";
             return DirectResult::Fallback;
         }
@@ -921,14 +1462,229 @@ impl BattleHook {
         if (client_flags & 0x04) != 0 {
             return DirectResult::Handled(Some("Already threw a Poké Ball this turn!"));
         }
-        let qty = count_item_in_items_pouch(mem, ball_id);
-        if qty == 0 {
+        if !live_bag_has_item(mem, ball_id) {
             return DirectResult::Handled(Some("Selected Poké Ball not in Bag"));
         }
+        let qty = count_item_in_items_pouch(mem, ball_id);
 
+        let sub_flag = if self.sites.and_then(|s| s.bag_sub_item_addr).is_some() {
+            FLAG_SUB_ITEM
+        } else {
+            0
+        };
         let word0 = pack_act_item(ball_id, 0, 0);
-        if self.write_mailbox(mem, word0, FLAG_BALL_THROWN, 0, CMD_ACTION) {
-            DirectResult::HandledMsg(format!("[HOOK] Direct Poké Ball (×{qty})"))
+        if self.write_mailbox(mem, word0, FLAG_BALL_THROWN | sub_flag, 0, CMD_ACTION) {
+            DirectResult::HandledMsg(if qty > 0 {
+                format!("[HOOK] Direct Poké Ball (×{qty})")
+            } else {
+                format!("[HOOK] Direct Poké Ball #{ball_id}")
+            })
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+
+    pub fn try_battle_item(
+        &mut self,
+        mem: &mut Memory,
+        item_id: u16,
+        target_orig_slot: u8,
+        move_slot: u8,
+    ) -> DirectResult {
+        if is_pokeball_item(item_id) {
+            return self.try_throw_pokeball(mem, item_id);
+        }
+        if item_id == 0 || target_orig_slot >= 6 || move_slot >= 4 {
+            self.last_fallback_reason = "bad-item-arg";
+            return DirectResult::Fallback;
+        }
+        if !self.check_ready(mem) {
+            return DirectResult::Fallback;
+        }
+        if !live_bag_has_item(mem, item_id) {
+            return DirectResult::Handled(Some("Item not in Bag"));
+        }
+        let client = self.last_client_ptr;
+        let Some((btl_type, _btl_rule)) = self.read_btl_setup(mem, client) else {
+            self.last_fallback_reason = "setup-read";
+            return DirectResult::Fallback;
+        };
+        if (63..=65).contains(&item_id) && btl_type != 0 {
+            return DirectResult::Handled(Some("Can't use escape items in Trainer battles!"));
+        }
+        let sub_flag = if self.sites.and_then(|s| s.bag_sub_item_addr).is_some() {
+            FLAG_SUB_ITEM
+        } else {
+            0
+        };
+        let word0 = pack_act_item(item_id, target_orig_slot, move_slot);
+        if self.write_mailbox(mem, word0, sub_flag, 0, CMD_ACTION) {
+            DirectResult::HandledMsg(format!(
+                "[HOOK] Direct Item #{item_id} → Slot {}",
+                target_orig_slot + 1
+            ))
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+
+    fn try_pokelist_switch(&mut self, mem: &mut Memory, target_orig_slot: u8) -> DirectResult {
+        let Some(sites) = self.sites else {
+            self.last_fallback_reason = "no-cro";
+            return DirectResult::Fallback;
+        };
+        if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
+            self.last_fallback_reason = "mb-read";
+            return DirectResult::Fallback;
+        }
+        let mut cmd_b = [0u8; 4];
+        mem.read_bytes(sites.mailbox_addr + MB_POKELIST_CMD, &mut cmd_b);
+        if u32::from_le_bytes(cmd_b) != 0 {
+            self.last_fallback_reason = "cmd-busy";
+            return DirectResult::Fallback;
+        }
+
+        let client = self.last_pokelist_out_ptr.wrapping_sub(0x24C);
+        let Some(party_ptr) = Self::read_u32(mem, client.wrapping_add(0xB8)) else {
+            self.last_fallback_reason = "party-read";
+            return DirectResult::Fallback;
+        };
+        let Some(count) = Self::read_u8(mem, party_ptr.wrapping_add(0x18)) else {
+            self.last_fallback_reason = "pcnt-read";
+            return DirectResult::Fallback;
+        };
+        let count = count.min(6);
+        let Some(active_count) = Self::read_u8(mem, client.wrapping_add(0xBC)) else {
+            self.last_fallback_reason = "acnt-read";
+            return DirectResult::Fallback;
+        };
+
+        let mut mapped_btl_idx: Option<u8> = None;
+        for btl_idx in 0..count {
+            let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add((btl_idx as u32) * 4)) else {
+                continue;
+            };
+            if Self::read_u8(mem, bpp_i.wrapping_add(0x19)) == Some(target_orig_slot) {
+                if Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0) == 0 {
+                    return DirectResult::Handled(Some("That Pokémon can't battle!"));
+                }
+                mapped_btl_idx = Some(btl_idx);
+                break;
+            }
+        }
+        let Some(btl_idx) = mapped_btl_idx else {
+            self.last_fallback_reason = "slot-unmapped";
+            return DirectResult::Fallback;
+        };
+
+        if Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr {
+            let req_cnt = Self::read_u8(mem, client.wrapping_add(0xA0)).unwrap_or(0);
+            if req_cnt != 1 {
+                self.last_fallback_reason = "multi-ko";
+                return DirectResult::Fallback;
+            }
+            if btl_idx < active_count {
+                return DirectResult::Handled(Some("That Pokémon is already in battle!"));
+            }
+            let Some(fainted_pos) = Self::read_u8(mem, client.wrapping_add(0xA2)) else {
+                self.last_fallback_reason = "pos-read";
+                return DirectResult::Fallback;
+            };
+            let pos_idx = fainted_pos >> 1;
+            let word = (btl_idx as u32) | ((pos_idx as u32) << 8) | (1u32 << 16);
+            let mb = sites.mailbox_addr;
+            if mem.write32_privileged(mb + MB_POKELIST_WORD, word)
+                && mem.write32_privileged(mb + MB_POKELIST_CMD, 1)
+            {
+                return DirectResult::HandledMsg(format!(
+                    "[HOOK] Forced Switch → Slot {}",
+                    target_orig_slot + 1
+                ));
+            }
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        } else if Some(self.last_pokelist_lr) == sites.shift_pokelist_ret_addr {
+            if btl_idx == 0 || btl_idx < active_count {
+                return DirectResult::Handled(Some("That Pokémon is already in battle!"));
+            }
+            let word = (btl_idx as u32) | (1u32 << 16);
+            let mb = sites.mailbox_addr;
+            if mem.write32_privileged(mb + MB_POKELIST_WORD, word)
+                && mem.write32_privileged(mb + MB_POKELIST_CMD, 1)
+            {
+                return DirectResult::HandledMsg(format!(
+                    "[HOOK] Shift Switch → Slot {}",
+                    target_orig_slot + 1
+                ));
+            }
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        } else {
+            self.last_fallback_reason = "pokelist-caller";
+            DirectResult::Fallback
+        }
+    }
+
+    pub fn try_cancel_pokelist(&mut self, mem: &mut Memory) -> DirectResult {
+        if !self.is_pokelist_live() {
+            self.last_fallback_reason = "pokelist-idle";
+            return DirectResult::Fallback;
+        }
+        let Some(sites) = self.sites else {
+            self.last_fallback_reason = "no-cro";
+            return DirectResult::Fallback;
+        };
+        if Some(self.last_pokelist_lr) != sites.shift_pokelist_ret_addr {
+            return DirectResult::Handled(Some("You must choose a Pokémon to send out!"));
+        }
+        if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
+            self.last_fallback_reason = "mb-read";
+            return DirectResult::Fallback;
+        }
+        let mut cmd_b = [0u8; 4];
+        mem.read_bytes(sites.mailbox_addr + MB_POKELIST_CMD, &mut cmd_b);
+        if u32::from_le_bytes(cmd_b) != 0 {
+            self.last_fallback_reason = "cmd-busy";
+            return DirectResult::Fallback;
+        }
+        let mb = sites.mailbox_addr;
+        if mem.write32_privileged(mb + MB_POKELIST_WORD, 1u32 << 24)
+            && mem.write32_privileged(mb + MB_POKELIST_CMD, 1)
+        {
+            DirectResult::Handled(Some("[HOOK] Shift Switch Cancelled"))
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+
+    pub fn try_battle_yesno(&mut self, mem: &mut Memory, yes: bool) -> DirectResult {
+        if !self.is_yesno_live() {
+            self.last_fallback_reason = "yesno-idle";
+            return DirectResult::Fallback;
+        }
+        let Some(sites) = self.sites else {
+            self.last_fallback_reason = "no-cro";
+            return DirectResult::Fallback;
+        };
+        if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
+            self.last_fallback_reason = "mb-read";
+            return DirectResult::Fallback;
+        }
+        let mut cmd_b = [0u8; 4];
+        mem.read_bytes(sites.mailbox_addr + MB_YESNO_CMD, &mut cmd_b);
+        if u32::from_le_bytes(cmd_b) != 0 {
+            self.last_fallback_reason = "cmd-busy";
+            return DirectResult::Fallback;
+        }
+        if mem.write32_privileged(sites.mailbox_addr + MB_YESNO_CMD, if yes { 1 } else { 2 }) {
+            DirectResult::Handled(Some(if yes {
+                "[HOOK] Battle Prompt → YES"
+            } else {
+                "[HOOK] Battle Prompt → NO"
+            }))
         } else {
             self.last_fallback_reason = "mb-write";
             DirectResult::Fallback
@@ -939,6 +1695,9 @@ impl BattleHook {
         if target_orig_slot >= 6 {
             self.last_fallback_reason = "slot-oob";
             return DirectResult::Fallback;
+        }
+        if self.is_pokelist_live() {
+            return self.try_pokelist_switch(mem, target_orig_slot);
         }
         if !self.check_ready(mem) {
             return DirectResult::Fallback;
@@ -1033,71 +1792,123 @@ impl BattleHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pokexy_live::ITEMS_POUCH_ADDR;
+    use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
 
     fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
-    fn make_synthetic_cro(base: u32, with_sigs: bool) -> (Vec<u8>, u32, u32, u32, u32) {
-        // Match real CRO0 layout: CODE_SIZE spans seg[0] (.text) + seg[1] (.rodata),
-        // with zero RWX alignment gap immediately before seg[1] (0xCD364..0xCE000).
+    struct SyntheticCroInfo {
+        buf: Vec<u8>,
+        hook: u32,
+        next: u32,
+        legal: u32,
+        cancel: u32,
+        sub_item: u32,
+        yesno_hook: u32,
+        shift_yesno_ret: u32,
+        pokelist_hook: u32,
+        wait_end_pokelist: u32,
+        forced_switch_ret: u32,
+        shift_pokelist_ret: u32,
+    }
+
+    fn write_sig(buf: &mut [u8], off: usize, sig: &[(u32, u32)]) {
+        for (i, &(w, _)) in sig.iter().enumerate() {
+            write_u32_le(buf, off + i * 4, w);
+        }
+    }
+
+    fn make_synthetic_cro(base: u32, with_sigs: bool) -> SyntheticCroInfo {
         let code_rel = 0x180usize;
         let seg1_rel = 0xCE000usize;
-        let code_size = 0xDBE80usize; // 0x180 + 0xDBE80 = 0xDC000 (0x1000-aligned)
+        let code_size = 0xDBE80usize;
         let total = align_up(code_rel + code_size, 0x1000) + 0x1000;
         let mut buf = vec![0u8; total];
         write_u32_le(&mut buf, 0x80, CRO_MAGIC);
         write_u32_le(&mut buf, 0xB0, base.wrapping_add(code_rel as u32));
         write_u32_le(&mut buf, 0xB4, code_size as u32);
-        write_u32_le(&mut buf, seg1_rel, 0x1234_5678); // non-zero .rodata sentinel
+        write_u32_le(&mut buf, seg1_rel, 0x1234_5678);
         write_u32_le(&mut buf, 0xCD360, 0xE12F_FF1E); // last non-zero word in .text (0xCD360..0xCD364)
 
         let hook_off = code_rel + 0x00B148;
         let next_off = code_rel + 0x008C64;
         let legal_off = code_rel + 0x0734C0;
         let cancel_addr = base + (code_rel + 0x043E24) as u32;
+        let bag_sub_sig_off = code_rel + 0x004AD4;
+        let sub_item_addr = base + (code_rel + 0x000234) as u32;
+        let yesno_sig_off = code_rel + 0x073AB8;
+        let shift_yn_sig_off = code_rel + 0x00E264;
+        let pokelist_sig_off = code_rel + 0x0710A0;
+        let wait_end_pl_off = code_rel + 0x0439C0;
+        let forced_sw_off = code_rel + 0x06F334;
+        let shift_pl_off = code_rel + 0x00E2D4;
+
         if with_sigs {
             write_u32_le(&mut buf, hook_off - 0x18, 0xE594_00C8);
             let cancel_bl =
                 encode_arm_branch(base + (hook_off - 0x10) as u32, cancel_addr, true).unwrap();
             write_u32_le(&mut buf, hook_off - 0x10, cancel_bl);
             for (i, &(w, _)) in BTL_WAIT_ACT_SIG.iter().enumerate() {
-                // Slightly perturb a branch immediate on i==2 to test mask tolerance
                 let val = if i == 2 { (w & 0xFF00_0000) | 0x2A } else { w };
                 write_u32_le(&mut buf, hook_off + i * 4, val);
             }
-            for (i, &(w, _)) in BTL_NEXT_POKE_SIG.iter().enumerate() {
-                write_u32_le(&mut buf, next_off + i * 4, w);
-            }
-            for (i, &(w, _)) in BTL_CHECK_LEGAL_SIG.iter().enumerate() {
-                write_u32_le(&mut buf, legal_off + i * 4, w);
-            }
+            write_sig(&mut buf, next_off, &BTL_NEXT_POKE_SIG);
+            write_sig(&mut buf, legal_off, &BTL_CHECK_LEGAL_SIG);
+
+            write_sig(&mut buf, bag_sub_sig_off, &BTL_BAG_SUB_ITEM_SIG);
+            let sub_bl =
+                encode_arm_branch(base + (bag_sub_sig_off + 0x18) as u32, sub_item_addr, true)
+                    .unwrap();
+            write_u32_le(&mut buf, bag_sub_sig_off + 0x18, sub_bl);
+
+            write_sig(&mut buf, yesno_sig_off, &BTL_WAIT_YESNO_SIG);
+            write_sig(&mut buf, shift_yn_sig_off, &BTL_SHIFT_YESNO_CALL_SIG);
+            write_sig(&mut buf, pokelist_sig_off, &BTL_WAIT_POKELIST_SIG);
+            write_sig(&mut buf, wait_end_pl_off, &BTL_WAIT_END_POKELIST_SIG);
+            write_sig(&mut buf, forced_sw_off, &BTL_FORCED_SWITCH_CALL_SIG);
+            write_sig(&mut buf, shift_pl_off, &BTL_SHIFT_POKELIST_CALL_SIG);
         }
-        (
+
+        SyntheticCroInfo {
             buf,
-            base + hook_off as u32,
-            base + next_off as u32,
-            base + legal_off as u32,
-            cancel_addr,
-        )
+            hook: base + hook_off as u32,
+            next: base + next_off as u32,
+            legal: base + legal_off as u32,
+            cancel: cancel_addr,
+            sub_item: sub_item_addr,
+            yesno_hook: base + (yesno_sig_off + 0x08) as u32,
+            shift_yesno_ret: base + (shift_yn_sig_off + 0x0C) as u32,
+            pokelist_hook: base + (pokelist_sig_off + 0x0C) as u32,
+            wait_end_pokelist: base + wait_end_pl_off as u32,
+            forced_switch_ret: base + (forced_sw_off + 0x08) as u32,
+            shift_pokelist_ret: base + (shift_pl_off + 0x08) as u32,
+        }
+    }
+
+    fn contains_armv7_only(words: &[u32]) -> bool {
+        words.iter().any(|&w| {
+            // ubfx/sbfx (0x07A0..0x07FF with bits 4..6==5), movw/movt (0x0300/0x0340)
+            let is_movwt = (w & 0x0FB0_0000) == 0x0300_0000;
+            let is_bfx = (w & 0x0F80_0070) == 0x0780_0050;
+            is_movwt || is_bfx
+        })
     }
 
     #[test]
     fn action_param_packers_match_dllbattle_bitfields() {
-        // ACT_FIGHT: cmd=1 (bits 0..3), target=10 (bits 4..7), waza_id=33 (bits 8..23)
         let fight = pack_act_fight(33, 10);
         assert_eq!(fight & 0xF, 1);
         assert_eq!((fight >> 4) & 0xF, 10);
         assert_eq!((fight >> 8) & 0xFFFF, 33);
 
-        // ACT_ITEM: cmd=2 (bits 0..3), member=0 (bits 4..6), item_id=15 Quick Ball (bits 7..22), sub=0
-        let item = pack_act_item(15, 0, 0);
+        let item = pack_act_item(15, 3, 2);
         assert_eq!(item & 0xF, 2);
-        assert_eq!((item >> 4) & 0x7, 0);
+        assert_eq!((item >> 4) & 0x7, 3);
         assert_eq!((item >> 7) & 0xFFFF, 15);
-        assert_eq!(item >> 23, 0);
+        assert_eq!(item >> 23, 2);
 
-        // ACT_CHANGE: cmd=3 (bits 0..3), pos=1 (bits 4..6), btl_party_idx=4 (bits 7..9)
         let chg = pack_act_change(1, 4);
         assert_eq!(chg & 0xF, 3);
         assert_eq!((chg >> 4) & 0x7, 1);
@@ -1105,61 +1916,102 @@ mod tests {
     }
 
     #[test]
-    fn scans_synthetic_cro_and_builds_verified_trampoline() {
+    fn scans_all_seven_sigs_and_builds_all_three_trampolines() {
         let base = 0x0800_0000u32;
-        let (buf, hook, next, legal, cancel) = make_synthetic_cro(base, true);
-        let sites = scan_dllbattle_hook(base, &buf, Some(base + 0x000C_E000))
-            .expect("should match all 3 masked signatures and seg[1] cave");
-        assert_eq!(sites.hook_addr, hook);
-        assert_eq!(sites.resume_addr, hook + 4);
-        assert_eq!(sites.next_poke_addr, next);
-        assert_eq!(sites.check_legal_addr, legal);
-        assert_eq!(sites.cancel_act_addr, cancel);
+        let info = make_synthetic_cro(base, true);
+        let sites = scan_dllbattle_hook(base, &info.buf, Some(base + 0x000C_E000))
+            .expect("should match all signatures and seg[1] cave");
+        assert_eq!(sites.hook_addr, info.hook);
+        assert_eq!(sites.resume_addr, info.hook + 4);
+        assert_eq!(sites.next_poke_addr, info.next);
+        assert_eq!(sites.check_legal_addr, info.legal);
+        assert_eq!(sites.cancel_act_addr, info.cancel);
+        assert_eq!(sites.bag_sub_item_addr, Some(info.sub_item));
+        assert_eq!(sites.yesno_hook_addr, Some(info.yesno_hook));
+        assert_eq!(sites.yesno_resume_addr, Some(info.yesno_hook + 4));
+        assert_eq!(sites.shift_yesno_ret_addr, Some(info.shift_yesno_ret));
+        assert_eq!(sites.pokelist_hook_addr, Some(info.pokelist_hook));
+        assert_eq!(sites.pokelist_resume_addr, Some(info.pokelist_hook + 4));
+        assert_eq!(sites.wait_end_pokelist_addr, Some(info.wait_end_pokelist));
+        assert_eq!(sites.forced_switch_ret_addr, Some(info.forced_switch_ret));
+        assert_eq!(sites.shift_pokelist_ret_addr, Some(info.shift_pokelist_ret));
         assert_eq!(sites.cave_addr, base + 0x000C_D380);
-        assert_eq!(sites.mailbox_addr, base + 0x000C_D540);
+        assert_eq!(sites.mailbox_addr, base + 0x000C_D380 + MAILBOX_OFF as u32);
 
-        let words = build_battle_trampoline(&sites).expect("trampoline builds cleanly");
-        assert_eq!(words.len(), 106);
-        assert!(words.len() * 4 <= CAVE_SIZE);
-
-        // Literal pool contains mailbox_addr and next_poke_addr
-        assert_eq!(words[words.len() - 2], sites.mailbox_addr);
-        assert_eq!(words[words.len() - 1], sites.next_poke_addr);
-
-        // Verify passthrough restored cmp r0, #1 and branch back to resume_addr
-        assert_eq!(words[words.len() - 4], 0xE350_0001);
-        let pass_b_idx = words.len() - 3;
+        let root = build_battle_trampoline(&sites).expect("root trampoline builds cleanly");
+        assert!(root.len() * 4 <= CAVE_ROOT_SIZE);
+        assert!(!contains_armv7_only(&root));
+        assert_eq!(root[root.len() - 2], sites.mailbox_addr);
+        assert_eq!(root[root.len() - 1], sites.next_poke_addr);
+        assert_eq!(root[root.len() - 4], 0xE350_0001);
+        let pass_b_idx = root.len() - 3;
         assert_eq!(
-            decode_arm_branch_target(sites.cave_addr + (pass_b_idx as u32) * 4, words[pass_b_idx]),
+            decode_arm_branch_target(sites.cave_addr + (pass_b_idx as u32) * 4, root[pass_b_idx]),
             sites.resume_addr
         );
-
-        // Verify early return pops {r4-r8, pc} and BLs target CheckMoveLegal and CancelActionSelect
-        assert!(words.contains(&0xE8BD_81F0));
-        let bl_targets: Vec<u32> = words
+        assert!(root.contains(&0xE8BD_81F0));
+        let root_bls: Vec<u32> = root
             .iter()
             .enumerate()
             .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
             .map(|(i, &w)| decode_arm_branch_target(sites.cave_addr + (i as u32) * 4, w))
             .collect();
         assert_eq!(
-            bl_targets,
-            vec![sites.check_legal_addr, sites.cancel_act_addr, sites.cancel_act_addr]
+            root_bls,
+            vec![
+                sites.check_legal_addr,
+                info.sub_item,
+                sites.cancel_act_addr,
+                sites.cancel_act_addr
+            ]
         );
+
+        let yn = build_yesno_trampoline(&sites).expect("yesno trampoline builds cleanly");
+        assert!(yn.len() * 4 <= CAVE_YESNO_SIZE);
+        assert!(!contains_armv7_only(&yn));
+        assert_eq!(yn[yn.len() - 3], YESNO_REPLACED_WORD);
+        assert_eq!(yn[yn.len() - 1], sites.mailbox_addr);
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.yesno_cave_addr() + ((yn.len() - 2) as u32) * 4,
+                yn[yn.len() - 2]
+            ),
+            sites.yesno_resume_addr.unwrap()
+        );
+
+        let pl = build_pokelist_trampoline(&sites).expect("pokelist trampoline builds cleanly");
+        assert!(pl.len() * 4 <= CAVE_POKELIST_SIZE);
+        assert!(!contains_armv7_only(&pl));
+        assert_eq!(pl[pl.len() - 3], POKELIST_REPLACED_WORD);
+        assert_eq!(pl[pl.len() - 1], sites.mailbox_addr);
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.pokelist_cave_addr() + ((pl.len() - 2) as u32) * 4,
+                pl[pl.len() - 2]
+            ),
+            sites.pokelist_resume_addr.unwrap()
+        );
+        let pl_bls: Vec<u32> = pl
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(sites.pokelist_cave_addr() + (i as u32) * 4, w))
+            .collect();
+        assert_eq!(pl_bls, vec![info.wait_end_pokelist]);
     }
 
     #[test]
     fn scanner_rejects_missing_sigs_or_dirty_cave() {
         let base = 0x0800_0000u32;
         let seg1 = Some(base + 0x000C_E000);
-        let (buf_no_sig, _, _, _, _) = make_synthetic_cro(base, false);
-        assert_eq!(scan_dllbattle_hook_diag(base, &buf_no_sig, seg1), Err("sig-wait"));
-        assert_eq!(scan_dllbattle_hook(base, &buf_no_sig, seg1), None);
+        let no_sig = make_synthetic_cro(base, false);
+        assert_eq!(scan_dllbattle_hook_diag(base, &no_sig.buf, seg1), Err("sig-wait"));
+        assert_eq!(scan_dllbattle_hook(base, &no_sig.buf, seg1), None);
 
-        let (mut buf_dirty, _, _, _, _) = make_synthetic_cro(base, true);
-        buf_dirty[0xCDF00] = 0xFF;
-        assert_eq!(scan_dllbattle_hook_diag(base, &buf_dirty, seg1), Err("no-cave"));
-        assert_eq!(scan_dllbattle_hook(base, &buf_dirty, seg1), None);
+        let mut dirty = make_synthetic_cro(base, true);
+        dirty.buf[0xCDF00] = 0xFF;
+        assert_eq!(scan_dllbattle_hook_diag(base, &dirty.buf, seg1), Err("no-cave"));
+        assert_eq!(scan_dllbattle_hook(base, &dirty.buf, seg1), None);
     }
 
     #[test]
@@ -1172,32 +2024,171 @@ mod tests {
         let mut hook = BattleHook::default();
         let mut mem = Memory::new(false, 0);
         assert!(!hook.is_root_menu_live());
-        assert_eq!(hook.try_battle_move(&mut mem, 0, false), DirectResult::Fallback);
+        assert_eq!(hook.prompt_state_code(), 0);
+        assert_eq!(hook.try_battle_move(&mut mem, 0, false, None), DirectResult::Fallback);
         assert_eq!(hook.last_fallback_reason(), "no-cro");
         assert_eq!(hook.try_throw_pokeball(&mut mem, 4), DirectResult::Fallback);
-        assert_eq!(hook.last_fallback_reason(), "no-cro");
+        assert_eq!(hook.try_battle_item(&mut mem, 17, 0, 0), DirectResult::Fallback);
         assert_eq!(hook.try_battle_switch(&mut mem, 1), DirectResult::Fallback);
+        assert_eq!(hook.try_battle_yesno(&mut mem, true), DirectResult::Fallback);
+        assert_eq!(hook.try_cancel_pokelist(&mut mem), DirectResult::Fallback);
         assert_eq!(hook.try_battle_menu_action(&mut mem, 2), DirectResult::Fallback);
     }
 
     #[test]
-    fn scans_low_base_cro_and_accepts_hook_check() {
-        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+    fn item_yesno_switch_and_multi_move_write_expected_mailboxes() {
+        let base = 0x0800_0000u32;
+        let info = make_synthetic_cro(base, true);
+        let sites = scan_dllbattle_hook(base, &info.buf, Some(base + 0x000C_E000)).unwrap();
 
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let cro_len = (info.buf.len() as u32 + 0xFFF) & !0xFFF;
+        let b_cro = mem.phys.allocate(MemoryRegion::Application, cro_len).unwrap();
+        mem.map(base, b_cro.addr, cro_len, Permission::RW | Permission::EXECUTE, MemoryState::Code);
+        mem.write_bytes(base, &info.buf);
+
+        // Map live heap area (0x08C0_0000..0x0900_0000) for Items pouch + client/btl_main/party structs
+        let heap_base = 0x08C0_0000u32;
+        let heap_len = 0x0040_0000u32;
+        let b_heap = mem.phys.allocate(MemoryRegion::Application, heap_len).unwrap();
+        mem.map(heap_base, b_heap.addr, heap_len, Permission::RW, MemoryState::Private);
+
+        // Put Potion (id=17, qty=2) in Medicine pouch? Put it in Items pouch (0x08C6_7564) and Ultra Ball (2) too
+        mem.write32_privileged(ITEMS_POUCH_ADDR, (2u32) | (5u32 << 16)); // Ultra Ball x5
+        mem.write32_privileged(ITEMS_POUCH_ADDR + 4, (17u32) | (3u32 << 16)); // Potion x3
+
+        let btl_main = 0x08E0_0000u32;
+        let setup = 0x08E0_1000u32;
+        let client = 0x08E0_2000u32;
+        let party_mgr = 0x08E0_3000u32;
+        let bpp0 = 0x08E0_4000u32;
+        let bpp1 = 0x08E0_5000u32;
+        let enemy0 = 0x08E0_6000u32;
+        let out_struct = client.wrapping_add(0x24C);
+
+        mem.write32_privileged(btl_main + 0x10, setup);
+        mem.write32_privileged(setup, 0x0000_0100); // btl_type=0 (wild), btl_rule=1 (Double)
+        mem.write32_privileged(client, btl_main);
+        mem.write32_privileged(client + 0x08, party_mgr);
+        mem.write32_privileged(client + 0x0C, bpp0);
+        mem.write32_privileged(client + 0xB8, party_mgr);
+        mem.write32_privileged(party_mgr + 0x00, bpp0);
+        mem.write32_privileged(party_mgr + 0x04, bpp1);
+        mem.write32_privileged(party_mgr + 0x18, 2); // party count
+        mem.write32_privileged(client + 0xBC, 1); // active count = 1
+        mem.write32_privileged(party_mgr + 32, enemy0);
+        mem.write32_privileged(party_mgr + 32 + 0x18, 1); // 1 wild enemy
+        mem.write32_privileged(enemy0 + 0x0E, 15u32 | (20u32 << 16));
+        mem.write32_privileged(bpp0 + 0x19 - 3, 0);
+        mem.write32_privileged(bpp0 + 0x0E, 30u32 | (30u32 << 16));
+        mem.write_bytes(bpp0 + 0x19, &[0]);
+        mem.write_bytes(bpp0 + 0x152, &[1]); // move count = 1
+        mem.write_bytes(bpp0 + 0x11C, &[33, 0, 35, 35]); // Tackle PP 35/35
+        mem.write32_privileged(bpp1 + 0x0E, 25u32 | (25u32 << 16));
+        mem.write_bytes(bpp1 + 0x19, &[1]); // orig_slot 1
+
+        let mut hook = BattleHook {
+            dllbattle_base: Some(base),
+            sites: Some(sites),
+            installed: true,
+            install_status: "installed",
+            last_client_ptr: client,
+            frames_since_heartbeat: 0,
+            ..Default::default()
+        };
+
+        // 1. Multi-battle without target_pos falls back; with explicit target_pos=2 dispatches!
+        assert_eq!(hook.try_battle_move(&mut mem, 0, false, None), DirectResult::Fallback);
+        assert_eq!(hook.last_fallback_reason(), "rule-multi");
+        assert!(matches!(
+            hook.try_battle_move(&mut mem, 0, false, Some(2)),
+            DirectResult::HandledMsg(_)
+        ));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_WORD0),
+            Some(pack_act_fight(33, 2))
+        );
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+
+        // 2. General Bag Item -> packs orig_slot & FLAG_SUB_ITEM
+        assert!(matches!(
+            hook.try_battle_item(&mut mem, 17, 1, 0),
+            DirectResult::HandledMsg(_)
+        ));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_WORD0),
+            Some(pack_act_item(17, 1, 0))
+        );
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_FLAGS),
+            Some(FLAG_SUB_ITEM)
+        );
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+
+        // 3. Horde rule=4 with 1 alive wild Pokémon allows Poké Ball throw + FLAG_SUB_ITEM
+        mem.write32_privileged(setup, 0x0000_0400); // btl_type=0, btl_rule=4
+        assert!(matches!(
+            hook.try_throw_pokeball(&mut mem, 2),
+            DirectResult::HandledMsg(_)
+        ));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_FLAGS),
+            Some(FLAG_BALL_THROWN | FLAG_SUB_ITEM)
+        );
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+
+        // 4. Shift Yes/No prompt detection & answer
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_HB, 5);
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_LR, info.shift_yesno_ret);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.prompt_state_code(), 1);
+        assert!(matches!(hook.try_battle_yesno(&mut mem, true), DirectResult::Handled(_)));
+        assert_eq!(BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_YESNO_CMD), Some(1));
+
+        // 5. Forced switch & Shift switch + cancel via WaitPokeList
+        mem.write32_privileged(sites.mailbox_addr + MB_YESNO_HB, 5);
+        hook.frames_since_yesno_hb = 10;
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_HB, 3);
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_OUT, out_struct);
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_LR, info.forced_switch_ret);
+        mem.write_bytes(client + 0xA0, &[1, 0, 0]); // req_cnt = 1, fainted_pos = 0
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.prompt_state_code(), 3);
+        assert!(matches!(hook.try_battle_switch(&mut mem, 1), DirectResult::HandledMsg(_)));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_POKELIST_WORD),
+            Some(1u32 | (1u32 << 16))
+        );
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
+
+        // Switch LR to Shift PokeList -> supports cancel!
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_HB, 4);
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_LR, info.shift_pokelist_ret);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.prompt_state_code(), 4);
+        assert!(matches!(hook.try_cancel_pokelist(&mut mem), DirectResult::Handled(_)));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_POKELIST_WORD),
+            Some(1u32 << 24)
+        );
+    }
+
+    #[test]
+    fn scans_low_base_cro_and_accepts_hook_check() {
         let base = 0x0070_0000u32;
-        let (buf, hook, _next, _legal, _cancel) = make_synthetic_cro(base, true);
-        let sites = scan_dllbattle_hook(base, &buf, Some(base + 0x000C_E000))
+        let info = make_synthetic_cro(base, true);
+        let sites = scan_dllbattle_hook(base, &info.buf, Some(base + 0x000C_E000))
             .expect("should match low-base CRO signatures and cave");
-        assert_eq!(sites.hook_addr, hook);
+        assert_eq!(sites.hook_addr, info.hook);
         assert_eq!(sites.cave_addr, base + 0x000C_D380);
         let words = build_battle_trampoline(&sites).expect("trampoline builds at low base");
         assert_eq!(words[words.len() - 2], sites.mailbox_addr);
 
-        let map_len = (buf.len() as u32 + 0xFFF) & !0xFFF;
+        let map_len = (info.buf.len() as u32 + 0xFFF) & !0xFFF;
         let mut mem = Memory::new(false, 0x0400_0000);
         let block = mem.phys.allocate(MemoryRegion::Application, map_len).unwrap();
         mem.map(base, block.addr, map_len, Permission::RW | Permission::EXECUTE, MemoryState::Code);
-        mem.write_bytes(base, &buf);
+        mem.write_bytes(base, &info.buf);
         assert_eq!(
             BattleHook::read_u32(&mut mem, sites.hook_addr),
             Some(BTL_WAIT_ACT_SIG[0].0)

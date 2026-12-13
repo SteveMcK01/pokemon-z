@@ -72,6 +72,8 @@ final class PokeZCompanion {
     static native void nativeUseFieldMove(int moveId);
     static native void nativeRestoreFieldMove();
     static native void nativeQuickThrowBall(int itemId);
+    static native void nativeRequestBattleItem(int itemId, int targetSlot, int moveSlot);
+    static native void nativeRequestBattleMoveTarget(int slot, boolean wantMega, int targetPos);
     static native int nativeUiStateBits();
     static native void nativeSetRawBottomScreen(boolean show);
     static native void nativeUiAction(int actionCode);

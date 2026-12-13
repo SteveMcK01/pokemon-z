@@ -106,7 +106,9 @@ final class PokeZHudOverlay {
     private boolean uiMacroBusy = false;
     private boolean uiInTownMap = false;
     private boolean uiTownMapFlyMode = false;
-    private int uiSceneCode = 1;
+    private int uiSceneCode = 0;
+    private boolean uiOverworldReady = false;
+    private int uiBattlePromptState = 0;
     private boolean uiAmieStitched = false;
     private boolean uiArenaTopHud = true;
     private boolean uiRawOverworld = false;
@@ -256,6 +258,18 @@ final class PokeZHudOverlay {
             uiAmieSwitchScreen = (bits & (1 << 12)) != 0;
             uiPssSubscreen = (bits & (1 << 13)) != 0;
             uiDualPreviewExpanded = (bits & (1 << 14)) != 0;
+            uiOverworldReady = (bits & (1 << 15)) != 0;
+            int prevPrompt = uiBattlePromptState;
+            int nextPrompt = (bits >> 16) & 0x7;
+            if (nextPrompt != prevPrompt) {
+                uiBattlePromptState = nextPrompt;
+                if (nextPrompt == 3 || nextPrompt == 4) {
+                    battlePartyOpen = true;
+                    battleDeckCollapsed = false;
+                } else if (nextPrompt == 0 && (prevPrompt == 3 || prevPrompt == 4)) {
+                    battlePartyOpen = false;
+                }
+            }
             if (sceneCode != 8) {
                 amieShowStats = false;
             }
@@ -271,6 +285,7 @@ final class PokeZHudOverlay {
             if (!nextInBattle) {
                 battleDeckCollapsed = false;
                 battleTickCount = 0;
+                uiBattlePromptState = 0;
             }
             if (!nextXMenu) {
                 xMenuHmOpen = false;
@@ -321,7 +336,9 @@ final class PokeZHudOverlay {
 
     boolean isLiveMapActive() {
         boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
-        return cfg.pipEnabled && !cfg.pipCollapsed && pipScreen == 0 && dexReady && !inBattle && !uiXMenuOpen;
+        int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
+        return cfg.pipEnabled && !cfg.pipCollapsed && pipScreen == 0 && dexReady
+                && uiSceneCode == 1 && uiOverworldReady && zoneId >= 0 && !inBattle && !uiXMenuOpen;
     }
 
     /** High-frequency minimap update (~160 ms) while MAP PiP tab is open so dot & chunks follow smoothly. */
@@ -385,7 +402,7 @@ final class PokeZHudOverlay {
         }
 
         boolean inBattle = lastLiveObj != null && lastLiveObj.optBoolean("in_battle");
-        if (cfg.pipEnabled && !cfg.pipCollapsed && pipScreen == 0 && !inBattle && dexReady) {
+        if (cfg.pipEnabled && !cfg.pipCollapsed && pipScreen == 0 && uiSceneCode == 1 && uiOverworldReady && !inBattle && dexReady) {
             int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
             String mapRaw = PokeZCompanion.nativeZoneMapJson();
             if (mapRaw != null && !mapRaw.equals(lastMapJson)) {
@@ -426,7 +443,9 @@ final class PokeZHudOverlay {
             renderXMenu();
             renderRepelBanner();
         } else {
-            if (pipRoot.getVisibility() == View.GONE && cfg.pipEnabled && !uiXMenuOpen && !uiInBattle) {
+            int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
+            if (pipRoot.getVisibility() == View.GONE && cfg.pipEnabled && uiSceneCode == 1 && uiOverworldReady
+                    && zoneId >= 0 && !uiXMenuOpen && !uiInBattle) {
                 renderPip();
             }
             if (repelRoot.getVisibility() == View.VISIBLE
@@ -651,7 +670,9 @@ final class PokeZHudOverlay {
         boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
         int sceneCode = (lastUiBits >> 4) & 0xF;
         boolean inOverworld = sceneCode == 1;
-        if (!cfg.pipEnabled || !inOverworld || inBattle || uiXMenuOpen || uiRawBottomVisible || !dexReady) {
+        int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
+        if (!cfg.pipEnabled || !inOverworld || !uiOverworldReady || zoneId < 0
+                || inBattle || uiXMenuOpen || uiRawBottomVisible || !dexReady) {
             lastPipShellState = -1;
             pipRoot.setVisibility(View.GONE);
             syncTouchable(pipRoot, false);
@@ -1312,12 +1333,62 @@ final class PokeZHudOverlay {
 
         boolean hasBalls = balls != null && balls.length() > 0;
 
+        // 0. Contextual Shift-Mode Prompt banner ("Will you switch your Pokémon?") when WaitYesNo is live
+        if (uiBattlePromptState == 1) {
+            LinearLayout shiftRow = new LinearLayout(activity);
+            shiftRow.setOrientation(LinearLayout.HORIZONTAL);
+            shiftRow.setGravity(Gravity.CENTER_VERTICAL);
+            shiftRow.setBackground(PokeZTheme.glassPanel(activity, 0xf0132544, 0xf00a1426, 0xaa38bdf8, 1, 10));
+            shiftRow.setPadding(dp(10), dp(6), dp(10), dp(6));
+
+            TextView promptTv = txt("Switch Pokémon before next foe?", 11f, 0xfff8fafc, true);
+            promptTv.setSingleLine(true);
+            promptTv.setEllipsize(TextUtils.TruncateAt.END);
+            shiftRow.addView(promptTv, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView yesBtn = actionPill("SWITCH POKÉMON (A)", 0xff16a34a, 0xff86efac,
+                    () -> PokeZCompanion.nativeUiAction(77));
+            yesBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
+            LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(-2, -2);
+            ylp.setMarginStart(dp(8));
+            shiftRow.addView(yesBtn, ylp);
+
+            TextView noBtn = actionPill("KEEP FIGHTING (B)", 0xff1d4ed8, 0xff93c5fd,
+                    () -> PokeZCompanion.nativeUiAction(78));
+            noBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-2, -2);
+            nlp.setMarginStart(dp(6));
+            shiftRow.addView(noBtn, nlp);
+
+            LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(-1, -2);
+            srlp.bottomMargin = dp(5);
+            dock.addView(shiftRow, srlp);
+        }
+
         // 1. Expanded Combat Command Deck OR Inline 6-Slot Party Switch Grid
         if (battlePartyOpen) {
             LinearLayout partyPod = new LinearLayout(activity);
             partyPod.setOrientation(LinearLayout.VERTICAL);
             partyPod.setBackground(PokeZTheme.battleCarouselPod(activity));
             partyPod.setPadding(dp(7), dp(7), dp(7), dp(7));
+
+            if (uiBattlePromptState == 3 || uiBattlePromptState == 4) {
+                LinearLayout phRow = new LinearLayout(activity);
+                phRow.setOrientation(LinearLayout.HORIZONTAL);
+                phRow.setGravity(Gravity.CENTER_VERTICAL);
+                phRow.setPadding(dp(2), 0, dp(2), dp(5));
+                String hdrTxt = uiBattlePromptState == 3
+                        ? "FORCED SWITCH — Pick next Pokémon to send in"
+                        : "SHIFT SWITCH — Pick Pokémon to send in";
+                phRow.addView(txt(hdrTxt, 10.5f, 0xfffef08a, true), new LinearLayout.LayoutParams(0, -2, 1f));
+                if (uiBattlePromptState == 4) {
+                    TextView cancelShiftBtn = actionPill("KEEP FIGHTING (B)", 0xff1d4ed8, 0xff93c5fd,
+                            () -> PokeZCompanion.nativeUiAction(79));
+                    cancelShiftBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 7));
+                    phRow.addView(cancelShiftBtn);
+                }
+                partyPod.addView(phRow);
+            }
 
             LinearLayout pGrid = new LinearLayout(activity);
             pGrid.setOrientation(LinearLayout.VERTICAL);

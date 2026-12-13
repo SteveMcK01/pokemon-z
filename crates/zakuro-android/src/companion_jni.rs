@@ -290,6 +290,36 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeQuickT
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRequestBattleItem(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    item_id: jint,
+    target_slot: jint,
+    move_slot: jint,
+) {
+    if let (Ok(id), Ok(t), Ok(m)) = (
+        u16::try_from(item_id),
+        u8::try_from(target_slot),
+        u8::try_from(move_slot),
+    ) {
+        pokexy_field::request_battle_item(id, t, m);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRequestBattleMoveTarget(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    slot: jint,
+    want_mega: jboolean,
+    target_pos: jint,
+) {
+    if let (Ok(s), Ok(p)) = (u8::try_from(slot), u8::try_from(target_pos)) {
+        pokexy_field::request_battle_move_target(s, want_mega != 0, p);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUiStateBits(
     _: JNIEnv<'_>,
     _: JObject<'_>,

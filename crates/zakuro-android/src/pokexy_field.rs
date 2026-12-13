@@ -27,7 +27,7 @@ use crate::pokexy_save::{
 };
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::RwLock;
 use zakuro_core::memory::Memory;
 use zakuro_core::services::hid::{InputState, PadState};
@@ -153,6 +153,8 @@ static ACTIVE_BORROW_SUMMARY: RwLock<Option<ActiveFieldBorrowSummary>> = RwLock:
 static PENDING_FIELD_MOVE: AtomicU16 = AtomicU16::new(0);
 static PENDING_RESTORE_FIELD: AtomicBool = AtomicBool::new(false);
 static PENDING_THROW_BALL: AtomicU16 = AtomicU16::new(0);
+static PENDING_BATTLE_ITEM: AtomicU64 = AtomicU64::new(0);
+static PENDING_BATTLE_MOVE_TARGET: AtomicU32 = AtomicU32::new(0);
 static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
 static PENDING_BOTTOM_TAP_XY: AtomicU32 = AtomicU32::new(0);
 static TOWN_MAP_FLY_MODE: AtomicBool = AtomicBool::new(false);
@@ -188,6 +190,26 @@ pub fn request_restore_field_move() {
 
 pub fn request_throw_pokeball(ball_id: u16) {
     PENDING_THROW_BALL.store(ball_id, Ordering::Release);
+}
+
+pub fn request_battle_item(item_id: u16, target_slot: u8, move_slot: u8) {
+    if item_id != 0 {
+        let packed = (1u64 << 63)
+            | ((move_slot.min(3) as u64) << 24)
+            | ((target_slot.min(5) as u64) << 16)
+            | (item_id as u64);
+        PENDING_BATTLE_ITEM.store(packed, Ordering::Release);
+    }
+}
+
+pub fn request_battle_move_target(slot: u8, want_mega: bool, target_pos: u8) {
+    if slot < 4 {
+        let packed = (1u32 << 31)
+            | ((target_pos.min(10) as u32) << 16)
+            | ((want_mega as u32) << 8)
+            | (slot as u32);
+        PENDING_BATTLE_MOVE_TARGET.store(packed, Ordering::Release);
+    }
 }
 
 pub fn request_ui_action(action_code: u32) {
@@ -828,6 +850,66 @@ impl FieldAndBattleController {
             }
         }
 
+        let req_item = PENDING_BATTLE_ITEM.swap(0, Ordering::AcqRel);
+        if (req_item & (1u64 << 63)) != 0 {
+            if !in_battle {
+                toast = Some("In-Battle Bag items work during battles".to_owned());
+            } else if !self.is_macro_busy() {
+                let item_id = (req_item & 0xFFFF) as u16;
+                let target_slot = ((req_item >> 16) & 0xFF) as u8;
+                let move_slot = ((req_item >> 24) & 0xFF) as u8;
+                match battle_hook.try_battle_item(mem, item_id, target_slot, move_slot) {
+                    DirectResult::Handled(msg) => {
+                        self.battle_needs_b_reset = false;
+                        toast = msg.map(str::to_owned);
+                    }
+                    DirectResult::HandledMsg(msg) => {
+                        self.battle_needs_b_reset = false;
+                        toast = Some(msg);
+                    }
+                    DirectResult::Fallback => {
+                        let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                        crate::one_screen::request_raw_bottom(true);
+                        self.macro_queue.clear();
+                        self.macro_queue
+                            .extend(build_battle_main_tap_macro((48, 212), reset_b));
+                        toast = Some(format!(
+                            "[MACRO: {}] Opening 3DS Bag…",
+                            battle_hook.last_fallback_reason()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let req_move_tgt = PENDING_BATTLE_MOVE_TARGET.swap(0, Ordering::AcqRel);
+        if (req_move_tgt & (1u32 << 31)) != 0 && in_battle && !self.is_macro_busy() {
+            let slot = (req_move_tgt & 0xFF) as u8;
+            let want_mega = ((req_move_tgt >> 8) & 0xFF) != 0;
+            let target_pos = ((req_move_tgt >> 16) & 0xFF) as u8;
+            match battle_hook.try_battle_move(mem, slot, want_mega, Some(target_pos)) {
+                DirectResult::Handled(msg) => {
+                    self.battle_needs_b_reset = false;
+                    toast = msg.map(str::to_owned);
+                }
+                DirectResult::HandledMsg(msg) => {
+                    self.battle_needs_b_reset = false;
+                    toast = Some(msg);
+                }
+                DirectResult::Fallback => {
+                    let reset_b = std::mem::take(&mut self.battle_needs_b_reset);
+                    self.macro_queue.clear();
+                    self.macro_queue
+                        .extend(build_battle_move_macro(slot, want_mega, reset_b));
+                    toast = Some(format!(
+                        "[MACRO: {}] Tapping Move #{}…",
+                        battle_hook.last_fallback_reason(),
+                        slot + 1
+                    ));
+                }
+            }
+        }
+
         let req_tap = PENDING_BOTTOM_TAP_XY.swap(0, Ordering::AcqRel);
         if (req_tap & 0x8000_0000) != 0 && !self.is_macro_busy() {
             let x = ((req_tap >> 16) & 0x1FF) as u16;
@@ -845,7 +927,7 @@ impl FieldAndBattleController {
             match ui_act {
                 1..=4 if in_battle => {
                     if !self.is_macro_busy() {
-                        match battle_hook.try_battle_move(mem, (ui_act - 1) as u8, false) {
+                        match battle_hook.try_battle_move(mem, (ui_act - 1) as u8, false, None) {
                             DirectResult::Handled(msg) => {
                                 self.battle_needs_b_reset = false;
                                 toast = msg.map(str::to_owned);
@@ -873,7 +955,7 @@ impl FieldAndBattleController {
                 }
                 11..=14 if in_battle => {
                     if !self.is_macro_busy() {
-                        match battle_hook.try_battle_move(mem, (ui_act - 11) as u8, true) {
+                        match battle_hook.try_battle_move(mem, (ui_act - 11) as u8, true, None) {
                             DirectResult::Handled(msg) => {
                                 self.battle_needs_b_reset = false;
                                 toast = msg.map(str::to_owned);
@@ -996,6 +1078,66 @@ impl FieldAndBattleController {
                                     battle_hook.last_fallback_reason()
                                 ));
                             }
+                        }
+                    }
+                }
+                77 if in_battle => {
+                    match battle_hook.try_battle_yesno(mem, true) {
+                        DirectResult::Handled(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_button_tap_macro(PadState::A));
+                            toast = Some(format!(
+                                "[MACRO: {}] Prompt YES…",
+                                battle_hook.last_fallback_reason()
+                            ));
+                        }
+                    }
+                }
+                78 if in_battle => {
+                    match battle_hook.try_battle_yesno(mem, false) {
+                        DirectResult::Handled(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                            toast = Some(format!(
+                                "[MACRO: {}] Prompt NO…",
+                                battle_hook.last_fallback_reason()
+                            ));
+                        }
+                    }
+                }
+                79 if in_battle => {
+                    match battle_hook.try_cancel_pokelist(mem) {
+                        DirectResult::Handled(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                            toast = Some(format!(
+                                "[MACRO: {}] Cancel Switch…",
+                                battle_hook.last_fallback_reason()
+                            ));
                         }
                     }
                 }

@@ -752,6 +752,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut pz_cfg = files_dir.as_deref().map(PokeZConfig::load).unwrap_or_default();
     let mut touch_ctrl = TouchController::default();
     let mut one_screen = OneScreenState::default();
+    one_screen.reset();
+    let mut overworld_entered_once = false;
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
@@ -1180,6 +1182,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     audio = None;
                     input = Input::default();
                     one_screen.reset();
+                    overworld_entered_once = false;
                     aspect_patcher.reset();
                     zone_tracker.reset();
                     patcher.reset();
@@ -1810,6 +1813,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         one_screen.drain_requests();
         let eff_scene = one_screen.effective_scene();
         let raw_overworld = one_screen.scene() == one_screen::SceneKind::Overworld;
+        let live_zone = pokexy_live::live_zone_id();
+        let (battle_hook_ro, field_hook_ro) = patcher.hooks();
+        if !overworld_entered_once
+            && raw_overworld
+            && live_zone >= 0
+            && (!field_hook_ro.is_installed() || field_hook_ro.is_field_menu_live())
+        {
+            overworld_entered_once = true;
+        }
+        let overworld_ready = raw_overworld && overworld_entered_once && live_zone >= 0;
+        let battle_prompt_state = battle_hook_ro.prompt_state_code();
         one_screen::publish_ui_state(
             in_battle,
             one_screen.x_menu_open(),
@@ -1820,6 +1834,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             raw_overworld,
             amie_switch_screen,
             pss_subscreen,
+            overworld_ready,
+            battle_prompt_state,
         );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
