@@ -660,6 +660,44 @@ final class PokeZTheme {
         return iv;
     }
 
+    static ImageView moveCategoryIconView(Context ctx, int cat, int heightDp) {
+        String name = cat == 0 ? "move_cat_sta" : (cat == 2 ? "move_cat_spc" : "move_cat_phy");
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        Bitmap bmp = optionalResBitmap(ctx, name);
+        if (bmp != null) {
+            iv.setImageBitmap(bmp);
+        }
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(ctx, Math.round(heightDp * 1.6f)), dp(ctx, heightDp)));
+        return iv;
+    }
+
+    static ImageView heartScaleIconView(Context ctx, int sizeDp) {
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        Bitmap bmp = optionalResBitmap(ctx, "icon_heart_scale");
+        if (bmp != null) {
+            iv.setImageBitmap(bmp);
+        }
+        int px = dp(ctx, sizeDp);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        return iv;
+    }
+
+    static ImageView introPortraitView(Context ctx, int gender, int skin, int sizeDp) {
+        int safeSkin = Math.max(0, Math.min(2, skin));
+        String name = (gender == 1 ? "intro_portrait_girl_" : "intro_portrait_boy_") + safeSkin;
+        ImageView iv = new ImageView(ctx);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        Bitmap bmp = optionalResBitmap(ctx, name);
+        if (bmp != null) {
+            iv.setImageBitmap(bmp);
+        }
+        int px = dp(ctx, sizeDp);
+        iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
+        return iv;
+    }
+
     static Drawable trainerPortraitDrawable(Context ctx) {
         Drawable custom = optionalResDrawable(ctx, "trainer_card_portrait");
         if (custom != null) {

@@ -66,6 +66,20 @@ final class PokeZHudOverlay {
         0xfff7d02c, 0xfff95587, 0xff96d9d6, 0xff6f35fc, 0xff705746, 0xffd685ad
     };
 
+    private static final String[] NATURES = {
+        "Hardy", "Lonely", "Brave", "Adamant", "Naughty",
+        "Bold", "Docile", "Relaxed", "Impish", "Lax",
+        "Timid", "Hasty", "Serious", "Jolly", "Naive",
+        "Modest", "Mild", "Quiet", "Bashful", "Rash",
+        "Calm", "Gentle", "Sassy", "Careful", "Quirky"
+    };
+
+    private static boolean isFacilityRestrictedSpecies(int sp) {
+        return sp == 150 || sp == 249 || sp == 250 || sp == 382 || sp == 383 || sp == 384
+                || sp == 483 || sp == 484 || sp == 487 || sp == 643 || sp == 644 || sp == 646
+                || sp == 716 || sp == 717 || sp == 718;
+    }
+
     interface HostActions {
         void openCompanion(int initialTab);
         void openWardrobe();
@@ -84,6 +98,7 @@ final class PokeZHudOverlay {
     private final SparseArray<JSONObject> zoneById = new SparseArray<>();
     private final SparseArray<String> zoneNames = new SparseArray<>();
     private final SparseArray<String> itemNames = new SparseArray<>();
+    private final SparseArray<String> abilityNames = new SparseArray<>();
     private final Set<Integer> caughtSet = new HashSet<>();
     private final Set<Integer> seenSet = new HashSet<>();
     private volatile boolean dexReady = false;
@@ -145,10 +160,16 @@ final class PokeZHudOverlay {
     private Dialog introOverlayDialog = null;
     private String lastIntroOverlayKey = "";
     private int introSelectedStarterIdx = -1;
+    private int introSelectedLangId = 2;
+    private int introSelectedSkin = 0;
     private Dialog facilityOverlayDialog = null;
     private int uiFacilityKind = 0;
     private String lastFacilityOverlayKey = "";
     private int facilitySelectedIdx = 0;
+    private Dialog battlePartyDialog = null;
+    private int battlePartySelectedIdx = 0;
+    private boolean battlePartySummaryOpen = false;
+    private String lastBattlePartyKey = "";
 
     PokeZHudOverlay(Activity activity, String titleId, HostActions hostActions) {
         this.activity = activity;
@@ -265,7 +286,7 @@ final class PokeZHudOverlay {
             lastUiBits = bits;
             boolean nextInBattle = (bits & (1 << 0)) != 0;
             boolean nextXMenu = (bits & (1 << 1)) != 0;
-            int sceneCode = (bits >> 4) & 0xF;
+            int sceneCode = ((bits >> 4) & 0xF) | (((bits >> 21) & 0x3) << 4);
             boolean nextTownMap = (sceneCode == 5);
             uiSceneCode = sceneCode;
             uiInBattle = nextInBattle;
@@ -288,8 +309,10 @@ final class PokeZHudOverlay {
                 if (nextPrompt == 3 || nextPrompt == 4) {
                     battlePartyOpen = true;
                     battleDeckCollapsed = false;
+                    battlePartySummaryOpen = false;
                 } else if (nextPrompt == 0 && (prevPrompt == 3 || prevPrompt == 4)) {
                     battlePartyOpen = false;
+                    dismissBattlePartyOverlay();
                 }
             }
             if (sceneCode != 8) {
@@ -303,11 +326,13 @@ final class PokeZHudOverlay {
             if (!nextInBattle || uiRawBottomVisible) {
                 megaArmed = false;
                 battlePartyOpen = false;
+                dismissBattlePartyOverlay();
             }
             if (!nextInBattle) {
                 battleDeckCollapsed = false;
                 battleTickCount = 0;
                 uiBattlePromptState = 0;
+                dismissBattlePartyOverlay();
             }
             if (!nextXMenu) {
                 xMenuHmOpen = false;
@@ -324,6 +349,10 @@ final class PokeZHudOverlay {
             renderPip();
             renderBattleTopBar();
             renderBattleDock();
+            if (nextInBattle && !uiRawBottomVisible && sceneCode != 12
+                    && (nextPrompt == 3 || nextPrompt == 4 || battlePartyDialog != null)) {
+                showBattlePartyOverlay();
+            }
             renderXMenu();
             renderRepelBanner();
             pollTownMapAndSync(true);
@@ -500,6 +529,7 @@ final class PokeZHudOverlay {
                 SparseArray<JSONObject> znMap = new SparseArray<>();
                 SparseArray<String> nameMap = new SparseArray<>();
                 SparseArray<String> itemMap = new SparseArray<>();
+                SparseArray<String> ablMap = new SparseArray<>();
 
                 JSONArray spArr = root.optJSONArray("species");
                 if (spArr != null) {
@@ -534,6 +564,12 @@ final class PokeZHudOverlay {
                         itemMap.put(i, items.optString(i, ""));
                     }
                 }
+                JSONArray abls = root.optJSONArray("abilities");
+                if (abls != null) {
+                    for (int i = 0; i < abls.length(); i++) {
+                        ablMap.put(i, abls.optString(i, ""));
+                    }
+                }
 
                 Set<Integer> cSet = new HashSet<>();
                 Set<Integer> sSet = new HashSet<>();
@@ -560,6 +596,8 @@ final class PokeZHudOverlay {
                     for (int i = 0; i < nameMap.size(); i++) zoneNames.put(nameMap.keyAt(i), nameMap.valueAt(i));
                     itemNames.clear();
                     for (int i = 0; i < itemMap.size(); i++) itemNames.put(itemMap.keyAt(i), itemMap.valueAt(i));
+                    abilityNames.clear();
+                    for (int i = 0; i < ablMap.size(); i++) abilityNames.put(ablMap.keyAt(i), ablMap.valueAt(i));
                     caughtSet.clear();
                     caughtSet.addAll(cSet);
                     seenSet.clear();
@@ -1367,169 +1405,45 @@ final class PokeZHudOverlay {
 
         boolean hasBalls = balls != null && balls.length() > 0;
 
-        // 0. Contextual Shift-Mode Prompt banner ("Will you switch your Pokémon?") when WaitYesNo is live
+        // 0. Screen 33: Floating lower-right Archetype A Shift Card ("Will you switch your Pokémon?")
         if (uiBattlePromptState == 1) {
-            LinearLayout shiftRow = new LinearLayout(activity);
-            shiftRow.setOrientation(LinearLayout.HORIZONTAL);
-            shiftRow.setGravity(Gravity.CENTER_VERTICAL);
-            shiftRow.setBackground(PokeZTheme.glassPanel(activity, 0xf0132544, 0xf00a1426, 0xaa38bdf8, 1, 10));
-            shiftRow.setPadding(dp(10), dp(6), dp(10), dp(6));
+            LinearLayout shiftWrap = new LinearLayout(activity);
+            shiftWrap.setOrientation(LinearLayout.HORIZONTAL);
+            shiftWrap.setGravity(Gravity.END);
+            shiftWrap.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
 
-            TextView promptTv = txt("Switch Pokémon before next foe?", 11f, 0xfff8fafc, true);
-            promptTv.setSingleLine(true);
-            promptTv.setEllipsize(TextUtils.TruncateAt.END);
-            shiftRow.addView(promptTv, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout shiftCard = new LinearLayout(activity);
+            shiftCard.setOrientation(LinearLayout.VERTICAL);
+            shiftCard.setBackground(PokeZTheme.glassPanel(activity, 0xf2112240, 0xf6081224, 0xbb38bdf8, 1, 12));
+            shiftCard.setPadding(dp(11), dp(8), dp(11), dp(8));
 
+            shiftCard.addView(txt("Switch Pokémon before next foe?", 11f, 0xfff8fafc, true));
             TextView yesBtn = actionPill("SWITCH POKÉMON (A)", 0xff16a34a, 0xff86efac,
                     () -> PokeZCompanion.nativeUiAction(77));
+            yesBtn.setGravity(Gravity.CENTER);
+            yesBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
             yesBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
-            LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(-2, -2);
-            ylp.setMarginStart(dp(8));
-            shiftRow.addView(yesBtn, ylp);
+            LinearLayout.LayoutParams ylp = new LinearLayout.LayoutParams(-1, -2);
+            ylp.topMargin = dp(6);
+            shiftCard.addView(yesBtn, ylp);
 
             TextView noBtn = actionPill("KEEP FIGHTING (B)", 0xff1d4ed8, 0xff93c5fd,
                     () -> PokeZCompanion.nativeUiAction(78));
+            noBtn.setGravity(Gravity.CENTER);
+            noBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
             noBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-2, -2);
-            nlp.setMarginStart(dp(6));
-            shiftRow.addView(noBtn, nlp);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+            nlp.topMargin = dp(5);
+            shiftCard.addView(noBtn, nlp);
 
+            shiftWrap.addView(shiftCard, new LinearLayout.LayoutParams(dp(236), -2));
             LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(-1, -2);
-            srlp.bottomMargin = dp(5);
-            dock.addView(shiftRow, srlp);
+            srlp.bottomMargin = dp(6);
+            dock.addView(shiftWrap, srlp);
         }
 
-        // 1. Expanded Combat Command Deck OR Inline 6-Slot Party Switch Grid
-        if (battlePartyOpen) {
-            LinearLayout partyPod = new LinearLayout(activity);
-            partyPod.setOrientation(LinearLayout.VERTICAL);
-            partyPod.setBackground(PokeZTheme.battleCarouselPod(activity));
-            partyPod.setPadding(dp(7), dp(7), dp(7), dp(7));
-
-            if (uiBattlePromptState == 3 || uiBattlePromptState == 4) {
-                LinearLayout phRow = new LinearLayout(activity);
-                phRow.setOrientation(LinearLayout.HORIZONTAL);
-                phRow.setGravity(Gravity.CENTER_VERTICAL);
-                phRow.setPadding(dp(2), 0, dp(2), dp(5));
-                String hdrTxt = uiBattlePromptState == 3
-                        ? "FORCED SWITCH — Pick next Pokémon to send in"
-                        : "SHIFT SWITCH — Pick Pokémon to send in";
-                phRow.addView(txt(hdrTxt, 10.5f, 0xfffef08a, true), new LinearLayout.LayoutParams(0, -2, 1f));
-                if (uiBattlePromptState == 4) {
-                    TextView cancelShiftBtn = actionPill("KEEP FIGHTING (B)", 0xff1d4ed8, 0xff93c5fd,
-                            () -> PokeZCompanion.nativeUiAction(79));
-                    cancelShiftBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 7));
-                    phRow.addView(cancelShiftBtn);
-                }
-                partyPod.addView(phRow);
-            }
-
-            LinearLayout pGrid = new LinearLayout(activity);
-            pGrid.setOrientation(LinearLayout.VERTICAL);
-            for (int r = 0; r < 2; r++) {
-                LinearLayout row = new LinearLayout(activity);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                if (r > 0) row.setPadding(0, dp(4), 0, 0);
-                for (int c = 0; c < 3; c++) {
-                    int idx = r * 3 + c;
-                    if (party != null && idx < party.length()) {
-                        JSONObject mon = party.optJSONObject(idx);
-                        boolean isEgg = mon != null && mon.optBoolean("is_egg");
-                        int sp = mon != null ? mon.optInt("species") : 0;
-                        int hp = mon != null ? mon.optInt("hp") : 0;
-                        int hpMax = mon != null ? Math.max(1, mon.optInt("hp_max", 1)) : 1;
-                        JSONObject spObj = speciesById.get(sp);
-                        int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
-                        int typeC = (t1 >= 0 && t1 < TYPE_COLORS.length) ? TYPE_COLORS[t1] : KALOS_BLUE;
-                        String monName = isEgg ? "Egg" : (spObj != null ? spObj.optString("name", "#" + sp) : ("#" + sp));
-
-                        LinearLayout card = new LinearLayout(activity);
-                        card.setOrientation(LinearLayout.HORIZONTAL);
-                        card.setGravity(Gravity.CENTER_VERTICAL);
-                        card.setPadding(dp(5), dp(4), dp(6), dp(4));
-                        card.setBackground(PokeZTheme.glassPanel(activity,
-                                hp == 0 && !isEgg ? 0xff261218 : 0xff16294b,
-                                hp == 0 && !isEgg ? 0xff140a0e : 0xff0c182f,
-                                hp == 0 && !isEgg ? 0xffef4444 : typeC, 1, 8));
-                        if (!isEgg && hp > 0 && mon != null) {
-                            final int targetSlot = Math.max(0, Math.min(5, mon.optInt("slot", idx + 1) - 1));
-                            card.setOnClickListener(v -> {
-                                battlePartyOpen = false;
-                                PokeZCompanion.nativeUiAction(71 + targetSlot);
-                                renderBattleDock();
-                            });
-                        }
-
-                        View stripe = new View(activity);
-                        stripe.setBackground(boxBg(hp == 0 && !isEgg ? 0xffdc2626 : typeC, 0, 0, 2));
-                        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(3), -1);
-                        slp.setMarginEnd(dp(5));
-                        card.addView(stripe, slp);
-
-                        View spIcon = PokeZSprites.pokemonIconView(activity, isEgg ? 0 : sp, 28, typeC);
-                        LinearLayout.LayoutParams silp = (LinearLayout.LayoutParams) spIcon.getLayoutParams();
-                        silp.setMarginEnd(dp(4));
-                        card.addView(spIcon, silp);
-
-                        LinearLayout pCol = new LinearLayout(activity);
-                        pCol.setOrientation(LinearLayout.VERTICAL);
-                        LinearLayout nmRow = new LinearLayout(activity);
-                        nmRow.setGravity(Gravity.CENTER_VERTICAL);
-                        TextView nTv = txt(monName, 9.5f, hp == 0 && !isEgg ? 0xfffca5a5 : 0xffffffff, true);
-                        nTv.setSingleLine(true);
-                        nTv.setEllipsize(TextUtils.TruncateAt.END);
-                        nmRow.addView(nTv, new LinearLayout.LayoutParams(0, -2, 1f));
-                        if (!isEgg && hp == 0) {
-                            nmRow.addView(badge("FNT", 0xffdc2626));
-                        }
-                        pCol.addView(nmRow);
-                        pCol.addView(txt(isEgg ? "EGG" : ("Lv." + mon.optInt("level") + " · " + hp + "/" + hpMax),
-                                8.5f, 0xffcbd5e1, false));
-                        if (!isEgg) {
-                            LinearLayout hpBar = makeHpBar(hp, hpMax, 4);
-                            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, dp(4));
-                            hlp.topMargin = dp(2);
-                            pCol.addView(hpBar, hlp);
-                        }
-                        card.addView(pCol, new LinearLayout.LayoutParams(0, -2, 1f));
-                        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
-                        if (c > 0) clp.setMarginStart(dp(4));
-                        row.addView(card, clp);
-                    } else {
-                        LinearLayout empty = new LinearLayout(activity);
-                        empty.setGravity(Gravity.CENTER);
-                        empty.setPadding(dp(4), dp(12), dp(4), dp(12));
-                        empty.setBackground(PokeZTheme.recessedSlot(activity, 8));
-                        empty.addView(txt("Empty", 9, 0xff475569, true));
-                        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -1, 1f);
-                        if (c > 0) elp.setMarginStart(dp(4));
-                        row.addView(empty, elp);
-                    }
-                }
-                pGrid.addView(row);
-            }
-            partyPod.addView(pGrid);
-
-            LinearLayout pAct = new LinearLayout(activity);
-            pAct.setOrientation(LinearLayout.HORIZONTAL);
-            pAct.setPadding(0, dp(5), 0, 0);
-            TextView swBtn = actionPill("Open 3DS Switch Screen", 0xff15803d, 0xff4ade80, () -> {
-                battlePartyOpen = false;
-                PokeZCompanion.nativeUiAction(21);
-                renderBattleDock();
-            });
-            swBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
-            pAct.addView(swBtn, new LinearLayout.LayoutParams(0, -2, 1f));
-            TextView collapseBtn = actionPill("▾", 0xff1e293b, 0xff475569, () -> {
-                battleDeckCollapsed = true;
-                renderBattleDock();
-            });
-            LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(dp(34), -2);
-            colLp.setMarginStart(dp(5));
-            pAct.addView(collapseBtn, colLp);
-            partyPod.addView(pAct);
-            dock.addView(partyPod);
-        } else {
+        // 1. Expanded Combat Command Deck (Screen 34 opens fullscreen via POKÉMON / Forced/Shift hook)
+        {
             // Compact Battle Command Deck:
             // Upper: [Mega Orb Capsule + compact foe intel above 2x2 Move Grid] (left) | [Frosted-Glass 3-Ball Carousel Pod] (right)
             // Lower: Stadium-Pill [BAG] | [POKÉMON] | [RUN]
@@ -1632,10 +1546,11 @@ final class PokeZHudOverlay {
         LinearLayout bagBtn = glossCmdBtn("BAG", PokeZTheme.ICON_BAG,
                 0xfffbbf24, 0xffe67e22, 0xffb45309, 0xfffef08a,
                 () -> PokeZCompanion.nativeUiAction(20));
-        LinearLayout partyBtn = glossCmdBtn(battlePartyOpen ? "◀ MOVES" : "POKÉMON", PokeZTheme.ICON_POKEBALL,
-                0xff4ade80, 0xff16a34a, 0xff15803d, battlePartyOpen ? 0xffffffff : 0xffbbf7d0, () -> {
-                    battlePartyOpen = !battlePartyOpen;
-                    renderBattleDock();
+        LinearLayout partyBtn = glossCmdBtn("POKÉMON", PokeZTheme.ICON_POKEBALL,
+                0xff4ade80, 0xff16a34a, 0xff15803d, 0xffbbf7d0, () -> {
+                    battlePartySelectedIdx = 0;
+                    battlePartySummaryOpen = false;
+                    showBattlePartyOverlay();
                 });
         LinearLayout runBtn = glossCmdBtn("RUN", PokeZTheme.ICON_RUN,
                 0xff60a5fa, 0xff2563eb, 0xff1d4ed8, 0xffbfdbfe,
@@ -2574,6 +2489,14 @@ final class PokeZHudOverlay {
             renderSuperTrainingArenaOverlay(dm.widthPixels, dm.heightPixels);
             return;
         }
+        if (uiSceneCode == 16) {
+            renderAmieMinigameOverlay(dm.widthPixels, dm.heightPixels);
+            return;
+        }
+        if (uiSceneCode == 17 || uiSceneCode == 18) {
+            renderArchetypeACinematicOverlay(uiSceneCode == 17, dm.widthPixels, dm.heightPixels);
+            return;
+        }
         int mapX = Math.max(0, lastTownMapRect[0]);
         int mapY = Math.max(0, lastTownMapRect[1]);
         int mapW = lastTownMapRect[2];
@@ -3258,6 +3181,78 @@ final class PokeZHudOverlay {
         syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
     }
 
+    /** Screen 13: Amie Active Minigames — Unified Sky-to-Grass Play Surface + Slim Top-Right Pause Pill. */
+    private void renderAmieMinigameOverlay(int screenW, int screenH) {
+        TextView pauseBtn = txt("⏸ PAUSE (B)", 11f, 0xffffffff, true);
+        pauseBtn.setGravity(Gravity.CENTER);
+        pauseBtn.setPadding(dp(12), dp(7), dp(12), dp(7));
+        pauseBtn.setBackground(PokeZTheme.glassPanel(activity, 0xd80b182e, 0xe0060f1e, 0x9938bdf8, 1, 12));
+        pauseBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+        townMapTopRoot.addView(pauseBtn, new LinearLayout.LayoutParams(-1, -1));
+
+        townMapTopRoot.setVisibility(View.VISIBLE);
+        townMapRightRoot.setVisibility(View.GONE);
+        townMapBottomRoot.setVisibility(View.GONE);
+        townMapRingView.setVisibility(View.GONE);
+        syncWindowBounds(townMapTopRoot, Math.max(0, screenW - dp(122)), dp(8), dp(112), dp(36), true);
+        syncWindowBounds(townMapRightRoot, 0, 0, 1, 1, false);
+        syncWindowBounds(townMapBottomRoot, 0, 0, 1, 1, false);
+        syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
+    }
+
+    /** Screens 15, 16A & 16B: Full-Bleed Archetype A Egg Hatch & Evolution Contextual Pills. */
+    private void renderArchetypeACinematicOverlay(boolean isEggHatch, int screenW, int screenH) {
+        LinearLayout pillCard = new LinearLayout(activity);
+        pillCard.setOrientation(LinearLayout.VERTICAL);
+        pillCard.setBackground(PokeZTheme.glassPanel(activity, 0xe80d1b33, 0xf2071020, 0x9938bdf8, 1, 12));
+        pillCard.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        if (isEggHatch) {
+            TextView yesBtn = actionPill("YES — NICKNAME (A)", 0xff16a34a, 0xff86efac,
+                    () -> PokeZCompanion.nativeUiAction(30));
+            yesBtn.setGravity(Gravity.CENTER);
+            yesBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            yesBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
+            pillCard.addView(yesBtn, new LinearLayout.LayoutParams(-1, -2));
+
+            TextView noBtn = actionPill("NO — SKIP (B)", 0xff1d4ed8, 0xff93c5fd,
+                    () -> PokeZCompanion.nativeUiAction(31));
+            noBtn.setGravity(Gravity.CENTER);
+            noBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            noBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
+            nlp.topMargin = dp(6);
+            pillCard.addView(noBtn, nlp);
+        } else {
+            TextView cancelBtn = actionPill("↩ CANCEL (B)", 0xff1d4ed8, 0xff93c5fd,
+                    () -> PokeZCompanion.nativeUiAction(31));
+            cancelBtn.setGravity(Gravity.CENTER);
+            cancelBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 8));
+            pillCard.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
+
+            TextView contBtn = actionPill("CONTINUE (A)", 0xff16a34a, 0xff86efac,
+                    () -> PokeZCompanion.nativeUiAction(30));
+            contBtn.setGravity(Gravity.CENTER);
+            contBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+            contBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff16a34a, 0xff14532d, 0xff86efac, 8));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+            clp.topMargin = dp(6);
+            pillCard.addView(contBtn, clp);
+        }
+
+        townMapRightRoot.addView(pillCard, new LinearLayout.LayoutParams(-1, -1));
+        townMapTopRoot.setVisibility(View.GONE);
+        townMapRightRoot.setVisibility(View.VISIBLE);
+        townMapBottomRoot.setVisibility(View.GONE);
+        townMapRingView.setVisibility(View.GONE);
+        syncWindowBounds(townMapTopRoot, 0, 0, 1, 1, false);
+        syncWindowBounds(townMapRightRoot, Math.max(0, screenW - dp(208)), Math.max(0, screenH - dp(168)),
+                dp(194), dp(88), true);
+        syncWindowBounds(townMapBottomRoot, 0, 0, 1, 1, false);
+        syncWindowBounds(townMapRingView, 0, 0, 1, 1, false);
+    }
+
     /** Screens 15 & 16: Pokémon-Amie Preview (masked Overworld) & Playroom/Minigames Overlay. */
     private void renderAmieOverlay(
             int mapX, int mapY, int mapW, int mapH, int screenW, int screenH) {
@@ -3683,13 +3678,13 @@ final class PokeZHudOverlay {
         return card;
     }
 
-    /** Enlarged Interactive Bottom + Nested Top Preview for Poké Mart Sell Item & Boutique Wardrobe. */
+    /** Screens 11 & 12: Poké Mart Sell Item & Boutique Wardrobe (Rose-Gold Theme). */
     private void renderDualBottomPrimaryOverlay(
             boolean isWardrobe, int mapX, int mapY, int mapW, int mapH, int screenW, int screenH) {
-        int bgColor = isWardrobe ? 0xff1f1320 : 0xff0b1528;
-        int panelTop = isWardrobe ? 0xff2b192b : 0xff162642;
-        int panelBot = isWardrobe ? 0xff1a0f1c : 0xff0c1629;
-        int accentColor = isWardrobe ? 0xfff472b6 : 0xff38bdf8;
+        int bgColor = isWardrobe ? 0xff28111b : 0xff091426;
+        int panelTop = isWardrobe ? 0xff5b2034 : 0xff16294a;
+        int panelBot = isWardrobe ? 0xff3d1423 : 0xff0c182f;
+        int accentColor = isWardrobe ? 0xfff59e0b : 0xff38bdf8;
         String screenTitle = isWardrobe ? "BOUTIQUE  ·  WARDROBE & FITTING" : "POKÉ MART  ·  SELL ITEM";
         String topFrameTitle = isWardrobe ? "FITTING PREVIEW (TOP SCREEN)" : "TOP SCREEN INFO";
         int money = lastLiveObj != null ? Math.max(0, lastLiveObj.optInt("money", 0)) : 0;
@@ -3709,24 +3704,28 @@ final class PokeZHudOverlay {
             backSplit.setOnClickListener(v -> PokeZCompanion.nativeUiAction(70));
             topBar.addView(backSplit);
 
-            TextView titleTv = txt(screenTitle, 13.5f, 0xfff8fafc, true);
+            TextView titleTv = txt(screenTitle, 13.5f, isWardrobe ? 0xfffef3c7 : 0xfff8fafc, true);
             titleTv.setGravity(Gravity.CENTER);
             topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
 
             TextView moneyPill = txt(moneyText, 11.5f, 0xfffef08a, true);
             moneyPill.setPadding(dp(10), dp(5), dp(10), dp(5));
-            moneyPill.setBackground(boxBg(0xff451a03, 0xfff59e0b, 1, 9));
+            moneyPill.setBackground(boxBg(isWardrobe ? 0xff451a03 : 0xff1e293b, 0xfff59e0b, 1, 9));
             topBar.addView(moneyPill);
 
-            TextView okBtn = txt("Confirm (A)", 11, 0xffffffff, true);
+            TextView okBtn = txt(isWardrobe ? "TRY ON (A)" : "SELL (A)", 11, 0xffffffff, true);
             okBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-            okBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0284c7, 0xff0369a1, 0xff7dd3fc, 9));
+            okBtn.setBackground(PokeZTheme.battleGlossCmd(activity,
+                    isWardrobe ? 0xff0284c7 : 0xff22c55e,
+                    isWardrobe ? 0xff0369a1 : 0xff15803d,
+                    0xff0f172a,
+                    isWardrobe ? 0xff7dd3fc : 0xff86efac, 9));
             okBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
             LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-2, -2);
             olp.setMarginStart(dp(8));
             topBar.addView(okBtn, olp);
 
-            TextView cancelBtn = txt("Back (B)", 11, 0xffe2e8f0, true);
+            TextView cancelBtn = txt("BACK (B)", 11, 0xffe2e8f0, true);
             cancelBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
             cancelBtn.setBackground(boxBg(0xff1e293b, 0xff64748b, 1, 9));
             cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
@@ -3763,24 +3762,40 @@ final class PokeZHudOverlay {
         topBar.setPadding(dp(12), dp(4), dp(12), dp(4));
         topBar.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 0));
 
-        TextView backBtn = txt("← Back (B)", 11, 0xffe2e8f0, true);
+        TextView backBtn = txt("← BACK (B)", 11, 0xffe2e8f0, true);
         backBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
-        backBtn.setBackground(boxBg(0xff1e293b, 0xff64748b, 1, 9));
+        backBtn.setBackground(boxBg(0xff1e293b, isWardrobe ? 0xfff59e0b : 0xff64748b, 1, 9));
         backBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
         topBar.addView(backBtn);
 
-        TextView titleTv = txt(screenTitle, 14, 0xfff8fafc, true);
+        if (!isWardrobe) {
+            Bitmap bagBmp = PokeZTheme.optionalResBitmap(activity, "bag_satchel_kalos");
+            if (bagBmp != null) {
+                ImageView bagIv = new ImageView(activity);
+                bagIv.setImageBitmap(bagBmp);
+                bagIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(26), dp(26));
+                blp.setMarginStart(dp(10));
+                topBar.addView(bagIv, blp);
+            }
+        }
+
+        TextView titleTv = txt(screenTitle, 14, isWardrobe ? 0xfffef3c7 : 0xfff8fafc, true);
         titleTv.setGravity(Gravity.CENTER);
         topBar.addView(titleTv, new LinearLayout.LayoutParams(0, -2, 1f));
 
         TextView moneyPill = txt(moneyText, 11.5f, 0xfffef08a, true);
         moneyPill.setPadding(dp(10), dp(5), dp(10), dp(5));
-        moneyPill.setBackground(boxBg(0xff451a03, 0xfff59e0b, 1, 9));
+        moneyPill.setBackground(boxBg(isWardrobe ? 0xff451a03 : 0xff1e293b, 0xfff59e0b, 1, 9));
         topBar.addView(moneyPill);
 
         TextView expandBtn = txt(isWardrobe ? "⤢ Zoom Mirror" : "⤢ Expand Top", 11, 0xffffffff, true);
         expandBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
-        expandBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0284c7, 0xff0369a1, 0xff7dd3fc, 9));
+        expandBtn.setBackground(PokeZTheme.battleGlossCmd(activity,
+                isWardrobe ? 0xff9333ea : 0xff0284c7,
+                isWardrobe ? 0xff6b21a8 : 0xff0369a1,
+                0xff0f172a,
+                isWardrobe ? 0xfffde68a : 0xff7dd3fc, 9));
         expandBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(70));
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-2, -2);
         elp.setMarginStart(dp(8));
@@ -3835,6 +3850,22 @@ final class PokeZHudOverlay {
             LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(-1, -2);
             srLp.bottomMargin = dp(10);
             rightDock.addView(stepRow, srLp);
+
+            TextView primaryBtn = txt("SELL  (A)", 13, 0xffffffff, true);
+            primaryBtn.setGravity(Gravity.CENTER);
+            primaryBtn.setPadding(dp(10), dp(11), dp(10), dp(11));
+            primaryBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
+            primaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
+            pLp.bottomMargin = dp(8);
+            rightDock.addView(primaryBtn, pLp);
+
+            TextView cancelBtn = txt("CANCEL  (B)", 12, 0xffe2e8f0, true);
+            cancelBtn.setGravity(Gravity.CENTER);
+            cancelBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
+            cancelBtn.setBackground(PokeZTheme.glossButton(activity, 0xff334155, 0xff1e293b, 0xff64748b, 10));
+            cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+            rightDock.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
         } else {
             LinearLayout navRow = new LinearLayout(activity);
             navRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -3843,10 +3874,10 @@ final class PokeZHudOverlay {
             int[] wActs = {66, 67, 70};
             for (int i = 0; i < 3; i++) {
                 final int act = wActs[i];
-                TextView wb = txt(wLabels[i], 11.5f, 0xffffffff, true);
+                TextView wb = txt(wLabels[i], 11.5f, 0xfffef3c7, true);
                 wb.setGravity(Gravity.CENTER);
                 wb.setPadding(dp(4), dp(8), dp(4), dp(8));
-                wb.setBackground(PokeZTheme.glossButton(activity, 0xff4a2545, 0xff2f162c, 0xfff472b6, 9));
+                wb.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff70243d, 0xff491526, 0xff2c0c17, 0xfff59e0b, 9));
                 wb.setOnClickListener(v -> PokeZCompanion.nativeUiAction(act));
                 LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, -2, 1f);
                 if (i > 0) wlp.setMarginStart(dp(6));
@@ -3855,23 +3886,23 @@ final class PokeZHudOverlay {
             LinearLayout.LayoutParams nrLp = new LinearLayout.LayoutParams(-1, -2);
             nrLp.bottomMargin = dp(10);
             rightDock.addView(navRow, nrLp);
+
+            TextView primaryBtn = txt("TRY ON / EQUIP  (A)", 13, 0xffffffff, true);
+            primaryBtn.setGravity(Gravity.CENTER);
+            primaryBtn.setPadding(dp(10), dp(11), dp(10), dp(11));
+            primaryBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff38bdf8, 0xff0284c7, 0xff0c4a6e, 0xffbae6fd, 10));
+            primaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
+            pLp.bottomMargin = dp(8);
+            rightDock.addView(primaryBtn, pLp);
+
+            TextView cancelBtn = txt("BACK  (B)", 12, 0xfffef3c7, true);
+            cancelBtn.setGravity(Gravity.CENTER);
+            cancelBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
+            cancelBtn.setBackground(PokeZTheme.glossButton(activity, 0xff475569, 0xff334155, 0xfff59e0b, 10));
+            cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
+            rightDock.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
         }
-
-        TextView primaryBtn = txt(isWardrobe ? "TRY ON / EQUIP  (A)" : "SELL / CONFIRM  (A)", 13, 0xffffffff, true);
-        primaryBtn.setGravity(Gravity.CENTER);
-        primaryBtn.setPadding(dp(10), dp(11), dp(10), dp(11));
-        primaryBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0284c7, 0xff0369a1, 0xff7dd3fc, 10));
-        primaryBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(30));
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-1, -2);
-        pLp.bottomMargin = dp(8);
-        rightDock.addView(primaryBtn, pLp);
-
-        TextView cancelBtn = txt(isWardrobe ? "BACK  (B)" : "CANCEL  (B)", 12, 0xffe2e8f0, true);
-        cancelBtn.setGravity(Gravity.CENTER);
-        cancelBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
-        cancelBtn.setBackground(PokeZTheme.glossButton(activity, 0xff334155, 0xff1e293b, 0xff64748b, 10));
-        cancelBtn.setOnClickListener(v -> PokeZCompanion.nativeUiAction(31));
-        rightDock.addView(cancelBtn, new LinearLayout.LayoutParams(-1, -2));
 
         townMapRightRoot.addView(rightDock, new LinearLayout.LayoutParams(-1, -1));
 
@@ -3887,9 +3918,9 @@ final class PokeZHudOverlay {
 
         TextView hintTv = txt(
                 isWardrobe
-                        ? "Tap categories & outfits above · Live 3D fitting preview at top-right"
-                        : "Tap pockets & items above · Adjust sell quantity at right",
-                11, 0xffcbd5e1, false);
+                        ? "Boutique Catalog · Live 3D Fitting Preview in Mirror at Right"
+                        : "Poké Mart Satchel · Tap Items Above & Adjust Sell Quantity at Right",
+                11, isWardrobe ? 0xfffde68a : 0xffcbd5e1, false);
         hintTv.setGravity(Gravity.CENTER);
         hintTv.setPadding(dp(10), dp(6), dp(10), dp(6));
         hintTv.setBackground(PokeZTheme.glassPanel(activity, panelTop, panelBot, accentColor, 1, 10));
@@ -4172,10 +4203,15 @@ final class PokeZHudOverlay {
 
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf610203a, 0xf808111f, 0xbb38bdf8, 1, 14));
         card.setPadding(dp(14), dp(10), dp(14), dp(10));
 
-        // Header row: Title + Subtitle on left | Counter pill on right
+        // Sheet 6 Frosted-Light Top Input Banner (Nickname prompt + counter + white input box)
+        LinearLayout lightBanner = new LinearLayout(activity);
+        lightBanner.setOrientation(LinearLayout.VERTICAL);
+        lightBanner.setBackground(boxBg(0xfff1f5f9, 0xff7dd3fc, 1, 11));
+        lightBanner.setPadding(dp(12), dp(8), dp(12), dp(10));
+
         LinearLayout hdrRow = new LinearLayout(activity);
         hdrRow.setOrientation(LinearLayout.HORIZONTAL);
         hdrRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -4183,38 +4219,39 @@ final class PokeZHudOverlay {
         LinearLayout titleWrap = new LinearLayout(activity);
         titleWrap.setOrientation(LinearLayout.HORIZONTAL);
         titleWrap.setGravity(Gravity.CENTER_VERTICAL);
-        TextView titleTv = txt(promptTitle, 13, 0xffffffff, true);
-        TextView subTv = txt("  ·  " + promptSubtitle, 11.5f, 0xff93c5fd, false);
-        titleWrap.addView(titleTv);
-        titleWrap.addView(subTv);
+        titleWrap.addView(txt(promptTitle, 12.5f, 0xff0f172a, true));
+        titleWrap.addView(txt("  ·  " + promptSubtitle, 11.5f, 0xff334155, false));
         hdrRow.addView(titleWrap, new LinearLayout.LayoutParams(0, -2, 1f));
 
         String seed = initialText == null ? "" : initialText;
-        TextView countTv = txt(seed.length() + " / " + maxLen, 11, 0xff7dd3fc, true);
+        TextView countTv = txt(seed.length() + " / " + maxLen, 11, 0xff1e40af, true);
         countTv.setPadding(dp(8), dp(2), dp(8), dp(2));
-        countTv.setBackground(PokeZTheme.recessedSlot(activity, 8));
+        countTv.setBackground(boxBg(0xffe2e8f0, 0xff94a3b8, 1, 8));
         hdrRow.addView(countTv);
-        card.addView(hdrRow);
+        lightBanner.addView(hdrRow);
 
-        // Styled EditText input field
+        // High-contrast EditText input field
         EditText edit = new EditText(activity);
         edit.setSingleLine(true);
         edit.setText(seed);
         edit.setSelection(edit.getText().length());
-        edit.setTextColor(0xffffffff);
+        edit.setTextColor(0xff0f172a);
         edit.setHintTextColor(0xff64748b);
         edit.setHint(promptSubtitle);
-        edit.setTextSize(17f);
+        edit.setTextSize(18f);
         edit.setTypeface(Typeface.DEFAULT_BOLD);
-        edit.setBackground(boxBg(0xff0b172a, 0xff38bdf8, 1, 10));
-        edit.setPadding(dp(12), dp(8), dp(12), dp(8));
+        edit.setBackground(boxBg(0xffffffff, 0xff38bdf8, 1, 9));
+        edit.setPadding(dp(12), dp(7), dp(12), dp(7));
         edit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLen)});
         edit.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
 
         LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(-1, -2);
-        editLp.topMargin = dp(8);
-        editLp.bottomMargin = dp(8);
-        card.addView(edit, editLp);
+        editLp.topMargin = dp(7);
+        lightBanner.addView(edit, editLp);
+
+        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(-1, -2);
+        lbLp.bottomMargin = dp(9);
+        card.addView(lightBanner, lbLp);
 
         Runnable hideIme = () -> {
             try {
@@ -4356,16 +4393,17 @@ final class PokeZHudOverlay {
             int starterTrio = obj.optInt("starter_trio", 0);
 
             if (langActive) {
-                String key = "lang:" + langSess;
+                String key = "lang:" + langSess + ":" + introSelectedLangId;
                 if (!key.equals(lastIntroOverlayKey) || introOverlayDialog == null) {
                     lastIntroOverlayKey = key;
                     showLanguageSelectOverlay();
                 }
             } else if (introActive && (introState == 13 || introState == 16)) {
-                String key = "intro:" + introSess + ":" + introState + ":" + gender + ":" + skin;
+                introSelectedSkin = Math.max(0, Math.min(2, skin));
+                String key = "intro:" + introSess + ":" + introState + ":" + gender + ":" + introSelectedSkin;
                 if (!key.equals(lastIntroOverlayKey) || introOverlayDialog == null) {
                     lastIntroOverlayKey = key;
-                    showIntroAppearanceOverlay(introState, gender, skin);
+                    showIntroAppearanceOverlay(introState, gender, introSelectedSkin);
                 }
             } else if (starterActive) {
                 if (introSelectedStarterIdx < 0 || introSelectedStarterIdx > 2) {
@@ -4440,239 +4478,358 @@ final class PokeZHudOverlay {
         introOverlayDialog = buildBottomGlassDialog(card, blockTouchesOutside);
     }
 
+    private void showIntroFullscreenCard(View card) {
+        Dialog prev = introOverlayDialog;
+        introOverlayDialog = null;
+        if (prev != null) {
+            try {
+                if (prev.isShowing()) prev.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        Dialog d = PokeZTheme.createFullscreenDialog(activity, card, 0xee070f1d);
+        d.setCancelable(false);
+        d.show();
+        introOverlayDialog = d;
+    }
+
+    /** Screen 29: Full-Screen Archetype C 60/40 Language Select Grid + Confirmation Panel. */
     private void showLanguageSelectOverlay() {
-        LinearLayout card = new LinearLayout(activity);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(18), dp(14), dp(18), dp(16));
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.addView(txt("SELECT LANGUAGE", 13.5f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        hdr.addView(txt("Permanent for this save", 11f, 0xff93c5fd, false));
-        card.addView(hdr);
+        hdr.addView(txt("SELECT LANGUAGE  —  Please choose the language you will play in.",
+                14.5f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(badge("PERMANENT", 0xff1d4ed8));
+        root.addView(hdr);
 
-        final int[] ids = {1, 2, 3, 4, 5, 7, 8};
-        final String[] names = {"日本語", "English", "Français", "Italiano", "Deutsch", "Español", "한국어"};
+        final int[] ids = {2, 1, 3, 4, 5, 7, 8};
+        final String[] names = {"English", "日本語", "Français", "Italiano", "Deutsch", "Español", "한국어"};
+        final String[] subs = {"English (US)", "Japanese", "French", "Italian", "German", "Spanish", "Korean"};
 
-        LinearLayout row1 = new LinearLayout(activity);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams r1lp = new LinearLayout.LayoutParams(-1, -2);
-        r1lp.topMargin = dp(8);
-        LinearLayout row2 = new LinearLayout(activity);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
-        r2lp.topMargin = dp(6);
-
+        int selIdx = 0;
         for (int i = 0; i < ids.length; i++) {
-            final int langId = ids[i];
-            boolean isEn = (langId == 2);
-            TextView btn = txt(names[i], 13f, 0xffffffff, true);
-            btn.setGravity(Gravity.CENTER);
-            btn.setPadding(dp(8), dp(10), dp(8), dp(10));
-            btn.setBackground(isEn
-                    ? PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff2563eb, 0xff1e3a8a, 0xff93c5fd, 9)
-                    : PokeZTheme.battleGlossCmd(activity, 0xff1e3554, 0xff14253d, 0xff0c1829, 0x8838bdf8, 9));
-            btn.setOnClickListener(v -> {
-                PokeZCompanion.nativeLangSelectConfirm(langId);
-                dismissIntroOverlay();
-            });
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, -2, 1f);
-            if ((i < 4 && i > 0) || (i >= 4 && i > 4)) blp.setMarginStart(dp(6));
-            if (i < 4) row1.addView(btn, blp);
-            else row2.addView(btn, blp);
+            if (ids[i] == introSelectedLangId) selIdx = i;
         }
-        card.addView(row1, r1lp);
-        card.addView(row2, r2lp);
-        showIntroDialogCard(card, false);
+
+        LinearLayout split = new LinearLayout(activity);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        slp.topMargin = dp(12);
+
+        // Left (60%): 2-Column 7-Language Grid
+        LinearLayout grid = new LinearLayout(activity);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(dp(10), dp(10), dp(10), dp(10));
+        grid.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+        for (int r = 0; r < 4; r++) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            if (r > 0) row.setPadding(0, dp(8), 0, 0);
+            for (int c = 0; c < 2; c++) {
+                int idx = r * 2 + c;
+                if (idx < ids.length) {
+                    final int fLangId = ids[idx];
+                    boolean isSel = (fLangId == introSelectedLangId);
+                    LinearLayout tile = new LinearLayout(activity);
+                    tile.setOrientation(LinearLayout.HORIZONTAL);
+                    tile.setGravity(Gravity.CENTER_VERTICAL);
+                    tile.setPadding(dp(14), dp(12), dp(14), dp(12));
+                    tile.setBackground(isSel
+                            ? PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 11)
+                            : PokeZTheme.battleGlossCmd(activity, 0xff1b314f, 0xff112136, 0xff0b1626, 0x88475569, 11));
+                    tile.addView(txt(names[idx], 15f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+                    if (isSel) {
+                        tile.addView(txt("✓", 15f, 0xff7dd3fc, true));
+                    }
+                    tile.setOnClickListener(v -> {
+                        introSelectedLangId = fLangId;
+                        lastIntroOverlayKey = "";
+                        showLanguageSelectOverlay();
+                    });
+                    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) tlp.setMarginStart(dp(8));
+                    row.addView(tile, tlp);
+                } else {
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, dp(1), 1f);
+                    elp.setMarginStart(dp(8));
+                    row.addView(new View(activity), elp);
+                }
+            }
+            grid.addView(row, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
+        split.addView(grid, new LinearLayout.LayoutParams(0, -1, 1.5f));
+
+        // Right (40%): Selected Language Inspector & Emerald Confirm Button
+        LinearLayout right = new LinearLayout(activity);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setPadding(dp(14), dp(14), dp(14), dp(14));
+        right.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0xaa38bdf8, 1, 14));
+
+        right.addView(txt("SELECTED LANGUAGE", 11.5f, 0xff93c5fd, true));
+        LinearLayout.LayoutParams nmLp = new LinearLayout.LayoutParams(-1, -2);
+        nmLp.topMargin = dp(8);
+        right.addView(txt(names[selIdx] + "  ✓", 22f, 0xffffffff, true), nmLp);
+        right.addView(txt(subs[selIdx], 12f, 0xff7dd3fc, false));
+
+        LinearLayout warnBox = new LinearLayout(activity);
+        warnBox.setOrientation(LinearLayout.VERTICAL);
+        warnBox.setPadding(dp(10), dp(10), dp(10), dp(10));
+        warnBox.setBackground(PokeZTheme.recessedSlot(activity, 10));
+        warnBox.addView(txt("Language cannot be changed once your Kalos adventure begins.",
+                12f, 0xffcbd5e1, false));
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(-1, -2);
+        wlp.topMargin = dp(14);
+        right.addView(warnBox, wlp);
+
+        right.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+        final int confirmLangId = ids[selIdx];
+        TextView confirmBtn = txt("✓  CONFIRM  (A)", 14f, 0xffffffff, true);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setPadding(dp(14), dp(13), dp(14), dp(13));
+        confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 11));
+        confirmBtn.setOnClickListener(v -> {
+            PokeZCompanion.nativeLangSelectConfirm(confirmLangId);
+            dismissIntroOverlay();
+        });
+        right.addView(confirmBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        rlp.setMarginStart(dp(12));
+        split.addView(right, rlp);
+
+        root.addView(split, slp);
+        showIntroFullscreenCard(root);
     }
 
+    /** Screen 30: Archetype B 70/30 Stack Trainer Appearance Bar w/ 6 Custom Bust Portraits. */
     private void showIntroAppearanceOverlay(int introState, int gender, int skin) {
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf410203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setPadding(dp(12), dp(8), dp(12), dp(10));
 
-        if (introState == 13) {
-            LinearLayout hdr = new LinearLayout(activity);
-            hdr.setOrientation(LinearLayout.HORIZONTAL);
-            hdr.setGravity(Gravity.CENTER_VERTICAL);
-            hdr.addView(txt("APPEARANCE · SELECT TRAINER", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-            hdr.addView(txt("Tap to preview", 11f, 0xff93c5fd, false));
-            card.addView(hdr);
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(txt("CHOOSE YOUR LOOK  ·  Trainer Appearance", 12.5f, 0xffffffff, true),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(badge(introState == 13 ? "STEP 1: GENDER" : "STEP 2: SKIN & HAIR", 0xff1d4ed8));
+        card.addView(hdr);
 
-            LinearLayout optRow = new LinearLayout(activity);
-            optRow.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
-            olp.topMargin = dp(8);
-            olp.bottomMargin = dp(8);
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.HORIZONTAL);
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(6);
 
-            for (int g = 0; g < 2; g++) {
-                final int fg = g;
-                boolean sel = (gender == g);
-                TextView pill = txt(g == 0 ? "♂  BOY  (Calem)" : "♀  GIRL  (Serena)", 13.5f, 0xffffffff, true);
-                pill.setGravity(Gravity.CENTER);
-                pill.setPadding(dp(10), dp(10), dp(10), dp(10));
-                int topC = sel ? (g == 0 ? 0xff3b82f6 : 0xffec4899) : 0xff1e3554;
-                int botC = sel ? (g == 0 ? 0xff1d4ed8 : 0xffbe185d) : 0xff14253d;
-                int rimC = sel ? (g == 0 ? 0xff93c5fd : 0xfff9a8d4) : 0x88475569;
-                pill.setBackground(PokeZTheme.battleGlossCmd(activity, topC, botC, 0xff0f172a, rimC, 9));
-                pill.setOnClickListener(v -> PokeZCompanion.nativeIntroGender(fg, false));
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
-                if (g > 0) plp.setMarginStart(dp(8));
-                optRow.addView(pill, plp);
+        LinearLayout pRow = new LinearLayout(activity);
+        pRow.setOrientation(LinearLayout.HORIZONTAL);
+        final String[] styleTags = {"Style A", "Style B", "Style C"};
+
+        for (int p = 0; p < 6; p++) {
+            final int pg = (p < 3) ? 0 : 1;
+            final int ps = p % 3;
+            boolean sel = (introState == 13)
+                    ? (gender == pg && introSelectedSkin == ps)
+                    : (gender == pg && skin == ps);
+            boolean sameGender = (gender == pg);
+
+            LinearLayout tile = new LinearLayout(activity);
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setGravity(Gravity.CENTER_HORIZONTAL);
+            tile.setPadding(dp(4), dp(4), dp(4), dp(4));
+            if (sel) {
+                tile.setBackground(PokeZTheme.battleGlossCmd(activity,
+                        pg == 0 ? 0xff1d4ed8 : 0xffbe185d,
+                        pg == 0 ? 0xff1e3a8a : 0xff831843,
+                        0xff091224,
+                        pg == 0 ? 0xff7dd3fc : 0xfff9a8d4, 9));
+            } else {
+                tile.setBackground(PokeZTheme.glassPanel(activity, 0xff14253d, 0xff0b1526,
+                        sameGender ? 0x8838bdf8 : 0x55475569, 1, 9));
             }
-            card.addView(optRow, olp);
+            tile.setAlpha((introState != 13 && !sameGender) ? 0.45f : 1.0f);
 
-            LinearLayout bar = new LinearLayout(activity);
-            bar.setOrientation(LinearLayout.HORIZONTAL);
-            bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
-            TextView confirmBtn = txt("✓ CONFIRM GENDER (A)", 12f, 0xffffffff, true);
-            confirmBtn.setGravity(Gravity.CENTER);
-            confirmBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
-            confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
-            confirmBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroGender(gender, true));
-            bar.addView(confirmBtn);
-            card.addView(bar);
-        } else {
-            LinearLayout hdr = new LinearLayout(activity);
-            hdr.setOrientation(LinearLayout.HORIZONTAL);
-            hdr.setGravity(Gravity.CENTER_VERTICAL);
-            hdr.addView(txt("APPEARANCE · HAIR & SKIN TONE", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-            hdr.addView(txt("Tap to preview in mirror", 11f, 0xff93c5fd, false));
-            card.addView(hdr);
+            ImageView pv = PokeZTheme.introPortraitView(activity, pg, ps, 48);
+            tile.addView(pv);
+            tile.addView(txt((pg == 0 ? "Boy " : "Girl ") + styleTags[ps], 8.5f,
+                    sel ? 0xffffffff : 0xffcbd5e1, sel));
 
-            LinearLayout optRow = new LinearLayout(activity);
-            optRow.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
-            olp.topMargin = dp(8);
-            olp.bottomMargin = dp(8);
-            final String[] toneNames = {"FAIR", "MEDIUM", "TAN"};
-            final int[] swatchColors = {0xfffde6cc, 0xffe2ae83, 0xff9b6643};
-
-            for (int s = 0; s < 3; s++) {
-                final int fs = s;
-                boolean sel = (skin == s);
-                LinearLayout pill = new LinearLayout(activity);
-                pill.setOrientation(LinearLayout.HORIZONTAL);
-                pill.setGravity(Gravity.CENTER);
-                pill.setPadding(dp(8), dp(9), dp(8), dp(9));
-                pill.setBackground(sel
-                        ? PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9)
-                        : PokeZTheme.battleGlossCmd(activity, 0xff1e3554, 0xff14253d, 0xff0c1829, 0x88475569, 9));
-                View swatch = new View(activity);
-                GradientDrawable sd = new GradientDrawable();
-                sd.setShape(GradientDrawable.OVAL);
-                sd.setColor(swatchColors[s]);
-                sd.setStroke(dp(1), 0xffffffff);
-                swatch.setBackground(sd);
-                LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(dp(14), dp(14));
-                swlp.setMarginEnd(dp(6));
-                pill.addView(swatch, swlp);
-                pill.addView(txt(toneNames[s], 12.5f, 0xffffffff, true));
-                pill.setOnClickListener(v -> PokeZCompanion.nativeIntroSkin(fs, false));
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
-                if (s > 0) plp.setMarginStart(dp(6));
-                optRow.addView(pill, plp);
-            }
-            card.addView(optRow, olp);
-
-            LinearLayout bar = new LinearLayout(activity);
-            bar.setOrientation(LinearLayout.HORIZONTAL);
-            bar.setGravity(Gravity.CENTER_VERTICAL);
-            TextView backBtn = txt("◀ BACK (B)", 11.5f, 0xffffffff, true);
-            backBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-            backBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 8));
-            backBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroBack());
-            bar.addView(backBtn);
-
-            bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
-
-            TextView confirmBtn = txt("✓ CONFIRM LOOK (A)", 12f, 0xffffffff, true);
-            confirmBtn.setPadding(dp(16), dp(8), dp(16), dp(8));
-            confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
-            confirmBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroSkin(skin, true));
-            bar.addView(confirmBtn);
-            card.addView(bar);
+            tile.setOnClickListener(v -> {
+                introSelectedSkin = ps;
+                if (introState == 13) {
+                    PokeZCompanion.nativeIntroGender(pg, false);
+                    lastIntroOverlayKey = "";
+                    showIntroAppearanceOverlay(introState, pg, ps);
+                } else if (pg == gender) {
+                    PokeZCompanion.nativeIntroSkin(ps, false);
+                    lastIntroOverlayKey = "";
+                    showIntroAppearanceOverlay(introState, gender, ps);
+                }
+            });
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (p > 0) tlp.setMarginStart(dp(5));
+            pRow.addView(tile, tlp);
         }
+        body.addView(pRow, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        LinearLayout actCol = new LinearLayout(activity);
+        actCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(dp(152), -2);
+        aclp.setMarginStart(dp(10));
+
+        TextView confirmBtn = txt("CONFIRM  (A)", 12f, 0xffffffff, true);
+        confirmBtn.setGravity(Gravity.CENTER);
+        confirmBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 9));
+        confirmBtn.setOnClickListener(v -> {
+            if (introState == 13) {
+                PokeZCompanion.nativeIntroGender(gender, true);
+            } else {
+                PokeZCompanion.nativeIntroSkin(skin, true);
+            }
+        });
+        actCol.addView(confirmBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView backBtn = txt("BACK  (B)", 11.5f, 0xffffffff, true);
+        backBtn.setGravity(Gravity.CENTER);
+        backBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+        if (introState == 13) {
+            backBtn.setAlpha(0.55f);
+            backBtn.setBackground(PokeZTheme.glassPanel(activity, 0xff1e293b, 0xff0f172a, 0xff475569, 1, 9));
+        } else {
+            backBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
+            backBtn.setOnClickListener(v -> PokeZCompanion.nativeIntroBack());
+        }
+        LinearLayout.LayoutParams bblp = new LinearLayout.LayoutParams(-1, -2);
+        bblp.topMargin = dp(6);
+        actCol.addView(backBtn, bblp);
+
+        body.addView(actCol, aclp);
+        card.addView(body, blp);
         showIntroDialogCard(card, false);
     }
 
+    /** Screen 31: Archetype B 70/30 Tabletop First Partner Pokémon Selection Bar. */
     private void showStarterSelectOverlay(int session, int trio, int selectedIdx) {
         final int[] speciesIds = (trio == 0) ? new int[]{650, 653, 656} : new int[]{1, 4, 7};
+        final int[] typeIds = {11, 9, 10}; // Grass, Fire, Water
         final String[] names = (trio == 0)
                 ? new String[]{"Chespin", "Fennekin", "Froakie"}
                 : new String[]{"Bulbasaur", "Charmander", "Squirtle"};
-        final String[] types = (trio == 0)
-                ? new String[]{"GRASS", "FIRE", "WATER"}
-                : new String[]{"GRASS / PSN", "FIRE", "WATER"};
+        final String[] typeWords = {"Grass", "Fire", "Water"};
+        final String[] typeTags = (trio == 0)
+                ? new String[]{"GRS", "FIR", "WTR"}
+                : new String[]{"GRS / PSN", "FIR", "WTR"};
         final int[] topColors = {0xff22c55e, 0xffef4444, 0xff3b82f6};
         final int[] botColors = {0xff15803d, 0xffb91c1c, 0xff1d4ed8};
         final int[] rimColors = {0xff86efac, 0xfffca5a5, 0xff93c5fd};
 
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf410203a, 0xf808111f, 0xaa38bdf8, 1, 14));
+        card.setPadding(dp(12), dp(8), dp(12), dp(10));
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.addView(txt(trio == 0 ? "CHOOSE YOUR KALOS PARTNER" : "CHOOSE YOUR KANTO PARTNER",
-                13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        hdr.addView(txt("Tap Pokémon, then Confirm", 11f, 0xff93c5fd, false));
+        hdr.addView(txt(trio == 0 ? "FIRST PARTNER POKÉMON · Choose Your Kalos Starter" : "FIRST PARTNER POKÉMON · Choose Your Kanto Starter",
+                12.5f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(badge("Lv. 5", 0xff0284c7));
         card.addView(hdr);
+
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.HORIZONTAL);
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(6);
 
         LinearLayout trioRow = new LinearLayout(activity);
         trioRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(-1, -2);
-        trlp.topMargin = dp(8);
-        trlp.bottomMargin = dp(8);
-
         for (int i = 0; i < 3; i++) {
             final int fi = i;
             boolean sel = (selectedIdx == i);
             LinearLayout slot = new LinearLayout(activity);
             slot.setOrientation(LinearLayout.VERTICAL);
-            slot.setGravity(Gravity.CENTER);
-            slot.setPadding(dp(8), dp(8), dp(8), dp(8));
+            slot.setGravity(Gravity.CENTER_HORIZONTAL);
+            slot.setPadding(dp(6), dp(5), dp(6), dp(6));
             slot.setBackground(sel
-                    ? PokeZTheme.battleGlossCmd(activity, topColors[i], botColors[i], 0xff0f172a, rimColors[i], 10)
-                    : PokeZTheme.battleGlossCmd(activity, 0xff1b314f, 0xff112136, 0xff0b1626, 0x6664748b, 10));
+                    ? PokeZTheme.battleGlossCmd(activity, topColors[i], botColors[i], 0xff0f172a, 0xfffef08a, 10)
+                    : PokeZTheme.glassPanel(activity, 0xff162947, 0xff0c182c, topColors[i], 1, 10));
 
-            ImageView sprite = PokeZSprites.pokemonIconView(activity, speciesIds[i], 42, topColors[i]);
-            slot.addView(sprite, new LinearLayout.LayoutParams(dp(42), dp(42)));
-            slot.addView(txt(names[i], 13f, 0xffffffff, true));
-            slot.addView(txt(types[i], 9.5f, sel ? 0xfffef08a : rimColors[i], true));
+            if (sel) {
+                slot.addView(badge("✓ SELECTED", 0xff0f172a));
+            }
+            ImageView sprite = PokeZSprites.pokemonIconView(activity, speciesIds[i], 46, topColors[i]);
+            slot.addView(sprite, new LinearLayout.LayoutParams(dp(46), dp(46)));
+            slot.addView(txt(names[i], 12f, 0xffffffff, true));
+
+            LinearLayout meta = new LinearLayout(activity);
+            meta.setOrientation(LinearLayout.HORIZONTAL);
+            meta.setGravity(Gravity.CENTER_VERTICAL);
+            meta.addView(PokeZTheme.typeEmblemView(activity, typeIds[i], 13));
+            TextView tvTag = txt(" " + typeTags[i] + "  ·  Lv. 5", 9f, sel ? 0xfffef08a : rimColors[i], true);
+            meta.addView(tvTag);
+            slot.addView(meta);
 
             slot.setOnClickListener(v -> {
                 introSelectedStarterIdx = fi;
                 lastIntroOverlayKey = "starter:" + session + ":" + trio + ":" + fi;
                 showStarterSelectOverlay(session, trio, fi);
             });
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -2, 1f);
-            if (i > 0) slp.setMarginStart(dp(8));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -1, 1f);
+            if (i > 0) slp.setMarginStart(dp(6));
             trioRow.addView(slot, slp);
         }
-        card.addView(trioRow, trlp);
+        body.addView(trioRow, new LinearLayout.LayoutParams(0, -2, 1.35f));
 
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
-        String chosenName = names[Math.max(0, Math.min(2, selectedIdx))];
-        TextView chooseBtn = txt("✓ CHOOSE " + chosenName.toUpperCase(Locale.ROOT) + " (A)", 12f, 0xffffffff, true);
+        int safeSel = Math.max(0, Math.min(2, selectedIdx));
+        LinearLayout promptBox = new LinearLayout(activity);
+        promptBox.setOrientation(LinearLayout.VERTICAL);
+        promptBox.setGravity(Gravity.CENTER_VERTICAL);
+        promptBox.setPadding(dp(10), dp(10), dp(10), dp(10));
+        promptBox.setBackground(PokeZTheme.recessedSlot(activity, 10));
+        promptBox.addView(txt("Will you choose the " + typeWords[safeSel] + "-type Pokémon " + names[safeSel] + "?",
+                11.5f, 0xfff8fafc, true));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -1, 0.9f);
+        plp.setMarginStart(dp(8));
+        body.addView(promptBox, plp);
+
+        LinearLayout actCol = new LinearLayout(activity);
+        actCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams aclp = new LinearLayout.LayoutParams(dp(144), -2);
+        aclp.setMarginStart(dp(8));
+
+        TextView chooseBtn = txt("CHOOSE  (A)", 12f, 0xffffffff, true);
         chooseBtn.setGravity(Gravity.CENTER);
-        chooseBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
-        chooseBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
+        chooseBtn.setPadding(dp(10), dp(11), dp(10), dp(11));
+        chooseBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 9));
         chooseBtn.setOnClickListener(v -> {
             int idx = Math.max(0, Math.min(2, introSelectedStarterIdx));
             PokeZCompanion.nativeStarterSelectConfirm(idx);
             dismissIntroOverlay();
         });
-        bar.addView(chooseBtn);
-        card.addView(bar);
+        actCol.addView(chooseBtn, new LinearLayout.LayoutParams(-1, -2));
 
+        TextView backBtn = txt("BACK  (B)", 11.5f, 0xffffffff, true);
+        backBtn.setGravity(Gravity.CENTER);
+        backBtn.setPadding(dp(10), dp(9), dp(10), dp(9));
+        backBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
+        backBtn.setOnClickListener(v -> dismissIntroOverlay());
+        LinearLayout.LayoutParams bblp = new LinearLayout.LayoutParams(-1, -2);
+        bblp.topMargin = dp(6);
+        actCol.addView(backBtn, bblp);
+
+        body.addView(actCol, aclp);
+        card.addView(body, blp);
         showIntroDialogCard(card, false);
     }
 
@@ -4743,9 +4900,10 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        dismissBattlePartyOverlay();
     }
 
-    private void showFacilityDialogCard(View card) {
+    private void showFacilityFullscreenCard(View card) {
         Dialog prev = facilityOverlayDialog;
         facilityOverlayDialog = null;
         if (prev != null) {
@@ -4754,7 +4912,11 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
-        facilityOverlayDialog = buildBottomGlassDialog(card, true);
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        Dialog d = PokeZTheme.createFullscreenDialog(activity, card, 0xee070f1d);
+        d.setCancelable(false);
+        d.show();
+        facilityOverlayDialog = d;
     }
 
     private LinearLayout buildFacilityMoveRow(int mvId, boolean selected, String tag, Runnable onClick) {
@@ -4762,8 +4924,9 @@ final class PokeZHudOverlay {
         String mvName = mvMeta != null ? mvMeta.optString("name", "Move #" + mvId) : ("Move #" + mvId);
         int mvType = mvMeta != null ? mvMeta.optInt("t", 0) : 0;
         int mvCat = mvMeta != null ? mvMeta.optInt("cat", 1) : 1;
-        int power = mvMeta != null ? mvMeta.optInt("pow", 0) : 0;
+        int power = mvMeta != null ? mvMeta.optInt("pwr", 0) : 0;
         int acc = mvMeta != null ? mvMeta.optInt("acc", 0) : 0;
+        int pp = mvMeta != null ? mvMeta.optInt("pp", 0) : 0;
         int typeColor = (mvType >= 0 && mvType < TYPE_COLORS.length) ? TYPE_COLORS[mvType] : 0xff64748b;
 
         LinearLayout chip = new LinearLayout(activity);
@@ -4771,126 +4934,271 @@ final class PokeZHudOverlay {
         chip.setGravity(Gravity.CENTER_VERTICAL);
         chip.setBackground(selected
                 ? PokeZTheme.battleMoveCard(activity, typeColor)
-                : PokeZTheme.glassPanel(activity, 0xd4132238, 0xd40b1526, typeColor, 1, 9));
-        chip.setPadding(dp(8), dp(6), dp(8), dp(6));
+                : PokeZTheme.glassPanel(activity, 0xd8132238, 0xd80b1526, typeColor, 1, 10));
+        chip.setPadding(dp(10), dp(8), dp(10), dp(8));
         if (onClick != null) chip.setOnClickListener(v -> onClick.run());
 
-        View emblem = PokeZTheme.typeEmblemView(activity, mvType, 18);
+        View emblem = PokeZTheme.typeEmblemView(activity, mvType, 22);
         LinearLayout.LayoutParams elp = (LinearLayout.LayoutParams) emblem.getLayoutParams();
-        elp.setMarginEnd(dp(6));
+        elp.setMarginEnd(dp(8));
         chip.addView(emblem, elp);
 
         LinearLayout col = new LinearLayout(activity);
         col.setOrientation(LinearLayout.VERTICAL);
-        TextView nm = txt(mvName, 11.5f, 0xffffffff, true);
+
+        LinearLayout topLine = new LinearLayout(activity);
+        topLine.setOrientation(LinearLayout.HORIZONTAL);
+        topLine.setGravity(Gravity.CENTER_VERTICAL);
+        TextView nm = txt(mvName, 13f, 0xffffffff, true);
         nm.setSingleLine(true);
         nm.setEllipsize(TextUtils.TruncateAt.END);
-        col.addView(nm);
+        topLine.addView(nm, new LinearLayout.LayoutParams(0, -2, 1f));
+        if (pp > 0) {
+            TextView ppTv = txt("PP " + pp + "/" + pp, 10.5f, 0xffe2e8f0, true);
+            topLine.addView(ppTv);
+        }
+        col.addView(topLine);
 
-        String catTag = mvCat == 0 ? "STA" : (mvCat == 2 ? "SPC" : "PHY");
-        String statTxt = (mvType >= 0 && mvType < TYPE_SHORT.length ? TYPE_SHORT[mvType] + " · " : "")
-                + catTag
-                + (power > 0 ? " · PWR " + power : "")
-                + (acc > 0 ? " · ACC " + acc : "");
-        TextView sub = txt(statTxt, 9.5f, 0xffcbd5e1, false);
+        LinearLayout subRow = new LinearLayout(activity);
+        subRow.setOrientation(LinearLayout.HORIZONTAL);
+        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        subRow.setPadding(0, dp(3), 0, 0);
+        ImageView catIv = PokeZTheme.moveCategoryIconView(activity, mvCat, 14);
+        LinearLayout.LayoutParams cilp = (LinearLayout.LayoutParams) catIv.getLayoutParams();
+        cilp.setMarginEnd(dp(6));
+        subRow.addView(catIv, cilp);
+
+        String typeShort = (mvType >= 0 && mvType < TYPE_SHORT.length) ? TYPE_SHORT[mvType] : "---";
+        String statTxt = typeShort
+                + (power > 0 ? "  ·  PWR " + power : "  ·  PWR —")
+                + (acc > 0 ? "  ·  ACC " + acc + "%" : "  ·  ACC —");
+        TextView sub = txt(statTxt, 10f, 0xffcbd5e1, false);
         sub.setSingleLine(true);
-        col.addView(sub);
+        subRow.addView(sub, new LinearLayout.LayoutParams(0, -2, 1f));
+        col.addView(subRow);
+
         chip.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
 
         if (tag != null && !tag.isEmpty()) {
-            chip.addView(badge(tag, selected ? 0xffdc2626 : 0xff1d4ed8));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
+            tlp.setMarginStart(dp(8));
+            chip.addView(badge(tag, selected ? 0xffdc2626 : 0xff1d4ed8), tlp);
         }
         return chip;
     }
 
-    private void showWazaOboeOverlay(int sessionId, int[] curMoves, int newMoveId, boolean allowHm, int selSlot) {
+    private LinearLayout buildMoveDetailCard(int mvId, String labelTag) {
+        JSONObject mvMeta = (dexReady && mvId > 0) ? moveById.get(mvId) : null;
+        String mvName = mvMeta != null ? mvMeta.optString("name", "Move #" + mvId) : ("Move #" + mvId);
+        int mvType = mvMeta != null ? mvMeta.optInt("t", 0) : 0;
+        int mvCat = mvMeta != null ? mvMeta.optInt("cat", 1) : 1;
+        int power = mvMeta != null ? mvMeta.optInt("pwr", 0) : 0;
+        int acc = mvMeta != null ? mvMeta.optInt("acc", 0) : 0;
+        int pp = mvMeta != null ? mvMeta.optInt("pp", 0) : 0;
+        int typeColor = (mvType >= 0 && mvType < TYPE_COLORS.length) ? TYPE_COLORS[mvType] : 0xff64748b;
+        String catName = mvCat == 0 ? "Status" : (mvCat == 2 ? "Special" : "Physical");
+        String typeShort = (mvType >= 0 && mvType < TYPE_SHORT.length) ? TYPE_SHORT[mvType] : "---";
+
         LinearLayout card = new LinearLayout(activity);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xf0132744, 0xf20a1528, typeColor, 1, 12));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.addView(txt("5-MOVE REPLACEMENT", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        hdr.addView(txt(allowHm ? "Choose a move to forget" : "HMs protected", 11f, 0xff93c5fd, false));
+        View em = PokeZTheme.typeEmblemView(activity, mvType, 22);
+        LinearLayout.LayoutParams elp = (LinearLayout.LayoutParams) em.getLayoutParams();
+        elp.setMarginEnd(dp(8));
+        hdr.addView(em, elp);
+        hdr.addView(txt(mvName, 15f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        if (labelTag != null && !labelTag.isEmpty()) {
+            hdr.addView(badge(labelTag, "NEW MOVE".equals(labelTag) ? 0xffd97706 : 0xff1d4ed8));
+        }
         card.addView(hdr);
 
-        LinearLayout newCard = buildFacilityMoveRow(newMoveId, true, "NEW MOVE", null);
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, -2);
-        nlp.topMargin = dp(6);
-        nlp.bottomMargin = dp(6);
-        card.addView(newCard, nlp);
+        LinearLayout statRow = new LinearLayout(activity);
+        statRow.setOrientation(LinearLayout.HORIZONTAL);
+        statRow.setGravity(Gravity.CENTER_VERTICAL);
+        statRow.setPadding(0, dp(6), 0, dp(4));
+        statRow.addView(badge(typeShort, typeColor));
+        ImageView catIv = PokeZTheme.moveCategoryIconView(activity, mvCat, 16);
+        LinearLayout.LayoutParams cilp = (LinearLayout.LayoutParams) catIv.getLayoutParams();
+        cilp.setMarginStart(dp(6));
+        statRow.addView(catIv, cilp);
+        TextView statsTv = txt(
+                "   PWR " + (power > 0 ? power : "—")
+                        + "  ·  ACC " + (acc > 0 ? acc + "%" : "—")
+                        + "  ·  PP " + (pp > 0 ? pp : "—"),
+                11.5f, 0xfff8fafc, true);
+        statRow.addView(statsTv);
+        card.addView(statRow);
 
-        LinearLayout grid = new LinearLayout(activity);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        for (int row = 0; row < 2; row++) {
-            LinearLayout r = new LinearLayout(activity);
-            r.setOrientation(LinearLayout.HORIZONTAL);
-            for (int c = 0; c < 2; c++) {
-                final int slot = row * 2 + c;
-                int mvId = curMoves[slot];
-                boolean isSel = (slot == selSlot);
-                LinearLayout mvView = buildFacilityMoveRow(mvId, isSel, isSel ? "FORGET" : null, () -> {
-                    facilitySelectedIdx = slot;
-                    lastFacilityOverlayKey = "oboe:" + sessionId + ":" + newMoveId + ":" + slot;
-                    showWazaOboeOverlay(sessionId, curMoves, newMoveId, allowHm, slot);
-                });
-                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1f);
-                if (c > 0) clp.setMarginStart(dp(6));
-                r.addView(mvView, clp);
+        card.addView(txt(catName + " move · Type: " + typeShort, 11f, 0xff94a3b8, false));
+        return card;
+    }
+
+    private int bagHeartScaleCount() {
+        try {
+            String raw = PokeZCompanion.nativeLiveBagJson();
+            if (raw == null || raw.isEmpty()) return 0;
+            JSONObject obj = new JSONObject(raw);
+            JSONArray items = obj.optJSONArray("items");
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject it = items.optJSONObject(i);
+                    if (it != null && it.optInt("id", 0) == 93) {
+                        return Math.max(0, it.optInt("qty", 0));
+                    }
+                }
             }
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-            if (row > 0) rlp.topMargin = dp(5);
-            grid.addView(r, rlp);
+        } catch (Exception ignored) {
         }
-        card.addView(grid);
+        return 0;
+    }
 
+    /** Screen 38: Full-Screen Archetype C 60/40 Split 5-Move Replacement & Comparison. */
+    private void showWazaOboeOverlay(int sessionId, int[] curMoves, int newMoveId, boolean allowHm, int selSlot) {
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        hdr.addView(txt("FORGET A MOVE?  ·  5-Move Replacement", 15f, 0xffffffff, true),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(badge(allowHm ? "HMs ALLOWED" : "HMs PROTECTED", allowHm ? 0xff15803d : 0xffb91c1c));
+        root.addView(hdr);
+
+        LinearLayout split = new LinearLayout(activity);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        slp.topMargin = dp(10);
+
+        // Left (58%): Existing 4 Moves + NEW MOVE Card
+        LinearLayout leftCol = new LinearLayout(activity);
+        leftCol.setOrientation(LinearLayout.VERTICAL);
+        leftCol.setPadding(dp(10), dp(10), dp(10), dp(10));
+        leftCol.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+        leftCol.addView(txt("SELECT A MOVE TO FORGET", 11f, 0xff93c5fd, true));
+
+        ScrollView listScroll = new ScrollView(activity);
+        LinearLayout list = new LinearLayout(activity);
+        list.setOrientation(LinearLayout.VERTICAL);
+        for (int slot = 0; slot < 4; slot++) {
+            final int fSlot = slot;
+            boolean isSel = (slot == selSlot);
+            LinearLayout mvView = buildFacilityMoveRow(curMoves[slot], isSel, isSel ? "SELECTED" : null, () -> {
+                facilitySelectedIdx = fSlot;
+                lastFacilityOverlayKey = "oboe:" + sessionId + ":" + newMoveId + ":" + fSlot;
+                showWazaOboeOverlay(sessionId, curMoves, newMoveId, allowHm, fSlot);
+            });
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+            mlp.topMargin = dp(6);
+            list.addView(mvView, mlp);
+        }
+
+        TextView sep = txt("NEW MOVE", 10.5f, 0xfffbbf24, true);
+        sep.setGravity(Gravity.CENTER);
+        sep.setPadding(0, dp(8), 0, dp(4));
+        list.addView(sep);
+        list.addView(buildFacilityMoveRow(newMoveId, true, "NEW", null));
+
+        listScroll.addView(list);
+        leftCol.addView(listScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        split.addView(leftCol, new LinearLayout.LayoutParams(0, -1, 1.38f));
+
+        // Right (42%): Move Comparison Panel + Crimson Forget / Blue Cancel Actions
+        LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0xaa38bdf8, 1, 14));
+
+        rightCol.addView(txt("MOVE COMPARISON", 11f, 0xff93c5fd, true));
         int selMvId = curMoves[selSlot];
+        LinearLayout selDetail = buildMoveDetailCard(selMvId, "SELECTED MOVE");
+        LinearLayout.LayoutParams sdl = new LinearLayout.LayoutParams(-1, -2);
+        sdl.topMargin = dp(8);
+        rightCol.addView(selDetail, sdl);
+
+        LinearLayout newDetail = buildMoveDetailCard(newMoveId, "NEW MOVE");
+        LinearLayout.LayoutParams ndl = new LinearLayout.LayoutParams(-1, -2);
+        ndl.topMargin = dp(8);
+        rightCol.addView(newDetail, ndl);
+
+        rightCol.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
         JSONObject selMeta = (dexReady && selMvId > 0) ? moveById.get(selMvId) : null;
         String selName = selMeta != null ? selMeta.optString("name", "Slot " + (selSlot + 1)) : ("Slot " + (selSlot + 1));
 
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
-        blp.topMargin = dp(8);
-
-        TextView cancelBtn = txt("KEEP OLD MOVES (B)", 11.5f, 0xffffffff, true);
-        cancelBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-        cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 8));
-        cancelBtn.setOnClickListener(v -> {
-            PokeZCompanion.nativeWazaOboeCancel();
-            dismissFacilityOverlay();
-        });
-        bar.addView(cancelBtn);
-
-        bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
-
-        TextView forgetBtn = txt("✕ FORGET " + selName.toUpperCase(Locale.ROOT) + " (A)", 11.5f, 0xffffffff, true);
-        forgetBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        forgetBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xffef4444, 0xffb91c1c, 0xff7f1d1d, 0xfffca5a5, 8));
+        TextView forgetBtn = txt("✕  FORGET " + selName.toUpperCase(Locale.ROOT) + "  (A)", 13f, 0xffffffff, true);
+        forgetBtn.setGravity(Gravity.CENTER);
+        forgetBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+        forgetBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xffef4444, 0xffb91c1c, 0xff7f1d1d, 0xfffca5a5, 10));
         forgetBtn.setOnClickListener(v -> {
             PokeZCompanion.nativeWazaOboeForget(selSlot);
             dismissFacilityOverlay();
         });
-        bar.addView(forgetBtn);
-        card.addView(bar, blp);
+        rightCol.addView(forgetBtn, new LinearLayout.LayoutParams(-1, -2));
 
-        showFacilityDialogCard(card);
+        TextView cancelBtn = txt("KEEP OLD MOVES  (B)", 12.5f, 0xffffffff, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 10));
+        cancelBtn.setOnClickListener(v -> {
+            PokeZCompanion.nativeWazaOboeCancel();
+            dismissFacilityOverlay();
+        });
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(-1, -2);
+        cblp.topMargin = dp(7);
+        rightCol.addView(cancelBtn, cblp);
+
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        rclp.setMarginStart(dp(12));
+        split.addView(rightCol, rclp);
+
+        root.addView(split, slp);
+        showFacilityFullscreenCard(root);
     }
 
+    /** Screen 39: Full-Screen Archetype C 60/40 Split Move Relearner & Tutors w/ Heart Scales Badge. */
     private void showWazaOmoidashiOverlay(int sessionId, int[] moves, int selIdx) {
-        LinearLayout card = new LinearLayout(activity);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.addView(txt("MOVE RELEARNER · DENDEMILLE", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        hdr.addView(txt(moves.length + " available", 11f, 0xff93c5fd, false));
-        card.addView(hdr);
+        hdr.addView(txt("MOVE RELEARNER  ·  Dendemille Town", 15f, 0xffffffff, true),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+
+        int heartScales = bagHeartScaleCount();
+        LinearLayout hsPill = new LinearLayout(activity);
+        hsPill.setOrientation(LinearLayout.HORIZONTAL);
+        hsPill.setGravity(Gravity.CENTER_VERTICAL);
+        hsPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        hsPill.setBackground(boxBg(0xff3b1630, 0xfff472b6, 1, 10));
+        ImageView hsIv = PokeZTheme.heartScaleIconView(activity, 18);
+        hsPill.addView(hsIv);
+        hsPill.addView(txt("  HEART SCALES: " + heartScales, 11.5f, 0xfffce7f3, true));
+        hdr.addView(hsPill);
+        root.addView(hdr);
+
+        LinearLayout split = new LinearLayout(activity);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        slp.topMargin = dp(10);
+
+        // Left (58%): Scrollable Move List
+        LinearLayout leftCol = new LinearLayout(activity);
+        leftCol.setOrientation(LinearLayout.VERTICAL);
+        leftCol.setPadding(dp(10), dp(10), dp(10), dp(10));
+        leftCol.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+        leftCol.addView(txt(moves.length + " RELEARNABLE MOVES", 11f, 0xff93c5fd, true));
 
         ScrollView scroller = new ScrollView(activity);
         LinearLayout list = new LinearLayout(activity);
@@ -4904,84 +5212,549 @@ final class PokeZHudOverlay {
                 showWazaOmoidashiOverlay(sessionId, moves, fi);
             });
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-            if (i > 0) rlp.topMargin = dp(4);
+            rlp.topMargin = dp(6);
             list.addView(row, rlp);
         }
         scroller.addView(list);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(164));
-        slp.topMargin = dp(6);
-        slp.bottomMargin = dp(8);
-        card.addView(scroller, slp);
+        leftCol.addView(scroller, new LinearLayout.LayoutParams(-1, 0, 1f));
+        split.addView(leftCol, new LinearLayout.LayoutParams(0, -1, 1.38f));
 
+        // Right (42%): Inspector + Cost + Emerald Relearn / Back
         int selMv = moves[selIdx];
         JSONObject selMeta = (dexReady && selMv > 0) ? moveById.get(selMv) : null;
         String selName = selMeta != null ? selMeta.optString("name", "Move #" + selMv) : ("Move #" + selMv);
 
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0xaa38bdf8, 1, 14));
+        rightCol.addView(txt("MOVE INSPECTOR", 11f, 0xff93c5fd, true));
 
-        TextView cancelBtn = txt("CANCEL (B)", 11.5f, 0xffffffff, true);
-        cancelBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-        cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 8));
-        cancelBtn.setOnClickListener(v -> {
-            PokeZCompanion.nativeWazaOmoidashiCancel();
-            dismissFacilityOverlay();
-        });
-        bar.addView(cancelBtn);
+        LinearLayout detail = buildMoveDetailCard(selMv, "SELECTED");
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.topMargin = dp(8);
+        rightCol.addView(detail, dlp);
 
-        bar.addView(new View(activity), new LinearLayout.LayoutParams(0, dp(1), 1f));
+        LinearLayout costBox = new LinearLayout(activity);
+        costBox.setOrientation(LinearLayout.HORIZONTAL);
+        costBox.setGravity(Gravity.CENTER_VERTICAL);
+        costBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+        costBox.setBackground(boxBg(0xff451a03, 0xfff59e0b, 1, 9));
+        costBox.addView(PokeZTheme.heartScaleIconView(activity, 16));
+        costBox.addView(txt("  COST: 1 Heart Scale", 12f, 0xfffef08a, true));
+        LinearLayout.LayoutParams costLp = new LinearLayout.LayoutParams(-1, -2);
+        costLp.topMargin = dp(10);
+        rightCol.addView(costBox, costLp);
 
-        TextView teachBtn = txt("✓ TEACH " + selName.toUpperCase(Locale.ROOT) + " (A)", 11.5f, 0xffffffff, true);
-        teachBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        teachBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 8));
+        rightCol.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+        TextView teachBtn = txt("RELEARN " + selName.toUpperCase(Locale.ROOT) + "  (A)", 13f, 0xffffffff, true);
+        teachBtn.setGravity(Gravity.CENTER);
+        teachBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+        teachBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
         teachBtn.setOnClickListener(v -> {
             PokeZCompanion.nativeWazaOmoidashiSelect(selMv);
             dismissFacilityOverlay();
         });
-        bar.addView(teachBtn);
-        card.addView(bar);
+        rightCol.addView(teachBtn, new LinearLayout.LayoutParams(-1, -2));
 
-        showFacilityDialogCard(card);
+        TextView cancelBtn = txt("BACK  (B)", 12.5f, 0xffffffff, true);
+        cancelBtn.setGravity(Gravity.CENTER);
+        cancelBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        cancelBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 10));
+        cancelBtn.setOnClickListener(v -> {
+            PokeZCompanion.nativeWazaOmoidashiCancel();
+            dismissFacilityOverlay();
+        });
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(-1, -2);
+        cblp.topMargin = dp(7);
+        rightCol.addView(cancelBtn, cblp);
+
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        rclp.setMarginStart(dp(12));
+        split.addView(rightCol, rclp);
+
+        root.addView(split, slp);
+        showFacilityFullscreenCard(root);
     }
 
+    /** Screen 14: Full-Screen Archetype C Adapted X-Menu Battle Maison / Institute Registration. */
     private void showBattlePartySelectOverlay() {
-        LinearLayout card = new LinearLayout(activity);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PokeZTheme.glassPanel(activity, 0xf210203a, 0xf808111f, 0xaa38bdf8, 1, 14));
-        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.addView(txt("BATTLE FACILITY · TEAM SOURCE", 13f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
-        hdr.addView(txt("Maison / Institute", 11f, 0xff93c5fd, false));
-        card.addView(hdr);
+        hdr.addView(txt("BATTLE MAISON / INSTITUTE  ·  TEAM REGISTRATION", 15f, 0xffffffff, true),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        hdr.addView(badge("LV. 50 FLAT RULES", 0xff1d4ed8));
+        root.addView(hdr);
 
-        LinearLayout row = new LinearLayout(activity);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
-        rlp.topMargin = dp(8);
+        LinearLayout split = new LinearLayout(activity);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        slp.topMargin = dp(10);
 
-        final String[] labels = {"CURRENT PARTY", "BATTLE BOX", "VIEW RULES", "CANCEL (B)"};
-        final int[] tops = {0xff22c55e, 0xff3b82f6, 0xff1e3554, 0xffdc2626};
-        final int[] bots = {0xff15803d, 0xff1d4ed8, 0xff14253d, 0xff991b1b};
-        final int[] rims = {0xff86efac, 0xff93c5fd, 0x8838bdf8, 0xfffca5a5};
+        // Left (62%): 2x3 Live Party Grid with ELIGIBLE / RESTRICTED badges
+        LinearLayout grid = new LinearLayout(activity);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(dp(10), dp(10), dp(10), dp(10));
+        grid.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+        JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
+
+        for (int r = 0; r < 2; r++) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            if (r > 0) row.setPadding(0, dp(8), 0, 0);
+            for (int c = 0; c < 3; c++) {
+                int idx = r * 3 + c;
+                if (party != null && idx < party.length()) {
+                    JSONObject mon = party.optJSONObject(idx);
+                    boolean isEgg = mon != null && mon.optBoolean("is_egg");
+                    int sp = mon != null ? mon.optInt("species") : 0;
+                    int hp = mon != null ? mon.optInt("hp") : 0;
+                    int hpMax = mon != null ? Math.max(1, mon.optInt("hp_max", 1)) : 1;
+                    int gender = mon != null ? mon.optInt("gender", 2) : 2;
+                    boolean restricted = isEgg || isFacilityRestrictedSpecies(sp);
+                    JSONObject spObj = speciesById.get(sp);
+                    int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
+                    int typeC = (t1 >= 0 && t1 < TYPE_COLORS.length) ? TYPE_COLORS[t1] : KALOS_BLUE;
+                    String monName = isEgg ? "Egg" : (spObj != null ? spObj.optString("name", "#" + sp) : ("#" + sp));
+                    String gSym = isEgg ? "" : (gender == 0 ? " ♂" : (gender == 1 ? " ♀" : ""));
+
+                    LinearLayout card = new LinearLayout(activity);
+                    card.setOrientation(LinearLayout.VERTICAL);
+                    card.setPadding(dp(9), dp(8), dp(9), dp(8));
+                    card.setBackground(PokeZTheme.glassPanel(activity,
+                            restricted ? 0xff2b141a : 0xff16294b,
+                            restricted ? 0xff160a0e : 0xff0c182f,
+                            restricted ? 0xffef4444 : typeC, 1, 11));
+
+                    LinearLayout topR = new LinearLayout(activity);
+                    topR.setOrientation(LinearLayout.HORIZONTAL);
+                    topR.setGravity(Gravity.CENTER_VERTICAL);
+                    topR.addView(PokeZSprites.pokemonIconView(activity, isEgg ? 0 : sp, 38, typeC));
+                    LinearLayout meta = new LinearLayout(activity);
+                    meta.setOrientation(LinearLayout.VERTICAL);
+                    meta.setPadding(dp(6), 0, 0, 0);
+                    TextView nTv = txt(monName + gSym, 12.5f, 0xffffffff, true);
+                    nTv.setSingleLine(true);
+                    nTv.setEllipsize(TextUtils.TruncateAt.END);
+                    meta.addView(nTv);
+                    meta.addView(txt(isEgg ? "EGG" : ("Lv." + mon.optInt("level")), 10.5f, 0xff93c5fd, false));
+                    topR.addView(meta, new LinearLayout.LayoutParams(0, -2, 1f));
+                    card.addView(topR);
+
+                    if (!isEgg) {
+                        LinearLayout hlp = new LinearLayout(activity);
+                        hlp.setPadding(0, dp(6), 0, dp(4));
+                        hlp.addView(makeHpBar(hp, hpMax, 5));
+                        card.addView(hlp);
+                    }
+                    card.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+                    LinearLayout bRow = new LinearLayout(activity);
+                    bRow.setGravity(Gravity.END);
+                    bRow.addView(badge(restricted ? "RESTRICTED" : "ELIGIBLE", restricted ? 0xffdc2626 : 0xff15803d));
+                    card.addView(bRow);
+
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) clp.setMarginStart(dp(8));
+                    row.addView(card, clp);
+                } else {
+                    LinearLayout empty = new LinearLayout(activity);
+                    empty.setGravity(Gravity.CENTER);
+                    empty.setBackground(PokeZTheme.recessedSlot(activity, 11));
+                    empty.addView(txt("Empty", 11f, 0xff475569, true));
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) elp.setMarginStart(dp(8));
+                    row.addView(empty, elp);
+                }
+            }
+            grid.addView(row, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
+        split.addView(grid, new LinearLayout.LayoutParams(0, -1, 1.55f));
+
+        // Right (38%): Facility Rules + Source Selection Action Stack
+        LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0xaa38bdf8, 1, 14));
+
+        rightCol.addView(txt("FACILITY RULES & TEAM", 11.5f, 0xff93c5fd, true));
+        LinearLayout rulesBox = new LinearLayout(activity);
+        rulesBox.setOrientation(LinearLayout.VERTICAL);
+        rulesBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+        rulesBox.setBackground(PokeZTheme.recessedSlot(activity, 10));
+        rulesBox.addView(txt("Level Cap: Auto Lv. 50 Flat Rules\nNo duplicate species or held items.\nSpecial Mythical/Box Legendaries restricted.",
+                11f, 0xffcbd5e1, false));
+        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(-1, -2);
+        rblp.topMargin = dp(8);
+        rightCol.addView(rulesBox, rblp);
+
+        rightCol.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+        final String[] labels = {"ENTER WITH PARTY  (A)", "USE BATTLE BOX", "VIEW FACILITY RULES", "BACK  (B)"};
+        final int[] tops = {0xff22c55e, 0xff3b82f6, 0xfff59e0b, 0xff475569};
+        final int[] bots = {0xff15803d, 0xff1d4ed8, 0xffb45309, 0xff334155};
+        final int[] rims = {0xff86efac, 0xff93c5fd, 0xfffde68a, 0xff94a3b8};
 
         for (int i = 0; i < labels.length; i++) {
             final int choice = i;
-            TextView pill = txt(labels[i], 11.5f, 0xffffffff, true);
+            TextView pill = txt(labels[i], 12.5f, 0xffffffff, true);
             pill.setGravity(Gravity.CENTER);
-            pill.setPadding(dp(6), dp(10), dp(6), dp(10));
+            pill.setPadding(dp(10), dp(10), dp(10), dp(10));
             pill.setBackground(PokeZTheme.battleGlossCmd(activity, tops[i], bots[i], 0xff0f172a, rims[i], 9));
             pill.setOnClickListener(v -> {
                 PokeZCompanion.nativeBattlePartySelect(choice);
                 dismissFacilityOverlay();
             });
-            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
-            if (i > 0) plp.setMarginStart(dp(6));
-            row.addView(pill, plp);
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
+            if (i > 0) plp.topMargin = dp(7);
+            rightCol.addView(pill, plp);
         }
-        card.addView(row, rlp);
-        showFacilityDialogCard(card);
+
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        rclp.setMarginStart(dp(12));
+        split.addView(rightCol, rclp);
+
+        root.addView(split, slp);
+        showFacilityFullscreenCard(root);
+    }
+
+    void dismissBattlePartyOverlay() {
+        lastBattlePartyKey = "";
+        battlePartySummaryOpen = false;
+        Dialog d = battlePartyDialog;
+        battlePartyDialog = null;
+        if (d != null) {
+            try {
+                if (d.isShowing()) d.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Screen 34: Full-Screen Adapted Battle Party Grid + Live Move/Item Inspector + Summary View. */
+    private void showBattlePartyOverlay() {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
+        int pLen = party != null ? party.length() : 0;
+        if (pLen > 0 && battlePartySelectedIdx >= pLen) battlePartySelectedIdx = 0;
+        String key = uiBattlePromptState + ":" + battlePartySelectedIdx + ":"
+                + (battlePartySummaryOpen ? 1 : 0) + ":" + (party != null ? party.toString().hashCode() : 0);
+        if (key.equals(lastBattlePartyKey) && battlePartyDialog != null && battlePartyDialog.isShowing()) {
+            return;
+        }
+        lastBattlePartyKey = key;
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
+        root.setPadding(dp(16), dp(12), dp(16), dp(14));
+
+        // Top Header
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        String title = uiBattlePromptState == 3 ? "FORCED SWITCH  ·  Choose next Pokémon"
+                : uiBattlePromptState == 4 ? "SHIFT SWITCH  ·  Choose Pokémon to switch in"
+                : "BATTLE PARTY  ·  Choose a Pokémon to switch in";
+        hdr.addView(txt(title, 15f, 0xffffffff, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        if (uiBattlePromptState != 3) {
+            TextView backTop = txt("← Back to Battle  (B)", 12f, 0xffffffff, true);
+            backTop.setPadding(dp(12), dp(7), dp(12), dp(7));
+            backTop.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
+            backTop.setOnClickListener(v -> {
+                if (uiBattlePromptState == 4) {
+                    PokeZCompanion.nativeUiAction(79);
+                }
+                battlePartyOpen = false;
+                dismissBattlePartyOverlay();
+            });
+            hdr.addView(backTop);
+        }
+        root.addView(hdr);
+
+        LinearLayout split = new LinearLayout(activity);
+        split.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, 0, 1f);
+        slp.topMargin = dp(10);
+
+        // Left (62%): 2x3 Live Party Grid
+        LinearLayout grid = new LinearLayout(activity);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(dp(10), dp(10), dp(10), dp(10));
+        grid.setBackground(PokeZTheme.glassPanel(activity, 0xff10223e, 0xff081224, 0x8838bdf8, 1, 14));
+
+        for (int r = 0; r < 2; r++) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            if (r > 0) row.setPadding(0, dp(8), 0, 0);
+            for (int c = 0; c < 3; c++) {
+                final int idx = r * 3 + c;
+                if (party != null && idx < pLen) {
+                    JSONObject mon = party.optJSONObject(idx);
+                    boolean isEgg = mon != null && mon.optBoolean("is_egg");
+                    boolean isSel = (idx == battlePartySelectedIdx);
+                    int sp = mon != null ? mon.optInt("species") : 0;
+                    int hp = mon != null ? mon.optInt("hp") : 0;
+                    int hpMax = mon != null ? Math.max(1, mon.optInt("hp_max", 1)) : 1;
+                    int gender = mon != null ? mon.optInt("gender", 2) : 2;
+                    JSONObject spObj = speciesById.get(sp);
+                    int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
+                    int typeC = (t1 >= 0 && t1 < TYPE_COLORS.length) ? TYPE_COLORS[t1] : KALOS_BLUE;
+                    String monName = isEgg ? "Egg" : (spObj != null ? spObj.optString("name", "#" + sp) : ("#" + sp));
+                    String gSym = isEgg ? "" : (gender == 0 ? " ♂" : (gender == 1 ? " ♀" : ""));
+
+                    LinearLayout card = new LinearLayout(activity);
+                    card.setOrientation(LinearLayout.VERTICAL);
+                    card.setPadding(dp(9), dp(8), dp(9), dp(8));
+                    int rim = isSel ? 0xff38bdf8 : (hp == 0 && !isEgg ? 0xffef4444 : typeC);
+                    card.setBackground(PokeZTheme.glassPanel(activity,
+                            isSel ? 0xff1e3a5f : (hp == 0 && !isEgg ? 0xff2b141a : 0xff152642),
+                            isSel ? 0xff122744 : (hp == 0 && !isEgg ? 0xff160a0e : 0xff0c182f),
+                            rim, isSel ? 2 : 1, 11));
+                    card.setOnClickListener(v -> {
+                        battlePartySelectedIdx = idx;
+                        battlePartySummaryOpen = false;
+                        lastBattlePartyKey = "";
+                        showBattlePartyOverlay();
+                    });
+
+                    LinearLayout topR = new LinearLayout(activity);
+                    topR.setOrientation(LinearLayout.HORIZONTAL);
+                    topR.setGravity(Gravity.CENTER_VERTICAL);
+                    topR.addView(PokeZSprites.pokemonIconView(activity, isEgg ? 0 : sp, 42, typeC));
+
+                    LinearLayout meta = new LinearLayout(activity);
+                    meta.setOrientation(LinearLayout.VERTICAL);
+                    meta.setPadding(dp(7), 0, 0, 0);
+                    TextView nTv = txt(monName + gSym, 13f, 0xffffffff, true);
+                    nTv.setSingleLine(true);
+                    nTv.setEllipsize(TextUtils.TruncateAt.END);
+                    meta.addView(nTv);
+                    meta.addView(txt(isEgg ? "EGG" : ("Lv." + mon.optInt("level") + "  ·  " + hp + "/" + hpMax),
+                            11f, 0xffcbd5e1, false));
+                    topR.addView(meta, new LinearLayout.LayoutParams(0, -2, 1f));
+                    card.addView(topR);
+
+                    if (!isEgg) {
+                        LinearLayout hlp = new LinearLayout(activity);
+                        hlp.setPadding(0, dp(6), 0, dp(4));
+                        hlp.addView(makeHpBar(hp, hpMax, 5));
+                        card.addView(hlp);
+                    }
+                    card.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+                    LinearLayout bRow = new LinearLayout(activity);
+                    bRow.setGravity(Gravity.END);
+                    if (idx == 0 && !isEgg && hp > 0) {
+                        bRow.addView(badge("IN BATTLE", 0xff15803d));
+                    } else if (!isEgg && hp == 0) {
+                        bRow.addView(badge("FNT", 0xffdc2626));
+                    } else if (isSel) {
+                        bRow.addView(badge("SELECTED", 0xff0284c7));
+                    }
+                    card.addView(bRow);
+
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) clp.setMarginStart(dp(8));
+                    row.addView(card, clp);
+                } else {
+                    LinearLayout empty = new LinearLayout(activity);
+                    empty.setGravity(Gravity.CENTER);
+                    empty.setBackground(PokeZTheme.recessedSlot(activity, 11));
+                    empty.addView(txt("Empty", 11f, 0xff475569, true));
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -1, 1f);
+                    if (c > 0) elp.setMarginStart(dp(8));
+                    row.addView(empty, elp);
+                }
+            }
+            grid.addView(row, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
+        split.addView(grid, new LinearLayout.LayoutParams(0, -1, 1.55f));
+
+        // Right (38%): Live Move & Held-Item Inspector (or Summary Pane) + SWITCH IN / SUMMARY
+        LinearLayout rightCol = new LinearLayout(activity);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rightCol.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0xaa38bdf8, 1, 14));
+
+        JSONObject selMon = (party != null && battlePartySelectedIdx < pLen) ? party.optJSONObject(battlePartySelectedIdx) : null;
+        boolean selEgg = selMon != null && selMon.optBoolean("is_egg");
+        int selHp = selMon != null ? selMon.optInt("hp") : 0;
+        int selSp = selMon != null ? selMon.optInt("species") : 0;
+        JSONObject selSpObj = speciesById.get(selSp);
+        String selName = selEgg ? "Mystery Egg" : (selSpObj != null ? selSpObj.optString("name", "#" + selSp) : ("#" + selSp));
+
+        LinearLayout iHdr = new LinearLayout(activity);
+        iHdr.setOrientation(LinearLayout.HORIZONTAL);
+        iHdr.setGravity(Gravity.CENTER_VERTICAL);
+        iHdr.addView(PokeZSprites.pokemonIconView(activity, selEgg ? 0 : selSp, 34, KALOS_BLUE));
+        LinearLayout iTitle = new LinearLayout(activity);
+        iTitle.setOrientation(LinearLayout.VERTICAL);
+        iTitle.setPadding(dp(8), 0, 0, 0);
+        iTitle.addView(txt(selName, 14f, 0xffffffff, true));
+        iTitle.addView(txt(selEgg ? "Egg" : ("Lv." + (selMon != null ? selMon.optInt("level") : 1)),
+                11f, 0xff7dd3fc, false));
+        iHdr.addView(iTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        rightCol.addView(iHdr);
+
+        if (selMon != null && !selEgg) {
+            if (battlePartySummaryOpen) {
+                int nat = Math.max(0, Math.min(NATURES.length - 1, selMon.optInt("nature", 0)));
+                int abId = selMon.optInt("ability", 0);
+                String abName = abilityNames.get(abId);
+                if (abName == null || abName.isEmpty()) abName = "Ability #" + abId;
+                int heldId = selMon.optInt("held_item", 0);
+                String heldName = heldId > 0 ? itemNames.get(heldId) : "None";
+                if (heldName == null || heldName.isEmpty()) heldName = heldId > 0 ? ("Item #" + heldId) : "None";
+
+                LinearLayout sumBox = new LinearLayout(activity);
+                sumBox.setOrientation(LinearLayout.VERTICAL);
+                sumBox.setPadding(dp(10), dp(9), dp(10), dp(9));
+                sumBox.setBackground(PokeZTheme.recessedSlot(activity, 10));
+                sumBox.addView(txt("Nature: " + NATURES[nat], 12f, 0xfffef08a, true));
+                sumBox.addView(txt("Ability: " + abName, 11.5f, 0xffbae6fd, false));
+                sumBox.addView(txt("Held Item: " + heldName, 11.5f, 0xffcbd5e1, false));
+                sumBox.addView(txt("OT: " + selMon.optString("ot_name", "Calem")
+                        + "  ·  Affection: " + selMon.optInt("affection", 0)
+                        + "  ·  Friendship: " + selMon.optInt("friendship", 0),
+                        10.5f, 0xff94a3b8, false));
+
+                JSONArray ivs = selMon.optJSONArray("ivs");
+                JSONArray evs = selMon.optJSONArray("evs");
+                if (ivs != null && ivs.length() >= 6 && evs != null && evs.length() >= 6) {
+                    sumBox.addView(txt(String.format(Locale.US,
+                            "IVs: %d/%d/%d/%d/%d/%d\nEVs: %d/%d/%d/%d/%d/%d",
+                            ivs.optInt(0), ivs.optInt(1), ivs.optInt(2), ivs.optInt(4), ivs.optInt(5), ivs.optInt(3),
+                            evs.optInt(0), evs.optInt(1), evs.optInt(2), evs.optInt(4), evs.optInt(5), evs.optInt(3)),
+                            10.5f, 0xff7dd3fc, false));
+                }
+                LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(-1, -2);
+                sblp.topMargin = dp(8);
+                rightCol.addView(sumBox, sblp);
+            } else {
+                JSONArray mvs = selMon.optJSONArray("moves");
+                LinearLayout mvList = new LinearLayout(activity);
+                mvList.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout.LayoutParams mvlp = new LinearLayout.LayoutParams(-1, -2);
+                mvlp.topMargin = dp(8);
+                for (int m = 0; m < 4; m++) {
+                    int mvId = (mvs != null && m < mvs.length()) ? mvs.optInt(m, 0) : 0;
+                    if (mvId <= 0) continue;
+                    JSONObject mvMeta = moveById.get(mvId);
+                    int mvType = mvMeta != null ? mvMeta.optInt("t", 0) : 0;
+                    int mvCat = mvMeta != null ? mvMeta.optInt("cat", 1) : 1;
+                    int pp = mvMeta != null ? mvMeta.optInt("pp", 0) : 0;
+                    String mName = mvMeta != null ? mvMeta.optString("name", "Move #" + mvId) : ("Move #" + mvId);
+                    int tCol = (mvType >= 0 && mvType < TYPE_COLORS.length) ? TYPE_COLORS[mvType] : KALOS_BLUE;
+
+                    LinearLayout mr = new LinearLayout(activity);
+                    mr.setOrientation(LinearLayout.HORIZONTAL);
+                    mr.setGravity(Gravity.CENTER_VERTICAL);
+                    mr.setPadding(dp(8), dp(5), dp(8), dp(5));
+                    mr.setBackground(PokeZTheme.glassPanel(activity, 0xff16294b, 0xff0d182d, tCol, 1, 8));
+                    mr.addView(PokeZTheme.typeEmblemView(activity, mvType, 16));
+                    ImageView ci = PokeZTheme.moveCategoryIconView(activity, mvCat, 12);
+                    LinearLayout.LayoutParams cilp = (LinearLayout.LayoutParams) ci.getLayoutParams();
+                    cilp.setMarginStart(dp(5));
+                    cilp.setMarginEnd(dp(5));
+                    mr.addView(ci, cilp);
+                    TextView mnTv = txt(mName, 11.5f, 0xffffffff, true);
+                    mnTv.setSingleLine(true);
+                    mnTv.setEllipsize(TextUtils.TruncateAt.END);
+                    mr.addView(mnTv, new LinearLayout.LayoutParams(0, -2, 1f));
+                    if (pp > 0) mr.addView(txt("PP " + pp, 10f, 0xffcbd5e1, false));
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+                    if (m > 0) rlp.topMargin = dp(4);
+                    mvList.addView(mr, rlp);
+                }
+                rightCol.addView(mvList, mvlp);
+
+                int abId = selMon.optInt("ability", 0);
+                String abName = abilityNames.get(abId);
+                if (abName == null || abName.isEmpty()) abName = "Ability #" + abId;
+                int heldId = selMon.optInt("held_item", 0);
+                String heldName = heldId > 0 ? itemNames.get(heldId) : "None";
+                if (heldName == null || heldName.isEmpty()) heldName = heldId > 0 ? ("Item #" + heldId) : "None";
+                LinearLayout infoLine = new LinearLayout(activity);
+                infoLine.setOrientation(LinearLayout.VERTICAL);
+                infoLine.setPadding(dp(8), dp(6), dp(8), dp(6));
+                infoLine.setBackground(PokeZTheme.recessedSlot(activity, 8));
+                infoLine.addView(txt("Ability: " + abName, 10.5f, 0xffbae6fd, false));
+                infoLine.addView(txt("Held Item: " + heldName, 10.5f, 0xfffef08a, false));
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(-1, -2);
+                ilp.topMargin = dp(6);
+                rightCol.addView(infoLine, ilp);
+            }
+        }
+
+        rightCol.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
+
+        boolean canSwitch = selMon != null && !selEgg && selHp > 0 && battlePartySelectedIdx != 0;
+        TextView swBtn = txt("SWITCH IN  (A)", 13f, 0xffffffff, true);
+        swBtn.setGravity(Gravity.CENTER);
+        swBtn.setPadding(dp(12), dp(11), dp(12), dp(11));
+        if (canSwitch) {
+            final int targetSlot = Math.max(0, Math.min(5, selMon.optInt("slot", battlePartySelectedIdx + 1) - 1));
+            swBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
+            swBtn.setOnClickListener(v -> {
+                battlePartyOpen = false;
+                dismissBattlePartyOverlay();
+                PokeZCompanion.nativeUiAction(71 + targetSlot);
+            });
+        } else {
+            swBtn.setAlpha(0.45f);
+            swBtn.setBackground(PokeZTheme.glassPanel(activity, 0xff1e293b, 0xff0f172a, 0xff475569, 1, 10));
+        }
+        rightCol.addView(swBtn, new LinearLayout.LayoutParams(-1, -2));
+
+        TextView sumBtn = txt(battlePartySummaryOpen ? "◀ BACK TO MOVES" : "SUMMARY", 12.5f, 0xffffffff, true);
+        sumBtn.setGravity(Gravity.CENTER);
+        sumBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        sumBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 10));
+        sumBtn.setOnClickListener(v -> {
+            battlePartySummaryOpen = !battlePartySummaryOpen;
+            lastBattlePartyKey = "";
+            showBattlePartyOverlay();
+        });
+        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(-1, -2);
+        sumLp.topMargin = dp(7);
+        rightCol.addView(sumBtn, sumLp);
+
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+        rclp.setMarginStart(dp(12));
+        split.addView(rightCol, rclp);
+
+        root.addView(split, slp);
+
+        Dialog prev = battlePartyDialog;
+        battlePartyDialog = null;
+        if (prev != null) {
+            try {
+                if (prev.isShowing()) prev.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        Dialog d = PokeZTheme.createFullscreenDialog(activity, root, 0xee070f1d);
+        d.setCancelable(uiBattlePromptState != 3);
+        d.setOnKeyListener((dlg, code, ev) -> {
+            if (ev.getAction() == KeyEvent.ACTION_UP
+                    && (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)) {
+                if (uiBattlePromptState == 3) return true;
+                if (uiBattlePromptState == 4) PokeZCompanion.nativeUiAction(79);
+                battlePartyOpen = false;
+                dismissBattlePartyOverlay();
+                return true;
+            }
+            return false;
+        });
+        d.show();
+        battlePartyDialog = d;
     }
 }

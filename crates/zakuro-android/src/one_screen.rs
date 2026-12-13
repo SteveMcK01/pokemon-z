@@ -172,6 +172,9 @@ pub enum SceneKind {
     LangSelect,
     Intro,
     StarterSelect,
+    AmieMinigame,
+    EggHatch,
+    Evolution,
 }
 
 impl SceneKind {
@@ -193,6 +196,9 @@ impl SceneKind {
             Self::LangSelect => 13,
             Self::Intro => 14,
             Self::StarterSelect => 15,
+            Self::AmieMinigame => 16,
+            Self::EggHatch => 17,
+            Self::Evolution => 18,
         }
     }
 
@@ -203,7 +209,11 @@ impl SceneKind {
     pub fn is_sheet3_scene(self) -> bool {
         matches!(
             self,
-            Self::SuperTrainingArena | Self::SuperTrainingHub | Self::Amie | Self::PssOffline
+            Self::SuperTrainingArena
+                | Self::SuperTrainingHub
+                | Self::Amie
+                | Self::AmieMinigame
+                | Self::PssOffline
         )
     }
 
@@ -437,7 +447,8 @@ pub fn publish_ui_state(
         | ((dual_preview_expanded() as u32) << 14)
         | ((overworld_ready as u32) << 15)
         | (((battle_prompt_state as u32) & 0x7) << 16)
-        | (((crate::pokexy_facility_hook::active_facility_kind() as u32) & 0x3) << 19);
+        | (((crate::pokexy_facility_hook::active_facility_kind() as u32) & 0x3) << 19)
+        | (((scene.code() >> 4) & 0x3) << 21);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -456,6 +467,9 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
     let mut has_st_arena = false;
     let mut has_st_hub = false;
     let mut has_amie = false;
+    let mut has_amie_minigame = false;
+    let mut has_egg_hatch = false;
+    let mut has_evolution = false;
     let mut has_pss = false;
     let mut has_wardrobe = false;
     let mut has_shop_sell = false;
@@ -501,7 +515,13 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             has_st_hub = true;
         } else if name == "dlltownmap" {
             has_town_map = true;
-        } else if matches!(name.as_str(), "dllkawaigari" | "dllkawaigariarrange" | "dllpuzzle")
+        } else if matches!(name.as_str(), "dllheading" | "dllnuts" | "dllpuzzle") {
+            has_amie_minigame = true;
+        } else if name == "dlleggdemo" {
+            has_egg_hatch = true;
+        } else if name == "dllshinkademo" {
+            has_evolution = true;
+        } else if matches!(name.as_str(), "dllkawaigari" | "dllkawaigariarrange")
             || name.starts_with("dllkawaigari")
         {
             has_amie = true;
@@ -527,7 +547,7 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
             flags |= CRO_FLAG_FIELD;
         } else if matches!(
             name.as_str(),
-            "dllshinkademo" | "dlleggdemo" | "dlldendoudemo" | "dllstaffroll" | "dllfielddemo"
+            "dlldendoudemo" | "dllstaffroll" | "dllfielddemo"
         ) {
             has_cutscene = true;
         } else if matches!(
@@ -543,7 +563,6 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
                 | "dllstartmenu"
                 | "dllnumberinput"
                 | "dlldialogcommon"
-                | "dllnuts"
                 | "dllphotoviewer"
                 | "dllpokeviewer"
                 | "dllcaptureregister"
@@ -586,6 +605,12 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::Intro
     } else if has_starter {
         SceneKind::StarterSelect
+    } else if has_amie_minigame {
+        SceneKind::AmieMinigame
+    } else if has_egg_hatch {
+        SceneKind::EggHatch
+    } else if has_evolution {
+        SceneKind::Evolution
     } else if has_st_arena {
         SceneKind::SuperTrainingArena
     } else if has_town_map && !has_zukan {
@@ -779,6 +804,9 @@ impl OneScreenState {
             SceneKind::TownMap
                 | SceneKind::SuperTrainingHub
                 | SceneKind::Amie
+                | SceneKind::AmieMinigame
+                | SceneKind::EggHatch
+                | SceneKind::Evolution
                 | SceneKind::PssOffline
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
@@ -884,6 +912,7 @@ impl OneScreenState {
             SceneKind::Overworld | SceneKind::Cutscene => {
                 self.x_peek || (eff == SceneKind::Overworld && is_save_dialog_active())
             }
+            SceneKind::EggHatch | SceneKind::Evolution => false,
             SceneKind::Battle
             | SceneKind::StrInput
             | SceneKind::LangSelect
@@ -895,6 +924,7 @@ impl OneScreenState {
             | SceneKind::SuperTrainingArena
             | SceneKind::SuperTrainingHub
             | SceneKind::Amie
+            | SceneKind::AmieMinigame
             | SceneKind::PssOffline
             | SceneKind::ShopSell
             | SceneKind::Wardrobe => true,
@@ -997,6 +1027,19 @@ pub fn effective_display(
             out.layout = Layout::BottomOnly;
             out.swap_screens = false;
         }
+        return out;
+    }
+
+    if scene == SceneKind::AmieMinigame && cfg.native_gen6_ui {
+        out.layout = Layout::Stacked;
+        out.screen_gap = 0;
+        out.swap_screens = false;
+        return out;
+    }
+
+    if matches!(scene, SceneKind::EggHatch | SceneKind::Evolution) && cfg.native_gen6_ui {
+        out.layout = Layout::TopOnly;
+        out.swap_screens = false;
         return out;
     }
 
@@ -1479,7 +1522,19 @@ mod tests {
         );
         assert_eq!(
             classify_scene(["DllField", "DllPuzzle.cro"]),
-            SceneKind::Amie
+            SceneKind::AmieMinigame
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllHeading.cro"]),
+            SceneKind::AmieMinigame
+        );
+        assert_eq!(
+            classify_scene(["DllField", "DllNuts.cro"]),
+            SceneKind::AmieMinigame
+        );
+        assert_eq!(
+            classify_scene(["DllEggDemo.cro"]),
+            SceneKind::EggHatch
         );
         assert_eq!(
             classify_scene(["DllField", "DllPssAssistPower.cro"]),
@@ -1492,8 +1547,16 @@ mod tests {
         }
         assert_eq!(
             classify_scene(["DllShinkaDemo"]),
-            SceneKind::Cutscene
+            SceneKind::Evolution
         );
+
+        let mini = effective_display(&Advanced::default(), 2208, 1768, &PokeZConfig::default(), true, None, SceneKind::AmieMinigame, false);
+        assert_eq!(mini.layout, Layout::Stacked);
+        assert_eq!(mini.screen_gap, 0);
+        for cin in [SceneKind::EggHatch, SceneKind::Evolution] {
+            let d = effective_display(&Advanced::default(), 2208, 1768, &PokeZConfig::default(), false, None, cin, false);
+            assert_eq!(d.layout, Layout::TopOnly);
+        }
     }
 
     #[test]
