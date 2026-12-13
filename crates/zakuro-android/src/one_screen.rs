@@ -18,6 +18,7 @@ static LIVE_UI_STATE_BITS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CRO_FLAGS: AtomicU32 = AtomicU32::new(0);
 static SAVE_DIALOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_APP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BOOT_SKIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TOWN_MAP_RECT_X: AtomicI32 = AtomicI32::new(0);
 
 pub const CRO_FLAG_BAG: u32 = 1 << 0;
@@ -41,6 +42,14 @@ pub fn set_profile_app_active(active: bool) {
 
 pub fn is_profile_app_active() -> bool {
     PROFILE_APP_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn set_boot_skip_active(active: bool) {
+    BOOT_SKIP_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn is_boot_skip_active() -> bool {
+    BOOT_SKIP_ACTIVE.load(Ordering::Acquire)
 }
 
 pub fn is_dual_fullscreen_active(scene: SceneKind) -> bool {
@@ -634,6 +643,7 @@ impl OneScreenState {
         LIVE_CRO_FLAGS.store(0, Ordering::Release);
         SAVE_DIALOG_ACTIVE.store(false, Ordering::Release);
         PROFILE_APP_ACTIVE.store(false, Ordering::Release);
+        BOOT_SKIP_ACTIVE.store(false, Ordering::Release);
         DUAL_TOP_RECT_X.store(0, Ordering::Release);
         DUAL_TOP_RECT_Y.store(0, Ordering::Release);
         DUAL_TOP_RECT_W.store(0, Ordering::Release);
@@ -824,6 +834,14 @@ impl OneScreenState {
             return forced;
         }
         let eff = self.effective_scene();
+        if is_boot_skip_active()
+            && cfg.one_screen_mode
+            && cfg.native_gen6_ui
+            && matches!(eff, SceneKind::BootOrTitle | SceneKind::Menu)
+            && !is_profile_app_active()
+        {
+            return false;
+        }
         if eff.is_sheet3_scene() {
             return true;
         }
@@ -1960,6 +1978,20 @@ mod tests {
         assert_eq!(str_fold.top_y, 2);
         assert!(str_fold.top_size >= 50 && str_fold.top_x > 10);
         str_st.reset();
+
+        // Boot-skip active suppresses the bottom 3DS screen on BootOrTitle and Menu (DllTitle/DllStartMenu)
+        // so the blank floating bottom-screen box never shows during Continue fast-boot.
+        let mut boot_st = OneScreenState::default();
+        set_boot_skip_active(true);
+        assert!(!boot_st.bottom_visible(&cfg));
+        let boot_disp = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::BootOrTitle, false);
+        assert_eq!(boot_disp.layout, Layout::TopOnly);
+        boot_st.update_cros(["DllStartMenu.cro"], true);
+        assert_eq!(boot_st.scene(), SceneKind::Menu);
+        assert!(!boot_st.bottom_visible(&cfg));
+        set_boot_skip_active(false);
+        assert!(boot_st.bottom_visible(&cfg));
+        boot_st.reset();
     }
 
     #[test]

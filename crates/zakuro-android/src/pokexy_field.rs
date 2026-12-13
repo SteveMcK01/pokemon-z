@@ -1157,9 +1157,26 @@ impl FieldAndBattleController {
                     crate::one_screen::mark_x_menu_submenu_launched();
                     crate::one_screen::request_x_menu_open(false);
                     crate::one_screen::request_raw_bottom(true);
-                    let pt = XMENU_SLOT_COORDS[(ui_act - 40) as usize];
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_touch_tap_macro(pt));
+                    let slot = (ui_act - 40) as u8;
+                    match field_hook.try_open_xmenu_submenu(mem, slot, true) {
+                        DirectResult::Handled(msg) => {
+                            self.macro_queue.clear();
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.macro_queue.clear();
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            let pt = XMENU_SLOT_COORDS[slot as usize];
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_touch_tap_macro(pt));
+                            toast = Some(format!(
+                                "[MACRO: {}] Opening X-Menu item…",
+                                field_hook.last_fallback_detail()
+                            ));
+                        }
+                    }
                 }
                 46 => {
                     crate::one_screen::request_x_menu_open(false);
@@ -1274,9 +1291,44 @@ impl FieldAndBattleController {
                     });
                 }
                 58 => {
-                    self.macro_queue.clear();
-                    self.macro_queue.extend(build_touch_tap_macro((28, 174)));
-                    toast = Some("Opening Super Training Regimens…".to_owned());
+                    match field_hook.try_open_super_training_regimens(mem) {
+                        DirectResult::Handled(msg) => {
+                            self.macro_queue.clear();
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.macro_queue.clear();
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_touch_tap_macro((28, 174)));
+                            toast = Some(format!(
+                                "[MACRO: {}] Opening Super Training Regimens…",
+                                field_hook.last_fallback_detail()
+                            ));
+                        }
+                    }
+                }
+                80 => {
+                    match field_hook.try_open_super_training_party(mem) {
+                        DirectResult::Handled(msg) => {
+                            self.macro_queue.clear();
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.macro_queue.clear();
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_touch_tap_macro((296, 174)));
+                            toast = Some(format!(
+                                "[MACRO: {}] Switching Super Training Pokémon…",
+                                field_hook.last_fallback_detail()
+                            ));
+                        }
+                    }
                 }
                 59 => {
                     self.macro_queue.clear();
@@ -1417,8 +1469,31 @@ impl FieldAndBattleController {
                             TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
                             crate::one_screen::request_x_menu_open(false);
                             self.macro_queue.clear();
-                            self.macro_queue.extend(build_y_key_item_macro(was_x_open));
-                            toast = Some("Opening Kalos Town Map…".to_owned());
+                            match field_hook.try_trigger_y_key_item(
+                                mem,
+                                was_x_open,
+                                "[HOOK] Direct Town Map",
+                            ) {
+                                DirectResult::Handled(msg) => {
+                                    if was_x_open {
+                                        self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                                    }
+                                    toast = msg.map(str::to_owned);
+                                }
+                                DirectResult::HandledMsg(msg) => {
+                                    if was_x_open {
+                                        self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                                    }
+                                    toast = Some(msg);
+                                }
+                                DirectResult::Fallback => {
+                                    self.macro_queue.extend(build_y_key_item_macro(was_x_open));
+                                    toast = Some(format!(
+                                        "[MACRO: {}] Opening Kalos Town Map…",
+                                        field_hook.last_fallback_detail()
+                                    ));
+                                }
+                            }
                         } else {
                             log::warn!(
                                 "ItemInfo6.SelectItems scan failed (delta=0x{:X}); cannot auto-press Y for Town Map",
@@ -1434,7 +1509,7 @@ impl FieldAndBattleController {
                 && self.macro_queue.len() > macro_len_before
                 && matches!(
                     ui_act,
-                    30..=32 | 40..=47 | 58..=59 | 65..=69
+                    30..=32 | 46..=47 | 59 | 65..=69
                 )
             {
                 toast = Some("[MACRO] Running touch/button macro…".to_owned());

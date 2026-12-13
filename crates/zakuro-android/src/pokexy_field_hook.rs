@@ -11,9 +11,9 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x340;
+const CAVE_SIZE: usize = 0x3C0;
 const MAILBOX_SIZE: usize = 0x20;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x360
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x3E0
 
 // Mailbox offsets (bytes relative to `mailbox_addr`):
 const MB_HEARTBEAT: u32 = 0x00;
@@ -29,7 +29,12 @@ const CMD_NONE: u32 = 0;
 const CMD_SET_TAB: u32 = 1;
 const CMD_PSS_SUBPROC: u32 = 2;
 const CMD_PSS_VIA_MENU: u32 = 3;
-const CMD_OPEN_SAVE: u32 = 4;
+const CMD_FIELD_EVENT: u32 = 4;
+
+/// Packs `(slot_76, next_state, ac_val)` into `MB_ARG2` (`0xFF` = skip field write).
+pub const fn pack_field_event_arg2(slot_76: u8, next_state: u8, ac_val: u8) -> u32 {
+    (slot_76 as u32) | ((next_state as u32) << 8) | ((ac_val as u32) << 16)
+}
 
 const FM_UPDATE_HOOK_OFFSET: usize = 0x3C; // offset of `ldrb r1, [r4, #0xbc]` inside FM_UPDATE_SIG
 const FM_CHECK_TRIGGER_HOOK_OFFSET: usize = 0x18; // offset of `str r5, [r4, #0xa4]` inside FM_CHECK_TRIGGER_SIG
@@ -495,28 +500,38 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
         emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
     }
 
-    // cmd == 4: CMD_OPEN_SAVE (in UpdateFunc ONLY when cur_state == 44 X-Menu is already active;
-    // overworld idle states {1, 39, 41} are handled by Entry #2 CheckEventTrigger)
+    // cmd == 4: CMD_FIELD_EVENT (in UpdateFunc ONLY when cur_state == 44 X-Menu is already active
+    // and (arg2 & 0xFF) != 0xFF; overworld idle states {1, 39, 41} are handled by Entry #2 CheckEventTrigger)
     labels[L_CHK_SAVE] = insns.len();
     insns.push(0xE353_0004); // cmp r3, #4
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_CLEAR_BAD);
     insns.push(0xE352_002C); // cmp r2, #44
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_DONE);
+    insns.push(0xE591_2018); // ldr r2, [r1, #0x18] (arg2)
+    insns.push(0xE202_00FF); // and r0, r2, #0xff (slot_76)
+    insns.push(0xE350_00FF); // cmp r0, #0xff
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_DONE);
     // Consume cmd and ack_seq++
-    insns.push(0xE3A0_0000); // mov r0, #0
-    insns.push(0xE581_000C); // str r0, [r1, #0x0c]
-    insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
-    insns.push(0xE280_0001); // add r0, r0, #1
-    insns.push(0xE581_001C); // str r0, [r1, #0x1c]
-    // Mirror X-Menu Save handler: [r4+0x76]=4, [r4+0xA4]|=0x210 (0x200|0x10), [r4+0xBC]=52
-    insns.push(0xE3A0_0004); // mov r0, #4
+    insns.push(0xE3A0_3000); // mov r3, #0
+    insns.push(0xE581_300C); // str r3, [r1, #0x0c]
+    insns.push(0xE591_301C); // ldr r3, [r1, #0x1c]
+    insns.push(0xE283_3001); // add r3, r3, #1
+    insns.push(0xE581_301C); // str r3, [r1, #0x1c]
+    // [r4 + 0x76] = slot_76, [r4 + 0xA4] |= arg0, [r4 + 0xA8] |= arg1
     insns.push(0xE5C4_0076); // strb r0, [r4, #0x76]
     insns.push(0xE594_00A4); // ldr r0, [r4, #0xa4]
-    insns.push(0xE380_0C02); // orr r0, r0, #0x200
-    insns.push(0xE380_0010); // orr r0, r0, #0x10
+    insns.push(0xE591_3010); // ldr r3, [r1, #0x10]
+    insns.push(0xE180_0003); // orr r0, r0, r3
     insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
-    insns.push(0xE3A0_0034); // mov r0, #52
-    insns.push(0xE5C4_00BC); // strb r0, [r4, #0xbc]
+    insns.push(0xE594_00A8); // ldr r0, [r4, #0xa8]
+    insns.push(0xE591_3014); // ldr r3, [r1, #0x14]
+    insns.push(0xE180_0003); // orr r0, r0, r3
+    insns.push(0xE584_00A8); // str r0, [r4, #0xa8]
+    // next_state = (arg2 >> 8) & 0xFF (if != 0xFF)
+    insns.push(0xE1A0_0422); // mov r0, r2, lsr #8
+    insns.push(0xE200_00FF); // and r0, r0, #0xff
+    insns.push(0xE350_00FF); // cmp r0, #0xff
+    insns.push(0x15C4_00BC); // strbne r0, [r4, #0xbc]
     emit_b_lbl(&mut insns, &mut fixups, 0xE, L_DONE);
 
     // Not on PSS tab yet: request switch to tab 2 while keeping cmd pending
@@ -589,7 +604,7 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     fixups.push((insns.len(), FixupKind::AbsBranch(sites.trigger_ret1_addr, false)));
     insns.push(0);
 
-    // cmd == 4: CMD_OPEN_SAVE from overworld idle {1, 39, 41}
+    // cmd == 4: CMD_FIELD_EVENT from overworld idle {1, 39, 41}
     labels[L_TRIG_CHK_SAVE] = insns.len();
     insns.push(0xE353_0004); // cmp r3, #4
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_TRIG_ORIG);
@@ -601,14 +616,26 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     insns.push(0xE591_001C); // ldr r0, [r1, #0x1c]
     insns.push(0xE280_0001); // add r0, r0, #1
     insns.push(0xE581_001C); // str r0, [r1, #0x1c] (ack_seq++)
-    insns.push(0xE3A0_0004); // mov r0, #4
-    insns.push(0xE5C4_0076); // strb r0, [r4, #0x76]
-    insns.push(0xE3A0_0C02); // mov r0, #0x200
-    insns.push(0xE380_0010); // orr r0, r0, #0x10
+    insns.push(0xE591_2018); // ldr r2, [r1, #0x18] (arg2)
+    // slot_76 = arg2 & 0xFF (if != 0xFF)
+    insns.push(0xE202_00FF); // and r0, r2, #0xff
+    insns.push(0xE350_00FF); // cmp r0, #0xff
+    insns.push(0x15C4_0076); // strbne r0, [r4, #0x76]
+    // next_state = (arg2 >> 8) & 0xFF (if != 0xFF)
+    insns.push(0xE1A0_0422); // mov r0, r2, lsr #8
+    insns.push(0xE200_00FF); // and r0, r0, #0xff
+    insns.push(0xE350_00FF); // cmp r0, #0xff
+    insns.push(0x15C4_00BC); // strbne r0, [r4, #0xbc]
+    // ac_val = (arg2 >> 16) & 0xFF (if != 0xFF)
+    insns.push(0xE1A0_0822); // mov r0, r2, lsr #16
+    insns.push(0xE200_00FF); // and r0, r0, #0xff
+    insns.push(0xE350_00FF); // cmp r0, #0xff
+    insns.push(0x1584_00AC); // strne r0, [r4, #0xac]
+    // [r4 + 0xA4] = arg0, [r4 + 0xA8] = arg1
+    insns.push(0xE591_0010); // ldr r0, [r1, #0x10]
     insns.push(0xE584_00A4); // str r0, [r4, #0xa4]
-    insns.push(0xE584_50A8); // str r5, [r4, #0xa8]
-    insns.push(0xE3A0_0034); // mov r0, #52
-    insns.push(0xE5C4_00BC); // strb r0, [r4, #0xbc]
+    insns.push(0xE591_0014); // ldr r0, [r1, #0x14]
+    insns.push(0xE584_00A8); // str r0, [r4, #0xa8]
     fixups.push((insns.len(), FixupKind::AbsBranch(sites.trigger_ret1_addr, false)));
     insns.push(0);
 
@@ -1088,8 +1115,16 @@ impl FieldHook {
         }
     }
 
-    /// Launches `EventReport` / `FieldReport` (the 3DS Save confirmation screen) directly via `FieldMenu` State 52.
-    pub fn try_open_save(&mut self, mem: &mut Memory, allow_pending_resume: bool) -> DirectResult {
+    fn try_field_event(
+        &mut self,
+        mem: &mut Memory,
+        a4_mask: u32,
+        a8_mask: u32,
+        arg2: u32,
+        allow_pending_resume: bool,
+        required_state: Option<u8>,
+        label: &'static str,
+    ) -> DirectResult {
         if allow_pending_resume {
             if !self.installed {
                 self.last_fallback_reason = self.install_status;
@@ -1102,16 +1137,109 @@ impl FieldHook {
         } else if !self.check_ready(mem) {
             return DirectResult::Fallback;
         }
-        if !allow_pending_resume && !matches!(self.last_cur_state, 1 | 39 | 41 | 44) {
-            self.last_fallback_reason = "save-busy";
+        if let Some(req_st) = required_state {
+            if self.last_cur_state != req_st {
+                self.last_fallback_reason = "state-mismatch";
+                return DirectResult::Fallback;
+            }
+        } else if !allow_pending_resume && !matches!(self.last_cur_state, 1 | 39 | 41 | 44) {
+            self.last_fallback_reason = "event-busy";
             return DirectResult::Fallback;
         }
-        if self.write_mailbox(mem, CMD_OPEN_SAVE, 0, 0, 0) {
-            DirectResult::Handled(Some("[HOOK] Direct Save"))
+        if self.write_mailbox(mem, CMD_FIELD_EVENT, a4_mask, a8_mask, arg2) {
+            DirectResult::Handled(Some(label))
         } else {
             self.last_fallback_reason = "mb-write";
             DirectResult::Fallback
         }
+    }
+
+    /// Launches `EventReport` / `FieldReport` (the 3DS Save confirmation screen) directly via `FieldMenu` State 52.
+    pub fn try_open_save(&mut self, mem: &mut Memory, allow_pending_resume: bool) -> DirectResult {
+        self.try_field_event(
+            mem,
+            0x210,
+            0,
+            pack_field_event_arg2(4, 52, 0xFF),
+            allow_pending_resume,
+            None,
+            "[HOOK] Direct Save",
+        )
+    }
+
+    /// Launches an X-Menu slot (`0=Pokédex`, `1=Party`, `2=Bag`, `3=Trainer Card`, `4=Save`, `5=Options`)
+    /// directly via `FieldMenu` event bitmask without touch macros.
+    pub fn try_open_xmenu_submenu(
+        &mut self,
+        mem: &mut Memory,
+        slot: u8,
+        allow_pending_resume: bool,
+    ) -> DirectResult {
+        let (a4_mask, slot_76, label) = match slot {
+            0 => (0x020u32, 0u8, "[HOOK] Direct Pokédex"),
+            1 => (0x040, 1, "[HOOK] Direct Party"),
+            2 => (0x080, 2, "[HOOK] Direct Bag"),
+            3 => (0x100, 3, "[HOOK] Direct Trainer Card"),
+            4 => (0x210, 4, "[HOOK] Direct Save"),
+            5 => (0x400, 5, "[HOOK] Direct Options"),
+            _ => {
+                self.last_fallback_reason = "bad-xmenu-slot";
+                return DirectResult::Fallback;
+            }
+        };
+        self.try_field_event(
+            mem,
+            a4_mask,
+            0,
+            pack_field_event_arg2(slot_76, 52, 0xFF),
+            allow_pending_resume,
+            None,
+            label,
+        )
+    }
+
+    /// Triggers the registered Y key-item event (`[r4+0xA4] |= 0x1`) directly on overworld idle.
+    pub fn try_trigger_y_key_item(
+        &mut self,
+        mem: &mut Memory,
+        allow_pending_resume: bool,
+        label: &'static str,
+    ) -> DirectResult {
+        self.try_field_event(
+            mem,
+            0x1,
+            0,
+            pack_field_event_arg2(0xFF, 0xFF, 0xFF),
+            allow_pending_resume,
+            None,
+            label,
+        )
+    }
+
+    /// Launches Super Training Regimens (`DllSparringMenu`) directly from Super Training Hub (`cur_state == 41`).
+    pub fn try_open_super_training_regimens(&mut self, mem: &mut Memory) -> DirectResult {
+        self.try_field_event(
+            mem,
+            0,
+            0x4000,
+            pack_field_event_arg2(0xFF, 0xFF, 0),
+            false,
+            Some(41),
+            "[HOOK] Direct Super Training Regimens",
+        )
+    }
+
+    /// Launches Super Training Party / Summary switcher (`a8 |= 0x1000`) directly from `cur_state == 41`.
+    pub fn try_open_super_training_party(&mut self, mem: &mut Memory) -> DirectResult {
+        self.try_field_event(
+            mem,
+            0,
+            0x1000,
+            pack_field_event_arg2(0xFF, 0xFF, 0xFF),
+            false,
+            Some(41),
+            "[HOOK] Direct Super Training Party",
+        )
     }
 }
 
@@ -1428,7 +1556,7 @@ mod tests {
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D3A0);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D420);
 
         let (words, trig_entry) =
             build_field_trampoline(&sites).expect("trampoline builds cleanly");
@@ -1492,10 +1620,11 @@ mod tests {
         assert!(words.contains(&0xE12F_FF33)); // blx r3 (vt[1])
         assert!(words.contains(&0xE580_2430)); // str r2, [r0, #0x430]
         assert!(words.contains(&0xE353_0003)); // CMD_PSS_VIA_MENU
-        assert!(words.contains(&0xE353_0004)); // CMD_OPEN_SAVE
-        assert!(words.contains(&0xE380_0010)); // orr r0, r0, #0x10
+        assert!(words.contains(&0xE353_0004)); // CMD_FIELD_EVENT
         assert!(words.contains(&0xE5C4_0076)); // strb r0, [r4, #0x76]
-        assert!(words.contains(&0xE3A0_0034)); // mov r0, #52
+        assert!(words.contains(&0xE1A0_0422)); // mov r0, r2, lsr #8 (next_state)
+        assert!(words.contains(&0xE1A0_0822)); // mov r0, r2, lsr #16 (ac_val)
+        assert!(words.contains(&0x15C4_00BC)); // strbne r0, [r4, #0xbc]
     }
 
     #[test]
@@ -1585,7 +1714,7 @@ mod tests {
             req_change_tab_addr: 0x0800_0010,
             pss_config_menu_addr: Some(0x0800_0020),
             cave_addr: 0x0800_0100,
-            mailbox_addr: 0x0800_0440,
+            mailbox_addr: 0x0800_04C0,
         });
 
         // Strict direct call falls back when heartbeat is stale
@@ -1607,23 +1736,75 @@ mod tests {
         );
         let mut cmd = [0u8; 4];
         let mut arg0 = [0u8; 4];
-        mem.read_bytes(0x0800_0440 + MB_CMD, &mut cmd);
-        mem.read_bytes(0x0800_0440 + MB_ARG0, &mut arg0);
+        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_04C0 + MB_ARG0, &mut arg0);
         assert_eq!(u32::from_le_bytes(cmd), CMD_SET_TAB);
         assert_eq!(u32::from_le_bytes(arg0), 3);
 
         // Clear mailbox & test try_open_save with pending resume
-        mem.write32_privileged(0x0800_0440 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_save(&mut mem, true),
             DirectResult::Handled(Some("[HOOK] Direct Save"))
         );
-        mem.read_bytes(0x0800_0440 + MB_CMD, &mut cmd);
-        assert_eq!(u32::from_le_bytes(cmd), CMD_OPEN_SAVE);
+        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut cmd);
+        assert_eq!(u32::from_le_bytes(cmd), CMD_FIELD_EVENT);
 
-        // Live heartbeat tests PSS subproc dispatch (60..=64)
+        // Test generalized CMD_FIELD_EVENT entry points (X-Menu slots, Y key-item, ST Regimens, ST Party)
         hook.frames_since_heartbeat = 0;
         hook.last_field_menu_ptr = 0x0810_0000;
+        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        assert_eq!(
+            hook.try_open_xmenu_submenu(&mut mem, 0, true),
+            DirectResult::Handled(Some("[HOOK] Direct Pokédex"))
+        );
+        let mut b = [0u8; 16];
+        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), CMD_FIELD_EVENT);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x020);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            pack_field_event_arg2(0, 52, 0xFF)
+        );
+
+        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        assert_eq!(
+            hook.try_trigger_y_key_item(&mut mem, false, "[HOOK] Direct Town Map"),
+            DirectResult::Handled(Some("[HOOK] Direct Town Map"))
+        );
+        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x1);
+        assert_eq!(
+            u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            pack_field_event_arg2(0xFF, 0xFF, 0xFF)
+        );
+
+        // Super Training Regimens & Party require cur_state == 41
+        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        assert_eq!(hook.try_open_super_training_regimens(&mut mem), DirectResult::Fallback);
+        hook.last_cur_state = 41;
+        assert_eq!(
+            hook.try_open_super_training_regimens(&mut mem),
+            DirectResult::Handled(Some("[HOOK] Direct Super Training Regimens"))
+        );
+        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x4000);
+        assert_eq!(
+            u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            pack_field_event_arg2(0xFF, 0xFF, 0)
+        );
+
+        mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
+        assert_eq!(
+            hook.try_open_super_training_party(&mut mem),
+            DirectResult::Handled(Some("[HOOK] Direct Super Training Party"))
+        );
+        mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x1000);
+
+        // Live heartbeat tests PSS subproc dispatch (60..=64)
+        hook.last_cur_state = 1;
         let expected = [
             (60u32, CMD_PSS_SUBPROC, 0x8000u32, 0u32, 14u32),
             (61, CMD_PSS_SUBPROC, 0x8000, 0, 16),
@@ -1632,13 +1813,12 @@ mod tests {
             (64, CMD_PSS_VIA_MENU, 1, 0, 3),
         ];
         for (act, ec, ea0, ea1, ea2) in expected {
-            mem.write32_privileged(0x0800_0440 + MB_CMD, CMD_NONE);
+            mem.write32_privileged(0x0800_04C0 + MB_CMD, CMD_NONE);
             assert!(matches!(
                 hook.try_pss_subproc(&mut mem, act),
                 DirectResult::Handled(Some(_))
             ));
-            let mut b = [0u8; 16];
-            mem.read_bytes(0x0800_0440 + MB_CMD, &mut b);
+            mem.read_bytes(0x0800_04C0 + MB_CMD, &mut b);
             assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), ec);
             assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), ea0);
             assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), ea1);

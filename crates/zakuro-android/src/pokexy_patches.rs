@@ -440,6 +440,10 @@ impl PokeZPatcher {
         self.hook_toast.take()
     }
 
+    pub fn is_boot_skip_active(&self) -> bool {
+        self.boot_skip.is_enabled()
+    }
+
     pub fn poll_battle_hook_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
         self.field_hook.sync_after_frame(mem);
         self.battle_hook.sync_after_frame(mem)

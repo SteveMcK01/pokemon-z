@@ -758,6 +758,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
     patcher.set_auto_continue_boot(launch.auto_continue);
+    one_screen::set_boot_skip_active(launch.auto_continue);
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
     let mut follower = pokexy_follower::FollowerController::new();
     let mut wild_ctrl = pokexy_wild::WildOverworldController::new();
@@ -1914,6 +1915,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         };
         system.gpu.set_scene3d(hint, instances);
         patcher.sync_before_frame(system, &pz_cfg, in_battle, wild_cmd);
+        one_screen::set_boot_skip_active(patcher.is_boot_skip_active());
         if let Some(msg) = patcher.take_boot_skip_toast() {
             platform::message(app, &msg);
         }
