@@ -771,7 +771,7 @@ pub struct PokemonAnimator {
 }
 
 #[inline]
-fn euler_zyx_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
+pub(crate) fn euler_zyx_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
     let (sx, cx) = (rx * 0.5).sin_cos();
     let (sy, cy) = (ry * 0.5).sin_cos();
     let (sz, cz) = (rz * 0.5).sin_cos();
@@ -784,7 +784,7 @@ fn euler_zyx_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn axis_angle_half_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
+pub(crate) fn axis_angle_half_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
     let len = (rx * rx + ry * ry + rz * rz).sqrt();
     if len <= 1e-6 {
         return [0.0, 0.0, 0.0, 1.0];
@@ -815,7 +815,7 @@ fn nlerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
     }
 }
 
-fn quat_trs_to_3x4(scale: [f32; 3], q: [f32; 4], trans: [f32; 3]) -> [f32; 12] {
+pub(crate) fn quat_trs_to_3x4(scale: [f32; 3], q: [f32; 4], trans: [f32; 3]) -> [f32; 12] {
     let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
     let xx = x * x;
     let yy = y * y;

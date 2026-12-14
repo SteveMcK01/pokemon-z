@@ -385,7 +385,7 @@ final class PokeZConfig {
         content.addView(unlockClothesCheck);
 
         CheckBox customPortraitCheck = new CheckBox(activity);
-        customPortraitCheck.setText("Custom Trainer Card Portrait (Off = 3D waist-up player model)");
+        customPortraitCheck.setText("Custom Trainer Card Portrait (Off = 3D full-body player model)");
         customPortraitCheck.setTextColor(p.ink);
         customPortraitCheck.setChecked(cfg.customTrainerPortrait);
         customPortraitCheck.setMinHeight(p.dp(46));

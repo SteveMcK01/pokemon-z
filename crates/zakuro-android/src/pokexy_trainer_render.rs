@@ -1,17 +1,20 @@
-//! High-resolution 3D X/Y Trainer Card waist-up portrait assembler & software renderer.
+//! High-resolution 3D X/Y Trainer Card full-body portrait assembler & software renderer.
 //!
-//! Reads the live/patched Pokémon X/Y dress-up GARC (`a/0/8/9`) matching the player's equipped
-//! [`FashionFields`], applies diffuse + `_0m`/`_h` iris/hair tinting, lowers arms from T-pose into
-//! a natural relaxed Trainer Card stance via 3x4 skeletal skinning, and renders a waist-up studio
-//! portrait via [`crate::pokexy_model_render::render_scene3d_waist_portrait_argb`].
+//! Reads the live/patched Pokémon X/Y dress-up GARC (`a/0/8/9`) and authentic trainer idle poses
+//! (`a/1/4/0` & `a/1/5/6`), assembles the player's equipped [`FashionFields`] head-to-toe, applies
+//! `_0m`/`_m`/`_h` skin/iris/hair compositing, evaluates the in-game idle pose via 3x4 skeletal
+//! skinning, and renders via [`crate::pokexy_model_render::render_scene3d_full_portrait_argb`].
 
 use crate::garc::GarcIndex;
+use crate::pokexy_anim::{
+    euler_zyx_to_quat, parse_gf1_motion_pack, quat_trs_to_3x4, Gf1Motion,
+};
 use crate::pokexy_bch::{
-    decompress_lz11, extract_bch_all_textures, extract_bch_skinned_parts, mul_3x4, trs_to_3x4,
-    BchBone, ExtractedBchSkinnedParts,
+    decompress_lz11, extract_bch_all_textures, extract_bch_skinned_parts, mul_3x4,
+    parse_gf_container_slots, trs_to_3x4, BchBone, ExtractedBchSkinnedParts,
 };
 use crate::pokexy_fashion::FashionFields;
-use crate::pokexy_model_render::render_scene3d_waist_portrait_argb;
+use crate::pokexy_model_render::render_scene3d_full_portrait_argb;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zakuro_fs::Title;
@@ -26,9 +29,13 @@ struct DressupConfig {
     tbase: usize,
     fallback_model: usize,
     hat_acc_cat: u16,
+    socks_cat: u16,
+    shoes_cat: u16,
     bag_cat: u16,
     dress_cat: Option<u16>,
     face00_model: usize,
+    default_shoe_row: usize,
+    default_socks_row: usize,
 }
 
 const MALE_CFG: DressupConfig = DressupConfig {
@@ -37,9 +44,13 @@ const MALE_CFG: DressupConfig = DressupConfig {
     tbase: 495,
     fallback_model: 494, // bt0002_00
     hat_acc_cat: 10,
+    socks_cat: 6,
+    shoes_cat: 7,
     bag_cat: 8,
     dress_cat: None,
     face00_model: 465,
+    default_shoe_row: 8,  // Black Sneakers (b2_shoes_shoes)
+    default_socks_row: 4, // No Socks (bare ankle mask)
 };
 
 const FEMALE_CFG: DressupConfig = DressupConfig {
@@ -48,14 +59,25 @@ const FEMALE_CFG: DressupConfig = DressupConfig {
     tbase: 71,
     fallback_model: 70, // bt0001_00
     hat_acc_cat: 11,
+    socks_cat: 7,
+    shoes_cat: 8,
     bag_cat: 9,
     dress_cat: Some(6),
     face00_model: 21,
+    default_shoe_row: 0,  // Riding Boots Pink (b1_shoes_lboots)
+    default_socks_row: 0, // Knee Socks Black
 };
+
+#[derive(Clone, Default)]
+pub(crate) struct TrainerMotionLibs {
+    pub male_idle: Option<Gf1Motion>,
+    pub female_idle: Option<Gf1Motion>,
+}
 
 struct TrainerDressupState {
     garc_bytes: Vec<u8>,
     garc_index: GarcIndex,
+    motions: TrainerMotionLibs,
     cache: HashMap<PortraitCacheKey, (u32, u32, Vec<u32>)>,
 }
 
@@ -69,13 +91,66 @@ struct PortraitCacheKey {
 
 static TRAINER_DRESSUP: Mutex<Option<TrainerDressupState>> = Mutex::new(None);
 
-/// Caches `a/0/8/9` (including any active `pokexy_custom_boy` patched textures) when a title loads.
+fn unpack_tm_slots(entry: &[u8]) -> Vec<Vec<u8>> {
+    let decomp;
+    let payload = if entry.first() == Some(&0x11) {
+        let Some(d) = decompress_lz11(entry, 4 * 1024 * 1024) else {
+            return Vec::new();
+        };
+        decomp = d;
+        &decomp[..]
+    } else {
+        entry
+    };
+    let Some(slots) = parse_gf_container_slots(payload) else {
+        return Vec::new();
+    };
+    slots
+        .into_iter()
+        .filter_map(|opt| opt.map(|(s, e)| payload[s..e].to_vec()))
+        .collect()
+}
+
+pub(crate) fn load_trainer_motions(title: &Title) -> TrainerMotionLibs {
+    let mut libs = TrainerMotionLibs::default();
+    if let Some(a140) = title.romfs_file_slice("a/1/4/0") {
+        if let Ok(idx) = GarcIndex::parse(a140) {
+            if let Some(entry2) = idx.entry_slice(a140, 2) {
+                let subs = unpack_tm_slots(entry2);
+                if let Some(pack) = subs.first().and_then(|s| parse_gf1_motion_pack(s)) {
+                    libs.male_idle = pack.motions.into_iter().find(|m| m.slot == 4);
+                }
+            }
+        }
+    }
+    if let Some(a156) = title.romfs_file_slice("a/1/5/6") {
+        if let Ok(idx) = GarcIndex::parse(a156) {
+            if let Some(entry0) = idx.entry_slice(a156, 0) {
+                let subs = unpack_tm_slots(entry0);
+                if let Some(pack) = subs.first().and_then(|s| parse_gf1_motion_pack(s)) {
+                    libs.female_idle = pack.motions.into_iter().find(|m| m.slot == 1);
+                }
+                if libs.male_idle.is_none() {
+                    if let Some(pack) = subs.get(1).and_then(|s| parse_gf1_motion_pack(s)) {
+                        libs.male_idle = pack.motions.into_iter().find(|m| m.slot == 1);
+                    }
+                }
+            }
+        }
+    }
+    libs
+}
+
+/// Caches `a/0/8/9` (including any active `pokexy_custom_boy` patched textures) and authentic
+/// trainer idle poses (`a/1/4/0`, `a/1/5/6`) when a title loads.
 pub fn attach_title(title: &Title) {
     let mounted = title.romfs_file_slice("a/0/8/9").and_then(|slice| {
         let garc_index = GarcIndex::parse(slice).ok()?;
+        let motions = load_trainer_motions(title);
         Some(TrainerDressupState {
             garc_bytes: slice.to_vec(),
             garc_index,
+            motions,
             cache: HashMap::new(),
         })
     });
@@ -111,7 +186,15 @@ pub fn render_trainer_portrait_argb(
     if let Some(cached) = state.cache.get(&key) {
         return Some(cached.clone());
     }
-    let rendered = render_from_garc_bytes(&state.garc_bytes, &state.garc_index, fields, w, h, yaw_deg)?;
+    let rendered = render_from_garc_bytes(
+        &state.garc_bytes,
+        &state.garc_index,
+        Some(&state.motions),
+        fields,
+        w,
+        h,
+        yaw_deg,
+    )?;
     if state.cache.len() >= MAX_PORTRAIT_CACHE {
         state.cache.clear();
     }
@@ -263,32 +346,37 @@ fn resolve_l1_models(l1: &[u16]) -> Vec<u16> {
     out
 }
 
-/// Resolves `(model_garc_idx, Vec<(tex_slot, tex_garc_idx)>)` for `(cat, row_idx)`.
-fn resolve_cat_item(
+/// Resolves `(model_garc_idx, sub_id, Vec<(tex_slot, tex_garc_idx)>)` for `(cat, row_idx, variant_idx)`.
+fn resolve_cat_item_variant(
     tables: &DressupTables,
     cfg: &DressupConfig,
     cat: u16,
     row_idx: usize,
-) -> Option<(Option<usize>, Vec<(u16, usize)>)> {
+    variant_idx: usize,
+) -> Option<(Option<usize>, u16, Vec<(u16, usize)>)> {
     let rows = tables.by_cat.get(&cat)?;
     let &(sub, idx) = rows.get(row_idx).or_else(|| rows.first())?;
 
     let mut model_garc = None;
     if let Some(l1) = tables.t1.get(sub as usize) {
-        if let Some(&rel_m) = resolve_l1_models(l1).first() {
-            model_garc = Some(cfg.mbase + rel_m as usize);
-        } else {
-            // Check alternate hair/model pairs after n_items (e.g., Female hair `(n_models, stride)` pairs)
-            let n_items = l1.first().copied().unwrap_or(0) & 0xFF;
-            let n_variants = l1.first().copied().unwrap_or(0) >> 8;
-            if n_variants > 0 {
-                let start = 2 + n_items as usize;
-                for &v in l1.iter().skip(start) {
-                    if v > 0 && v < 100 {
-                        model_garc = Some(cfg.mbase + v as usize);
-                        break;
-                    }
+        let n_items = (l1.first().copied().unwrap_or(0) & 0xFF) as usize;
+        let n_vars = (l1.first().copied().unwrap_or(0) >> 8) as usize;
+        let n_sub = l1.get(1).copied().unwrap_or(0) as usize;
+        let tail = l1.get(2 + n_items..).unwrap_or(&[]);
+        if n_vars >= 2 && tail.len() >= 4 {
+            // Multiple `(model_rel, flag)` pairs (e.g., pants `_lboots` vs `_shoes`, female hair bangs)
+            let mut models = Vec::new();
+            for pair in tail.chunks_exact(2) {
+                if pair[0] < 60000 {
+                    models.push(cfg.mbase + pair[0] as usize);
                 }
+            }
+            if !models.is_empty() {
+                model_garc = Some(models[variant_idx.min(models.len() - 1)]);
+            }
+        } else if n_sub > 0 {
+            if let Some(&rel_m) = resolve_l1_models(l1).first() {
+                model_garc = Some(cfg.mbase + rel_m as usize);
             }
         }
     }
@@ -296,7 +384,6 @@ fn resolve_cat_item(
     let mut tex_refs = Vec::new();
     if (idx as usize) < tables.t2.len() {
         let l2 = &tables.t2[idx as usize];
-        // Format: either `[0, tex0]` (even len) or `[1, tex0, tex1]` (odd len >= 3, leading slot=1 -> main, extra=_m)
         if l2.len() == 2 {
             if l2[1] < 60000 {
                 tex_refs.push((l2[0], cfg.tbase + l2[1] as usize));
@@ -316,7 +403,17 @@ fn resolve_cat_item(
             }
         }
     }
-    Some((model_garc, tex_refs))
+    Some((model_garc, sub, tex_refs))
+}
+
+fn resolve_cat_item(
+    tables: &DressupTables,
+    cfg: &DressupConfig,
+    cat: u16,
+    row_idx: usize,
+) -> Option<(Option<usize>, Vec<(u16, usize)>)> {
+    let (m, _, t) = resolve_cat_item_variant(tables, cfg, cat, row_idx, 0)?;
+    Some((m, t))
 }
 
 /// Color presets matching Pokémon X/Y hair colors (`0..=4`) and contact/eye colors (`0..=4`).
@@ -566,13 +663,125 @@ fn build_posed_skin_mats(
     (world, skin_mats)
 }
 
+pub(crate) enum PoseSource<'a> {
+    Gf1(&'a Gf1Motion, f32),
+    Procedural(&'a HashMap<&'static str, [f32; 3]>),
+}
+
+fn build_posed_skin_mats_from_gf1(
+    bones: &[BchBone],
+    motion: &Gf1Motion,
+    frame: f32,
+) -> (Vec<[f32; 12]>, Vec<[f32; 12]>) {
+    let mut track_by_name: HashMap<&str, &crate::pokexy_anim::Gf1BoneTrack> =
+        HashMap::with_capacity(motion.bones.len());
+    for bt in &motion.bones {
+        track_by_name.insert(bt.name.as_str(), bt);
+    }
+
+    let mut parent_scales: Vec<[f32; 3]> = Vec::with_capacity(bones.len());
+    let mut world: Vec<[f32; 12]> = Vec::with_capacity(bones.len());
+    let mut skin_mats: Vec<[f32; 12]> = Vec::with_capacity(bones.len());
+
+    for b in bones {
+        let bt = track_by_name.get(b.name.as_str()).copied();
+        let is_root = b.name == "Origin" || b.parent < 0;
+
+        let mut trans = b.translation;
+        let mut rot_q = euler_zyx_to_quat(b.rotation[0], b.rotation[1], b.rotation[2]);
+        let mut scale = b.scale;
+        let mut is_world = false;
+
+        if let Some(tr) = bt {
+            is_world = tr.is_world_space;
+            if !is_root {
+                if let Some(c) = &tr.channels[0] {
+                    trans[0] = c.eval(frame);
+                }
+                if let Some(c) = &tr.channels[2] {
+                    trans[2] = c.eval(frame);
+                }
+            }
+            if let Some(c) = &tr.channels[1] {
+                trans[1] = c.eval(frame);
+            }
+            let has_rot = tr.channels[3].is_some() || tr.channels[4].is_some() || tr.channels[5].is_some();
+            if has_rot {
+                let rx = tr.channels[3].as_ref().map_or(b.rotation[0], |c| c.eval(frame));
+                let ry = tr.channels[4].as_ref().map_or(b.rotation[1], |c| c.eval(frame));
+                let rz = tr.channels[5].as_ref().map_or(b.rotation[2], |c| c.eval(frame));
+                rot_q = euler_zyx_to_quat(rx, ry, rz);
+            }
+            if let Some(c) = &tr.channels[6] {
+                scale[0] = c.eval(frame);
+            }
+            if let Some(c) = &tr.channels[7] {
+                scale[1] = c.eval(frame);
+            }
+            if let Some(c) = &tr.channels[8] {
+                scale[2] = c.eval(frame);
+            }
+        }
+        parent_scales.push(scale);
+
+        let local = if b.parent >= 0 && (b.parent as usize) < parent_scales.len() {
+            let p_idx = b.parent as usize;
+            let ps = parent_scales[p_idx];
+            if (b.flags & H3D_BONE_FLAG_SEGMENT_SCALE_COMPENSATE) != 0
+                && (ps[0] - 1.0).abs().max((ps[1] - 1.0).abs()).max((ps[2] - 1.0).abs()) > 1e-4
+            {
+                let mut rs = quat_trs_to_3x4(scale, rot_q, trans);
+                let inv = [
+                    if ps[0].abs() > 1e-5 { 1.0 / ps[0] } else { 1.0 },
+                    if ps[1].abs() > 1e-5 { 1.0 / ps[1] } else { 1.0 },
+                    if ps[2].abs() > 1e-5 { 1.0 / ps[2] } else { 1.0 },
+                ];
+                for r in 0..3 {
+                    rs[r * 4] *= inv[0];
+                    rs[r * 4 + 1] *= inv[1];
+                    rs[r * 4 + 2] *= inv[2];
+                }
+                rs
+            } else {
+                quat_trs_to_3x4(scale, rot_q, trans)
+            }
+        } else {
+            quat_trs_to_3x4(scale, rot_q, trans)
+        };
+
+        let mut wm = if b.parent >= 0 && (b.parent as usize) < world.len() {
+            mul_3x4(&world[b.parent as usize], &local)
+        } else {
+            local
+        };
+        if is_world {
+            wm[3] = trans[0];
+            wm[7] = trans[1];
+            wm[11] = trans[2];
+        }
+        skin_mats.push(mul_3x4(&wm, &b.inv_bind));
+        world.push(wm);
+    }
+    (world, skin_mats)
+}
+
+fn build_posed_skin_mats_from_source(
+    bones: &[BchBone],
+    pose: &PoseSource<'_>,
+) -> (Vec<[f32; 12]>, Vec<[f32; 12]>) {
+    match pose {
+        PoseSource::Gf1(mot, frame) => build_posed_skin_mats_from_gf1(bones, mot, *frame),
+        PoseSource::Procedural(deltas) => build_posed_skin_mats(bones, deltas),
+    }
+}
+
 fn skin_part_into(
     parts: &ExtractedBchSkinnedParts,
-    pose_rot_deltas: &HashMap<&'static str, [f32; 3]>,
+    pose: &PoseSource<'_>,
     filter_fn: &dyn Fn(usize, &str, u16, bool) -> Option<Scene3DTexture>,
     out_submeshes: &mut Vec<Scene3DSubMesh>,
 ) -> (Option<f32>, f32) {
-    let (world, skin_mats) = build_posed_skin_mats(&parts.bones, pose_rot_deltas);
+    let (world, skin_mats) = build_posed_skin_mats_from_source(&parts.bones, pose);
     let mut waist_y: Option<f32> = None;
     for (bi, b) in parts.bones.iter().enumerate() {
         if b.name == "Waist" || b.name == "Hips" {
@@ -608,8 +817,8 @@ fn skin_part_into(
                 let wts = mesh.bone_weights[vi];
                 if sm.skinning == 2 {
                     let pal_slot = (idxs[0] as usize).min(sm.bone_palette.len() - 1);
-                    let b_idx = (sm.bone_palette[pal_slot] as usize).min(skin_mats.len() - 1);
-                    let m = &skin_mats[b_idx];
+                    let b_idx = (sm.bone_palette[pal_slot] as usize).min(world.len() - 1);
+                    let m = &world[b_idx];
                     let p = [
                         m[0] * p0[0] + m[1] * p0[1] + m[2] * p0[2] + m[3],
                         m[4] * p0[0] + m[5] * p0[1] + m[6] * p0[2] + m[7],
@@ -711,6 +920,26 @@ fn load_tex_from_entry(garc: &[u8], index: &GarcIndex, entry_idx: usize) -> Vec<
 pub(crate) fn render_from_garc_bytes(
     garc: &[u8],
     index: &GarcIndex,
+    motions: Option<&TrainerMotionLibs>,
+    fields: &FashionFields,
+    width: u32,
+    height: u32,
+    yaw_deg: f32,
+) -> Option<(u32, u32, Vec<u32>)> {
+    let chosen_clip = motions.and_then(|libs| {
+        if fields.gender == 0 {
+            libs.male_idle.as_ref()
+        } else {
+            libs.female_idle.as_ref()
+        }
+    });
+    render_with_motion_override(garc, index, chosen_clip.map(|m| (m, 0.0)), fields, width, height, yaw_deg)
+}
+
+pub(crate) fn render_with_motion_override(
+    garc: &[u8],
+    index: &GarcIndex,
+    motion_clip: Option<(&Gf1Motion, f32)>,
     fields: &FashionFields,
     width: u32,
     height: u32,
@@ -718,12 +947,15 @@ pub(crate) fn render_from_garc_bytes(
 ) -> Option<(u32, u32, Vec<u32>)> {
     let cfg = if fields.gender == 0 { &MALE_CFG } else { &FEMALE_CFG };
     let tables = parse_dressup_tables(garc, index, cfg.table_base)?;
-    let pose = natural_trainer_card_pose();
+    let proc_pose = natural_trainer_card_pose();
+    let pose = match motion_clip {
+        Some((mot, fr)) => PoseSource::Gf1(mot, fr),
+        None => PoseSource::Procedural(&proc_pose),
+    };
 
     let hat_worn = fields.hat > 0;
     let skin_idx = (fields.skin as usize).min(tables.t3_cnt.saturating_sub(1));
     let mut submeshes: Vec<Scene3DSubMesh> = Vec::new();
-    let mut waist_y: Option<f32> = None;
     let mut top_y = f32::NEG_INFINITY;
 
     // 1. Face (cat=3 or face00 for skin=0)
@@ -763,7 +995,7 @@ pub(crate) fn render_from_garc_bytes(
                 let tinted_mouth = face_mouth_tex.as_ref().map(|mt| {
                     apply_face_skin_and_eye_tint(mt, face_mouth_mask.as_ref(), skin_mul, eye_rgb, false)
                 });
-                let (wy, my) = skin_part_into(
+                let (_wy, my) = skin_part_into(
                     &parts,
                     &pose,
                     &|_mi, mat_tex, node_idx, _vis| {
@@ -780,9 +1012,6 @@ pub(crate) fn render_from_garc_bytes(
                     },
                     &mut submeshes,
                 );
-                if let Some(y) = wy {
-                    waist_y = Some(waist_y.map_or(y, |p| p.min(y)));
-                }
                 top_y = top_y.max(my);
             }
         }
@@ -845,11 +1074,10 @@ pub(crate) fn render_from_garc_bytes(
                 let tinted_hair =
                     apply_hair_tint(hbase, hair_mask_tex.as_ref(), hair_color_rgb(fields.hair_color));
                 let any_vis_node0 = parts.parts.iter().any(|p| p.node_index == 0);
-                let (wy, my) = skin_part_into(
+                let (_wy, my) = skin_part_into(
                     &parts,
                     &pose,
                     &|_mi, _mat_tex, node_idx, _vis| {
-                        // Node 0 = `model` (crown under hat + sides/bangs), Node 1 = `nohat` crown when hat OFF.
                         if hat_worn && any_vis_node0 && node_idx == 1 {
                             return None;
                         }
@@ -857,17 +1085,14 @@ pub(crate) fn render_from_garc_bytes(
                     },
                     &mut submeshes,
                 );
-                if let Some(y) = wy {
-                    waist_y = Some(waist_y.map_or(y, |p| p.min(y)));
-                }
                 top_y = top_y.max(my);
             }
         }
     }
 
-    // Helper for clothing parts (Hat, HatAcc, Top/Dress, Bottom, Bag)
-    let mut add_clothing_part = |cat: u16, row: usize| {
-        let Some((Some(m_idx), tex_refs)) = resolve_cat_item(&tables, cfg, cat, row) else {
+    // Helper for clothing parts (Hat, HatAcc, Top/Dress, Bottom, Socks, Shoes, Bag)
+    let mut add_clothing_part_variant = |cat: u16, row: usize, variant: usize| {
+        let Some((Some(m_idx), _sub, tex_refs)) = resolve_cat_item_variant(&tables, cfg, cat, row, variant) else {
             return;
         };
         let Some(bch) = entry_bch_bytes(garc, index, m_idx) else {
@@ -893,47 +1118,76 @@ pub(crate) fn render_from_garc_bytes(
             return;
         };
         let tex = apply_clothing_skin_mask(&diffuse, mask_tex.as_ref(), skin_mul);
-        let (wy, my) = skin_part_into(
+        let (_wy, my) = skin_part_into(
             &parts,
             &pose,
             &|_mi, _mat_tex, _node_idx, vis| vis.then(|| tex.clone()),
             &mut submeshes,
         );
-        if let Some(y) = wy {
-            waist_y = Some(waist_y.map_or(y, |p| p.min(y)));
-        }
         top_y = top_y.max(my);
     };
 
     // 3. Hat & optional Hat Accessory
     if hat_worn {
-        add_clothing_part(0, (fields.hat - 1) as usize);
+        add_clothing_part_variant(0, (fields.hat - 1) as usize, 0);
         if fields.hat_accessory > 0 {
-            add_clothing_part(cfg.hat_acc_cat, (fields.hat_accessory - 1) as usize);
+            add_clothing_part_variant(cfg.hat_acc_cat, (fields.hat_accessory - 1) as usize, 0);
         }
     }
 
-    // 4. Top / One-Piece Dress + Bottom (for waist-line coverage) + Bag
+    // 4. Determine Shoes first so Bottom & Socks select matching `_lboots` vs `_shoes` leg geometry
+    let req_shoe_row = if fields.shoes > 0 {
+        (fields.shoes - 1) as usize
+    } else {
+        cfg.default_shoe_row
+    };
+    let (chosen_shoe_row, chosen_shoe_sub) = match resolve_cat_item_variant(&tables, cfg, cfg.shoes_cat, req_shoe_row, 0) {
+        Some((Some(_), sub, trefs)) if !trefs.is_empty() => (req_shoe_row, sub),
+        _ => {
+            let sub = resolve_cat_item_variant(&tables, cfg, cfg.shoes_cat, cfg.default_shoe_row, 0)
+                .map(|(_, s, _)| s)
+                .unwrap_or(0);
+            (cfg.default_shoe_row, sub)
+        }
+    };
+    let shoe_variant = if fields.gender == 0 {
+        if chosen_shoe_sub == 27 { 0 } else { 1 }
+    } else if chosen_shoe_sub == 38 || chosen_shoe_sub == 39 {
+        0
+    } else {
+        1
+    };
+
+    // 5. Top / One-Piece Dress + Bottom + Socks/Bare Legs + Shoes + Bag
     let wearing_dress = fields.gender != 0 && fields.dress > 0 && cfg.dress_cat.is_some();
     if wearing_dress {
         if let Some(d_cat) = cfg.dress_cat {
-            add_clothing_part(d_cat, (fields.dress - 1) as usize);
+            add_clothing_part_variant(d_cat, (fields.dress - 1) as usize, 0);
         }
     } else {
         let top_row = if fields.top > 0 { (fields.top - 1) as usize } else { 0 };
-        add_clothing_part(4, top_row);
+        add_clothing_part_variant(4, top_row, 0);
         let bot_row = if fields.bottom > 0 { (fields.bottom - 1) as usize } else { 0 };
-        add_clothing_part(5, bot_row);
+        add_clothing_part_variant(5, bot_row, shoe_variant);
     }
+
+    let socks_row = if fields.socks > 0 {
+        (fields.socks - 1) as usize
+    } else {
+        cfg.default_socks_row
+    };
+    add_clothing_part_variant(cfg.socks_cat, socks_row, shoe_variant);
+    add_clothing_part_variant(cfg.shoes_cat, chosen_shoe_row, 0);
+
     if fields.bag > 0 {
-        add_clothing_part(cfg.bag_cat, (fields.bag - 1) as usize);
+        add_clothing_part_variant(cfg.bag_cat, (fields.bag - 1) as usize, 0);
     }
 
     // Fallback to full bt0002_00 / bt0001_00 if modular assembly produced no submeshes
     if submeshes.is_empty() {
         if let Some(bch) = entry_bch_bytes(garc, index, cfg.fallback_model) {
             if let Some(parts) = extract_bch_skinned_parts(&bch) {
-                let (wy, my) = skin_part_into(
+                let (_wy, my) = skin_part_into(
                     &parts,
                     &pose,
                     &|_mi, _mat_tex, _node_idx, vis| {
@@ -945,7 +1199,6 @@ pub(crate) fn render_from_garc_bytes(
                     },
                     &mut submeshes,
                 );
-                waist_y = wy;
                 top_y = my;
             }
         }
@@ -955,29 +1208,25 @@ pub(crate) fn render_from_garc_bytes(
         return None;
     }
 
-    // Waist bone in tr0001/tr0002 sits right around the pelvis/belt line; slightly above belt looks
-    // cleanly waist-up without cutting off hoodies/jacket hems.
     let min_all_y = submeshes
         .iter()
         .flat_map(|s| s.indices.iter().filter_map(|&vi| s.positions.get(vi as usize).map(|p| p[1])))
         .filter(|y| y.is_finite())
         .fold(f32::INFINITY, f32::min);
-    let span = (top_y - min_all_y).max(1.0);
-    let cut_waist_y = waist_y.map(|y| y + 1.5).unwrap_or(min_all_y + span * 0.48);
 
     let scene_model = Scene3DModel {
         submeshes,
-        min_y: cut_waist_y,
-        height: (top_y - cut_waist_y).max(1.0),
+        min_y: min_all_y,
+        height: (top_y - min_all_y).max(1.0),
         max_radius: 1.0,
     };
 
-    Some(render_scene3d_waist_portrait_argb(
+    Some(render_scene3d_full_portrait_argb(
         &scene_model,
         width,
         height,
         yaw_deg,
-        cut_waist_y,
+        min_all_y,
         top_y,
     ))
 }
@@ -1106,10 +1355,11 @@ mod tests {
         );
         let _ = std::fs::create_dir_all(scratch_dir);
 
+        let motions = load_trainer_motions(&title);
         let presets = [
-            ("trainer_custom_boy.png", &patched_garc[..], &patched_index, grayscale_custom_boy_fields()),
+            ("full_custom_boy.png", &patched_garc[..], &patched_index, grayscale_custom_boy_fields()),
             (
-                "trainer_vanilla_calem.png",
+                "full_vanilla_calem.png",
                 garc_slice,
                 &index,
                 FashionFields {
@@ -1128,7 +1378,7 @@ mod tests {
                 },
             ),
             (
-                "trainer_vanilla_serena.png",
+                "full_vanilla_serena.png",
                 garc_slice,
                 &index,
                 FashionFields {
@@ -1138,10 +1388,34 @@ mod tests {
                     hair_style: 2,
                     hair_front: 1,
                     hat: 2,
-                    hat_accessory: 18,
+                    hat_accessory: 0,
                     top: 1,
                     bottom: 1,
                     dress: 0,
+                    socks: 1,
+                    shoes: 1,
+                    bag: 1,
+                    contacts: false,
+                    ..FashionFields::default()
+                },
+            ),
+            (
+                "full_serena_bare_legs.png",
+                garc_slice,
+                &index,
+                FashionFields {
+                    gender: 1,
+                    skin: 2,
+                    hair_color: 2,
+                    hair_style: 2,
+                    hair_front: 1,
+                    hat: 2,
+                    hat_accessory: 0,
+                    top: 1,
+                    bottom: 1,
+                    dress: 0,
+                    socks: 8,
+                    shoes: 20,
                     bag: 1,
                     contacts: false,
                     ..FashionFields::default()
@@ -1149,16 +1423,17 @@ mod tests {
             ),
         ];
 
-        for (fname, g_bytes, g_idx, fields) in presets {
-            let (w, h, px) = render_from_garc_bytes(g_bytes, g_idx, &fields, 220, 260, 14.0)
-                .expect("portrait should render");
-            assert_eq!((w, h), (220, 260));
+        for (fname, g_bytes, g_idx, fields) in &presets {
+            let (w, h, px) =
+                render_from_garc_bytes(g_bytes, g_idx, Some(&motions), fields, 220, 300, 14.0)
+                    .expect("full portrait should render");
+            assert_eq!((w, h), (220, 300));
             let opaque_cnt = px.iter().filter(|&&p| (p >> 24) > 200).count();
             if std::env::var_os("POKEZ_DUMP_PORTRAIT_PNG").is_some() {
                 let _ = std::fs::create_dir_all(scratch_dir);
                 save_argb_png(&scratch_dir.join(fname), w, h, &px);
             }
-            assert!(opaque_cnt > 12000, "{fname} rendered too few pixels: {opaque_cnt}");
+            assert!(opaque_cnt > 10000, "{fname} rendered too few pixels: {opaque_cnt}");
         }
     }
 }

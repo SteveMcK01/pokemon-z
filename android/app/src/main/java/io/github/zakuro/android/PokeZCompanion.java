@@ -1531,7 +1531,7 @@ final class PokeZCompanion {
                     }
                 });
         qolSwitchRow(trainerCard, "Custom Trainer Card Portrait",
-                "On: Custom artwork · Off: 3D waist-up player model",
+                "On: Custom artwork · Off: 3D full-body player model",
                 cfg.customTrainerPortrait, true, v -> { cfg.customTrainerPortrait = v; saveQolConfig(cfg); });
 
         // 4. 3D Following & Overworld Pokémon (Requires Sun/Moon or USUM ROM)

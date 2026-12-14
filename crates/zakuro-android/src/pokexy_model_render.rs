@@ -269,20 +269,21 @@ pub fn render_scene3d_model_argb(
     rasterize_scene3d_argb(model, &cam)
 }
 
-/// Software-rasterizes `model` into a rectangular waist-up studio portrait (`width x height`)
-/// spanning vertically from `waist_y` (bottom edge) to `top_y` with soft headroom and transparent alpha.
-pub fn render_scene3d_waist_portrait_argb(
+/// Software-rasterizes `model` into a rectangular full-body studio portrait (`width x height`)
+/// spanning vertically from `min_y` (feet + subtle contact shadow) to `top_y` with soft headroom
+/// and transparent alpha background.
+pub fn render_scene3d_full_portrait_argb(
     model: &Scene3DModel,
     width: u32,
     height: u32,
     yaw_deg: f32,
-    waist_y: f32,
+    min_y: f32,
     top_y: f32,
 ) -> (u32, u32, Vec<u32>) {
     let w = width.clamp(48, 360);
     let h = height.clamp(48, 420);
-    let span_y = (top_y - waist_y).max(1.0);
-    let cutoff_y = waist_y - span_y * 0.06;
+    let span_y = (top_y - min_y).max(1.0);
+    let cutoff_y = min_y - 1.0;
 
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -305,8 +306,8 @@ pub fn render_scene3d_waist_portrait_argb(
         return (w, h, vec![0u32; (w * h) as usize]);
     }
 
-    let frame_bottom_y = waist_y;
-    let frame_top_y = top_y + span_y * 0.08;
+    let frame_bottom_y = min_y - span_y * 0.04;
+    let frame_top_y = top_y + span_y * 0.05;
     let center = [
         (min_x + max_x) * 0.5,
         (frame_bottom_y + frame_top_y) * 0.5,
@@ -319,9 +320,9 @@ pub fn render_scene3d_waist_portrait_argb(
 
     let aspect = (w as f32) / (h as f32);
     let tan_half_y = 13.5f32.to_radians().tan();
-    let pitch_rad = 2.5f32.to_radians();
+    let pitch_rad = 4.0f32.to_radians();
     let dist_y = half_y / tan_half_y;
-    let dist_x = (bound_r * 1.10) / (tan_half_y * aspect);
+    let dist_x = (bound_r * 1.12) / (tan_half_y * aspect);
     let dist = dist_y.max(dist_x) + bound_r * 0.45;
 
     let cam = CameraSpec {
@@ -333,7 +334,7 @@ pub fn render_scene3d_waist_portrait_argb(
         eye: [0.0f32, dist * pitch_rad.sin(), dist * pitch_rad.cos()],
         target: [0.0f32, 0.0f32, 0.0f32],
         tan_half_y,
-        draw_shadow: None,
+        draw_shadow: Some((min_y - center[1], bound_r * 0.72)),
         key_light: norm3([0.32, 0.52, 0.79]),
         ambient_base: 0.78,
         diffuse_gain: 0.25,

@@ -3687,7 +3687,7 @@ final class PokeZMenuHub {
         } else {
             portraitHost.setBackground(PokeZTheme.trainerPortraitBackdropDrawable(activity));
             final String fashionJson = fashionFieldsObj != null ? fashionFieldsObj.toString() : "";
-            Bitmap cachedPortrait = PokeZSprites.cachedTrainerPortraitBitmap(fashionJson, 220, 260, 14);
+            Bitmap cachedPortrait = PokeZSprites.cachedTrainerPortraitBitmap(fashionJson, 220, 300, 14);
             if (cachedPortrait != null) {
                 PokeZTheme.bindBottomFitPortraitBitmap(portraitIv, cachedPortrait);
             } else {
@@ -3695,7 +3695,7 @@ final class PokeZMenuHub {
                 portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
                         activity, false, pGender, pSkin, pHairColor, pContactColor, pHat, pTop));
                 PokeZSprites.postModelTask(() -> {
-                    Bitmap rendered = PokeZSprites.trainerPortraitBitmap(activity, fashionJson, 220, 260, 14);
+                    Bitmap rendered = PokeZSprites.trainerPortraitBitmap(activity, fashionJson, 220, 300, 14);
                     if (rendered != null) {
                         activity.runOnUiThread(() -> PokeZTheme.bindBottomFitPortraitBitmap(portraitIv, rendered));
                     }
@@ -3757,7 +3757,7 @@ final class PokeZMenuHub {
 
         LinearLayout.LayoutParams hblp = wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
-                : new LinearLayout.LayoutParams(-1, dp(165));
+                : new LinearLayout.LayoutParams(-1, dp(190));
         hblp.setMargins(dp(10), dp(10), dp(10), dp(8));
         profileCard.addView(heroBox, hblp);
 
