@@ -2095,7 +2095,7 @@ fn read_gf1_bone_names(sub1: &[u8]) -> Option<Vec<String>> {
     }
     let skel_off = read_u32_le(sub1, 4)? as usize;
     let bones_count = *sub1.get(skel_off)? as usize;
-    if bones_count < 10 || bones_count > 256 {
+    if bones_count < 2 || bones_count > 256 {
         return None;
     }
     let mut pos = skel_off + 2 + (bones_count - 1) * 3;
@@ -4367,10 +4367,39 @@ pub(crate) mod tests {
             _ => panic!("expected Linear curve for Brake Waist Rx"),
         }
 
-        // Verify stabilize_vehicle_skateboard_motions extracts upright slot[8] (Ty=4.88) into all 4 slots [7..=10]
-        // instead of the tilted kickstand slot[7] (Ty=-1.57).
-        let v_tilted = build_mot(-1.57, 0.0, 0.0, 0.0, 0.0);
-        let v_upright = build_mot(4.88, 0.0, 0.0, 0.0, 0.0);
+        // Verify stabilize_vehicle_skateboard_motions handles a real 9-bone Bicycle rig
+        // (`Origin` + 8 bones, matching `a/0/2/1` Entries 269 & 272) and extracts upright
+        // slot[8] (`Body` Tx=-0.06, Ty=4.88, Tz=-0.02) into all 4 slots [7..=10] instead of
+        // the tilted kickstand slot[7] (`Body` Tx=-0.92, Ty=-1.57, Tz=1.01).
+        let v_bone_names = [
+            "Body", "Handle", "Tire1", "LCrank", "LPedal", "RCrank", "RPedal", "Tire2",
+        ]; // v_bones_count = 9 (0 = Origin, 1 = Body)
+        let v_bones_count = 1 + v_bone_names.len();
+        let mut v_skel = vec![v_bones_count as u8, 0u8];
+        for _ in 1..v_bones_count {
+            v_skel.extend_from_slice(&[0u8, 0, 0]);
+        }
+        for name in v_bone_names {
+            v_skel.extend_from_slice(name.as_bytes());
+            v_skel.push(0);
+        }
+        while (v_skel.len() & 3) != 0 {
+            v_skel.push(0);
+        }
+        v_skel.resize(v_skel.len() + v_bones_count * 28, 0);
+
+        let mut v_tilted_tracks = std::collections::BTreeMap::new();
+        v_tilted_tracks.insert((1usize, 0usize), MotTrackSpec::Const(-0.92));
+        v_tilted_tracks.insert((1usize, 1usize), MotTrackSpec::Const(-1.57));
+        v_tilted_tracks.insert((1usize, 2usize), MotTrackSpec::Const(1.01));
+        let v_tilted = encode_gf1_motion(v_bones_count, 1, &v_tilted_tracks);
+
+        let mut v_upright_tracks = std::collections::BTreeMap::new();
+        v_upright_tracks.insert((1usize, 0usize), MotTrackSpec::Const(-0.06));
+        v_upright_tracks.insert((1usize, 1usize), MotTrackSpec::Const(4.88));
+        v_upright_tracks.insert((1usize, 2usize), MotTrackSpec::Const(-0.02));
+        let v_upright = encode_gf1_motion(v_bones_count, 1, &v_upright_tracks);
+
         let mut v_sub1 = vec![0u8; table_bytes];
         v_sub1[0..4].copy_from_slice(&173u32.to_le_bytes());
         let mut v_append = |blob: &[u8], slots: &[usize]| {
@@ -4383,18 +4412,30 @@ pub(crate) mod tests {
                 v_sub1[4 + s * 4..8 + s * 4].copy_from_slice(&off.to_le_bytes());
             }
         };
-        v_append(&skel, &[0]);
+        v_append(&v_skel, &[0]);
         v_append(&v_tilted, &[7]);
         v_append(&v_upright, &[8, 9, 10]);
-        let v_patched = stabilize_vehicle_skateboard_motions(&v_sub1).expect("stabilize vehicle");
+        let v_patched = stabilize_vehicle_skateboard_motions(&v_sub1).expect("stabilize 9-bone vehicle");
         let v_pack = crate::pokexy_anim::parse_gf1_motion_pack(&v_patched).expect("valid vehicle GF1MotionPack");
         for sl in [7u16, 8, 9, 10] {
             let mot = v_pack.find_slot(sl).unwrap();
             assert_eq!(mot.frames_count, 1);
-            let bt = mot.bones.iter().find(|b| b.name == "Waist").unwrap();
-            match bt.channels[1].as_ref().unwrap() {
-                crate::pokexy_anim::MotCurve::Const(v) => assert!((*v - 4.88).abs() < 1e-3),
-                _ => panic!("expected Const Waist Ty for stabilized vehicle slot {}", sl),
+            let bt = mot.bones.iter().find(|b| b.name == "Body").unwrap();
+            match (
+                bt.channels[0].as_ref().unwrap(),
+                bt.channels[1].as_ref().unwrap(),
+                bt.channels[2].as_ref().unwrap(),
+            ) {
+                (
+                    crate::pokexy_anim::MotCurve::Const(tx),
+                    crate::pokexy_anim::MotCurve::Const(ty),
+                    crate::pokexy_anim::MotCurve::Const(tz),
+                ) => {
+                    assert!((*tx - (-0.06)).abs() < 1e-3);
+                    assert!((*ty - 4.88).abs() < 1e-3);
+                    assert!((*tz - (-0.02)).abs() < 1e-3);
+                }
+                _ => panic!("expected Const Body Tx/Ty/Tz for stabilized vehicle slot {}", sl),
             }
         }
     }
