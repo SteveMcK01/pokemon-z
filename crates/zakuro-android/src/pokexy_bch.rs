@@ -2088,7 +2088,7 @@ pub fn patch_bch_bicycle_to_skateboard(bch: &mut [u8]) -> Result<(), String> {
 // Player & Vehicle GF1MotionPack Skateboard Animation Patching
 // ---------------------------------------------------------------------------
 
-fn read_gf1_bone_indices(sub1: &[u8]) -> Option<(usize, usize, usize)> {
+fn read_gf1_bone_names(sub1: &[u8]) -> Option<Vec<String>> {
     let anims_count = read_u32_le(sub1, 0)? as usize;
     if anims_count < 24 || anims_count > 256 || 4 + anims_count * 4 > sub1.len() {
         return None;
@@ -2102,10 +2102,9 @@ fn read_gf1_bone_indices(sub1: &[u8]) -> Option<(usize, usize, usize)> {
     if pos >= sub1.len() {
         return None;
     }
-    let mut waist_idx = None;
-    let mut lfoot_idx = None;
-    let mut rfoot_idx = None;
-    for bi in 1..bones_count {
+    let mut names = Vec::with_capacity(bones_count);
+    names.push("Origin".to_owned());
+    for _ in 1..bones_count {
         let start = pos;
         while pos < sub1.len() && sub1[pos] != 0 {
             pos += 1;
@@ -2113,47 +2112,38 @@ fn read_gf1_bone_indices(sub1: &[u8]) -> Option<(usize, usize, usize)> {
         if pos >= sub1.len() {
             return None;
         }
-        let name = std::str::from_utf8(&sub1[start..pos]).ok()?;
-        if name.eq_ignore_ascii_case("Waist") {
-            waist_idx = Some(bi);
-        } else if name.eq_ignore_ascii_case("LFoot") {
-            lfoot_idx = Some(bi);
-        } else if name.eq_ignore_ascii_case("RFoot") {
-            rfoot_idx = Some(bi);
-        }
+        names.push(std::str::from_utf8(&sub1[start..pos]).ok()?.to_owned());
         pos += 1;
     }
-    Some((waist_idx?, lfoot_idx?, rfoot_idx?))
+    Some(names)
 }
 
-fn transform_gf1_motion_for_skateboard(
+/// Extracts initial/constant channel values `(bone_idx, chan) -> f32` from an existing `GF1Motion`
+/// slice (typically Standing Idle `slot[1]`) while leaving untouched `oct == 1` triples omitted.
+fn extract_gf1_const_pose(
     data: &[u8],
     start: usize,
     end: usize,
-    waist_idx: usize,
-    lfoot_idx: usize,
-    rfoot_idx: usize,
-    deck_lift_y: f32,
-    lift_rfoot: bool,
-    center_feet_x: bool,
-) -> Option<Vec<u8>> {
+) -> std::collections::BTreeMap<(usize, usize), f32> {
+    let mut pose = std::collections::BTreeMap::new();
     if start >= end || end > data.len() || end - start < 8 {
-        return None;
+        return pose;
     }
-    let mut out = data[start..end].to_vec();
-    let octals_count = u16::from_le_bytes([out[0], out[1]]) as usize;
-    let frames_count = u16::from_le_bytes([out[2], out[3]]);
+    let slice = &data[start..end];
+    let octals_count = u16::from_le_bytes([slice[0], slice[1]]) as usize;
+    let frames_count = u16::from_le_bytes([slice[2], slice[3]]);
     if octals_count < 3 || octals_count > 16384 {
-        return None;
+        return pose;
     }
-
     let mut cur = 4usize;
     let mut octals = Vec::with_capacity(octals_count);
     let mut kf_lists_count = 0usize;
     let mut cur_oct = 0u32;
     for i in 0..octals_count {
         if (i & 7) == 0 {
-            let b = out.get(cur..cur + 3)?;
+            let Some(b) = slice.get(cur..cur + 3) else {
+                return pose;
+            };
             cur_oct = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
             cur += 3;
         }
@@ -2172,18 +2162,28 @@ fn transform_gf1_motion_for_skateboard(
     let mut kf_lens = Vec::with_capacity(kf_lists_count);
     for _ in 0..kf_lists_count {
         let count = if frame16 {
-            let b = out.get(cur..cur + 2)?;
+            let Some(b) = slice.get(cur..cur + 2) else {
+                return pose;
+            };
             cur += 2;
             u16::from_le_bytes([b[0], b[1]]) as usize
         } else {
-            let v = *out.get(cur)? as usize;
+            let Some(&v) = slice.get(cur) else {
+                return pose;
+            };
             cur += 1;
-            v
+            v as usize
         };
         if count > 4096 {
-            return None;
+            return pose;
         }
-        cur = cur.checked_add(count * if frame16 { 2 } else { 1 })?;
+        let Some(next_cur) = cur.checked_add(count * if frame16 { 2 } else { 1 }) else {
+            return pose;
+        };
+        if next_cur > slice.len() {
+            return pose;
+        }
+        cur = next_cur;
         kf_lens.push(count + 2);
     }
     cur = (cur + 3) & !3;
@@ -2191,7 +2191,6 @@ fn transform_gf1_motion_for_skateboard(
     let mut kfl_idx = 0usize;
     let mut oct_idx = 2usize;
     let mut elem_idx = 0usize;
-    let max_bone = waist_idx.max(lfoot_idx).max(rfoot_idx);
     while oct_idx < octals_count {
         let oct = octals[oct_idx];
         oct_idx += 1;
@@ -2202,142 +2201,336 @@ fn transform_gf1_motion_for_skateboard(
         let bone_idx = elem_idx / 9;
         let chan = elem_idx % 9;
         elem_idx += 1;
-        if bone_idx > max_bone {
-            break;
-        }
-        let add_y = if chan == 1
-            && (bone_idx == waist_idx
-                || bone_idx == lfoot_idx
-                || (lift_rfoot && bone_idx == rfoot_idx))
-        {
-            deck_lift_y
-        } else {
-            0.0
-        };
-        let mul_x = if center_feet_x && chan == 0 && (bone_idx == lfoot_idx || bone_idx == rfoot_idx)
-        {
-            0.45f32
-        } else {
-            1.0f32
-        };
-        let mutate = add_y != 0.0 || (mul_x - 1.0).abs() > 1e-4;
-
         match oct {
-            0 | 2 | 3 | 4 => {}
+            0 => {
+                pose.insert((bone_idx, chan), 0.0);
+            }
+            2 => {
+                pose.insert((bone_idx, chan), std::f32::consts::FRAC_PI_2);
+            }
+            3 => {
+                pose.insert((bone_idx, chan), std::f32::consts::PI);
+            }
+            4 => {
+                pose.insert((bone_idx, chan), -std::f32::consts::FRAC_PI_2);
+            }
             5 => {
-                if cur + 4 > out.len() {
-                    return None;
-                }
-                if mutate {
-                    let v = f32::from_le_bytes(out[cur..cur + 4].try_into().ok()?);
-                    if v.is_finite() {
-                        out[cur..cur + 4].copy_from_slice(&(v * mul_x + add_y).to_le_bytes());
-                    }
+                let Some(b) = slice.get(cur..cur + 4) else {
+                    break;
+                };
+                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if v.is_finite() {
+                    pose.insert((bone_idx, chan), v);
                 }
                 cur += 4;
             }
             6 => {
-                let n = *kf_lens.get(kfl_idx)?;
+                let Some(&n) = kf_lens.get(kfl_idx) else {
+                    break;
+                };
                 kfl_idx += 1;
-                if cur + n * 4 > out.len() {
-                    return None;
-                }
-                if mutate {
-                    for k in 0..n {
-                        let p = cur + k * 4;
-                        let v = f32::from_le_bytes(out[p..p + 4].try_into().ok()?);
-                        if v.is_finite() {
-                            out[p..p + 4].copy_from_slice(&(v * mul_x + add_y).to_le_bytes());
-                        }
-                    }
+                let Some(b) = slice.get(cur..cur + n * 4) else {
+                    break;
+                };
+                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if v.is_finite() {
+                    pose.insert((bone_idx, chan), v);
                 }
                 cur += n * 4;
             }
             7 => {
-                let n = *kf_lens.get(kfl_idx)?;
+                let Some(&n) = kf_lens.get(kfl_idx) else {
+                    break;
+                };
                 kfl_idx += 1;
-                if cur + n * 8 > out.len() {
-                    return None;
-                }
-                if mutate {
-                    for k in 0..n {
-                        let p = cur + k * 8;
-                        let v = f32::from_le_bytes(out[p..p + 4].try_into().ok()?);
-                        if v.is_finite() {
-                            out[p..p + 4].copy_from_slice(&(v * mul_x + add_y).to_le_bytes());
-                        }
-                    }
+                let Some(b) = slice.get(cur..cur + n * 8) else {
+                    break;
+                };
+                let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                if v.is_finite() {
+                    pose.insert((bone_idx, chan), v);
                 }
                 cur += n * 8;
             }
-            _ => return None,
+            _ => break,
         }
     }
-    Some(out)
+    pose
 }
 
-/// Replaces Bicycle slots (`7..=10`) inside a player `GF1MotionPack` (`a/0/2/1[1]` / `[2]` `sub[1]`)
-/// with lifted & centered Skateboard stances cloned from native Roller-Skate push (`14`), low crouch
-/// glide (`23`), and carve/brake (`17`).
+#[derive(Clone)]
+enum MotTrackSpec {
+    Const(f32),
+    Linear(Vec<(u8, f32)>),
+}
+
+fn encode_gf1_motion(
+    bones_count: usize,
+    frames_count: u8,
+    tracks: &std::collections::BTreeMap<(usize, usize), MotTrackSpec>,
+) -> Vec<u8> {
+    let mut octals: Vec<u8> = vec![0, 0];
+    let mut kf_interior_lists: Vec<Vec<u8>> = Vec::new();
+    let mut float_payload: Vec<f32> = Vec::new();
+
+    for bi in 0..bones_count {
+        for base_ch in [0usize, 3, 6] {
+            let any_set = (0..3).any(|k| tracks.contains_key(&(bi, base_ch + k)));
+            if !any_set {
+                octals.push(1);
+                continue;
+            }
+            for ch in base_ch..base_ch + 3 {
+                match tracks.get(&(bi, ch)) {
+                    None => {
+                        octals.push(0);
+                    }
+                    Some(MotTrackSpec::Const(v)) => {
+                        octals.push(5);
+                        float_payload.push(*v);
+                    }
+                    Some(MotTrackSpec::Linear(keys)) => {
+                        if keys.len() >= 2 {
+                            octals.push(6);
+                            let mut interior = Vec::with_capacity(keys.len() - 2);
+                            for k in &keys[1..keys.len() - 1] {
+                                interior.push(k.0);
+                            }
+                            kf_interior_lists.push(interior);
+                            for k in keys {
+                                float_payload.push(k.1);
+                            }
+                        } else if let Some(first) = keys.first() {
+                            octals.push(5);
+                            float_payload.push(first.1);
+                        } else {
+                            octals.push(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&(octals.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(frames_count as u16).to_le_bytes());
+    for chunk in octals.chunks(8) {
+        let mut packed = 0u32;
+        for (k, &o) in chunk.iter().enumerate() {
+            packed |= (o as u32) << (k * 3);
+        }
+        out.extend_from_slice(&packed.to_le_bytes()[0..3]);
+    }
+    for interior in &kf_interior_lists {
+        out.push(interior.len() as u8);
+        out.extend_from_slice(interior);
+    }
+    while (out.len() & 3) != 0 {
+        out.push(0);
+    }
+    for v in float_payload {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Generates 4 custom procedural Skateboarding animations (`slot[7]` Ready Stance, `slot[8]` Kick-Push,
+/// `slot[9]` Carve Cruise, `slot[10]` Brake Stop) inside a player `GF1MotionPack` (`a/0/2/1[1]`/`[2]`).
 pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
     let anims_count = read_u32_le(sub1, 0)? as usize;
     if anims_count != 173 || 4 + anims_count * 4 > sub1.len() {
         return None;
     }
-    let (waist_idx, lfoot_idx, rfoot_idx) = read_gf1_bone_indices(sub1)?;
+    let bone_names = read_gf1_bone_names(sub1)?;
+    let bones_count = bone_names.len();
+    let find_bone = |target: &str| -> Option<usize> {
+        bone_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(target))
+    };
+    let waist = find_bone("Waist")?;
+    let lfoot = find_bone("LFoot")?;
+    let rfoot = find_bone("RFoot")?;
+    let spine1 = find_bone("Spine1");
+    let spine2 = find_bone("Spine2");
+    let neck = find_bone("Neck");
+    let head = find_bone("Head");
+    let l_arm = find_bone("LArmA");
+    let l_forearm = find_bone("LForeArm");
+    let r_arm = find_bone("RArmA");
+    let r_forearm = find_bone("RForeArm");
+
     let mut offs = Vec::with_capacity(anims_count);
     for i in 0..anims_count {
         offs.push(read_u32_le(sub1, 4 + i * 4)? as usize);
     }
-    for req in [7usize, 8, 9, 10, 14, 17, 23] {
-        if offs[req] == 0 || offs[req] >= sub1.len() {
-            return None;
-        }
+    if offs[1] == 0 || offs[1] >= sub1.len() {
+        return None;
     }
-    let slot_end = |slot: usize| -> usize {
-        let start = offs[slot];
-        offs.iter()
-            .copied()
-            .filter(|&o| o > start && o <= sub1.len())
-            .min()
-            .unwrap_or(sub1.len())
+    let slot1_end = offs
+        .iter()
+        .copied()
+        .filter(|&o| o > offs[1] && o <= sub1.len())
+        .min()
+        .unwrap_or(sub1.len());
+
+    let base_const = extract_gf1_const_pose(sub1, offs[1], slot1_end);
+    let make_tracks = || -> std::collections::BTreeMap<(usize, usize), MotTrackSpec> {
+        base_const
+            .iter()
+            .map(|(&k, &v)| (k, MotTrackSpec::Const(v)))
+            .collect()
+    };
+    let set_const = |m: &mut std::collections::BTreeMap<(usize, usize), MotTrackSpec>,
+                     bi_opt: Option<usize>,
+                     ch: usize,
+                     val: f32| {
+        if let Some(bi) = bi_opt {
+            m.insert((bi, ch), MotTrackSpec::Const(val));
+        }
+    };
+    let set_lin = |m: &mut std::collections::BTreeMap<(usize, usize), MotTrackSpec>,
+                   bi_opt: Option<usize>,
+                   ch: usize,
+                   keys: Vec<(u8, f32)>| {
+        if let Some(bi) = bi_opt {
+            m.insert((bi, ch), MotTrackSpec::Linear(keys));
+        }
     };
 
-    const DECK_LIFT_Y: f32 = 2.4;
-    let m7 = transform_gf1_motion_for_skateboard(
-        sub1,
-        offs[23],
-        slot_end(23),
-        waist_idx,
-        lfoot_idx,
-        rfoot_idx,
-        DECK_LIFT_Y,
-        true,
-        true,
-    )?;
-    let m8 = transform_gf1_motion_for_skateboard(
-        sub1,
-        offs[14],
-        slot_end(14),
-        waist_idx,
-        lfoot_idx,
-        rfoot_idx,
-        DECK_LIFT_Y,
-        false,
-        true,
-    )?;
-    let m9 = m7.clone();
-    let m10 = transform_gf1_motion_for_skateboard(
-        sub1,
-        offs[17],
-        slot_end(17),
-        waist_idx,
-        lfoot_idx,
-        rfoot_idx,
-        DECK_LIFT_Y,
-        true,
-        true,
-    )?;
+    // Slot 7: Skateboard Idle / Ready Stance (24 frames)
+    let mut t7 = make_tracks();
+    set_const(&mut t7, Some(waist), 0, 0.0);
+    set_lin(&mut t7, Some(waist), 1, vec![(0, 14.35), (12, 14.12), (24, 14.35)]);
+    set_const(&mut t7, Some(waist), 2, 0.0);
+    set_const(&mut t7, Some(waist), 3, 0.82);
+    set_const(&mut t7, Some(waist), 4, 0.05);
+    set_const(&mut t7, Some(waist), 5, std::f32::consts::FRAC_PI_2);
+    set_const(&mut t7, spine1, 3, -0.16);
+    set_const(&mut t7, spine2, 3, -0.22);
+    set_const(&mut t7, neck, 3, -0.22);
+    set_const(&mut t7, head, 3, -0.22);
+    set_const(&mut t7, Some(lfoot), 0, 0.20);
+    set_const(&mut t7, Some(lfoot), 1, 3.95);
+    set_const(&mut t7, Some(lfoot), 2, 2.55);
+    set_const(&mut t7, Some(lfoot), 3, -0.18);
+    set_const(&mut t7, Some(lfoot), 4, -0.95);
+    set_const(&mut t7, Some(lfoot), 5, 0.20);
+    set_const(&mut t7, Some(rfoot), 0, -0.20);
+    set_const(&mut t7, Some(rfoot), 1, 3.95);
+    set_const(&mut t7, Some(rfoot), 2, -2.55);
+    set_const(&mut t7, Some(rfoot), 3, 0.45);
+    set_const(&mut t7, Some(rfoot), 4, -0.95);
+    set_const(&mut t7, Some(rfoot), 5, -0.45);
+    set_lin(&mut t7, l_arm, 5, vec![(0, -0.42), (12, -0.47), (24, -0.42)]);
+    set_const(&mut t7, l_forearm, 4, -0.35);
+    set_lin(&mut t7, r_arm, 5, vec![(0, 0.22), (12, 0.27), (24, 0.22)]);
+    set_const(&mut t7, r_forearm, 4, -0.45);
+    let m7 = encode_gf1_motion(bones_count, 24, &t7);
+
+    // Slot 8: Skateboard Kick-Push / Accelerate (18 frames)
+    let mut t8 = make_tracks();
+    set_lin(&mut t8, Some(waist), 0, vec![(0, 0.25), (5, 0.55), (10, 0.45), (18, 0.25)]);
+    set_lin(&mut t8, Some(waist), 1, vec![(0, 14.30), (5, 13.55), (10, 13.75), (14, 14.40), (18, 14.30)]);
+    set_const(&mut t8, Some(waist), 2, 0.0);
+    set_const(&mut t8, Some(waist), 3, 0.38);
+    set_lin(&mut t8, Some(waist), 4, vec![(0, 0.06), (6, 0.18), (12, 0.14), (18, 0.06)]);
+    set_const(&mut t8, Some(waist), 5, std::f32::consts::FRAC_PI_2);
+    set_const(&mut t8, spine1, 3, -0.10);
+    set_const(&mut t8, spine2, 3, -0.10);
+    set_const(&mut t8, neck, 3, -0.10);
+    set_const(&mut t8, head, 3, -0.08);
+    set_const(&mut t8, Some(lfoot), 0, 0.20);
+    set_const(&mut t8, Some(lfoot), 1, 3.95);
+    set_const(&mut t8, Some(lfoot), 2, 2.15);
+    set_const(&mut t8, Some(lfoot), 3, -0.12);
+    set_const(&mut t8, Some(lfoot), 4, -0.95);
+    set_const(&mut t8, Some(lfoot), 5, 0.12);
+    set_lin(&mut t8, Some(rfoot), 0, vec![(0, -2.95), (5, -3.15), (10, -3.05), (14, -2.95), (18, -2.95)]);
+    set_lin(&mut t8, Some(rfoot), 1, vec![(0, 3.35), (5, 1.68), (10, 1.72), (14, 4.15), (18, 3.35)]);
+    set_lin(&mut t8, Some(rfoot), 2, vec![(0, 2.20), (5, 1.40), (10, -4.10), (14, -1.50), (18, 2.20)]);
+    set_const(&mut t8, Some(rfoot), 3, 0.25);
+    set_lin(&mut t8, Some(rfoot), 4, vec![(0, -0.85), (5, -1.00), (10, -1.35), (14, -0.75), (18, -0.85)]);
+    set_const(&mut t8, Some(rfoot), 5, -0.25);
+    set_lin(&mut t8, l_arm, 3, vec![(0, 0.15), (9, -0.55), (18, 0.15)]);
+    set_const(&mut t8, l_arm, 5, -0.50);
+    set_const(&mut t8, l_forearm, 4, -0.45);
+    set_lin(&mut t8, r_arm, 3, vec![(0, -0.45), (9, 0.35), (18, -0.45)]);
+    set_const(&mut t8, r_arm, 5, 0.35);
+    set_const(&mut t8, r_forearm, 4, -0.55);
+    let m8 = encode_gf1_motion(bones_count, 18, &t8);
+
+    // Slot 9: Skateboard Cruise / Carve (24 frames)
+    let mut t9 = make_tracks();
+    set_lin(&mut t9, Some(waist), 0, vec![(0, 0.0), (6, 0.72), (12, 0.0), (18, -0.72), (24, 0.0)]);
+    set_lin(&mut t9, Some(waist), 1, vec![(0, 13.85), (6, 13.55), (12, 13.95), (18, 13.55), (24, 13.85)]);
+    set_const(&mut t9, Some(waist), 2, 0.0);
+    set_const(&mut t9, Some(waist), 3, 0.86);
+    set_const(&mut t9, Some(waist), 4, 0.10);
+    set_lin(
+        &mut t9,
+        Some(waist),
+        5,
+        vec![
+            (0, std::f32::consts::FRAC_PI_2),
+            (6, 1.44),
+            (12, std::f32::consts::FRAC_PI_2),
+            (18, 1.70),
+            (24, std::f32::consts::FRAC_PI_2),
+        ],
+    );
+    set_const(&mut t9, spine1, 3, -0.18);
+    set_const(&mut t9, spine2, 3, -0.24);
+    set_const(&mut t9, neck, 3, -0.22);
+    set_const(&mut t9, head, 3, -0.22);
+    set_const(&mut t9, Some(lfoot), 0, 0.18);
+    set_const(&mut t9, Some(lfoot), 1, 3.95);
+    set_const(&mut t9, Some(lfoot), 2, 2.65);
+    set_const(&mut t9, Some(lfoot), 3, -0.20);
+    set_const(&mut t9, Some(lfoot), 4, -0.95);
+    set_const(&mut t9, Some(lfoot), 5, 0.22);
+    set_const(&mut t9, Some(rfoot), 0, -0.18);
+    set_const(&mut t9, Some(rfoot), 1, 3.95);
+    set_const(&mut t9, Some(rfoot), 2, -2.65);
+    set_const(&mut t9, Some(rfoot), 3, 0.48);
+    set_const(&mut t9, Some(rfoot), 4, -0.95);
+    set_const(&mut t9, Some(rfoot), 5, -0.48);
+    set_lin(&mut t9, l_arm, 5, vec![(0, -0.35), (6, -0.22), (12, -0.35), (18, -0.48), (24, -0.35)]);
+    set_const(&mut t9, l_forearm, 4, -0.30);
+    set_lin(&mut t9, r_arm, 5, vec![(0, 0.15), (6, 0.28), (12, 0.15), (18, 0.02), (24, 0.15)]);
+    set_const(&mut t9, r_forearm, 4, -0.38);
+    let m9 = encode_gf1_motion(bones_count, 24, &t9);
+
+    // Slot 10: Skateboard Brake / Powerslide Stop (16 frames)
+    let mut t10 = make_tracks();
+    set_const(&mut t10, Some(waist), 0, 0.0);
+    set_lin(&mut t10, Some(waist), 1, vec![(0, 13.85), (6, 13.35), (16, 13.55)]);
+    set_lin(&mut t10, Some(waist), 2, vec![(0, -0.40), (6, -1.35), (16, -1.10)]);
+    set_const(&mut t10, Some(waist), 3, 0.96);
+    set_const(&mut t10, Some(waist), 4, -0.16);
+    set_const(&mut t10, Some(waist), 5, 1.65);
+    set_const(&mut t10, spine1, 3, -0.20);
+    set_const(&mut t10, spine2, 3, -0.26);
+    set_const(&mut t10, neck, 3, -0.25);
+    set_const(&mut t10, head, 3, -0.25);
+    set_const(&mut t10, Some(lfoot), 0, 0.25);
+    set_const(&mut t10, Some(lfoot), 1, 4.10);
+    set_const(&mut t10, Some(lfoot), 2, 2.95);
+    set_const(&mut t10, Some(lfoot), 3, -0.22);
+    set_const(&mut t10, Some(lfoot), 4, -0.82);
+    set_const(&mut t10, Some(lfoot), 5, 0.24);
+    set_const(&mut t10, Some(rfoot), 0, -0.25);
+    set_const(&mut t10, Some(rfoot), 1, 3.65);
+    set_const(&mut t10, Some(rfoot), 2, -2.85);
+    set_const(&mut t10, Some(rfoot), 3, 0.52);
+    set_const(&mut t10, Some(rfoot), 4, -1.08);
+    set_const(&mut t10, Some(rfoot), 5, -0.50);
+    set_const(&mut t10, l_arm, 5, -0.18);
+    set_const(&mut t10, l_forearm, 4, -0.20);
+    set_const(&mut t10, r_arm, 5, 0.05);
+    set_const(&mut t10, r_forearm, 4, -0.25);
+    let m10 = encode_gf1_motion(bones_count, 16, &t10);
 
     let mut out = sub1.to_vec();
     for (slot, blob) in [(7usize, m7), (8, m8), (9, m9), (10, m10)] {
@@ -3734,24 +3927,45 @@ pub(crate) mod tests {
 
         let patched = patch_player_skateboard_motions(&sub1).expect("patch player skateboard motions");
         let pack = crate::pokexy_anim::parse_gf1_motion_pack(&patched).expect("valid GF1MotionPack");
-        let eval_ty = |slot: u16, bone_name: &str| -> f32 {
+        let get_chan = |slot: u16, bone_name: &str, ch: usize| -> &crate::pokexy_anim::MotCurve {
             let mot = pack.find_slot(slot).unwrap();
             let bt = mot.bones.iter().find(|b| b.name == bone_name).unwrap();
-            match bt.channels[1].as_ref().unwrap() {
+            bt.channels[ch].as_ref().unwrap()
+        };
+        let eval0 = |slot: u16, bone_name: &str, ch: usize| -> f32 {
+            match get_chan(slot, bone_name, ch) {
                 crate::pokexy_anim::MotCurve::Const(v) => *v,
-                _ => panic!("expected Const"),
+                crate::pokexy_anim::MotCurve::Linear(keys) => keys[0].1,
+                crate::pokexy_anim::MotCurve::Hermite(keys) => keys[0].1,
             }
         };
-        assert!((eval_ty(1, "Waist") - 12.0).abs() < 1e-3);
-        assert!((eval_ty(7, "Waist") - (11.9 + 2.4)).abs() < 1e-3);
-        assert!((eval_ty(7, "LFoot") - (1.66 + 2.4)).abs() < 1e-3);
-        assert!((eval_ty(7, "RFoot") - (1.66 + 2.4)).abs() < 1e-3);
-        assert!((eval_ty(8, "Waist") - (8.8 + 2.4)).abs() < 1e-3);
-        assert!((eval_ty(8, "LFoot") - (1.6 + 2.4)).abs() < 1e-3);
-        // Pushing back foot stays near ground while pushing!
-        assert!((eval_ty(8, "RFoot") - 1.9).abs() < 1e-3);
-        assert!((eval_ty(9, "LFoot") - (1.66 + 2.4)).abs() < 1e-3);
-        assert!((eval_ty(10, "RFoot") - (1.66 + 2.4)).abs() < 1e-3);
+        // Native standing idle slot 1 preserved cleanly
+        assert!((eval0(1, "Waist", 1) - 12.0).abs() < 1e-3);
+
+        // Slot 7: Skateboard Idle — sideways stance, centered feet on deck (Ty=3.95)
+        assert!((eval0(7, "Waist", 3) - 0.82).abs() < 1e-3);
+        assert!((eval0(7, "LFoot", 1) - 3.95).abs() < 1e-3);
+        assert!((eval0(7, "RFoot", 1) - 3.95).abs() < 1e-3);
+
+        // Slot 8: Skateboard Kick-Push — RFoot hits pavement (~1.68) at frame 5 while LFoot stays on board
+        assert!((eval0(8, "LFoot", 1) - 3.95).abs() < 1e-3);
+        match get_chan(8, "RFoot", 1) {
+            crate::pokexy_anim::MotCurve::Linear(keys) => {
+                assert_eq!(keys.len(), 5);
+                assert!((keys[1].0 - 5.0).abs() < 1e-3 && (keys[1].1 - 1.68).abs() < 1e-3);
+                assert!((keys[0].1 - keys[4].1).abs() < 1e-3); // clean loop closure
+            }
+            _ => panic!("expected Linear curve for Kick-Push RFoot Ty"),
+        }
+
+        // Slot 9: Skateboard Cruise / Carve — lateral sway & knee pump loop cleanly
+        assert!((eval0(9, "Waist", 3) - 0.86).abs() < 1e-3);
+        assert!((eval0(9, "LFoot", 1) - 3.95).abs() < 1e-3);
+        assert!((eval0(9, "RFoot", 1) - 3.95).abs() < 1e-3);
+
+        // Slot 10: Skateboard Brake — leans back on tail
+        assert!((eval0(10, "Waist", 4) - (-0.16)).abs() < 1e-3);
+        assert!((eval0(10, "RFoot", 1) - 3.65).abs() < 1e-3);
     }
 
     #[test]

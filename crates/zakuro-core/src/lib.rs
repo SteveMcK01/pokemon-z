@@ -1156,8 +1156,8 @@ impl System {
                 services::dsp::advance(self);
                 services::dsp::signal_semaphore(self);
             } else {
-                // Real 3DS Teak DSP frame period: 160 samples / 32,728 Hz ≈ 4,888.78 µs.
-                const DSP_FRAME_WALL: std::time::Duration = std::time::Duration::from_nanos(4_888_780);
+                // Real 3DS Teak DSP frame period: 160 / (268,111,856 / 8192) ≈ 4,888,706 ns.
+                const DSP_FRAME_WALL: std::time::Duration = std::time::Duration::from_nanos(4_888_706);
                 let now = std::time::Instant::now();
                 let mut due = *self.next_dsp_wall_tick.get_or_insert(now);
                 if now.saturating_duration_since(due) > DSP_FRAME_WALL * 6 {

@@ -73,8 +73,11 @@ pub struct DspState {
     /// the event the firmware signals, which the service keeps however many
     /// handles to it the title opens and closes.
     pub semaphore_event_object: Option<ObjectId>,
-    /// events registered for the three DSP interrupts.
+    /// events registered for the audio DSP interrupts (excluding dedicated binary-pipe AAC events).
     pub interrupt_events: Vec<ObjectId>,
+    /// events registered for the binary pipe (AAC decoder requests on channel 3).
+    #[serde(default)]
+    pub pipe_binary_events: Vec<ObjectId>,
     pub semaphore_mask: u32,
     /// what GetSemaphore reports.
     pub semaphore_value: u32,
@@ -249,12 +252,24 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         }
         // RegisterInterruptEvents(interrupt, channel, event handle)
         REGISTER_INTERRUPT_EVENTS => {
+            let interrupt = buffer.get(&mut system.memory, 1);
+            let channel = buffer.get(&mut system.memory, 2);
             let handle = buffer.get(&mut system.memory, 4);
-            // kept until the title is done, whatever it does with its handle
-            if let Some(object) = system.kernel.resolve(handle) {
-                if !system.services.dsp.interrupt_events.contains(&object) {
+            if handle == 0 {
+                if interrupt == 2 && channel == PIPE_BINARY {
+                    system.services.dsp.pipe_binary_events.clear();
+                } else {
+                    system.services.dsp.interrupt_events.clear();
+                }
+            } else if let Some(object) = system.kernel.resolve(handle) {
+                let target = if interrupt == 2 && channel == PIPE_BINARY {
+                    &mut system.services.dsp.pipe_binary_events
+                } else {
+                    &mut system.services.dsp.interrupt_events
+                };
+                if !target.contains(&object) {
                     system.kernel.objects.add_ref(object);
-                    system.services.dsp.interrupt_events.push(object);
+                    target.push(object);
                 }
             }
             buffer.reply(&mut system.memory, id, &[]);
@@ -310,7 +325,7 @@ fn write_pipe(system: &mut System, channel: u32, data: &[u8]) {
     if channel == PIPE_BINARY && !data.is_empty() {
         let answer = super::dsp_aac::answer(system, data);
         system.services.dsp.pipes[PIPE_BINARY as usize] = answer.to_vec();
-        signal_semaphore(system);
+        signal_pipe_binary(system);
         return;
     }
     if channel != PIPE_AUDIO || data.is_empty() {
@@ -387,6 +402,19 @@ pub fn signal_semaphore(system: &mut System) {
     }
 }
 
+/// signals events waiting on the DSP binary pipe (AAC decoder requests) without
+/// falsely waking the audio-frame semaphore during Fast-Forward.
+pub fn signal_pipe_binary(system: &mut System) {
+    if !system.services.dsp.pipe_binary_events.is_empty() {
+        let events = system.services.dsp.pipe_binary_events.clone();
+        for object in events {
+            system.kernel.signal_event(object);
+        }
+    } else {
+        signal_semaphore(system);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::command::*;
@@ -438,5 +466,50 @@ mod tests {
         assert_ne!(second, first, "a handle of its own");
         let object = system.kernel.resolve(second).expect("the handle names the event");
         assert_eq!(Some(object), system.services.dsp.semaphore_event_object, "the same event");
+    }
+
+    #[test]
+    fn pipe_binary_interrupt_is_isolated_from_audio_semaphore() {
+        let (mut system, buffer) = crate::services::tests::system_with_thread();
+        let sem_h = semaphore_handle(&mut system, &buffer);
+
+        let (aud_obj, aud_h) = system.kernel.create_event(ResetType::OneShot, "dsp-aud");
+        buffer.set(&mut system.memory, 0, Header::new(REGISTER_INTERRUPT_EVENTS, 2, 2).0);
+        buffer.set(&mut system.memory, 1, 2);
+        buffer.set(&mut system.memory, 2, PIPE_AUDIO);
+        buffer.set(&mut system.memory, 4, aud_h);
+        crate::services::handle_request(&mut system, crate::services::Target::service("dsp::DSP".into(), 0));
+
+        let (bin_obj, bin_h) = system.kernel.create_event(ResetType::OneShot, "dsp-bin");
+        buffer.set(&mut system.memory, 0, Header::new(REGISTER_INTERRUPT_EVENTS, 2, 2).0);
+        buffer.set(&mut system.memory, 1, 2);
+        buffer.set(&mut system.memory, 2, PIPE_BINARY);
+        buffer.set(&mut system.memory, 4, bin_h);
+        crate::services::handle_request(&mut system, crate::services::Target::service("dsp::DSP".into(), 0));
+
+        let sem_obj = system.kernel.resolve(sem_h).unwrap();
+        let is_ev_sig = |sys: &System, obj: ObjectId| {
+            matches!(
+                sys.kernel.objects.get(obj),
+                Some(crate::kernel::object::KObject::Event(ev)) if ev.signaled
+            )
+        };
+        assert!(!is_ev_sig(&system, sem_obj));
+        assert!(!is_ev_sig(&system, aud_obj));
+        assert!(!is_ev_sig(&system, bin_obj));
+
+        // AAC init command on PIPE_BINARY must only wake bin_obj, not audio semaphore/aud_obj.
+        let init_req = [1u8, 0, 0, 0];
+        write_pipe(&mut system, PIPE_BINARY, &init_req);
+        assert!(is_ev_sig(&system, bin_obj));
+        assert!(!is_ev_sig(&system, sem_obj));
+        assert!(!is_ev_sig(&system, aud_obj));
+
+        // Audio semaphore wakes sem_obj and aud_obj without spuriously re-waking bin_obj.
+        system.kernel.clear_event(bin_obj);
+        signal_semaphore(&mut system);
+        assert!(is_ev_sig(&system, sem_obj));
+        assert!(is_ev_sig(&system, aud_obj));
+        assert!(!is_ev_sig(&system, bin_obj));
     }
 }

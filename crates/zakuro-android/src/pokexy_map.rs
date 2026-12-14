@@ -2243,106 +2243,37 @@ pub fn extract_zone_map_from_garcs_full(
             }
         }
     } else {
-        // Pre-wire interior furniture & equipment sprites from GR sub[3] BM placements
+        let floor_tid = if name.contains("Pokémon Center") {
+            33u8
+        } else if name.contains("Boutique") || name.contains("Coiffure") || name.contains("Salon") {
+            36u8
+        } else if name.contains("Lab")
+            || name.contains("Power Plant")
+            || name.contains("Factory")
+            || name.contains("Lysandre")
+        {
+            42u8
+        } else if name.contains("Gym") {
+            48u8
+        } else if name.contains("House")
+            || name.contains("Home")
+            || name.contains("Villa")
+            || name.contains("School")
+            || name.contains("Hotel")
+            || name.contains("Café")
+            || name.contains("Cafe")
+            || name.contains("Restaurant")
+        {
+            35u8
+        } else {
+            41u8
+        };
+
+        // 1. Place explicit interior BM furniture first & clear raw tile 25/26 cells under each footprint
         if name.contains("Boutique") {
             for point in &mut npcs {
                 if matches!(point.kind, "Sign" | "Billboard") && point.script == 10708 {
                     point.kind = "Furn:Display";
-                }
-            }
-        }
-        if name.contains("Pokémon Center") {
-            let mut visited = vec![false; gw * gh];
-            let mut clusters: Vec<(f32, f32, f32, f32)> = Vec::new();
-            let mut queue = Vec::new();
-            for sy in 0..gh {
-                for sx in 0..gw {
-                    let start = sy * gw + sx;
-                    if visited[start] || grid[start] != 25 {
-                        continue;
-                    }
-                    visited[start] = true;
-                    queue.clear();
-                    queue.push((sx, sy));
-                    let mut head = 0usize;
-                    let (mut min_cx, mut max_cx, mut min_cy, mut max_cy) = (sx, sx, sy, sy);
-                    while head < queue.len() {
-                        let (cx, cy) = queue[head];
-                        head += 1;
-                        min_cx = min_cx.min(cx);
-                        max_cx = max_cx.max(cx);
-                        min_cy = min_cy.min(cy);
-                        max_cy = max_cy.max(cy);
-                        for (nx, ny) in [
-                            (cx.wrapping_sub(1), cy),
-                            (cx + 1, cy),
-                            (cx, cy.wrapping_sub(1)),
-                            (cx, cy + 1),
-                        ] {
-                            if nx < gw && ny < gh {
-                                let nidx = ny * gw + nx;
-                                if !visited[nidx] && grid[nidx] == 25 {
-                                    visited[nidx] = true;
-                                    queue.push((nx, ny));
-                                }
-                            }
-                        }
-                    }
-                    if queue.len() >= 3 {
-                        for &(fx, fy) in &queue {
-                            grid[fy * gw + fx] = 33;
-                        }
-                        let cx_f = base_tile_x as f32 + (min_cx + max_cx) as f32 * 0.5;
-                        let cy_f = base_tile_y as f32 + (min_cy + max_cy) as f32 * 0.5;
-                        let cw = (max_cx - min_cx + 1) as f32;
-                        let ch = (max_cy - min_cy + 1) as f32;
-                        clusters.push((cx_f, cy_f, cw, ch));
-                    }
-                }
-            }
-            if !clusters.is_empty() {
-                let (ref_x, ref_y) = warps
-                    .first()
-                    .map(|w| (w.x, w.y - 6.0))
-                    .unwrap_or((base_tile_x as f32 + (gw as f32) * 0.5, base_tile_y as f32 + (gh as f32) * 0.5));
-                let mut heal_idx = 0usize;
-                let mut best_d2 = f32::MAX;
-                for (ci, &(cx_f, cy_f, _, _)) in clusters.iter().enumerate() {
-                    let dx = cx_f - ref_x;
-                    let dy = cy_f - ref_y;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        heal_idx = ci;
-                    }
-                }
-                for (ci, (cx_f, cy_f, cw, ch)) in clusters.into_iter().enumerate() {
-                    let kind = if ci == heal_idx {
-                        "Furn:HealCounter"
-                    } else {
-                        "Furn:MartCounter"
-                    };
-                    if ci == heal_idx {
-                        let med_x = ((cx_f.round() as isize) - base_tile_x as isize)
-                            .clamp(0, gw as isize - 1) as usize;
-                        let med_y = (((cy_f + 3.5).round() as isize) - base_tile_y as isize)
-                            .clamp(0, gh as isize - 1) as usize;
-                        if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
-                            grid[med_y * gw + med_x] = 34;
-                        }
-                    }
-                    npcs.push(MapPoint {
-                        x: cx_f.round().clamp(0.0, 65535.0) as u16,
-                        y: cy_f.round().clamp(0.0, 65535.0) as u16,
-                        script: 0,
-                        model: 0,
-                        kind,
-                        fx: cx_f,
-                        fy: cy_f,
-                        rot: 0,
-                        w: cw,
-                        h: ch,
-                    });
                 }
             }
         }
@@ -2365,24 +2296,6 @@ pub fn extract_zone_map_from_garcs_full(
             {
                 let rx = bm.tx.round().max(0.0) as u16;
                 let ry = bm.tz.round().max(0.0) as u16;
-                if fkind == "Furn:HealCounter" {
-                    let gx0 = (tx - base_tile_x as isize - 2).max(0) as usize;
-                    let gx1 = (tx - base_tile_x as isize + 2).min(gw as isize - 1) as usize;
-                    let gy0 = (ty - base_tile_y as isize - 1).max(0) as usize;
-                    let gy1 = (ty - base_tile_y as isize + 1).min(gh as isize - 1) as usize;
-                    for gy in gy0..=gy1 {
-                        for gx in gx0..=gx1 {
-                            if grid[gy * gw + gx] == 25 {
-                                grid[gy * gw + gx] = 33;
-                            }
-                        }
-                    }
-                    let med_x = (tx - base_tile_x as isize).clamp(0, gw as isize - 1) as usize;
-                    let med_y = (ty - base_tile_y as isize + 4).clamp(0, gh as isize - 1) as usize;
-                    if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
-                        grid[med_y * gw + med_x] = 34;
-                    }
-                }
                 let (fw, fh) = meta
                     .map(|m| {
                         rotated_footprint(
@@ -2394,6 +2307,26 @@ pub fn extract_zone_map_from_garcs_full(
                         )
                     })
                     .unwrap_or((0.0, 0.0));
+                let rad_x = ((fw * 0.5).ceil() as isize).clamp(1, 3);
+                let rad_y = ((fh * 0.5).ceil() as isize).clamp(1, 3);
+                let gx0 = (tx - base_tile_x as isize - rad_x).max(0) as usize;
+                let gx1 = (tx - base_tile_x as isize + rad_x).min(gw as isize - 1) as usize;
+                let gy0 = (ty - base_tile_y as isize - rad_y).max(0) as usize;
+                let gy1 = (ty - base_tile_y as isize + rad_y).min(gh as isize - 1) as usize;
+                for gy in gy0..=gy1 {
+                    for gx in gx0..=gx1 {
+                        if matches!(grid[gy * gw + gx], 25 | 26) {
+                            grid[gy * gw + gx] = floor_tid;
+                        }
+                    }
+                }
+                if fkind == "Furn:HealCounter" {
+                    let med_x = (tx - base_tile_x as isize).clamp(0, gw as isize - 1) as usize;
+                    let med_y = (ty - base_tile_y as isize + 4).clamp(0, gh as isize - 1) as usize;
+                    if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
+                        grid[med_y * gw + med_x] = 34;
+                    }
+                }
                 npcs.push(MapPoint {
                     x: rx,
                     y: ry,
@@ -2407,6 +2340,187 @@ pub fn extract_zone_map_from_garcs_full(
                     h: fh,
                 });
             }
+        }
+
+        // 2. Cluster connected tile-25 fixtures across all indoor zones (counters/tables/desks)
+        let cluster_grid_tiles =
+            |grid: &mut [u8], target_tid: u8| -> Vec<(usize, f32, f32, f32, f32, bool)> {
+                let mut visited = vec![false; gw * gh];
+                let mut clusters = Vec::new();
+                let mut queue = Vec::new();
+                for sy in 0..gh {
+                    for sx in 0..gw {
+                        let start = sy * gw + sx;
+                        if visited[start] || grid[start] != target_tid {
+                            continue;
+                        }
+                        visited[start] = true;
+                        queue.clear();
+                        queue.push((sx, sy));
+                        let mut head = 0usize;
+                        let (mut min_cx, mut max_cx, mut min_cy, mut max_cy) = (sx, sx, sy, sy);
+                        let mut has_north_wall = false;
+                        while head < queue.len() {
+                            let (cx, cy) = queue[head];
+                            head += 1;
+                            min_cx = min_cx.min(cx);
+                            max_cx = max_cx.max(cx);
+                            min_cy = min_cy.min(cy);
+                            max_cy = max_cy.max(cy);
+                            if cy > 0 && grid[(cy - 1) * gw + cx] == 2 {
+                                has_north_wall = true;
+                            }
+                            for (nx, ny) in [
+                                (cx.wrapping_sub(1), cy),
+                                (cx + 1, cy),
+                                (cx, cy.wrapping_sub(1)),
+                                (cx, cy + 1),
+                            ] {
+                                if nx < gw && ny < gh {
+                                    let nidx = ny * gw + nx;
+                                    if !visited[nidx] && grid[nidx] == target_tid {
+                                        visited[nidx] = true;
+                                        queue.push((nx, ny));
+                                    }
+                                }
+                            }
+                        }
+                        if queue.len() >= 2 {
+                            for &(fx, fy) in &queue {
+                                grid[fy * gw + fx] = floor_tid;
+                            }
+                            let cx_f = base_tile_x as f32 + (min_cx + max_cx) as f32 * 0.5;
+                            let cy_f = base_tile_y as f32 + (min_cy + max_cy) as f32 * 0.5;
+                            let cw = (max_cx - min_cx + 1) as f32;
+                            let ch = (max_cy - min_cy + 1) as f32;
+                            clusters.push((queue.len(), cx_f, cy_f, cw, ch, has_north_wall));
+                        }
+                    }
+                }
+                clusters
+            };
+
+        let clusters_25 = cluster_grid_tiles(&mut grid, 25);
+        if !clusters_25.is_empty() {
+            let mut heal_idx: Option<usize> = None;
+            let mut mart_idx: Option<usize> = None;
+            if name.contains("Pokémon Center") {
+                let (ref_x, ref_y) = warps
+                    .first()
+                    .map(|w| (w.x, w.y - 6.0))
+                    .unwrap_or((
+                        base_tile_x as f32 + (gw as f32) * 0.5,
+                        base_tile_y as f32 + (gh as f32) * 0.5,
+                    ));
+                let mut best_d2 = f32::MAX;
+                for (ci, &(cnt, cx_f, cy_f, _, _, _)) in clusters_25.iter().enumerate() {
+                    if cnt >= 3 {
+                        let d2 = (cx_f - ref_x).powi(2) + (cy_f - ref_y).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            heal_idx = Some(ci);
+                        }
+                    }
+                }
+                let mut best_mart = f32::NEG_INFINITY;
+                for (ci, &(cnt, cx_f, cy_f, _, _, _)) in clusters_25.iter().enumerate() {
+                    if Some(ci) != heal_idx && cnt >= 3 {
+                        let score = cx_f - cy_f;
+                        if score > best_mart {
+                            best_mart = score;
+                            mart_idx = Some(ci);
+                        }
+                    }
+                }
+            } else if name.contains("Boutique") {
+                let mut north_y = f32::MAX;
+                for (ci, &(_, _, cy_f, cw, _, _)) in clusters_25.iter().enumerate() {
+                    if cw >= 2.5 && cy_f < north_y {
+                        north_y = cy_f;
+                        mart_idx = Some(ci);
+                    }
+                }
+            }
+            for (ci, (_cnt, cx_f, cy_f, cw, ch, has_north_wall)) in
+                clusters_25.into_iter().enumerate()
+            {
+                let kind = if name.contains("Pokémon Center") {
+                    if Some(ci) == heal_idx {
+                        let med_x = ((cx_f.round() as isize) - base_tile_x as isize)
+                            .clamp(0, gw as isize - 1) as usize;
+                        let med_y = (((cy_f + 3.5).round() as isize) - base_tile_y as isize)
+                            .clamp(0, gh as isize - 1) as usize;
+                        if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
+                            grid[med_y * gw + med_x] = 34;
+                        }
+                        "Furn:HealCounter"
+                    } else if Some(ci) == mart_idx {
+                        "Furn:MartCounter"
+                    } else {
+                        "Furn:Table"
+                    }
+                } else if name.contains("Boutique") {
+                    if Some(ci) == mart_idx {
+                        "Furn:MartCounter"
+                    } else {
+                        "Furn:Display"
+                    }
+                } else if name.contains("School") {
+                    "Furn:Desk"
+                } else if name.contains("Lab")
+                    || name.contains("Lysandre")
+                    || name.contains("Factory")
+                {
+                    "Furn:LabMachine"
+                } else if name.contains("Café")
+                    || name.contains("Cafe")
+                    || name.contains("Restaurant")
+                {
+                    "Furn:CafeTable"
+                } else if ch <= 1.1 && has_north_wall {
+                    "Furn:Bookshelf"
+                } else {
+                    "Furn:Table"
+                };
+                npcs.push(MapPoint {
+                    x: cx_f.round().clamp(0.0, 65535.0) as u16,
+                    y: cy_f.round().clamp(0.0, 65535.0) as u16,
+                    script: 0,
+                    model: 0,
+                    kind,
+                    fx: cx_f,
+                    fy: cy_f,
+                    rot: 0,
+                    w: cw,
+                    h: ch,
+                });
+            }
+        }
+
+        // 3. Cluster connected tile-26 seating cells across all indoor zones -> Benches / Sofas
+        let seat_kind = if name.contains("Pokémon Center")
+            || name.contains("Gym")
+            || name.contains("Lab")
+            || name.contains("Gate")
+            || name.contains("Station")
+        {
+            "Furn:Bench"
+        } else {
+            "Furn:Sofa"
+        };
+        for (_cnt, cx_f, cy_f, cw, ch, _) in cluster_grid_tiles(&mut grid, 26) {
+            npcs.push(MapPoint {
+                x: cx_f.round().clamp(0.0, 65535.0) as u16,
+                y: cy_f.round().clamp(0.0, 65535.0) as u16,
+                script: 0,
+                model: 0,
+                kind: seat_kind,
+                fx: cx_f,
+                fy: cy_f,
+                rot: 0,
+                w: cw,
+                h: ch,
+            });
         }
     }
 
@@ -3086,5 +3200,69 @@ mod tests {
         assert_eq!(classify_bm_names(" c01_bm_benchmatome "), (None, None, false));
         assert_eq!(classify_bm_names(" t02_bm_gaitohmatomes "), (None, None, false));
         assert_eq!(classify_bm_names(" room_bed01 "), (None, Some("Furn:Bed"), false));
+    }
+
+    #[test]
+    fn clusters_indoor_tile_25_and_26_and_skips_pokecenter_mart_confusion() {
+        // Synthetic 40x40 Pokémon Center room:
+        // - Top-left 4x1 tile 25 counter (heal counter near warp (8, 12))
+        // - Top-right 3x2 tile 25 counter (mart counter maximizing cx - cy)
+        // - Left 2x1 tile 25 table (small cluster -> Furn:Table, not MartCounter!)
+        // - Right 1x3 tile 26 waiting bench (-> single Furn:Bench)
+        let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        for y in 0..40usize {
+            for x in 0..40usize {
+                let b = if y == 5 && (6..=9).contains(&x) {
+                    [0x21, 0x00, 0x00, 0xD4] // Heal counter (4 cells)
+                } else if (2..=3).contains(&y) && (12..=14).contains(&x) {
+                    [0x21, 0x00, 0x00, 0xD4] // Mart counter (6 cells)
+                } else if y == 9 && (2..=3).contains(&x) {
+                    [0x21, 0x00, 0x00, 0xD4] // Small lounge table (2 cells)
+                } else if (9..=11).contains(&y) && x == 14 {
+                    [0x21, 0x00, 0x00, 0xEA] // Waiting bench (3 cells of tile 26)
+                } else if y == 0 || x == 0 || x >= 15 || y >= 15 {
+                    [0x21, 0x00, 0x00, 0x01]
+                } else {
+                    [0x20, 0x00, 0x00, 0x00]
+                };
+                gr0.extend_from_slice(&b);
+            }
+        }
+        let map_gr = build_test_garc(&[&pack_mini(*b"GR", &[&gr0])]);
+        let mut mm0 = vec![0u8; 10];
+        mm0[4..6].copy_from_slice(&1u16.to_le_bytes());
+        mm0[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let map_matrix = build_test_garc(&[&pack_mini(*b"MM", &[&mm0])]);
+
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        ent.extend_from_slice(&[0, 0, 1, 0]);
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        let mut rec = [0u8; 0x18];
+        rec[0..2].copy_from_slice(&1u16.to_le_bytes());
+        rec[8..10].copy_from_slice(&((8 * 18i16).to_le_bytes()));
+        rec[0x0C..0x0E].copy_from_slice(&((12 * 18i16).to_le_bytes()));
+        rec[0x0E..0x10].copy_from_slice(&1i16.to_le_bytes());
+        rec[0x10..0x12].copy_from_slice(&1i16.to_le_bytes());
+        ent.extend_from_slice(&rec);
+
+        let mut zd0 = [0u8; 0x38];
+        zd0[0] = 3; // indoor (matrix_id = 0)
+        let zo0 = pack_mini(*b"ZO", &[&zd0, &ent]);
+        let encdata = build_test_garc(&[&zo0, &zd0]);
+        let names = vec!["Santalune City — Pokémon Center".to_owned(), "City".to_owned()];
+
+        let snap = extract_zone_map_from_garcs_centered(0, &encdata, &map_matrix, &map_gr, &names, None)
+            .expect("extract pokecenter");
+
+        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:HealCounter").count(), 1);
+        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:MartCounter").count(), 1);
+        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:Table").count(), 1);
+        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:Bench").count(), 1);
+        // Raw tile 25/26 cleared to ice-white floor (33)
+        assert_eq!(snap.tile_at(6, 5), 33);
+        assert_eq!(snap.tile_at(14, 10), 33);
     }
 }

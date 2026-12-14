@@ -287,6 +287,19 @@ final class PokeZMapView extends View {
         c.drawBitmap(bmp, src, tmpRect, p);
     }
 
+    private void drawAtlasCellFit(Canvas c, Bitmap bmp, int cols, int rows, int col, int row,
+            float cx, float botY, float maxW, float maxH, Paint p) {
+        if (bmp == null) return;
+        Rect src = getTightCellRect(bmp, cols, rows, col, row);
+        float sw = Math.max(1f, src.width());
+        float sh = Math.max(1f, src.height());
+        float scale = Math.min(maxW / sw, maxH / sh);
+        float drawW = sw * scale;
+        float drawH = sh * scale;
+        tmpRect.set(cx - drawW * 0.5f, botY - drawH, cx + drawW * 0.5f, botY);
+        c.drawBitmap(bmp, src, tmpRect, p);
+    }
+
     private void drawAtlasCell(Canvas c, Bitmap bmp, int cols, int rows, int col, int row,
             float l, float t, float r, float b, int insetPx, Paint p) {
         if (bmp == null) return;
@@ -615,6 +628,24 @@ final class PokeZMapView extends View {
                 || isTownWalkableTile(tileAtGrid(x, y + 1));
     }
 
+    private boolean isBarrierTile(int x, int y, int group) {
+        int t = tileAtGrid(x, y);
+        if (group == 28) {
+            return t == 28 || (t == 2 && zoneBiome == BIOME_TOWN && isTownBorderWall(x, y));
+        }
+        return t == group;
+    }
+
+    private boolean isVerticalBarrier(int x, int y, int group) {
+        int hConn = (isBarrierTile(x - 1, y, group) ? 1 : 0) + (isBarrierTile(x + 1, y, group) ? 1 : 0);
+        int vConn = (isBarrierTile(x, y - 1, group) ? 1 : 0) + (isBarrierTile(x, y + 1, group) ? 1 : 0);
+        if (vConn > hConn) return true;
+        if (hConn > vConn) return false;
+        boolean walkLR = isTownWalkableTile(tileAtGrid(x - 1, y)) || isTownWalkableTile(tileAtGrid(x + 1, y));
+        boolean walkUD = isTownWalkableTile(tileAtGrid(x, y - 1)) || isTownWalkableTile(tileAtGrid(x, y + 1));
+        return walkLR && !walkUD;
+    }
+
     private boolean isTownEdgeGrass(int x, int y) {
         if (zoneBiome != BIOME_TOWN) return false;
         boolean wWall = tileAtGrid(x - 1, y) == 2;
@@ -686,17 +717,18 @@ final class PokeZMapView extends View {
             default: break;
         }
         if (footW > 0.6f && footH > 0.6f) {
-            float targetW = Math.max(z * 0.85f, Math.min(z * 5.5f, footW * z));
-            float targetH = Math.max(z * 0.85f, Math.min(z * 5.5f, footH * z));
-            w = w * 0.45f + targetW * 0.55f;
-            h = h * 0.45f + targetH * 0.55f;
+            float major = Math.max(footW, footH);
+            float baseMajor = Math.max(1.1f, Math.max(w, h) / z);
+            float mult = Math.max(0.82f, Math.min(1.45f, major / baseMajor));
+            w *= mult;
+            h *= mult;
         }
         if (sheet != null) {
             if (rot != 0 && "Furn:WarpPad".equals(kind)) {
                 float cwDeg = (360 - (rot % 360)) % 360;
                 canvas.save();
                 canvas.rotate(cwDeg, px, py);
-                drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, py + h * 0.5f, w, h, true, spritePaint);
+                drawAtlasCellFit(canvas, sheet, cols, rows, col, row, px, py + h * 0.5f, w, h, spritePaint);
                 canvas.restore();
             } else {
                 float botY = py + h * 0.42f;
@@ -704,10 +736,10 @@ final class PokeZMapView extends View {
                 if (flipX) {
                     canvas.save();
                     canvas.scale(-1f, 1f, px, py);
-                    drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+                    drawAtlasCellFit(canvas, sheet, cols, rows, col, row, px, botY, w, h, spritePaint);
                     canvas.restore();
                 } else {
-                    drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+                    drawAtlasCellFit(canvas, sheet, cols, rows, col, row, px, botY, w, h, spritePaint);
                 }
             }
             return;
@@ -886,13 +918,21 @@ final class PokeZMapView extends View {
                         float cw = r - l;
                         float ch = b - t;
                         if (tid == 25) {
-                            int pc = isSchoolIndoor ? 3 : 2;
-                            int pr = isSchoolIndoor ? 3 : 0;
-                            drawAtlasCellTight(canvas, bmpInteriorPropsA, 4, 4, pc, pr,
-                                    (l + r) * 0.5f, b - ch * 0.04f, cw * 1.08f, ch * 1.05f, true, spritePaint);
+                            if (bmpInteriorPropsB != null && (isWoodIndoor || isBoutiqueIndoor)) {
+                                drawAtlasCellFit(canvas, bmpInteriorPropsB, 4, 3, 2, 0,
+                                        (l + r) * 0.5f, b - ch * 0.04f, cw * 1.15f, ch * 1.18f, spritePaint);
+                            } else {
+                                drawAtlasCellFit(canvas, bmpInteriorPropsA, 4, 4, 3, 3,
+                                        (l + r) * 0.5f, b - ch * 0.04f, cw * 1.15f, ch * 1.15f, spritePaint);
+                            }
                         } else {
-                            drawAtlasCellTight(canvas, bmpInteriorPropsA, 4, 4, 2, 3,
-                                    (l + r) * 0.5f, b - ch * 0.05f, cw * 0.88f, ch * 1.15f, true, spritePaint);
+                            if (bmpInteriorPropsB != null && (isWoodIndoor || isBoutiqueIndoor)) {
+                                drawAtlasCellFit(canvas, bmpInteriorPropsB, 4, 3, 1, 0,
+                                        (l + r) * 0.5f, b - ch * 0.05f, cw * 1.05f, ch * 1.22f, spritePaint);
+                            } else {
+                                drawAtlasCellFit(canvas, bmpInteriorPropsA, 4, 4, 2, 3,
+                                        (l + r) * 0.5f, b - ch * 0.05f, cw * 1.05f, ch * 1.22f, spritePaint);
+                            }
                         }
                     } else {
                         float pad = (tid == 26) ? (r - l) * 0.22f : (r - l) * 0.10f;
@@ -911,6 +951,7 @@ final class PokeZMapView extends View {
                 case 28:
                     if (bmpTerrainC != null) {
                         sheet = bmpTerrainC; col = 1; row = 0; // Low Stone & Brick Wall (BCH)
+                        if (isVerticalBarrier(x, y, 28)) rotDeg = 90f;
                     } else {
                         col = 2; row = 0; quadrant = true;
                     }
@@ -926,6 +967,7 @@ final class PokeZMapView extends View {
                 case 30:
                     if (bmpTerrainC != null) {
                         sheet = bmpTerrainC; col = 2; row = 0; // Teal Wrought-Iron Fence (BCH)
+                        if (isVerticalBarrier(x, y, 30)) rotDeg = 90f;
                     } else {
                         col = 2; row = 0; quadrant = true;
                     }
@@ -1003,6 +1045,7 @@ final class PokeZMapView extends View {
                         quadrant = true;
                     } else if (zoneBiome == BIOME_TOWN && bmpTerrainC != null && isTownBorderWall(x, y)) {
                         sheet = bmpTerrainC; col = 1; row = 0; // Low stone & brick perimeter wall
+                        if (isVerticalBarrier(x, y, 28)) rotDeg = 90f;
                     } else {
                         col = 2; row = 0; // Dense lush trees
                         quadrant = true;
@@ -1182,7 +1225,8 @@ final class PokeZMapView extends View {
                 float b = t + zoom + 0.6f;
                 drawTerrainTile(canvas, x, y, tid, l, t, r, b);
 
-                if (tid == 2 && y + 1 < mapH && (tiles[(y + 1) * mapW + x] & 0xFF) != 2) {
+                int sTid = y + 1 < mapH ? (tiles[(y + 1) * mapW + x] & 0xFF) : 0;
+                if (tid == 2 && sTid != 2 && sTid != 28 && sTid != 30) {
                     fillPaint.setColor(0x48000000);
                     canvas.drawRect(l, b - 0.5f, r, b + Math.max(2f, zoom * 0.16f), fillPaint);
                 } else if (tid == 8 && y > 0 && (tiles[(y - 1) * mapW + x] & 0xFF) != 8) {
