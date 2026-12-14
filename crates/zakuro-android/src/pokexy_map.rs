@@ -881,22 +881,24 @@ fn classify_bm_names(names_lower: &str) -> (Option<&'static str>, Option<&'stati
             "school",
         ]);
 
-    let outdoor_kind = if contains_any(&["lamp", "gaitou", "gaitoh"]) {
+    let outdoor_kind = if contains_any(&["gymstatue", "sekizou", "statue"]) {
+        Some("GymStatue")
+    } else if is_building {
+        None
+    } else if contains_any(&["lamp", "gaitou", "gaitoh"]) {
         Some("LampPost")
     } else if contains_any(&["hunsui", "fountain", "funsui"]) {
         Some("Fountain")
     } else if contains_any(&["murekanban", "kanban", "mapstand"]) {
         Some("Billboard")
     } else if contains_any(&["placesign", "roadsign"])
-        || (names_lower.contains("sign") && !is_building && !names_lower.contains("signb"))
+        || (names_lower.contains("sign") && !names_lower.contains("signb"))
     {
         Some("Sign")
     } else if contains_any(&["stbench", "bench"]) {
         Some("Bench")
-    } else if contains_any(&["tableset", "cafe_table"]) {
+    } else if contains_any(&["bm_tableset", "cafe_table"]) {
         Some("CafeTable")
-    } else if contains_any(&["gymstatue", "sekizou", "statue"]) {
-        Some("GymStatue")
     } else {
         None
     };
@@ -1405,7 +1407,7 @@ fn rasterize_bch_mesh_slice(
         (4.5, 4.5),
     ];
     const SAMPLE_WEIGHTS: [u8; 5] = [2, 1, 1, 1, 1];
-    const EDGE_THRESH_SQ: f32 = 9.5 * 9.5;
+    const EDGE_THRESH_SQ: f32 = 7.0 * 7.0;
 
     let mut sample_best = vec![[(0u8, 0u8); 5]; 40 * 40]; // (priority, tile_id) per tile sub-sample
     let mut wall_best = vec![(0u8, 0u8); 40 * 40]; // (priority, tile_id) for barriers
@@ -1438,11 +1440,10 @@ fn rasterize_bch_mesh_slice(
             let maxx = p0[0].max(p1[0]).max(p2[0]);
             let minz = p0[2].min(p1[2]).min(p2[2]);
             let maxz = p0[2].max(p1[2]).max(p2[2]);
-            let pad = if wall_cls.is_some() { 0.5f32 } else { 0.0f32 };
-            let tx0 = (((minx - pad + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
-            let tx1 = (((maxx + pad + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
-            let tz0 = (((minz - pad + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
-            let tz1 = (((maxz + pad + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+            let tx0 = (((minx + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let tx1 = (((maxx + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+            let tz0 = (((minz + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let tz1 = (((maxz + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
 
             let cent_x = (p0[0] + p1[0] + p2[0]) / 3.0;
             let cent_z = (p0[2] + p1[2] + p2[2]) / 3.0;
@@ -2044,6 +2045,58 @@ pub fn extract_zone_map_from_garcs_full(
                 }
             }
         }
+
+        // Trim the square 10x10 alpha-masked fountain plaza decal corners so the plaza matches the round radial basin
+        let fountain_centers: Vec<(f32, f32)> = npcs
+            .iter()
+            .filter(|n| n.kind == "Fountain")
+            .map(|n| (n.fx, n.fy))
+            .collect();
+        if !fountain_centers.is_empty() {
+            let snap_mosaic = grid.clone();
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    if snap_mosaic[gy * gw + gx] != 23 {
+                        continue;
+                    }
+                    let wx = base_tile_x as f32 + gx as f32;
+                    let wy = base_tile_y as f32 + gy as f32;
+                    let min_d2 = fountain_centers
+                        .iter()
+                        .map(|&(fx, fy)| (wx - fx) * (wx - fx) + (wy - fy) * (wy - fy))
+                        .fold(f32::MAX, f32::min);
+                    if min_d2 > 4.65 * 4.65 && min_d2 <= 7.5 * 7.5 {
+                        let mut c_brick = 0u8;
+                        let mut c_grass = 0u8;
+                        let mut c_dirt = 0u8;
+                        for (nx, ny) in [
+                            (gx.wrapping_sub(1), gy),
+                            (gx + 1, gy),
+                            (gx, gy.wrapping_sub(1)),
+                            (gx, gy + 1),
+                        ] {
+                            if nx < gw && ny < gh {
+                                match snap_mosaic[ny * gw + nx] {
+                                    31 => c_brick += 1,
+                                    27 => c_grass += 1,
+                                    32 => c_dirt += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if c_grass > 0 || c_brick > 0 || c_dirt > 0 {
+                            grid[gy * gw + gx] = if c_brick >= c_grass && c_brick >= c_dirt {
+                                31
+                            } else if c_dirt > c_grass {
+                                32
+                            } else {
+                                27
+                            };
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let bm_meta = bm_garc.map(bm_meta_table);
@@ -2129,11 +2182,26 @@ pub fn extract_zone_map_from_garcs_full(
                 bound_r = cx + 2.0;
             }
 
-            let y_wall = wy.floor() as isize - base_tile_y as isize - 1;
+            let mut y_wall = wy.floor() as isize - base_tile_y as isize - 1;
             let cx_local = cx - base_tile_x as f32;
             let min_tx = (bound_l.floor() as isize - base_tile_x as isize).max(0);
             let max_tx = ((bound_r.ceil() as isize - 1) - base_tile_x as isize).min(gw as isize - 1);
             let start_tx = (cx_local.floor() as isize).clamp(0, gw as isize - 1);
+
+            // Detect recessed doorways (e.g. Santalune Gym) whose door sits 1 tile inside the front facade row
+            let y_door_front = y_wall + 2;
+            if y_door_front >= 0
+                && y_door_front + 1 < gh as isize
+                && start_tx > 0
+                && start_tx + 1 < gw as isize
+                && is_walkable_street(grid[(y_door_front as usize) * gw + (start_tx as usize)])
+                && is_wall_tile(grid[(y_door_front as usize) * gw + ((start_tx - 1) as usize)])
+                && is_wall_tile(grid[(y_door_front as usize) * gw + ((start_tx + 1) as usize)])
+                && is_walkable_street(grid[((y_door_front + 1) as usize) * gw + (start_tx as usize)])
+            {
+                y_wall += 1;
+                warps[i].y += 1.0;
+            }
 
             let is_col_valid = |tx: isize| -> bool {
                 if tx < 0 || tx >= gw as isize || y_wall < 1 || y_wall >= gh as isize {
@@ -2235,24 +2303,19 @@ pub fn extract_zone_map_from_garcs_full(
                 .filter(|n| n.kind == "CafeTable")
                 .map(|n| (n.x as isize, n.y as isize))
                 .collect();
-            let signs_and_cafes: Vec<(isize, isize)> = npcs
-                .iter()
-                .filter(|n| matches!(n.kind, "Sign" | "CafeTable"))
-                .map(|n| (n.x as isize, n.y as isize))
-                .collect();
 
             for y in 4..gh.saturating_sub(1) {
                 let mut x = 0usize;
                 while x < gw {
                     let is_run_col = |cx_loc: usize| -> bool {
                         let idx = y * gw + cx_loc;
-                        is_wall_tile(grid[idx])
+                        grid[idx] == 2
                             && !covered[idx]
                             && is_walkable_street(grid[(y + 1) * gw + cx_loc])
-                            && (grid[(y - 1) * gw + cx_loc] == 0 || is_wall_tile(grid[(y - 1) * gw + cx_loc]))
+                            && matches!(grid[(y - 1) * gw + cx_loc], 0 | 2)
                             && !covered[(y - 1) * gw + cx_loc]
-                            && (grid[(y - 2) * gw + cx_loc] == 0 || is_wall_tile(grid[(y - 2) * gw + cx_loc]))
-                            && (grid[(y - 3) * gw + cx_loc] == 0 || is_wall_tile(grid[(y - 3) * gw + cx_loc]))
+                            && matches!(grid[(y - 2) * gw + cx_loc], 0 | 2)
+                            && matches!(grid[(y - 3) * gw + cx_loc], 0 | 2)
                     };
                     if !is_run_col(x) {
                         x += 1;
@@ -2281,13 +2344,17 @@ pub fn extract_zone_map_from_garcs_full(
                     let top_bounded = top_street_cols * 2 >= len;
                     let attached = (x0 > 0 && covered[y * gw + x0 - 1])
                         || (x1 + 1 < gw && covered[y * gw + x1 + 1]);
-                    let wx0 = base_tile_x as isize + x0 as isize;
-                    let wx1 = base_tile_x as isize + x1 as isize;
+                    let mut touches_barrier = false;
+                    'barrier_scan: for by in y.saturating_sub(1)..=(y + 1).min(gh - 1) {
+                        for bx in x0.saturating_sub(1)..=(x1 + 1).min(gw - 1) {
+                            if matches!(grid[by * gw + bx], 28 | 29 | 30) {
+                                touches_barrier = true;
+                                break 'barrier_scan;
+                            }
+                        }
+                    }
                     let wy_world = base_tile_y as isize + y as isize;
-                    let has_nearby_prop = signs_and_cafes.iter().any(|&(px, py)| {
-                        px >= wx0 - 3 && px <= wx1 + 3 && py >= wy_world - 1 && py <= wy_world + 3
-                    });
-                    if !top_bounded && !attached && !has_nearby_prop {
+                    if !top_bounded && !(attached && !touches_barrier) {
                         continue;
                     }
 
@@ -2472,8 +2539,14 @@ pub fn extract_zone_map_from_garcs_full(
                         )
                     })
                     .unwrap_or((0.0, 0.0));
-                let rad_x = ((fw * 0.5).ceil() as isize).clamp(1, 3);
-                let rad_y = ((fh * 0.5).ceil() as isize).clamp(1, 3);
+                let (rad_x, rad_y) = if fkind == "Furn:PC" {
+                    (0isize, 0isize)
+                } else {
+                    (
+                        ((fw * 0.5).ceil() as isize).clamp(1, 3),
+                        ((fh * 0.5).ceil() as isize).clamp(1, 3),
+                    )
+                };
                 let gx0 = (tx - base_tile_x as isize - rad_x).max(0) as usize;
                 let gx1 = (tx - base_tile_x as isize + rad_x).min(gw as isize - 1) as usize;
                 let gy0 = (ty - base_tile_y as isize - rad_y).max(0) as usize;
@@ -2510,7 +2583,7 @@ pub fn extract_zone_map_from_garcs_full(
         // 2. Cluster connected tile-25 fixtures across all indoor zones (counters/tables/desks)
         // wall_mask bits: 1 = North, 2 = South, 4 = West, 8 = East
         let cluster_grid_tiles =
-            |grid: &mut [u8], target_tid: u8| -> Vec<(usize, f32, f32, f32, f32, u8)> {
+            |grid: &mut [u8], target_tid: u8, diag: bool| -> Vec<(usize, f32, f32, f32, f32, u8)> {
                 let mut visited = vec![false; gw * gh];
                 let mut clusters = Vec::new();
                 let mut queue = Vec::new();
@@ -2546,12 +2619,18 @@ pub fn extract_zone_map_from_garcs_full(
                             if cx + 1 < gw && is_wall(cx + 1, cy) {
                                 wall_mask |= 8;
                             }
-                            for (nx, ny) in [
+                            let nbrs = [
                                 (cx.wrapping_sub(1), cy),
                                 (cx + 1, cy),
                                 (cx, cy.wrapping_sub(1)),
                                 (cx, cy + 1),
-                            ] {
+                                (cx.wrapping_sub(1), cy.wrapping_sub(1)),
+                                (cx + 1, cy.wrapping_sub(1)),
+                                (cx.wrapping_sub(1), cy + 1),
+                                (cx + 1, cy + 1),
+                            ];
+                            let n_count = if diag { 8 } else { 4 };
+                            for &(nx, ny) in &nbrs[..n_count] {
                                 if nx < gw && ny < gh {
                                     let nidx = ny * gw + nx;
                                     if !visited[nidx] && grid[nidx] == target_tid {
@@ -2576,7 +2655,7 @@ pub fn extract_zone_map_from_garcs_full(
                 clusters
             };
 
-        let clusters_25 = cluster_grid_tiles(&mut grid, 25);
+        let clusters_25 = cluster_grid_tiles(&mut grid, 25, name.contains("Pokémon Center"));
         if !clusters_25.is_empty() {
             let mut heal_idx: Option<usize> = None;
             let mut mart_idx: Option<usize> = None;
@@ -2623,9 +2702,24 @@ pub fn extract_zone_map_from_garcs_full(
                 let has_north_wall = (wall_mask & 1) != 0;
                 let kind = if name.contains("Pokémon Center") {
                     if Some(ci) == heal_idx {
+                        let lx0 = ((cx_f - cw * 0.5).ceil() as isize - base_tile_x as isize)
+                            .clamp(0, gw as isize - 1) as usize;
+                        let lx1 = ((cx_f + cw * 0.5).floor() as isize - base_tile_x as isize)
+                            .clamp(0, gw as isize - 1) as usize;
+                        let ly0 = (((cy_f - ch * 0.5).ceil() as isize - 1) - base_tile_y as isize)
+                            .clamp(0, gh as isize - 1) as usize;
+                        let ly1 = ((cy_f + ch * 0.5).floor() as isize - base_tile_y as isize)
+                            .clamp(0, gh as isize - 1) as usize;
+                        for gy in ly0..=ly1 {
+                            for gx in lx0..=lx1 {
+                                if grid[gy * gw + gx] == 2 {
+                                    grid[gy * gw + gx] = floor_tid;
+                                }
+                            }
+                        }
                         let med_x = ((cx_f.round() as isize) - base_tile_x as isize)
                             .clamp(0, gw as isize - 1) as usize;
-                        let med_y = (((cy_f + 3.5).round() as isize) - base_tile_y as isize)
+                        let med_y = (((cy_f + ch * 0.5 + 1.5).round() as isize) - base_tile_y as isize)
                             .clamp(0, gh as isize - 1) as usize;
                         if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
                             grid[med_y * gw + med_x] = 34;
@@ -2692,7 +2786,7 @@ pub fn extract_zone_map_from_garcs_full(
         } else {
             "Furn:Sofa"
         };
-        for (_cnt, cx_f, cy_f, cw, ch, wall_mask) in cluster_grid_tiles(&mut grid, 26) {
+        for (_cnt, cx_f, cy_f, cw, ch, wall_mask) in cluster_grid_tiles(&mut grid, 26, false) {
             let rot = if ch > cw + 0.1 {
                 let w_wall = (wall_mask & 4) != 0;
                 let e_wall = (wall_mask & 8) != 0;
@@ -2719,6 +2813,8 @@ pub fn extract_zone_map_from_garcs_full(
                 h: ch,
             });
         }
+        // Sort indoor fixtures north-to-south so foreground props (e.g. PC at y=23.5) draw over background desks (y=22.0)
+        npcs.sort_by(|a, b| a.fy.partial_cmp(&b.fy).unwrap_or(std::cmp::Ordering::Equal));
     }
 
     // Tight crop around non-void tiles, player tile (if inside window), & warps inside window
@@ -3401,23 +3497,33 @@ mod tests {
         assert_eq!(classify_bm_names(" pc_bm_hk01@room01_bm_wall "), (None, None, false));
         assert_eq!(classify_bm_names(" com_bm_pc01 "), (None, Some("Furn:PC"), false));
         assert_eq!(classify_bm_names(" room01_bm_kisekaedoor "), (None, Some("Furn:FitRoom"), false));
+        // NW4C shader token LookupTableSetContentCtrName on Gym exterior must NOT classify as CafeTable
+        assert_eq!(
+            classify_bm_names(" LookupTableSetContentCtrName c01_bm_gymmark@c01_bm_gymoutside "),
+            (None, None, true)
+        );
     }
 
     #[test]
     fn clusters_indoor_tile_25_and_26_and_skips_pokecenter_mart_confusion() {
         // Synthetic 40x40 Pokémon Center room:
-        // - Top-left 4x1 tile 25 counter (heal counter near warp (8, 12))
+        // - Top-center curved U-shaped Healing Counter (diagonally connected at corners around # desk inside)
         // - Top-right 3x2 tile 25 counter (mart counter maximizing cx - cy)
         // - Left 2x1 tile 25 table (small cluster -> Furn:Table, not MartCounter!)
         // - Right 1x3 tile 26 waiting bench (-> single Furn:Bench, rot=270 facing West away from East wall)
-        // - Diagonal/curved collision cell (0x28, 0x00) at (6, 8) must stay floor 33, NOT outdoor mosaic 23
+        // - Diagonal/curved collision cell (0x28, 0x00) at (6, 8) must stay floor 1, NOT outdoor mosaic 23
         let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
         gr0.extend_from_slice(&40u16.to_le_bytes());
         gr0.extend_from_slice(&40u16.to_le_bytes());
         for y in 0..40usize {
             for x in 0..40usize {
-                let b = if y == 5 && (6..=9).contains(&x) {
-                    [0x21, 0x00, 0x00, 0xD4] // Heal counter (4 cells)
+                let b = if (x == 6 && (4..=5).contains(&y))
+                    || (y == 6 && (7..=9).contains(&x))
+                    || (x == 10 && (4..=5).contains(&y))
+                {
+                    [0x21, 0x00, 0x00, 0xD4] // Curved U-shaped Heal counter (diagonally linked at (6,5)-(7,6))
+                } else if y == 4 && (7..=9).contains(&x) {
+                    [0x21, 0x00, 0x00, 0x01] // Inner desk collision inside U-counter (cleared to 33)
                 } else if (2..=3).contains(&y) && (12..=14).contains(&x) {
                     [0x21, 0x00, 0x00, 0xD4] // Mart counter (6 cells)
                 } else if y == 9 && (2..=3).contains(&x) {
@@ -3434,7 +3540,19 @@ mod tests {
                 gr0.extend_from_slice(&b);
             }
         }
-        let map_gr = build_test_garc(&[&pack_mini(*b"GR", &[&gr0])]);
+        // Adjacent Furn:PC (mid=100) right next to HealCounter at (10.5, 6.5) — must NOT shatter HealCounter
+        let mut sub3 = Vec::new();
+        sub3.extend_from_slice(&1u32.to_le_bytes());
+        let mut bm_rec = [0u8; 44];
+        bm_rec[0..4].copy_from_slice(&100u32.to_le_bytes());
+        bm_rec[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        bm_rec[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+        bm_rec[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        bm_rec[28..32].copy_from_slice(&(10.0f32 * 18.0 + 9.0).to_le_bytes());
+        bm_rec[36..40].copy_from_slice(&(6.0f32 * 18.0 + 9.0).to_le_bytes());
+        sub3.extend_from_slice(&bm_rec);
+
+        let map_gr = build_test_garc(&[&pack_mini(*b"GR", &[&gr0, &[], &[], &sub3])]);
         let mut mm0 = vec![0u8; 10];
         mm0[4..6].copy_from_slice(&1u16.to_le_bytes());
         mm0[6..8].copy_from_slice(&1u16.to_le_bytes());
@@ -3468,8 +3586,16 @@ mod tests {
             .expect("extract pokecenter");
 
         assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:HealCounter").count(), 1);
+        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:PC").count(), 1);
         assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:MartCounter").count(), 1);
         assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:Table").count(), 1);
+        // HealCounter (fy=5.0) is sorted before PC (fy=6.0)
+        let heal_pos = snap.npcs.iter().position(|n| n.kind == "Furn:HealCounter").unwrap();
+        let pc_pos = snap.npcs.iter().position(|n| n.kind == "Furn:PC").unwrap();
+        assert!(heal_pos < pc_pos);
+        // Poké Ball medallion (34) placed cleanly in front of HealCounter, and inner wall (8,4) cleared to 33
+        assert_eq!(snap.tile_at(8, 4), 33);
+        assert_eq!(snap.tile_at(8, 8), 34);
         let benches: Vec<&MapPoint> = snap.npcs.iter().filter(|n| n.kind == "Furn:Bench").collect();
         assert_eq!(benches.len(), 1);
         assert_eq!(benches[0].rot, 270);
@@ -3486,24 +3612,25 @@ mod tests {
         use crate::pokexy_bch::ExtractedBchMesh;
 
         let mut grid = vec![0u8; 40 * 40];
-        // Walkable ground patch at (5..=7, 5..=7) and barrier column at x=4, y=5..=7
+        // Walkable ground patch at (5..=7, 5..=7) and barrier columns at x=3..=4, y=5..=7
         for y in 5..=7 {
+            grid[y * 40 + 3] = 2;
             grid[y * 40 + 4] = 2;
             for x in 5..=7 {
                 grid[y * 40 + x] = 1;
             }
         }
 
-        // Tile (5,5) spans world x=[90,108], z=[90,108] (positive origin 0..720).
-        // Tile (6,5) spans world x=[108,126], z=[90,108].
+        // Tile (4,5) spans world x=[72,90], z=[90,108] (center 81).
+        // Tile (5,5) spans world x=[90,108], z=[90,108].
         let meshes = vec![
-            // Vertical stone wall at x=72 (inside tile x=4 centered around x=81, within <=9.5 world units)
+            // Vertical stone wall at x=78 (inside tile x=4 centered at x=81, dist=3.0 <= 7.0; far from tile x=3 dist=15.0)
             ExtractedBchMesh {
                 material_tex_name: "c01_jouheki01".to_owned(),
                 positions: vec![
-                    [72.0, 0.0, 90.0],
-                    [72.0, 20.0, 90.0],
-                    [72.0, 0.0, 144.0],
+                    [78.0, 0.0, 90.0],
+                    [78.0, 20.0, 90.0],
+                    [78.0, 0.0, 144.0],
                 ],
                 normals: vec![[1.0, 0.0, 0.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
@@ -3567,12 +3694,78 @@ mod tests {
 
         rasterize_bch_mesh_slice(&meshes, &mut grid, 40, 40, 0, 0, false);
 
-        // Vertical stone wall triangle (area2 == 0) rasterized on slot==2 column x=4
+        // Vertical stone wall triangle (area2 == 0) rasterized on slot==2 column x=4, does NOT bleed into x=3
         assert_eq!(grid[5 * 40 + 4], 28);
         assert_eq!(grid[6 * 40 + 4], 28);
+        assert_eq!(grid[5 * 40 + 3], 2);
+        assert_eq!(grid[6 * 40 + 3], 2);
         // 5-point voting preserves grass (27) on (5,5) over corner brick sliver (31)
         assert_eq!(grid[5 * 40 + 5], 27);
         // Missed tile (6,6) surrounded by dirt path (32) inherits dirt (32) via neighbor fill
         assert_eq!(grid[6 * 40 + 6], 32);
+    }
+
+    #[test]
+    fn skips_hedge_wall_phantom_buildings_and_clears_recessed_gym_front_trees() {
+        let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        gr0.extend_from_slice(&40u16.to_le_bytes());
+        for y in 0..40usize {
+            for x in 0..40usize {
+                // Forest/garden edge (10..=16, 8..=15) next to cafe table at (13, 17): !top_bounded & !attached -> NO BgBldg
+                // Recessed Gym doorway at (22.5, 14.5) with front pillars at y=15, x=18..=26 (door at x=22)
+                let blocked = (y <= 15 && (18..=26).contains(&x) && !(y == 15 && x == 22))
+                    || ((8..=15).contains(&y) && (10..=16).contains(&x));
+                let b = if y == 17 && (x == 12 || x == 14) {
+                    [0x21, 0x00, 0x00, 0xEA] // Cafe chair
+                } else if y == 17 && x == 13 {
+                    [0x01, 0x00, 0x00, 0xD4] // Cafe table
+                } else if blocked {
+                    [0x21, 0x00, 0x00, 0x01]
+                } else {
+                    [0x20, 0x00, 0x00, 0x00]
+                };
+                gr0.extend_from_slice(&b);
+            }
+        }
+        let map_gr = build_test_garc(&[&pack_mini(*b"GR", &[&gr0])]);
+        let mut mm0 = vec![0u8; 10];
+        mm0[4..6].copy_from_slice(&1u16.to_le_bytes());
+        mm0[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let map_matrix = build_test_garc(&[&pack_mini(*b"MM", &[&mm0])]);
+
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        ent.extend_from_slice(&[0, 0, 1, 0]);
+        ent.extend_from_slice(&0u32.to_le_bytes());
+        let mut wrec = [0u8; 0x18];
+        wrec[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wrec[8..10].copy_from_slice(&((22.5f32 * 18.0) as i16).to_le_bytes());
+        wrec[0x0C..0x0E].copy_from_slice(&((14.5f32 * 18.0) as i16).to_le_bytes());
+        wrec[0x0E..0x10].copy_from_slice(&1i16.to_le_bytes());
+        wrec[0x10..0x12].copy_from_slice(&1i16.to_le_bytes());
+        ent.extend_from_slice(&wrec);
+
+        let zd0 = [0u8; 0x38];
+        let mut zd1 = [0u8; 0x38];
+        zd1[0] = 3;
+        let zo0 = pack_mini(*b"ZO", &[&zd0, &ent]);
+        let zo1 = pack_mini(*b"ZO", &[&zd1, &[0u8; 12]]);
+        let mut master = Vec::new();
+        master.extend_from_slice(&zd0);
+        master.extend_from_slice(&zd1);
+        let encdata = build_test_garc(&[&zo0, &zo1, &master]);
+        let names = vec!["Santalune City".to_owned(), "Santalune Gym".to_owned()];
+
+        let snap = extract_zone_map_from_garcs_centered(0, &encdata, &map_matrix, &map_gr, &names, None)
+            .expect("extract gym town");
+        assert_eq!(snap.warps.len(), 1);
+        // Nearby cafe table must NOT spawn a phantom BgBldg on the forest border
+        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "BgBldg").count(), 0);
+        // Front facade row y=15 at x=21 & x=23 cleared to building lawn (19), not left as trees (2)
+        assert_eq!(snap.tile_at(21, 15), 19);
+        assert_eq!(snap.tile_at(23, 15), 19);
+        // Warp y advanced flush with street
+        assert!((snap.warps[0].y - 15.5).abs() < 0.05);
     }
 }

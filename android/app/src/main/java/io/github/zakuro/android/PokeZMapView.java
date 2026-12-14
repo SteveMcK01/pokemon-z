@@ -131,6 +131,7 @@ final class PokeZMapView extends View {
     private final Paint tilePaint = new Paint();
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Path tmpPath = new Path();
+    private final Path tmpClipPath = new Path();
     private final Rect tmpSrc = new Rect();
     private final RectF tmpRect = new RectF();
 
@@ -681,7 +682,7 @@ final class PokeZMapView extends View {
         int cols = 4, rows = 4, col = 0, row = 0;
         float w = z * 1.4f, h = z * 1.4f;
         switch (kind) {
-            case "Furn:HealCounter": sheet = bmpInteriorPropsA; col = 0; row = 0; w = z * 3.8f; h = z * 2.4f; break;
+            case "Furn:HealCounter": sheet = bmpInteriorPropsA; col = 0; row = 0; w = z * 4.4f; h = z * 2.9f; break;
             case "Furn:PC":          sheet = bmpInteriorPropsA; col = 1; row = 0; w = z * 1.2f; h = z * 2.0f; break;
             case "Furn:MartCounter": sheet = bmpInteriorPropsA; col = 2; row = 0; w = z * 2.4f; h = z * 1.6f; break;
             case "Furn:FitRoom":     sheet = bmpInteriorPropsA; col = 3; row = 0; w = z * 1.7f; h = z * 2.1f; break;
@@ -1016,8 +1017,9 @@ final class PokeZMapView extends View {
                     }
                     break;
                 case 23:
-                    if (bmpTerrainC != null) {
-                        sheet = bmpTerrainC; col = 1; row = 1; // Plaza mosaic stonework
+                    if (bmpInteriorFloors != null) {
+                        sheet = bmpInteriorFloors; col = 0; row = 2; // Seamless warm-gray plaza limestone pavers
+                        quadrant = true;
                     } else {
                         col = 1; row = 0; // Cobblestone fallback
                         quadrant = true;
@@ -1393,6 +1395,22 @@ final class PokeZMapView extends View {
                 if (bmpProps != null) {
                     if ("Fountain".equals(poi.kind)) {
                         float baseSpan = Math.max(poi.span, Math.max(poi.footW, poi.footH));
+                        if (bmpTerrainC != null) {
+                            float medSize = zoom * Math.max(8.8f, baseSpan * 1.85f);
+                            float medRad = medSize * 0.485f;
+                            canvas.save();
+                            tmpClipPath.reset();
+                            tmpClipPath.addCircle(px, py, medRad, Path.Direction.CW);
+                            canvas.clipPath(tmpClipPath);
+                            drawAtlasCell(canvas, bmpTerrainC, 4, 4, 1, 1,
+                                    px - medSize * 0.5f, py - medSize * 0.5f,
+                                    px + medSize * 0.5f, py + medSize * 0.5f, 0, tilePaint);
+                            canvas.restore();
+                            strokePaint.setStyle(Paint.Style.STROKE);
+                            strokePaint.setColor(0x80a89f91);
+                            strokePaint.setStrokeWidth(Math.max(1f, zoom * 0.08f));
+                            canvas.drawCircle(px, py, medRad, strokePaint);
+                        }
                         float fSize = zoom * Math.max(4.6f, baseSpan * 0.98f);
                         float bot = py + fSize * 0.50f;
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 0,
