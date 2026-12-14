@@ -463,6 +463,12 @@ fn zone_facility_suffix(zd: &[u8]) -> Option<&'static str> {
         Some("Gate")
     } else if m.bgm0 == 18 || m.area == 101 {
         Some("Sycamore Pokémon Lab")
+    } else if m.area == 144 {
+        Some("Trainer's School")
+    } else if matches!(m.area, 93 | 94 | 100 | 102) {
+        Some("Hotel")
+    } else if matches!(m.area, 105..=108 | 111..=118 | 121) {
+        Some("House")
     } else {
         None
     }
@@ -481,6 +487,9 @@ fn enrich_indoor_zone_name(base: String, zd: &[u8]) -> String {
         "Café / Shop" => lower.contains("café") || lower.contains("cafe") || lower.contains("shop"),
         "Gate" => lower.contains("gate"),
         "Sycamore Pokémon Lab" => lower.contains("lab"),
+        "Trainer's School" => lower.contains("school"),
+        "Hotel" => lower.contains("hotel"),
+        "House" => lower.contains("house") || lower.contains("home") || lower.contains("room"),
         _ => false,
     };
     if already || base.starts_with("Kalos Zone #") {
@@ -907,6 +916,36 @@ fn bg_building_model_for_zone(name: &str, near_cafe: bool) -> u16 {
     }
 }
 
+fn classify_indoor_bm_model(model_id: u32) -> Option<&'static str> {
+    match model_id {
+        9 => Some("Furn:HealCounter"),
+        100 => Some("Furn:PC"),
+        215 | 284 => Some("Furn:FitRoom"),
+        115 | 258 | 266 => Some("Furn:Bed"),
+        101 => Some("Furn:TV"),
+        110 | 114 => Some("Furn:Bookshelf"),
+        109 | 111 | 113 | 228 | 229 => Some("Furn:Cabinet"),
+        116 => Some("Furn:Kitchen"),
+        117 => Some("Furn:Fridge"),
+        102 | 103 | 104 | 265 => Some("Furn:Table"),
+        118 => Some("Furn:Plant"),
+        187 | 226 | 227 | 282 => Some("Furn:Sofa"),
+        105 | 106 | 107 | 169 | 170 | 219 => Some("Furn:Chair"),
+        224 | 225 => Some("Furn:CafeTable"),
+        222 | 223 => Some("Furn:CafeChair"),
+        205 => Some("Furn:Nightstand"),
+        122 => Some("Furn:Vase"),
+        119 | 4 => Some("Furn:Trash"),
+        123 | 124 | 108 => Some("Furn:LabMachine"),
+        294 => Some("Furn:Fireplace"),
+        220 => Some("Furn:Elevator"),
+        126 => Some("Furn:WarpPad"),
+        199 => Some("Furn:Bench"),
+        201 => Some("Furn:Crate"),
+        _ => None,
+    }
+}
+
 /// Extracts a compact, tight-cropped `ZoneMapSnapshot` from X/Y GARC archives.
 pub fn extract_zone_map_from_garcs(
     zone_id: u16,
@@ -1110,7 +1149,15 @@ pub fn extract_zone_map_from_garcs_centered(
                     };
                     let gx = (cx - cx0) * 40 + tx;
                     let gy = (cy - cy0) * 40 + ty;
-                    grid[gy * gw + gx] = classify_xy_tile(t[0], t[1], t[2], t[3]);
+                    let mut tid = classify_xy_tile(t[0], t[1], t[2], t[3]);
+                    if cur_is_indoor {
+                        tid = match t[3] {
+                            0xD4 | 0xD5 | 0xD7 | 0xD8 | 0xD9 | 0xDA | 0xDC | 0xDD | 0xDE => 25,
+                            0xE7..=0xEF => 26,
+                            _ => tid,
+                        };
+                    }
+                    grid[gy * gw + gx] = tid;
                 }
             }
             if let Some(coll) = gr.get(2) {
@@ -1399,6 +1446,33 @@ pub fn extract_zone_map_from_garcs_centered(
                     }
                 }
             }
+            if warps[i].kind.starts_with("Gym") && y_wall + 1 >= 0 && y_wall + 2 < gh as isize {
+                // Convert isolated 1x1 pillar tiles directly in front of Gyms into GymStatue markers
+                let sy = (y_wall + 1) as usize;
+                let scan_x0 = (gx0 - 1).max(1) as usize;
+                let scan_x1 = (gx1 + 1).min(gw as isize - 2) as usize;
+                for sx in scan_x0..=scan_x1 {
+                    let idx = sy * gw + sx;
+                    if grid[idx] == 2 {
+                        let lw = grid[idx - 1];
+                        let rw = grid[idx + 1];
+                        let sw = grid[(sy + 1) * gw + sx];
+                        if !(lw == 2 && rw == 2)
+                            && (is_walkable_street(sw) || is_walkable_street(lw) || is_walkable_street(rw))
+                        {
+                            covered[idx] = true;
+                            grid[idx] = 19;
+                            npcs.push(MapPoint {
+                                x: (base_tile_x + sx) as u16,
+                                y: (base_tile_y + sy) as u16,
+                                script: 0,
+                                model: 0,
+                                kind: "GymStatue",
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         if is_town_zone_name(&name) && gh > 5 {
@@ -1498,6 +1572,35 @@ pub fn extract_zone_map_from_garcs_centered(
                         });
                     }
                 }
+            }
+        }
+    } else {
+        // Pre-wire interior furniture & equipment sprites from GR sub[3] BM placements
+        if name.contains("Boutique") {
+            for point in &mut npcs {
+                if matches!(point.kind, "Sign" | "Billboard") && point.script == 10708 {
+                    point.kind = "Furn:Display";
+                }
+            }
+        }
+        for &(mid, bx, bz) in &bm_placements {
+            let Some(fkind) = classify_indoor_bm_model(mid) else {
+                continue;
+            };
+            let tx = bx.floor() as isize;
+            let ty = bz.floor() as isize;
+            if tx >= base_tile_x as isize
+                && tx < (base_tile_x + gw) as isize
+                && ty >= base_tile_y as isize
+                && ty < (base_tile_y + gh) as isize
+            {
+                npcs.push(MapPoint {
+                    x: bx.round().max(0.0) as u16,
+                    y: bz.round().max(0.0) as u16,
+                    script: 0,
+                    model: mid as u16,
+                    kind: fkind,
+                });
             }
         }
     }
@@ -2080,5 +2183,23 @@ mod tests {
         let right_l = snap.warps[1].bldg_cx + 0.5 - snap.warps[1].bldg_w * 0.5;
         assert!((left_r - right_l).abs() < 0.05);
         assert!(snap.warps[0].bldg_w >= 6.5 && snap.warps[1].bldg_w >= 6.5);
+    }
+
+    #[test]
+    fn classifies_indoor_furniture_bm_models_and_zone_suffixes() {
+        assert_eq!(classify_indoor_bm_model(9), Some("Furn:HealCounter"));
+        assert_eq!(classify_indoor_bm_model(100), Some("Furn:PC"));
+        assert_eq!(classify_indoor_bm_model(115), Some("Furn:Bed"));
+        assert_eq!(classify_indoor_bm_model(118), Some("Furn:Plant"));
+        assert_eq!(classify_indoor_bm_model(99999), None);
+
+        let mut zd = [0u8; 0x38];
+        zd[0] = 3;
+        zd[2..4].copy_from_slice(&144u16.to_le_bytes()); // Trainer's School
+        assert_eq!(zone_facility_suffix(&zd), Some("Trainer's School"));
+        zd[2..4].copy_from_slice(&93u16.to_le_bytes()); // Hotel
+        assert_eq!(zone_facility_suffix(&zd), Some("Hotel"));
+        zd[2..4].copy_from_slice(&111u16.to_le_bytes()); // House
+        assert_eq!(zone_facility_suffix(&zd), Some("House"));
     }
 }
