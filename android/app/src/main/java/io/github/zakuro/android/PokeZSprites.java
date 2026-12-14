@@ -204,7 +204,7 @@ final class PokeZSprites {
         if (bmp != null) {
             TRAINER_PORTRAIT_CACHE.put(key, bmp);
             if (ctx != null) {
-                File out = new File(ctx.getFilesDir(), "trainer_portrait_3d_full.png");
+                File out = new File(ctx.getFilesDir(), "trainer_portrait_3d_full_v2.png");
                 try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
                     bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
                 } catch (Exception ignored) {
@@ -217,7 +217,7 @@ final class PokeZSprites {
     static Bitmap cachedDiskTrainerPortraitBitmap(Context ctx) {
         if (ctx == null) return null;
         try {
-            File f = new File(ctx.getFilesDir(), "trainer_portrait_3d_full.png");
+            File f = new File(ctx.getFilesDir(), "trainer_portrait_3d_full_v2.png");
             if (!f.isFile()) return null;
             return BitmapFactory.decodeFile(f.getAbsolutePath());
         } catch (Exception ignored) {

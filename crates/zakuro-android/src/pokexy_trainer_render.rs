@@ -116,23 +116,35 @@ pub(crate) fn load_trainer_motions(title: &Title) -> TrainerMotionLibs {
     if let Some(a140) = title.romfs_file_slice("a/1/4/0") {
         if let Ok(idx) = GarcIndex::parse(a140) {
             if let Some(entry2) = idx.entry_slice(a140, 2) {
+                // a/1/4/0 e=2 is tr0001 (Female): slot 4 is Serena's relaxed hand-on-hip pose
                 let subs = unpack_tm_slots(entry2);
                 if let Some(pack) = subs.first().and_then(|s| parse_gf1_motion_pack(s)) {
-                    libs.male_idle = pack.motions.into_iter().find(|m| m.slot == 4);
+                    libs.female_idle = pack.motions.into_iter().find(|m| m.slot == 4);
+                }
+            }
+            if let Some(entry7) = idx.entry_slice(a140, 7) {
+                // a/1/4/0 e=7 is tr0002 (Male): slot 9 is Calem's broad relaxed standing idle
+                let subs = unpack_tm_slots(entry7);
+                if let Some(pack) = subs.first().and_then(|s| parse_gf1_motion_pack(s)) {
+                    libs.male_idle = pack.motions.into_iter().find(|m| m.slot == 9);
                 }
             }
         }
     }
-    if let Some(a156) = title.romfs_file_slice("a/1/5/6") {
-        if let Ok(idx) = GarcIndex::parse(a156) {
-            if let Some(entry0) = idx.entry_slice(a156, 0) {
-                let subs = unpack_tm_slots(entry0);
-                if let Some(pack) = subs.first().and_then(|s| parse_gf1_motion_pack(s)) {
-                    libs.female_idle = pack.motions.into_iter().find(|m| m.slot == 1);
-                }
-                if libs.male_idle.is_none() {
-                    if let Some(pack) = subs.get(1).and_then(|s| parse_gf1_motion_pack(s)) {
-                        libs.male_idle = pack.motions.into_iter().find(|m| m.slot == 1);
+    if libs.female_idle.is_none() || libs.male_idle.is_none() {
+        if let Some(a156) = title.romfs_file_slice("a/1/5/6") {
+            if let Ok(idx) = GarcIndex::parse(a156) {
+                if let Some(entry0) = idx.entry_slice(a156, 0) {
+                    let subs = unpack_tm_slots(entry0);
+                    if libs.female_idle.is_none() {
+                        if let Some(pack) = subs.first().and_then(|s| parse_gf1_motion_pack(s)) {
+                            libs.female_idle = pack.motions.into_iter().find(|m| m.slot == 1);
+                        }
+                    }
+                    if libs.male_idle.is_none() {
+                        if let Some(pack) = subs.get(1).and_then(|s| parse_gf1_motion_pack(s)) {
+                            libs.male_idle = pack.motions.into_iter().find(|m| m.slot == 1);
+                        }
                     }
                 }
             }
@@ -144,11 +156,11 @@ pub(crate) fn load_trainer_motions(title: &Title) -> TrainerMotionLibs {
 /// Caches `a/0/8/9` (including any active `pokexy_custom_boy` patched textures) and authentic
 /// trainer idle poses (`a/1/4/0`, `a/1/5/6`) when a title loads.
 pub fn attach_title(title: &Title) {
-    let mounted = title.romfs_file_slice("a/0/8/9").and_then(|slice| {
-        let garc_index = GarcIndex::parse(slice).ok()?;
+    let mounted = title.read_romfs_file("a/0/8/9").and_then(|garc_bytes| {
+        let garc_index = GarcIndex::parse(&garc_bytes).ok()?;
         let motions = load_trainer_motions(title);
         Some(TrainerDressupState {
-            garc_bytes: slice.to_vec(),
+            garc_bytes,
             garc_index,
             motions,
             cache: HashMap::new(),
@@ -357,6 +369,24 @@ fn resolve_cat_item_variant(
     let rows = tables.by_cat.get(&cat)?;
     let &(sub, idx) = rows.get(row_idx).or_else(|| rows.first())?;
 
+    // Battle dress-up GARC (`a/0/8/9`) marks Pajama clothes with `n_models = 0` & placeholder textures;
+    // remap them cleanly to full-scale UV-matched clothes so chest/legs never vanish or glitch.
+    if cfg.table_base == 449 {
+        if cat == 4 && sub == 17 && row_idx != 22 {
+            return resolve_cat_item_variant(tables, cfg, 4, 22, variant_idx);
+        }
+        if cat == 5 && sub == 22 && row_idx != 1 {
+            return resolve_cat_item_variant(tables, cfg, 5, 1, variant_idx);
+        }
+    } else {
+        if cat == 4 && sub == 19 && row_idx != 0 {
+            return resolve_cat_item_variant(tables, cfg, 4, 0, variant_idx);
+        }
+        if cat == 5 && sub == 29 && row_idx != 6 {
+            return resolve_cat_item_variant(tables, cfg, 5, 6, variant_idx);
+        }
+    }
+
     let mut model_garc = None;
     if let Some(l1) = tables.t1.get(sub as usize) {
         let n_items = (l1.first().copied().unwrap_or(0) & 0xFF) as usize;
@@ -379,6 +409,12 @@ fn resolve_cat_item_variant(
                 model_garc = Some(cfg.mbase + rel_m as usize);
             }
         }
+    }
+    if cfg.table_base == 449 && cat == 0 && sub == 3 && model_garc.is_none() {
+        model_garc = Some(cfg.mbase + 20);
+    }
+    if cfg.table_base != 449 && cat == cfg.shoes_cat && sub == 40 && model_garc == Some(cfg.mbase + 44) {
+        model_garc = None;
     }
 
     let mut tex_refs = Vec::new();
@@ -1417,6 +1453,47 @@ mod tests {
                     socks: 8,
                     shoes: 20,
                     bag: 1,
+                    contacts: false,
+                    ..FashionFields::default()
+                },
+            ),
+            (
+                "full_male_pajama.png",
+                garc_slice,
+                &index,
+                FashionFields {
+                    gender: 0,
+                    skin: 1,
+                    hair_color: 1,
+                    hair_style: 1,
+                    hair_front: 1,
+                    hat: 0,
+                    top: 10,
+                    bottom: 8,
+                    socks: 5,
+                    shoes: 1,
+                    bag: 0,
+                    contacts: false,
+                    ..FashionFields::default()
+                },
+            ),
+            (
+                "full_female_pajama.png",
+                garc_slice,
+                &index,
+                FashionFields {
+                    gender: 1,
+                    skin: 1,
+                    hair_color: 2,
+                    hair_style: 2,
+                    hair_front: 1,
+                    hat: 0,
+                    top: 12,
+                    bottom: 21,
+                    dress: 0,
+                    socks: 8,
+                    shoes: 10,
+                    bag: 0,
                     contacts: false,
                     ..FashionFields::default()
                 },
