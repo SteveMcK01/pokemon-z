@@ -19,15 +19,15 @@
 3. **On-Device ROM Builder Port:** `crates/zakuro-android/src/builder.rs` + `Builder.java` compiling against `fearkov/3dsrecomp` (`730fbac3`) without `-DRECOMP_FASTMEM`, bundling LLVM 18.1.8 (`libzakuro_llvm.so`) and freestanding headers (`assets/llvm-include/`).
 4. **Native Vulkan 1.3 Boot & Crash Log Exporter:** Verified both *Pokémon X* (`0004000000055D00`) and *Pokémon Y* (`0004000000055E00`), plus `crash.rs` per-thread `sigaltstack` signal capture and `Diagnostics.java` export.
 
-### Phase 1A: Virtual Controller, Hardware Themes, PKForge Save Sync & Fast-Forward (Completed — 1 Known Bug)
+### Phase 1A: Virtual Controller, Hardware Themes, PKForge Save Sync & Fast-Forward (Completed)
 1. **Virtual 3DS Touch Controller, Custom Gemini HUD Icons & Dynamic Insets (`touch_controls.rs` + `bridge.rs` + `runtime.rs`):**
    - Non-overlapping 45° mitered D-pad / Circle Pad, Poké Ball split-ring `A`/`B`/`X`/`Y`, custom Gemini HUD right-rail & bottom `L`/`SELECT`/`START`/`R` pills (`HUD_RAIL_TEXTURE_ID`, `HUD_BOTTOM_TEXTURE_ID`), conditional fallback lower-DS toggle (only shown when a fallback raw 3DS lower screen appears), multi-touch stylus input, scale/opacity sliders, and `DisplayCutout` avoidance.
 2. **Standalone First-Time Setup, Game Main Menu & Translucent Settings UI (`PokeZConfig.java`, `Game.java`):**
    - Replaced legacy swipe-from-left pause menu and redundant dual-screen toggles with Screen 21 First-Time Setup, Screen 09 Main Menu (full-bleed uploaded splash art + Continue / New Game / Mystery Gift / Options / Settings), Screen 22 translucent Game Settings overlay from the overworld top-right cog, and Screen 26 Gameplay / QoL Companion tab.
 3. **Custom External Save Folder, PKForge Sync, Atomic Backups & `title.so` Export (`SaveManager.java`):**
    - Stores raw decrypted `415,232`-byte (`0x65600`) Gen 6 `main` saves with two-way SAF sync, 3 atomic backup slots, persistent JSON settings, and `Export built title.so…`.
-4. **Fast-Forward (`2×`/`3×`/`4×`/`Max`) (`runtime.rs`):**
-   - Live speed-up toggle (`FF` HUD pill + Settings), currently using a wall-clock `15.5 ms` `audio.push` drop gate. *(Known Bug — sound still speeds up during fast-forward; tracked in **Phase 6A**).*
+4. **Fast-Forward (`2×`/`3×`/`4×`/`Max`) (`zakuro-core/src/lib.rs` + `runtime.rs`):**
+   - Live speed-up toggle (`FF` HUD pill + Settings) with real-time wall-clock DSP cadence decoupling (`set_dsp_realtime_pacing` at ~4,888.78 µs per 160-sample DSP frame / 32,728 Hz) so music & sound effects keep true 1× tempo and pitch during accelerated emulation.
 5. **Smart One-Screen Mode & Aspect-Adaptive Full-Screen 3D (`one_screen.rs` + `runtime.rs`):**
    - Default `one_screen_mode = true`, `full_screen_3d = true` with `CameraAspectPatcher` matching landscape/foldable displays cleanly and state-driven screen presentation across overworld, combat, and facility screens.
 
@@ -54,10 +54,10 @@
    - `DllStrInput.cro`, `DllLangSelect.cro`, `DllIntro.cro`, `DllPoke3Select.cro`, `DllWazaOboe.cro`, `DllWazaOmoidashi.cro`, `DllBattlePartySelect.cro`, `DllHologramMail.cro`, `DllPromotion.cro`: Direct handlers and live layout telemetry covering Screens 14, 29–32, 38–40, 43–48.
    - **Scenario-Verified Toast Filtering (`pokexy_hook_verify.rs`):** All 21 tested hooks and generic `[MACRO]` banners are silenced; the 25 untested hooks emit `"✓ HOOK VERIFIED — Tick off: <Exact Tracker Name>"` (or timeout/fallback diagnostics) only after observing the expected live state transition.
 5. **Kalos Cartography Overhead Map (`pokexy_map.rs`, `PokeZMapView.java` — Upgraded):**
-   - Upgraded with Gemini pixel-art terrain, building, & prop atlases, **BCH Material-to-Tile Rasterizer** (`GR sub[1]`), **3 Gemini interior floor/prop sheets**, plus **GR sub[3] BM + `a/0/2/4` BCH Footprint & Rotation Accuracy** (`MapPoint` `fx`/`fy`/`rot`/`w`/`h`, `(px - 9.0) / 18.0` tile centers, 90° quantized `(360 - rot) % 360` Canvas rotation, XZ bounding-box building/prop matching & deduplication).
+   - Upgraded with Gemini pixel-art terrain, building, & prop atlases, **BCH Material-to-Tile Rasterizer** (`GR sub[1]`), **3 Gemini interior floor/prop sheets**, **GR sub[3] BM + `a/0/2/4` BCH Footprint & Orientation Accuracy** (`MapPoint` `fx`/`fy`/`rot`/`w`/`h`, `(px - 9.0) / 18.0` tile centers, border BFS before BCH rasterization for town walls/hedges/fences, curb bleed & `matome`/door/ceiling exclusion, tile-25 Poké Center Healing/Mart Counter cluster detection, and upright 3/4 furniture rendering with left/right chair mirroring).
 
 ### Phase 4: Custom Player Outfits & 3D Living Overworld (Completed — Kalos Poké Ride Dropped)
-1. **Kalos Wardrobe Studio, Boutique Unlocker, 3D Grayscale Custom Boy, Upgraded 3D Skateboard (concave tapered deck + 6-sided wheels + detailed grip/truck/hub atlas, cheat button removed), HD No Outlines & Turbo Movement (Completed — Phase 4A).**
+1. **Kalos Wardrobe Studio, Boutique Unlocker, 3D Grayscale Custom Boy, Upgraded 3D Skateboard w/ Riding & Pushing Animations (`patch_player_skateboard_motions` + `stabilize_vehicle_skateboard_motions`), HD No Outlines & Turbo Movement (Completed — Phase 4A; `"Give Skateboard Now (Test Cheat)"` retained in Wardrobe dialog for testing).**
 2. **3D Following Pokémon (`pokexy_follower.rs`, `pokexy_bch.rs`, `pokexy_anim.rs`, `pokexy_sm_anim.rs` — Completed — Phase 4B):** Renders all 721 Gen 1–6 Pokémon along a terrain-aware trail with optional Sun/Moon / USUM Walk/Run animations, cleanly gated to Overworld scenes only (hidden in Boutique/Shop/menus).
 3. **Roaming 3D Overworld Wild Pokémon & Grass/Flower Rustle Burst (`pokexy_wild.rs` — Completed — Phase 4C):** Terrain-matched roaming wild spawns, procedural 3D grass-blade & flower-petal `GrassRustleBurst` footstep effects, live Shiny Odds sync, `DllField.cro` collision encounter trigger, and live `ZO` encounter sync.
 4. *(Kalos Poké Ride was dropped per project scope decision.)*
@@ -79,17 +79,15 @@
 
 ### Phase 6: Remaining Bugs, Deferred Features, Polish & QA (Open)
 
-#### 6A. Known Bugs
-1. **Fast-Forward Speeds Up Sound (`crates/zakuro-android/src/runtime.rs`):**
-   - **Symptom:** Reported live on device — audio still speeds up/pitches abnormally when Fast-Forward (`2×/3×/4×/Max`) is active.
-   - **Root Cause:** `runtime.rs` currently paces `audio.push(&sound, volume)` with a `>= 15.5 ms` wall-clock interval (`effective_speed == 100 || last_audio_push.elapsed() >= Duration::from_micros(15_500)`), which drops intermediate frames' DSP buffers rather than resampling/decoupling guest DSP/sequencer cadence, causing audible time-compression / speed-up artifacts.
-   - **Planned Fix:** Decouple or time-stretch/resample audio cleanly at true 1× playback speed (or freeze/pace guest CSND/DSP timing vs. presentation rate, with optional automatic mute/attenuation toggle during `Max` speed-up).
+#### 6A. Resolved Bugfixes
+1. **Fast-Forward Audio Tempo/Pitch Fix (`crates/zakuro-core/src/lib.rs`, `crates/zakuro-android/src/runtime.rs` — Fixed):**
+   - Decoupled Teak DSP sample advancing & semaphore interrupts from accelerated CPU cycle counts via `System::set_dsp_realtime_pacing(effective_speed != 100)`, driving DSP strictly at 160 samples / 32,728 Hz wall-clock cadence and streaming every generated buffer directly into `Audio::push`.
 
 #### 6B. Deferred Gameplay & Overworld Features (Completed — Kalos Poké Ride Dropped)
 2. **Always-Bite Fishing (`pokexy_config.rs`, `PokeZConfig.java`, `PokeZCompanion.java`, `pokexy_patches.rs` — Completed):** Toggleable `always_bite_fishing` patch in `DllField.cro` (`0x3A00_0002` -> `0xEA00_0002`).
 3. **Gotta Catch 'Em All! Mega Stones & Friend Safari (`pokexy_qol.rs`, `pokexy_save.rs`, `pokexy_live.rs`, `companion_jni.rs`, `PokeZCompanion.java` — Completed):** 52 Friend Safari exclusives seeded into Kalos encounter tables (`a/0/1/2`), offline Mega Stone claiming (live RAM + `SAV6XY`), and Friend Safari slot unlock (`SAV6XY` Block 45).
 4. **Wild Overworld Pokémon Grass & Flower Rustle Effect (`pokexy_wild.rs` — Completed):** Procedural 3D grass-blade & flower-petal `GrassRustleBurst` particles (`shadow_radius: 0.0`) emitted by walking wild Pokémon.
-5. **Skateboard Polish & Test Cheat Cleanup (`pokexy_bch.rs`, `PokeZFashionDialog.java` — Completed):** Detailed concave tapered popsicle deck, 6-sided urethane wheels, detailed 4-quadrant grip/maple/truck/hub atlas, and removed temporary test cheat button.
+5. **Skateboard Polish, Riding/Pushing Animations & Test Button (`pokexy_bch.rs`, `PokeZFashionDialog.java` — Completed):** Detailed concave tapered popsicle deck, 6-sided urethane wheels, detailed 4-quadrant grip/maple/truck/hub atlas, `patch_player_skateboard_motions` (cloning & lifting native push/cruise/carve slots onto the deck + flat vehicle stabilization), and `"Give Skateboard Now (Test Cheat)"` retained in `PokeZFashionDialog.java` for testing.
 
 #### 6C. On-Device Verification & Visual QA
 6. **Verify Remaining 25/46 Native CRO Hooks (`hook_input_tracker.md` — Scenario-Verified Popups Active):**

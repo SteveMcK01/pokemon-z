@@ -854,34 +854,42 @@ fn rotated_footprint(
 }
 
 fn classify_bm_names(names_lower: &str) -> (Option<&'static str>, Option<&'static str>, bool) {
+    if names_lower.contains("matome") {
+        return (None, None, false);
+    }
     let contains_any = |kws: &[&str]| kws.iter().any(|k| names_lower.contains(k));
 
-    let is_building = contains_any(&[
-        "pokecen",
-        "gymoutside",
-        "boutique",
-        "battlehouse",
-        "castle",
-        "house",
-        "labo",
-        "gate",
-        "tower",
-        "hotel",
-        "museum",
-        "cafe",
-        "salon",
-        "shop",
-        "mart",
-        "bldg",
-    ]);
+    let is_building = !names_lower.contains("door")
+        && contains_any(&[
+            "pokecen",
+            "gymoutside",
+            "boutique",
+            "battlehouse",
+            "castle",
+            "house",
+            "labo",
+            "gate",
+            "tower",
+            "hotel",
+            "museum",
+            "cafe",
+            "salon",
+            "shop",
+            "mart",
+            "bldg",
+            "minka",
+            "school",
+        ]);
 
-    let outdoor_kind = if contains_any(&["lamp", "gaitou"]) {
+    let outdoor_kind = if contains_any(&["lamp", "gaitou", "gaitoh"]) {
         Some("LampPost")
-    } else if contains_any(&["hunsui", "fountain"]) {
+    } else if contains_any(&["hunsui", "fountain", "funsui"]) {
         Some("Fountain")
-    } else if contains_any(&["murekanban", "kanban"]) {
+    } else if contains_any(&["murekanban", "kanban", "mapstand"]) {
         Some("Billboard")
-    } else if contains_any(&["roadsign", "sign"]) {
+    } else if contains_any(&["placesign", "roadsign"])
+        || (names_lower.contains("sign") && !is_building && !names_lower.contains("signb"))
+    {
         Some("Sign")
     } else if contains_any(&["stbench", "bench"]) {
         Some("Bench")
@@ -1169,7 +1177,6 @@ fn bg_building_model_for_zone(name: &str, near_cafe: bool) -> u16 {
 
 fn classify_indoor_bm_model(model_id: u32) -> Option<&'static str> {
     match model_id {
-        9 => Some("Furn:HealCounter"),
         100 => Some("Furn:PC"),
         215 | 284 => Some("Furn:FitRoom"),
         115 | 258 | 266 => Some("Furn:Bed"),
@@ -1263,7 +1270,9 @@ fn classify_bch_material(mat_name: &str, is_indoor: bool, is_walkable_slot: bool
             None
         }
     } else if is_walkable_slot {
-        if lower.contains("hunsuiyuka") || lower.contains("plaza") || lower.contains("mosaic") {
+        if lower.contains("huti") || lower.contains("fuchi") || lower.contains("edge") {
+            None
+        } else if lower.contains("hunsuiyuka") || lower.contains("plaza") || lower.contains("mosaic") {
             Some((23, 80))
         } else if lower.contains("isidatami")
             || lower.contains("ishidatami")
@@ -1412,15 +1421,14 @@ fn rasterize_bch_materials(
 
                     let px = (tx as f32 + 0.5) * 18.0 - coord_offset;
                     let pz = (tz as f32 + 0.5) * 18.0 - coord_offset;
-                    let hit = if tx == ctx && tz == ctz {
-                        true
-                    } else if area2.abs() > 1e-2 {
+                    let hit = if area2.abs() > 1e-2 {
                         let s0 = (bx - ax) * (pz - az) - (px - ax) * (bz - az);
                         let s1 = (cx_v - bx) * (pz - bz) - (px - bx) * (cz - bz);
                         let s2 = (ax - cx_v) * (pz - cz) - (px - cx_v) * (az - cz);
                         let sign = area2.signum();
-                        let eps = area2.abs() * 0.14;
-                        s0 * sign >= -eps && s1 * sign >= -eps && s2 * sign >= -eps
+                        let eps = area2.abs() * 0.015;
+                        (tx == ctx && tz == ctz)
+                            || (s0 * sign >= -eps && s1 * sign >= -eps && s2 * sign >= -eps)
                     } else {
                         false
                     };
@@ -1640,6 +1648,7 @@ pub fn extract_zone_map_from_garcs_full(
     let mut grid = vec![0u8; gw * gh];
 
     let mut bm_placements: Vec<BmPlacement> = Vec::new();
+    let mut bch_chunks: Vec<(usize, usize, u16)> = Vec::new();
     let gr_idx = GarcIndex::parse(map_gr).ok()?;
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
@@ -1694,20 +1703,53 @@ pub fn extract_zone_map_from_garcs_full(
                     (cy - cy0) * 40,
                 );
             }
-            if let Some(bch) = gr.get(1) {
-                rasterize_bch_materials(
-                    bch,
-                    &mut grid,
-                    gw,
-                    gh,
-                    (cx - cx0) * 40,
-                    (cy - cy0) * 40,
-                    cur_is_indoor,
-                );
+            if gr.get(1).is_some() {
+                bch_chunks.push(((cx - cx0) * 40, (cy - cy0) * 40, gr_id));
             }
             if let Some(sub3) = gr.get(3) {
                 parse_gr_bm_placements(sub3, &mut bm_placements);
             }
+        }
+    }
+
+    // Border & outdoor forest/cliff dilation pass BEFORE BCH rasterization so town walls,
+    // rose hedges, and wrought-iron fences around walkable ground already occupy Wall (`2`) slots.
+    let rings = if cur_is_indoor { 1 } else { 5 };
+    for _ in 0..rings {
+        let snap_grid = grid.clone();
+        for y in 0..gh {
+            for x in 0..gw {
+                if snap_grid[y * gw + x] != 0 {
+                    continue;
+                }
+                let has_neighbor = (x > 0 && snap_grid[y * gw + x - 1] != 0)
+                    || (x + 1 < gw && snap_grid[y * gw + x + 1] != 0)
+                    || (y > 0 && snap_grid[(y - 1) * gw + x] != 0)
+                    || (y + 1 < gh && snap_grid[(y + 1) * gw + x] != 0);
+                if has_neighbor {
+                    grid[y * gw + x] = 2;
+                }
+            }
+        }
+    }
+
+    for (chunk_ox, chunk_oy, gr_id) in bch_chunks {
+        let Some(gr_raw) = entry_decoded(map_gr, &gr_idx, gr_id as usize) else {
+            continue;
+        };
+        let Some(gr) = unpack_mini(&gr_raw, *b"GR") else {
+            continue;
+        };
+        if let Some(bch) = gr.get(1) {
+            rasterize_bch_materials(
+                bch,
+                &mut grid,
+                gw,
+                gh,
+                chunk_ox,
+                chunk_oy,
+                cur_is_indoor,
+            );
         }
     }
 
@@ -1836,28 +1878,6 @@ pub fn extract_zone_map_from_garcs_full(
                         0,
                         "Fountain",
                     ));
-                }
-            }
-        }
-    }
-
-    // Border & outdoor forest/cliff dilation pass:
-    // - Indoor maps: 1-tile boundary wall around walkable space
-    // - Outdoor towns/routes/caves: 5-ring BFS dilation so surrounding walls/forests fill naturally
-    let rings = if cur_is_indoor { 1 } else { 5 };
-    for _ in 0..rings {
-        let snap_grid = grid.clone();
-        for y in 0..gh {
-            for x in 0..gw {
-                if snap_grid[y * gw + x] != 0 {
-                    continue;
-                }
-                let has_neighbor = (x > 0 && snap_grid[y * gw + x - 1] != 0)
-                    || (x + 1 < gw && snap_grid[y * gw + x + 1] != 0)
-                    || (y > 0 && snap_grid[(y - 1) * gw + x] != 0)
-                    || (y + 1 < gh && snap_grid[(y + 1) * gw + x] != 0);
-                if has_neighbor {
-                    grid[y * gw + x] = 2;
                 }
             }
         }
@@ -2228,6 +2248,101 @@ pub fn extract_zone_map_from_garcs_full(
             for point in &mut npcs {
                 if matches!(point.kind, "Sign" | "Billboard") && point.script == 10708 {
                     point.kind = "Furn:Display";
+                }
+            }
+        }
+        if name.contains("Pokémon Center") {
+            let mut visited = vec![false; gw * gh];
+            let mut clusters: Vec<(f32, f32, f32, f32)> = Vec::new();
+            let mut queue = Vec::new();
+            for sy in 0..gh {
+                for sx in 0..gw {
+                    let start = sy * gw + sx;
+                    if visited[start] || grid[start] != 25 {
+                        continue;
+                    }
+                    visited[start] = true;
+                    queue.clear();
+                    queue.push((sx, sy));
+                    let mut head = 0usize;
+                    let (mut min_cx, mut max_cx, mut min_cy, mut max_cy) = (sx, sx, sy, sy);
+                    while head < queue.len() {
+                        let (cx, cy) = queue[head];
+                        head += 1;
+                        min_cx = min_cx.min(cx);
+                        max_cx = max_cx.max(cx);
+                        min_cy = min_cy.min(cy);
+                        max_cy = max_cy.max(cy);
+                        for (nx, ny) in [
+                            (cx.wrapping_sub(1), cy),
+                            (cx + 1, cy),
+                            (cx, cy.wrapping_sub(1)),
+                            (cx, cy + 1),
+                        ] {
+                            if nx < gw && ny < gh {
+                                let nidx = ny * gw + nx;
+                                if !visited[nidx] && grid[nidx] == 25 {
+                                    visited[nidx] = true;
+                                    queue.push((nx, ny));
+                                }
+                            }
+                        }
+                    }
+                    if queue.len() >= 3 {
+                        for &(fx, fy) in &queue {
+                            grid[fy * gw + fx] = 33;
+                        }
+                        let cx_f = base_tile_x as f32 + (min_cx + max_cx) as f32 * 0.5;
+                        let cy_f = base_tile_y as f32 + (min_cy + max_cy) as f32 * 0.5;
+                        let cw = (max_cx - min_cx + 1) as f32;
+                        let ch = (max_cy - min_cy + 1) as f32;
+                        clusters.push((cx_f, cy_f, cw, ch));
+                    }
+                }
+            }
+            if !clusters.is_empty() {
+                let (ref_x, ref_y) = warps
+                    .first()
+                    .map(|w| (w.x, w.y - 6.0))
+                    .unwrap_or((base_tile_x as f32 + (gw as f32) * 0.5, base_tile_y as f32 + (gh as f32) * 0.5));
+                let mut heal_idx = 0usize;
+                let mut best_d2 = f32::MAX;
+                for (ci, &(cx_f, cy_f, _, _)) in clusters.iter().enumerate() {
+                    let dx = cx_f - ref_x;
+                    let dy = cy_f - ref_y;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        heal_idx = ci;
+                    }
+                }
+                for (ci, (cx_f, cy_f, cw, ch)) in clusters.into_iter().enumerate() {
+                    let kind = if ci == heal_idx {
+                        "Furn:HealCounter"
+                    } else {
+                        "Furn:MartCounter"
+                    };
+                    if ci == heal_idx {
+                        let med_x = ((cx_f.round() as isize) - base_tile_x as isize)
+                            .clamp(0, gw as isize - 1) as usize;
+                        let med_y = (((cy_f + 3.5).round() as isize) - base_tile_y as isize)
+                            .clamp(0, gh as isize - 1) as usize;
+                        if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
+                            grid[med_y * gw + med_x] = 34;
+                        }
+                    }
+                    npcs.push(MapPoint {
+                        x: cx_f.round().clamp(0.0, 65535.0) as u16,
+                        y: cy_f.round().clamp(0.0, 65535.0) as u16,
+                        script: 0,
+                        model: 0,
+                        kind,
+                        fx: cx_f,
+                        fy: cy_f,
+                        rot: 0,
+                        w: cw,
+                        h: ch,
+                    });
                 }
             }
         }
@@ -2879,7 +2994,7 @@ mod tests {
 
     #[test]
     fn classifies_indoor_furniture_bm_models_and_zone_suffixes() {
-        assert_eq!(classify_indoor_bm_model(9), Some("Furn:HealCounter"));
+        assert_eq!(classify_indoor_bm_model(9), None);
         assert_eq!(classify_indoor_bm_model(100), Some("Furn:PC"));
         assert_eq!(classify_indoor_bm_model(115), Some("Furn:Bed"));
         assert_eq!(classify_indoor_bm_model(118), Some("Furn:Plant"));
@@ -2896,6 +3011,7 @@ mod tests {
 
         // Outdoor BCH material classifications
         assert_eq!(classify_bch_material("c01_isidatami01", false, true), Some((31, 70)));
+        assert_eq!(classify_bch_material("c01_isidatamihuti", false, true), None);
         assert_eq!(classify_bch_material("r02_michi01", false, true), Some((32, 60)));
         assert_eq!(classify_bch_material("kusa01", false, true), Some((27, 50)));
         assert_eq!(classify_bch_material("c01_jouheki01", false, false), Some((28, 75)));
@@ -2957,10 +3073,18 @@ mod tests {
     #[test]
     fn classifies_bch_bm_prop_names() {
         assert_eq!(classify_bm_names(" c01_murekanban "), (Some("Billboard"), None, false));
+        assert_eq!(classify_bm_names(" stand_flam@com_bm_mapstand01 "), (Some("Billboard"), None, false));
+        assert_eq!(classify_bm_names(" placesign01@com_bm_placesign "), (Some("Sign"), None, false));
         assert_eq!(classify_bm_names(" stbench_01 "), (Some("Bench"), Some("Furn:Bench"), false));
         assert_eq!(classify_bm_names(" c01_hunsui "), (Some("Fountain"), None, false));
+        assert_eq!(classify_bm_names(" t02_bm_funsui "), (Some("Fountain"), None, false));
         assert_eq!(classify_bm_names(" c01_lamp01 "), (Some("LampPost"), None, false));
+        assert_eq!(classify_bm_names(" com_bm_gaitoh3 "), (Some("LampPost"), None, false));
         assert_eq!(classify_bm_names(" pokecen_s "), (None, None, true));
+        assert_eq!(classify_bm_names(" c01_bm_minka1 "), (None, None, true));
+        assert_eq!(classify_bm_names(" c01_bm_boutiquemdoor "), (None, None, false));
+        assert_eq!(classify_bm_names(" c01_bm_benchmatome "), (None, None, false));
+        assert_eq!(classify_bm_names(" t02_bm_gaitohmatomes "), (None, None, false));
         assert_eq!(classify_bm_names(" room_bed01 "), (None, Some("Furn:Bed"), false));
     }
 }

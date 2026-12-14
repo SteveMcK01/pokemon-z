@@ -2085,6 +2085,368 @@ pub fn patch_bch_bicycle_to_skateboard(bch: &mut [u8]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Player & Vehicle GF1MotionPack Skateboard Animation Patching
+// ---------------------------------------------------------------------------
+
+fn read_gf1_bone_indices(sub1: &[u8]) -> Option<(usize, usize, usize)> {
+    let anims_count = read_u32_le(sub1, 0)? as usize;
+    if anims_count < 24 || anims_count > 256 || 4 + anims_count * 4 > sub1.len() {
+        return None;
+    }
+    let skel_off = read_u32_le(sub1, 4)? as usize;
+    let bones_count = *sub1.get(skel_off)? as usize;
+    if bones_count < 10 || bones_count > 256 {
+        return None;
+    }
+    let mut pos = skel_off + 2 + (bones_count - 1) * 3;
+    if pos >= sub1.len() {
+        return None;
+    }
+    let mut waist_idx = None;
+    let mut lfoot_idx = None;
+    let mut rfoot_idx = None;
+    for bi in 1..bones_count {
+        let start = pos;
+        while pos < sub1.len() && sub1[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= sub1.len() {
+            return None;
+        }
+        let name = std::str::from_utf8(&sub1[start..pos]).ok()?;
+        if name.eq_ignore_ascii_case("Waist") {
+            waist_idx = Some(bi);
+        } else if name.eq_ignore_ascii_case("LFoot") {
+            lfoot_idx = Some(bi);
+        } else if name.eq_ignore_ascii_case("RFoot") {
+            rfoot_idx = Some(bi);
+        }
+        pos += 1;
+    }
+    Some((waist_idx?, lfoot_idx?, rfoot_idx?))
+}
+
+fn transform_gf1_motion_for_skateboard(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    waist_idx: usize,
+    lfoot_idx: usize,
+    rfoot_idx: usize,
+    deck_lift_y: f32,
+    lift_rfoot: bool,
+    center_feet_x: bool,
+) -> Option<Vec<u8>> {
+    if start >= end || end > data.len() || end - start < 8 {
+        return None;
+    }
+    let mut out = data[start..end].to_vec();
+    let octals_count = u16::from_le_bytes([out[0], out[1]]) as usize;
+    let frames_count = u16::from_le_bytes([out[2], out[3]]);
+    if octals_count < 3 || octals_count > 16384 {
+        return None;
+    }
+
+    let mut cur = 4usize;
+    let mut octals = Vec::with_capacity(octals_count);
+    let mut kf_lists_count = 0usize;
+    let mut cur_oct = 0u32;
+    for i in 0..octals_count {
+        if (i & 7) == 0 {
+            let b = out.get(cur..cur + 3)?;
+            cur_oct = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
+            cur += 3;
+        }
+        let oct = (cur_oct & 7) as u8;
+        cur_oct >>= 3;
+        if oct > 5 {
+            kf_lists_count += 1;
+        }
+        octals.push(oct);
+    }
+
+    let frame16 = frames_count > 0xFF;
+    if frame16 && (cur & 1) != 0 {
+        cur += 1;
+    }
+    let mut kf_lens = Vec::with_capacity(kf_lists_count);
+    for _ in 0..kf_lists_count {
+        let count = if frame16 {
+            let b = out.get(cur..cur + 2)?;
+            cur += 2;
+            u16::from_le_bytes([b[0], b[1]]) as usize
+        } else {
+            let v = *out.get(cur)? as usize;
+            cur += 1;
+            v
+        };
+        if count > 4096 {
+            return None;
+        }
+        cur = cur.checked_add(count * if frame16 { 2 } else { 1 })?;
+        kf_lens.push(count + 2);
+    }
+    cur = (cur + 3) & !3;
+
+    let mut kfl_idx = 0usize;
+    let mut oct_idx = 2usize;
+    let mut elem_idx = 0usize;
+    let max_bone = waist_idx.max(lfoot_idx).max(rfoot_idx);
+    while oct_idx < octals_count {
+        let oct = octals[oct_idx];
+        oct_idx += 1;
+        if oct == 1 {
+            elem_idx += 3;
+            continue;
+        }
+        let bone_idx = elem_idx / 9;
+        let chan = elem_idx % 9;
+        elem_idx += 1;
+        if bone_idx > max_bone {
+            break;
+        }
+        let add_y = if chan == 1
+            && (bone_idx == waist_idx
+                || bone_idx == lfoot_idx
+                || (lift_rfoot && bone_idx == rfoot_idx))
+        {
+            deck_lift_y
+        } else {
+            0.0
+        };
+        let mul_x = if center_feet_x && chan == 0 && (bone_idx == lfoot_idx || bone_idx == rfoot_idx)
+        {
+            0.45f32
+        } else {
+            1.0f32
+        };
+        let mutate = add_y != 0.0 || (mul_x - 1.0).abs() > 1e-4;
+
+        match oct {
+            0 | 2 | 3 | 4 => {}
+            5 => {
+                if cur + 4 > out.len() {
+                    return None;
+                }
+                if mutate {
+                    let v = f32::from_le_bytes(out[cur..cur + 4].try_into().ok()?);
+                    if v.is_finite() {
+                        out[cur..cur + 4].copy_from_slice(&(v * mul_x + add_y).to_le_bytes());
+                    }
+                }
+                cur += 4;
+            }
+            6 => {
+                let n = *kf_lens.get(kfl_idx)?;
+                kfl_idx += 1;
+                if cur + n * 4 > out.len() {
+                    return None;
+                }
+                if mutate {
+                    for k in 0..n {
+                        let p = cur + k * 4;
+                        let v = f32::from_le_bytes(out[p..p + 4].try_into().ok()?);
+                        if v.is_finite() {
+                            out[p..p + 4].copy_from_slice(&(v * mul_x + add_y).to_le_bytes());
+                        }
+                    }
+                }
+                cur += n * 4;
+            }
+            7 => {
+                let n = *kf_lens.get(kfl_idx)?;
+                kfl_idx += 1;
+                if cur + n * 8 > out.len() {
+                    return None;
+                }
+                if mutate {
+                    for k in 0..n {
+                        let p = cur + k * 8;
+                        let v = f32::from_le_bytes(out[p..p + 4].try_into().ok()?);
+                        if v.is_finite() {
+                            out[p..p + 4].copy_from_slice(&(v * mul_x + add_y).to_le_bytes());
+                        }
+                    }
+                }
+                cur += n * 8;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Replaces Bicycle slots (`7..=10`) inside a player `GF1MotionPack` (`a/0/2/1[1]` / `[2]` `sub[1]`)
+/// with lifted & centered Skateboard stances cloned from native Roller-Skate push (`14`), low crouch
+/// glide (`23`), and carve/brake (`17`).
+pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
+    let anims_count = read_u32_le(sub1, 0)? as usize;
+    if anims_count != 173 || 4 + anims_count * 4 > sub1.len() {
+        return None;
+    }
+    let (waist_idx, lfoot_idx, rfoot_idx) = read_gf1_bone_indices(sub1)?;
+    let mut offs = Vec::with_capacity(anims_count);
+    for i in 0..anims_count {
+        offs.push(read_u32_le(sub1, 4 + i * 4)? as usize);
+    }
+    for req in [7usize, 8, 9, 10, 14, 17, 23] {
+        if offs[req] == 0 || offs[req] >= sub1.len() {
+            return None;
+        }
+    }
+    let slot_end = |slot: usize| -> usize {
+        let start = offs[slot];
+        offs.iter()
+            .copied()
+            .filter(|&o| o > start && o <= sub1.len())
+            .min()
+            .unwrap_or(sub1.len())
+    };
+
+    const DECK_LIFT_Y: f32 = 2.4;
+    let m7 = transform_gf1_motion_for_skateboard(
+        sub1,
+        offs[23],
+        slot_end(23),
+        waist_idx,
+        lfoot_idx,
+        rfoot_idx,
+        DECK_LIFT_Y,
+        true,
+        true,
+    )?;
+    let m8 = transform_gf1_motion_for_skateboard(
+        sub1,
+        offs[14],
+        slot_end(14),
+        waist_idx,
+        lfoot_idx,
+        rfoot_idx,
+        DECK_LIFT_Y,
+        false,
+        true,
+    )?;
+    let m9 = m7.clone();
+    let m10 = transform_gf1_motion_for_skateboard(
+        sub1,
+        offs[17],
+        slot_end(17),
+        waist_idx,
+        lfoot_idx,
+        rfoot_idx,
+        DECK_LIFT_Y,
+        true,
+        true,
+    )?;
+
+    let mut out = sub1.to_vec();
+    for (slot, blob) in [(7usize, m7), (8, m8), (9, m9), (10, m10)] {
+        while (out.len() & 3) != 0 {
+            out.push(0);
+        }
+        let new_off = out.len() as u32;
+        out.extend_from_slice(&blob);
+        let p = 4 + slot * 4;
+        out[p..p + 4].copy_from_slice(&new_off.to_le_bytes());
+    }
+    Some(out)
+}
+
+fn stabilize_vehicle_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
+    let anims_count = read_u32_le(sub1, 0)? as usize;
+    if anims_count != 173 || 4 + anims_count * 4 > sub1.len() {
+        return None;
+    }
+    let idle_off = read_u32_le(sub1, 4 + 7 * 4)?;
+    if idle_off == 0 || (idle_off as usize) >= sub1.len() {
+        return None;
+    }
+    let mut out = sub1.to_vec();
+    for slot in [8usize, 9, 10] {
+        let p = 4 + slot * 4;
+        out[p..p + 4].copy_from_slice(&idle_off.to_le_bytes());
+    }
+    Some(out)
+}
+
+fn repack_mm_container(raw: &[u8], replace_sub1: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 12 || &raw[0..2] != b"MM" {
+        return None;
+    }
+    let count = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+    if count < 2 || count > 16 || 4 + (count + 1) * 4 > raw.len() {
+        return None;
+    }
+    let mut subs: Vec<&[u8]> = Vec::with_capacity(count);
+    for i in 0..count {
+        let s = read_u32_le(raw, 4 + i * 4)? as usize;
+        let e = read_u32_le(raw, 4 + (i + 1) * 4)? as usize;
+        if s > e || e > raw.len() {
+            return None;
+        }
+        subs.push(&raw[s..e]);
+    }
+    let hdr_len = (4 + (count + 1) * 4 + 0x7F) & !0x7F;
+    let mut out = vec![0u8; hdr_len];
+    out[0..2].copy_from_slice(b"MM");
+    out[2..4].copy_from_slice(&(count as u16).to_le_bytes());
+    for i in 0..count {
+        let start = out.len() as u32;
+        let p = 4 + i * 4;
+        out[p..p + 4].copy_from_slice(&start.to_le_bytes());
+        if i == 1 {
+            out.extend_from_slice(replace_sub1);
+        } else {
+            out.extend_from_slice(subs[i]);
+        }
+        while (out.len() & 0x7F) != 0 {
+            out.push(0);
+        }
+    }
+    let total = out.len() as u32;
+    let ep = 4 + count * 4;
+    out[ep..ep + 4].copy_from_slice(&total.to_le_bytes());
+    Some(out)
+}
+
+fn apply_skateboard_mm_motions(buf: Vec<u8>, skateboard_patched: &mut bool) -> Vec<u8> {
+    if buf.len() < 16 || &buf[0..2] != b"MM" {
+        return buf;
+    }
+    let count = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+    if !(2..=8).contains(&count) || 4 + (count + 1) * 4 > buf.len() {
+        return buf;
+    }
+    let (Some(s0), Some(e0), Some(s1), Some(e1)) = (
+        read_u32_le(&buf, 4).map(|v| v as usize),
+        read_u32_le(&buf, 8).map(|v| v as usize),
+        read_u32_le(&buf, 8).map(|v| v as usize),
+        read_u32_le(&buf, 12).map(|v| v as usize),
+    ) else {
+        return buf;
+    };
+    if s0 > e0 || s1 > e1 || e1 > buf.len() {
+        return buf;
+    }
+    let sub0 = &buf[s0..e0];
+    let sub1 = &buf[s1..e1];
+    let replacement = if sub1.len() > 200_000 {
+        patch_player_skateboard_motions(sub1)
+    } else if is_bicycle_bch(sub0) {
+        stabilize_vehicle_skateboard_motions(sub1)
+    } else {
+        None
+    };
+    if let Some(new_sub1) = replacement {
+        if let Some(repacked) = repack_mm_container(&buf, &new_sub1) {
+            *skateboard_patched = true;
+            return repacked;
+        }
+    }
+    buf
+}
+
+// ---------------------------------------------------------------------------
 // GARC Entry Dispatch (Handles Raw BCH, GF Containers, & LZ11 Compression)
 // ---------------------------------------------------------------------------
 
@@ -2135,14 +2497,26 @@ pub fn process_garc_entry(
         if entry.len() >= 8 {
             let out_len = (entry[1] as usize) | ((entry[2] as usize) << 8) | ((entry[3] as usize) << 16);
             if out_len >= 64 && out_len <= 6 * 1024 * 1024 {
-                if let Some(mut decomp) = decompress_lz11(entry, 6 * 1024 * 1024) {
-                    if transform_decompressed_entry(
+                if let Some(decomp) = decompress_lz11(entry, 6 * 1024 * 1024) {
+                    let mut mm_changed = false;
+                    let mut decomp = if skateboard {
+                        let was_len = decomp.len();
+                        let res = apply_skateboard_mm_motions(decomp, &mut mm_changed);
+                        if mm_changed || res.len() != was_len {
+                            skateboard_patched = true;
+                        }
+                        res
+                    } else {
+                        decomp
+                    };
+                    let bch_changed = transform_decompressed_entry(
                         &mut decomp,
                         custom_boy,
                         skateboard,
                         &mut patched_textures,
                         &mut skateboard_patched,
-                    ) {
+                    );
+                    if mm_changed || bch_changed {
                         let recomp = compress_lz11(&decomp);
                         return Some((recomp, patched_textures, skateboard_patched));
                     }
@@ -2152,15 +2526,25 @@ pub fn process_garc_entry(
         return None;
     }
 
-    if !find_bch_ranges(entry).is_empty() {
-        let mut owned = entry.to_vec();
-        if transform_decompressed_entry(
+    if !find_bch_ranges(entry).is_empty() || (skateboard && entry.starts_with(b"MM")) {
+        let owned_raw = entry.to_vec();
+        let mut mm_changed = false;
+        let mut owned = if skateboard {
+            apply_skateboard_mm_motions(owned_raw, &mut mm_changed)
+        } else {
+            owned_raw
+        };
+        if mm_changed {
+            skateboard_patched = true;
+        }
+        let bch_changed = transform_decompressed_entry(
             &mut owned,
             custom_boy,
             skateboard,
             &mut patched_textures,
             &mut skateboard_patched,
-        ) {
+        );
+        if mm_changed || bch_changed {
             return Some((owned, patched_textures, skateboard_patched));
         }
     }
@@ -3276,6 +3660,98 @@ pub(crate) mod tests {
         pc_lz.resize(0x10, 0);
         pc_lz.extend_from_slice(&fen_lz);
         assert_eq!(probe_entry_species_tag(&pc_lz), Some((653, 0)));
+    }
+
+    #[test]
+    fn patches_player_skateboard_motions_and_lifts_waist_and_feet() {
+        // Build a synthetic 173-slot GF1MotionPack with Origin + 9 named bones (Waist=1, LFoot=5, RFoot=9)
+        let bone_names = [
+            "Waist", "Hips", "LThigh", "LLeg", "LFoot", "LToe", "RThigh", "RLeg", "RFoot",
+        ]; // bones_count = 10 (0 = Origin, 1 = Waist, 5 = LFoot, 9 = RFoot)
+        let bones_count = 1 + bone_names.len();
+        let mut skel = vec![bones_count as u8, 0u8];
+        for _ in 1..bones_count {
+            skel.extend_from_slice(&[0u8, 0, 0]);
+        }
+        for name in bone_names {
+            skel.extend_from_slice(name.as_bytes());
+            skel.push(0);
+        }
+        while (skel.len() & 3) != 0 {
+            skel.push(0);
+        }
+        skel.resize(skel.len() + bones_count * 28, 0);
+
+        let build_mot = |waist_y: f32, lfoot_x: f32, lfoot_y: f32, rfoot_x: f32, rfoot_y: f32| {
+            // octals_count = 2 + 10 * 9 = 92; oct == 5 for Waist(1)/LFoot(5)/RFoot(9) Tx & Ty
+            let octals_count = 2 + bones_count * 9;
+            let mut octals = vec![0u8; octals_count];
+            for &(bi, ch) in &[(1usize, 1usize), (5, 0), (5, 1), (9, 0), (9, 1)] {
+                octals[2 + bi * 9 + ch] = 5;
+            }
+            let mut m = Vec::new();
+            m.extend_from_slice(&(octals_count as u16).to_le_bytes());
+            m.extend_from_slice(&12u16.to_le_bytes());
+            for chunk in octals.chunks(8) {
+                let mut packed = 0u32;
+                for (k, &o) in chunk.iter().enumerate() {
+                    packed |= (o as u32) << (k * 3);
+                }
+                m.extend_from_slice(&packed.to_le_bytes()[0..3]);
+            }
+            while (m.len() & 3) != 0 {
+                m.push(0);
+            }
+            for v in [waist_y, lfoot_x, lfoot_y, rfoot_x, rfoot_y] {
+                m.extend_from_slice(&v.to_le_bytes());
+            }
+            m
+        };
+
+        let m_idle = build_mot(12.0, 1.5, 0.0, -1.5, 0.0);
+        let m_old = build_mot(9.0, 2.0, 1.0, -2.0, 1.0);
+        let m_push = build_mot(8.8, 1.8, 1.6, -2.0, 1.9);
+        let m_carve = build_mot(11.9, -2.0, 1.66, -4.0, 1.66);
+
+        let table_bytes = 4 + 173 * 4;
+        let mut sub1 = vec![0u8; table_bytes];
+        sub1[0..4].copy_from_slice(&173u32.to_le_bytes());
+        let mut append = |blob: &[u8], slots: &[usize]| {
+            while (sub1.len() & 3) != 0 {
+                sub1.push(0);
+            }
+            let off = sub1.len() as u32;
+            sub1.extend_from_slice(blob);
+            for &s in slots {
+                sub1[4 + s * 4..8 + s * 4].copy_from_slice(&off.to_le_bytes());
+            }
+        };
+        append(&skel, &[0]);
+        append(&m_idle, &[1]);
+        append(&m_old, &[7, 8, 9, 10]);
+        append(&m_push, &[14]);
+        append(&m_carve, &[17, 23]);
+
+        let patched = patch_player_skateboard_motions(&sub1).expect("patch player skateboard motions");
+        let pack = crate::pokexy_anim::parse_gf1_motion_pack(&patched).expect("valid GF1MotionPack");
+        let eval_ty = |slot: u16, bone_name: &str| -> f32 {
+            let mot = pack.find_slot(slot).unwrap();
+            let bt = mot.bones.iter().find(|b| b.name == bone_name).unwrap();
+            match bt.channels[1].as_ref().unwrap() {
+                crate::pokexy_anim::MotCurve::Const(v) => *v,
+                _ => panic!("expected Const"),
+            }
+        };
+        assert!((eval_ty(1, "Waist") - 12.0).abs() < 1e-3);
+        assert!((eval_ty(7, "Waist") - (11.9 + 2.4)).abs() < 1e-3);
+        assert!((eval_ty(7, "LFoot") - (1.66 + 2.4)).abs() < 1e-3);
+        assert!((eval_ty(7, "RFoot") - (1.66 + 2.4)).abs() < 1e-3);
+        assert!((eval_ty(8, "Waist") - (8.8 + 2.4)).abs() < 1e-3);
+        assert!((eval_ty(8, "LFoot") - (1.6 + 2.4)).abs() < 1e-3);
+        // Pushing back foot stays near ground while pushing!
+        assert!((eval_ty(8, "RFoot") - 1.9).abs() < 1e-3);
+        assert!((eval_ty(9, "LFoot") - (1.66 + 2.4)).abs() < 1e-3);
+        assert!((eval_ty(10, "RFoot") - (1.66 + 2.4)).abs() < 1e-3);
     }
 
     #[test]

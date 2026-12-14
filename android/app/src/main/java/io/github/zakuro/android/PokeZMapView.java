@@ -692,16 +692,7 @@ final class PokeZMapView extends View {
             h = h * 0.45f + targetH * 0.55f;
         }
         if (sheet != null) {
-            boolean rotatable = rot != 0 && ("Furn:Bed".equals(kind)
-                    || "Furn:Sofa".equals(kind)
-                    || "Furn:Chair".equals(kind)
-                    || "Furn:CafeChair".equals(kind)
-                    || "Furn:Bench".equals(kind)
-                    || "Furn:Table".equals(kind)
-                    || "Furn:Desk".equals(kind)
-                    || "Furn:CafeTable".equals(kind)
-                    || "Furn:WarpPad".equals(kind));
-            if (rotatable) {
+            if (rot != 0 && "Furn:WarpPad".equals(kind)) {
                 float cwDeg = (360 - (rot % 360)) % 360;
                 canvas.save();
                 canvas.rotate(cwDeg, px, py);
@@ -709,7 +700,15 @@ final class PokeZMapView extends View {
                 canvas.restore();
             } else {
                 float botY = py + h * 0.42f;
-                drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+                boolean flipX = rot == 270 && ("Furn:Chair".equals(kind) || "Furn:CafeChair".equals(kind));
+                if (flipX) {
+                    canvas.save();
+                    canvas.scale(-1f, 1f, px, py);
+                    drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+                    canvas.restore();
+                } else {
+                    drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+                }
             }
             return;
         }
@@ -1322,11 +1321,11 @@ final class PokeZMapView extends View {
                     if (bmpProps != null) {
                         float bw = poi.footW > 0.5f ? zoom * Math.max(1.2f, poi.footW) : zoom * 1.8f;
                         float bh = poi.footH > 0.5f ? zoom * Math.max(0.95f, poi.footH) : zoom * 1.15f;
-                        if (poi.rot != 0) {
+                        if (poi.rot == 270) {
                             canvas.save();
-                            canvas.rotate((360 - (poi.rot % 360)) % 360, px, py);
+                            canvas.scale(-1f, 1f, px, py);
                             drawAtlasCellTight(canvas, bmpProps, 4, 3, 3, 0,
-                                    px, py + bh * 0.5f, bw, bh, true, spritePaint);
+                                    px, py + zoom * 0.35f, bw, bh, true, spritePaint);
                             canvas.restore();
                         } else {
                             drawAtlasCellTight(canvas, bmpProps, 4, 3, 3, 0,

@@ -234,6 +234,10 @@ pub struct System {
     next_frame_boundary: u64,
     /// cycle count at which the DSP next finishes an audio frame.
     next_audio_frame: u64,
+    /// When enabled (during Fast-Forward), pace DSP sample mixing & interrupts to real wall time
+    /// (~4,888.78 µs per 160-sample frame at 32,728 Hz) so music & SFX remain at true 1x tempo.
+    dsp_realtime_pacing: bool,
+    next_dsp_wall_tick: Option<std::time::Instant>,
     /// cycle count at which the scheduler is next forced to run.
     next_preempt: u64,
 
@@ -338,6 +342,8 @@ impl System {
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
+            dsp_realtime_pacing: false,
+            next_dsp_wall_tick: None,
             next_preempt: PREEMPT_INTERVAL,
             profile: None,
             profile_skip: 0,
@@ -1131,14 +1137,41 @@ impl System {
         self.pacing.between
     }
 
+    /// Enables or disables real-time wall-clock DSP cadence decoupling during Fast-Forward
+    /// so game music and sound effects keep true 1x tempo and pitch while gameplay speeds up.
+    pub fn set_dsp_realtime_pacing(&mut self, enabled: bool) {
+        if self.dsp_realtime_pacing != enabled {
+            self.dsp_realtime_pacing = enabled;
+            self.next_dsp_wall_tick = None;
+        }
+    }
+
     /// the DSP finishing an audio frame, it plays its voices one frame on and
     /// interrupts the title, whose sound library does one update per interrupt.
     fn audio_frame(&mut self) {
         self.idle_interrupted(false);
         // the whole opening froze until this ran every 4.9 ms. goddamn audio timing
         if self.services.dsp.running {
-            services::dsp::advance(self);
-            services::dsp::signal_semaphore(self);
+            if !self.dsp_realtime_pacing {
+                services::dsp::advance(self);
+                services::dsp::signal_semaphore(self);
+            } else {
+                // Real 3DS Teak DSP frame period: 160 samples / 32,728 Hz ≈ 4,888.78 µs.
+                const DSP_FRAME_WALL: std::time::Duration = std::time::Duration::from_nanos(4_888_780);
+                let now = std::time::Instant::now();
+                let mut due = *self.next_dsp_wall_tick.get_or_insert(now);
+                if now.saturating_duration_since(due) > DSP_FRAME_WALL * 6 {
+                    due = now;
+                }
+                let mut steps = 0u8;
+                while now >= due && steps < 4 {
+                    services::dsp::advance(self);
+                    services::dsp::signal_semaphore(self);
+                    due += DSP_FRAME_WALL;
+                    steps += 1;
+                }
+                self.next_dsp_wall_tick = Some(due);
+            }
         }
         // the devices that report at a rate a title sets, which this is
         // fine enough for
@@ -3249,5 +3282,25 @@ mod tests {
         arbitrate(&mut system, signaller, 0);
         assert_eq!(system.kernel.thread(ended).status, ThreadStatus::Dead);
         assert_eq!(system.kernel.thread(parked).status, ThreadStatus::Ready);
+    }
+
+    #[test]
+    fn dsp_realtime_pacing_caps_audio_ticks_during_fast_forward() {
+        let mut system = System::new(Config::default());
+        system.services.dsp.running = true;
+
+        // Fast-Forward wall-clock DSP decoupling: 20 rapid calls (< 1ms) advance DSP only once.
+        system.set_dsp_realtime_pacing(true);
+        for _ in 0..20 {
+            system.audio_frame();
+        }
+        assert_eq!(system.take_audio().len(), 160);
+
+        // Normal 1x cycle-deterministic mode: each call advances DSP by 160 samples.
+        system.set_dsp_realtime_pacing(false);
+        for _ in 0..4 {
+            system.audio_frame();
+        }
+        assert_eq!(system.take_audio().len(), 160 * 4);
     }
 }

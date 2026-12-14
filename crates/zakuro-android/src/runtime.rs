@@ -772,7 +772,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut pss_subscreen = false;
     let mut pss_poll_div: u8 = 0;
     let mut pss_shortcut: Option<(u8, u8, u8)> = None;
-    let mut last_audio_push = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     let mut settings = launch.advanced.clone();
     if !launch.rooms {
         settings.room_mode = crate::settings::RoomMode::Off; // stable: no network permission, a room stored by a nightly is ignored
@@ -1633,6 +1632,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::start_performance_hints(app, target.as_nanos() as i64);
             log::info!("Fast-forward speed changed: {}%", speed);
         }
+        system.set_dsp_realtime_pacing(effective_speed != 100);
         blowing.store(input.held(&settings, &virtual_input, Binding::Blow), std::sync::atomic::Ordering::Relaxed);
         let mut configured = input.configured(&settings, &virtual_input, motion);
         one_screen.observe_buttons(
@@ -1980,7 +1980,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             retry_audio = Instant::now() + Duration::from_secs(2);
         }
         if let Some(audio) = &audio {
-            if effective_speed == 100 || last_audio_push.elapsed() >= Duration::from_micros(15_500) {
+            if !sound.is_empty() {
                 audio.push(
                     &sound,
                     if pokexy_live::live_audio_muted(settings.mute) {
@@ -1989,7 +1989,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         settings.volume
                     },
                 );
-                last_audio_push = Instant::now();
             }
         }
         match outcome {
