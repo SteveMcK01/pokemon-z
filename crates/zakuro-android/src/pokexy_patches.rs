@@ -86,6 +86,20 @@ const TEXT_ENC_V10_ADDRS: [u32; 2] = [0x0072_C9A8, 0x0072_C9B0];
 const FISHING_BITE_ORIG: u32 = 0x3A00_0002;
 const FISHING_BITE_PATCH: u32 = 0xEA00_0002;
 
+// Verified DllField.cro `field::mmodel::EffectCycleLight::Update` (vtable[4]) headlight gate:
+//   ldr   r0, [r1, #368] ; 0xE5910170
+//   cmp   r0, #0         ; 0xE3500000
+//   ldrne r0, [r0, #64]  ; 0x15900040
+//   cmpne r0, #0         ; 0x13500000
+//   beq   +12            ; 0x0A000003
+//   mov   r0, #1         ; 0xE3A00001
+//   bl    GetTimeOfDay   ; 0xEBxxxxxx
+//   cmp   r0, #2         ; 0xE3500002
+//   movhs r6, #1         ; 0x23A06001 -> patched to ARM_NOP when riding the Skateboard
+const CYCLE_LIGHT_RTTI: &[u8] = b"N5field6mmodel16EffectCycleLightE\0";
+const CYCLE_LIGHT_CMP: u32 = 0xE350_0002;
+const CYCLE_LIGHT_ORIG: u32 = 0x23A0_6001;
+
 // Active zone ZO encounter table pointer in RAM (`Battle.cpp` InitPokemon):
 const LIVE_ZO_ENC_PTR_ADDR: u32 = 0x08CE_C564;
 const LIVE_ZO_ENC_TABLE_LEN: usize = 0x178;
@@ -326,6 +340,81 @@ pub fn scan_dllfield_fishing_hook(cro_base: u32, cro_code: &[u8]) -> Option<Hook
     None
 }
 
+/// Scans loaded `DllField.cro` machine code for `EffectCycleLight::Update` (`movhs r6, #1`),
+/// using RTTI -> vtable[4] resolution first and a 9-word ARM32 signature fallback.
+pub fn scan_dllfield_cycle_light_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
+    let cro_end = cro_base.checked_add(cro_code.len() as u32)?;
+
+    // Pass 1: RTTI string -> typeinfo -> vtable[4] (`EffectCycleLight::Update`).
+    if let Some(rtti_off) = find_bytes(cro_code, CYCLE_LIGHT_RTTI) {
+        let rtti_va = cro_base.wrapping_add(rtti_off as u32);
+        let mut ti_ref = 4usize;
+        while ti_ref + 4 <= cro_code.len() {
+            if read_u32_le(cro_code, ti_ref) == Some(rtti_va) {
+                let typeinfo_va = cro_base.wrapping_add((ti_ref - 4) as u32);
+                let mut vt_ref = 0usize;
+                while vt_ref + 24 <= cro_code.len() {
+                    if read_u32_le(cro_code, vt_ref) == Some(typeinfo_va) {
+                        if let Some(update_va) = read_u32_le(cro_code, vt_ref + 4 + 16) {
+                            if update_va >= cro_base && update_va + 8 <= cro_end {
+                                let update_off = (update_va - cro_base) as usize;
+                                let scan_end = (update_off + 0xC0).min(cro_code.len().saturating_sub(7));
+                                for o in (update_off..scan_end).step_by(4) {
+                                    if read_u32_le(cro_code, o) == Some(CYCLE_LIGHT_CMP) {
+                                        if let Some(w) = read_u32_le(cro_code, o + 4) {
+                                            if w == CYCLE_LIGHT_ORIG || w == ARM_NOP {
+                                                return Some(HookSite {
+                                                    addr: cro_base.wrapping_add((o + 4) as u32),
+                                                    original: CYCLE_LIGHT_ORIG,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    vt_ref += 4;
+                }
+            }
+            ti_ref += 4;
+        }
+    }
+
+    // Pass 2: position-independent 9-word ARM32 signature fallback.
+    if cro_code.len() < 36 {
+        return None;
+    }
+    for off in (0..=cro_code.len() - 36).step_by(4) {
+        if read_u32_le(cro_code, off) != Some(0xE591_0170)
+            || read_u32_le(cro_code, off + 4) != Some(0xE350_0000)
+            || read_u32_le(cro_code, off + 8) != Some(0x1590_0040)
+            || read_u32_le(cro_code, off + 12) != Some(0x1350_0000)
+            || read_u32_le(cro_code, off + 16) != Some(0x0A00_0003)
+            || read_u32_le(cro_code, off + 20) != Some(0xE3A0_0001)
+            || read_u32_le(cro_code, off + 28) != Some(CYCLE_LIGHT_CMP)
+        {
+            continue;
+        }
+        let Some(bl_word) = read_u32_le(cro_code, off + 24) else {
+            continue;
+        };
+        if (bl_word & 0xFF00_0000) != 0xEB00_0000 {
+            continue;
+        }
+        let Some(gate_word) = read_u32_le(cro_code, off + 32) else {
+            continue;
+        };
+        if gate_word == CYCLE_LIGHT_ORIG || gate_word == ARM_NOP {
+            return Some(HookSite {
+                addr: cro_base.wrapping_add((off + 32) as u32),
+                original: CYCLE_LIGHT_ORIG,
+            });
+        }
+    }
+    None
+}
+
 /// Scans loaded `DllField.cro` machine code for the verified encounter-rate gate `(patch, check + 8)`
 /// with a position-independent ARM32 pattern fallback when relocated.
 pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
@@ -433,6 +522,7 @@ pub struct PokeZPatcher {
     speed_sites: Option<(u32, u32)>,
     speed_applied: bool,
     fishing_slot: PatchSlot,
+    cycle_light_slot: PatchSlot,
     dllfield_enc_site: Option<HookSite>,
     dllfield_enc_applied: Option<u32>,
     dllfield_enc_cro: Option<(String, u32)>,
@@ -907,6 +997,7 @@ impl PokeZPatcher {
                 self.speed_sites = None;
                 self.speed_applied = false;
                 self.fishing_slot = PatchSlot::default();
+                self.cycle_light_slot = PatchSlot::default();
                 self.dllfield_enc_site = None;
                 self.dllfield_enc_applied = None;
                 self.dllfield_enc_cro = None;
@@ -917,6 +1008,7 @@ impl PokeZPatcher {
                     self.speed_sites = None;
                     self.speed_applied = false;
                     self.fishing_slot = PatchSlot::default();
+                    self.cycle_light_slot = PatchSlot::default();
                     self.dllfield_enc_site = None;
                     self.dllfield_enc_applied = None;
                     self.dllfield_enc_cro = None;
@@ -924,6 +1016,7 @@ impl PokeZPatcher {
                     if cro_buf.len() >= 0x1000 {
                         self.speed_sites = scan_dllfield_speed_hooks(cro_base, &cro_buf);
                         self.fishing_slot.site = scan_dllfield_fishing_hook(cro_base, &cro_buf);
+                        self.cycle_light_slot.site = scan_dllfield_cycle_light_hook(cro_base, &cro_buf);
                         self.dllfield_enc_site = scan_dllfield_encounter_hook(cro_base, &cro_buf);
                         if self.dllfield_enc_site.is_some() {
                             self.dllfield_enc_cro = Some(("DllField".to_owned(), cro_base));
@@ -949,16 +1042,25 @@ impl PokeZPatcher {
                         }
                     }
                     log::info!(
-                        "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}): speed_hooks={}, fishing_hook={}, wild_enc_hook={:?} @ {:?}",
+                        "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}): speed_hooks={}, fishing_hook={}, cycle_light_hook={}, wild_enc_hook={:?} @ {:?}",
                         cro_buf.len(),
                         self.speed_sites.is_some(),
                         self.fishing_slot.site.is_some(),
+                        self.cycle_light_slot.site.is_some(),
                         self.dllfield_enc_site.map(|s| s.addr),
                         self.dllfield_enc_cro.as_ref().map(|(n, _)| n.as_str()),
                     );
                 }
                 let want_fishing = cfg.always_bite_fishing.then_some(FISHING_BITE_PATCH);
                 if self.fishing_slot.sync(&mut system.memory, want_fishing)
+                    && !cro_dirty
+                        .iter()
+                        .any(|(n, b)| *b == cro_base && n == "DllField")
+                {
+                    cro_dirty.push(("DllField".to_owned(), cro_base));
+                }
+                let want_no_cycle_light = cfg.skateboard_mode.then_some(ARM_NOP);
+                if self.cycle_light_slot.sync(&mut system.memory, want_no_cycle_light)
                     && !cro_dirty
                         .iter()
                         .any(|(n, b)| *b == cro_base && n == "DllField")
@@ -1487,6 +1589,81 @@ mod tests {
             Some(HookSite {
                 addr: cro_base + (off + 20) as u32,
                 original: FISHING_BITE_ORIG,
+            })
+        );
+    }
+
+    #[test]
+    fn scans_dllfield_cycle_light_hook_via_rtti_and_signature() {
+        let cro_base = 0x0807_0000u32;
+
+        // Pass 1: RTTI -> TypeInfo -> Vtable[4] resolution.
+        let mut rtti_cro = vec![0u8; 0x1000];
+        let fn_off = 0x180usize;
+        let cmp_off = fn_off + 0x40;
+        let gate_off = cmp_off + 4;
+        rtti_cro[cmp_off..cmp_off + 4].copy_from_slice(&CYCLE_LIGHT_CMP.to_le_bytes());
+        rtti_cro[gate_off..gate_off + 4].copy_from_slice(&CYCLE_LIGHT_ORIG.to_le_bytes());
+
+        let rtti_off = 0x400usize;
+        rtti_cro[rtti_off..rtti_off + CYCLE_LIGHT_RTTI.len()].copy_from_slice(CYCLE_LIGHT_RTTI);
+        let typeinfo_off = 0x500usize;
+        let rtti_va = cro_base + rtti_off as u32;
+        rtti_cro[typeinfo_off + 4..typeinfo_off + 8].copy_from_slice(&rtti_va.to_le_bytes());
+        let vtable_hdr_off = 0x600usize;
+        let typeinfo_va = cro_base + typeinfo_off as u32;
+        rtti_cro[vtable_hdr_off..vtable_hdr_off + 4].copy_from_slice(&typeinfo_va.to_le_bytes());
+        let update_va = cro_base + fn_off as u32;
+        rtti_cro[vtable_hdr_off + 4 + 16..vtable_hdr_off + 4 + 20]
+            .copy_from_slice(&update_va.to_le_bytes());
+
+        assert_eq!(
+            scan_dllfield_cycle_light_hook(cro_base, &rtti_cro),
+            Some(HookSite {
+                addr: cro_base + gate_off as u32,
+                original: CYCLE_LIGHT_ORIG,
+            })
+        );
+        // Recognizes already-patched ARM_NOP when toggling skateboard_mode off.
+        rtti_cro[gate_off..gate_off + 4].copy_from_slice(&ARM_NOP.to_le_bytes());
+        assert_eq!(
+            scan_dllfield_cycle_light_hook(cro_base, &rtti_cro),
+            Some(HookSite {
+                addr: cro_base + gate_off as u32,
+                original: CYCLE_LIGHT_ORIG,
+            })
+        );
+
+        // Pass 2: 9-word ARM32 signature fallback without RTTI.
+        let mut sig_cro = vec![0u8; 0x1000];
+        let off = 0x200usize;
+        let words = [
+            0xE591_0170u32,
+            0xE350_0000u32,
+            0x1590_0040u32,
+            0x1350_0000u32,
+            0x0A00_0003u32,
+            0xE3A0_0001u32,
+            0xEBFC_90FEu32,
+            CYCLE_LIGHT_CMP,
+            CYCLE_LIGHT_ORIG,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            sig_cro[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(
+            scan_dllfield_cycle_light_hook(cro_base, &sig_cro),
+            Some(HookSite {
+                addr: cro_base + (off + 32) as u32,
+                original: CYCLE_LIGHT_ORIG,
+            })
+        );
+        sig_cro[off + 32..off + 36].copy_from_slice(&ARM_NOP.to_le_bytes());
+        assert_eq!(
+            scan_dllfield_cycle_light_hook(cro_base, &sig_cro),
+            Some(HookSite {
+                addr: cro_base + (off + 32) as u32,
+                original: CYCLE_LIGHT_ORIG,
             })
         );
     }
