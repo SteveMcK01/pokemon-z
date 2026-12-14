@@ -2445,41 +2445,43 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         m.insert((bi, 5), MotTrackSpec::Linear(krz));
     };
 
-    // Slot 7: Clean Square Pose 8 Idle / Stopped (24 frames)
-    // Zero torso twist (Waist.Rx = 0.0); LFoot flush on deck (4.45), RFoot clear off rear-right (-4.35, 1.60, -3.60).
+    // Slot 7: Clean Upright Pose 8 Idle / Stopped (24 frames)
+    // Explicitly zero Spine/Neck/Head Ry/Rz so Slot 1's Spine2.Ry=+0.31 backward lean does not persist.
+    // LFoot flush on deck (4.55); RFoot splayed clearly outside right board edge (-4.90, 1.60, -2.20).
     let mut t7 = make_tracks();
-    set_const(&mut t7, Some(waist), 0, -1.00);
-    set_lin(&mut t7, Some(waist), 1, vec![(0, 12.65), (12, 12.50), (24, 12.65)]);
-    set_const(&mut t7, Some(waist), 2, -1.20);
+    set_const(&mut t7, Some(waist), 0, -1.35);
+    set_lin(&mut t7, Some(waist), 1, vec![(0, 12.75), (12, 12.60), (24, 12.75)]);
+    set_const(&mut t7, Some(waist), 2, -0.35);
     set_const(&mut t7, Some(waist), 3, 0.0);
-    set_const(&mut t7, Some(waist), 4, -0.02);
+    set_const(&mut t7, Some(waist), 4, -0.05);
     set_const(&mut t7, Some(waist), 5, std::f32::consts::FRAC_PI_2);
-    set_const(&mut t7, spine1, 3, 0.0);
-    set_const(&mut t7, spine2, 3, 0.0);
-    set_const(&mut t7, neck, 3, 0.0);
-    set_const(&mut t7, head, 3, 0.0);
+    for b in [spine1, spine2, neck, head] {
+        set_const(&mut t7, b, 3, 0.0);
+        set_const(&mut t7, b, 4, 0.0);
+        set_const(&mut t7, b, 5, 0.0);
+    }
     set_const(&mut t7, lthigh, 3, 0.0);
-    set_const(&mut t7, lthigh, 4, -0.44);
+    set_const(&mut t7, lthigh, 4, -0.42);
     set_const(&mut t7, lthigh, 5, -0.04);
     set_const(&mut t7, rthigh, 3, 0.0);
-    set_const(&mut t7, rthigh, 4, 0.14);
-    set_const(&mut t7, rthigh, 5, 0.05);
-    set_const(&mut t7, Some(lfoot), 0, 0.15);
-    set_const(&mut t7, Some(lfoot), 1, 4.45);
-    set_const(&mut t7, Some(lfoot), 2, 1.85);
+    set_const(&mut t7, rthigh, 4, 0.05);
+    set_const(&mut t7, rthigh, 5, -0.22);
+    set_const(&mut t7, Some(lfoot), 0, 0.10);
+    set_const(&mut t7, Some(lfoot), 1, 4.55);
+    set_const(&mut t7, Some(lfoot), 2, 2.05);
     set_foot_const(&mut t7, lfoot, 0.0, -0.97);
-    set_const(&mut t7, Some(rfoot), 0, -4.35);
+    set_const(&mut t7, Some(rfoot), 0, -4.90);
     set_const(&mut t7, Some(rfoot), 1, 1.60);
-    set_const(&mut t7, Some(rfoot), 2, -3.60);
-    set_foot_const(&mut t7, rfoot, -0.18, -0.97);
-    set_const(&mut t7, l_arm, 3, -0.12);
-    set_const(&mut t7, l_arm, 4, 0.40);
-    set_lin(&mut t7, l_arm, 5, vec![(0, -0.88), (12, -0.92), (24, -0.88)]);
-    set_const(&mut t7, l_forearm, 4, -0.28);
-    set_const(&mut t7, r_arm, 3, 0.25);
-    set_const(&mut t7, r_arm, 4, 0.40);
-    set_lin(&mut t7, r_arm, 5, vec![(0, 0.56), (12, 0.60), (24, 0.56)]);
-    set_const(&mut t7, r_forearm, 4, -0.36);
+    set_const(&mut t7, Some(rfoot), 2, -2.20);
+    set_foot_const(&mut t7, rfoot, -0.15, -0.97);
+    set_const(&mut t7, l_arm, 3, -0.05);
+    set_const(&mut t7, l_arm, 4, 0.25);
+    set_lin(&mut t7, l_arm, 5, vec![(0, -0.92), (12, -0.96), (24, -0.92)]);
+    set_const(&mut t7, l_forearm, 4, -0.24);
+    set_const(&mut t7, r_arm, 3, 0.05);
+    set_const(&mut t7, r_arm, 4, 0.25);
+    set_lin(&mut t7, r_arm, 5, vec![(0, 0.82), (12, 0.86), (24, 0.82)]);
+    set_const(&mut t7, r_forearm, 4, -0.24);
     let m7 = encode_gf1_motion(bones_count, 24, &t7);
 
     // Slot 8: Composite Kick-Push (0..24) -> Sideways Cruise & Gentle Carve (28..94) -> Recovery (94..108)
@@ -2777,23 +2779,28 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
     set_const(&mut t9, r_forearm, 4, -0.42);
     let m9 = encode_gf1_motion(bones_count, 16, &t9);
 
-    // Slot 10: Skateboard Foot Brake -> Square Pose 8 Stop Transition (24 frames)
+    // Slot 10: Skateboard Foot Brake -> Upright Pose 8 Stop Transition (24 frames)
     let mut t10 = make_tracks();
-    set_lin(&mut t10, Some(waist), 0, vec![(0, 0.0), (8, -0.75), (24, -1.00)]);
-    set_lin(&mut t10, Some(waist), 1, vec![(0, 14.65), (8, 12.80), (24, 12.65)]);
-    set_lin(&mut t10, Some(waist), 2, vec![(0, 0.0), (8, -0.65), (24, -1.20)]);
+    set_lin(&mut t10, Some(waist), 0, vec![(0, 0.0), (8, -1.00), (24, -1.35)]);
+    set_lin(&mut t10, Some(waist), 1, vec![(0, 14.65), (8, 12.85), (24, 12.75)]);
+    set_lin(&mut t10, Some(waist), 2, vec![(0, 0.0), (8, -0.35), (24, -0.35)]);
     set_lin(&mut t10, Some(waist), 3, vec![(0, -1.26), (8, -0.35), (24, 0.0)]);
-    set_lin(&mut t10, Some(waist), 4, vec![(0, -0.06), (8, 0.08), (24, -0.02)]);
+    set_lin(&mut t10, Some(waist), 4, vec![(0, -0.06), (8, 0.04), (24, -0.05)]);
     set_const(&mut t10, Some(waist), 5, std::f32::consts::FRAC_PI_2);
     set_lin(&mut t10, spine1, 3, vec![(0, 0.04), (8, 0.02), (24, 0.0)]);
     set_lin(&mut t10, spine2, 3, vec![(0, 0.06), (8, 0.03), (24, 0.0)]);
     set_lin(&mut t10, neck, 3, vec![(0, 0.44), (8, 0.14), (24, 0.0)]);
     set_lin(&mut t10, head, 3, vec![(0, 0.72), (8, 0.16), (24, 0.0)]);
-    set_lin(&mut t10, lthigh, 4, vec![(0, -0.36), (8, -0.44), (24, -0.44)]);
-    set_lin(&mut t10, rthigh, 4, vec![(0, -0.34), (8, 0.16), (24, 0.14)]);
-    set_lin(&mut t10, Some(lfoot), 0, vec![(0, 0.10), (8, 0.15), (24, 0.15)]);
-    set_const(&mut t10, Some(lfoot), 1, 4.45);
-    set_lin(&mut t10, Some(lfoot), 2, vec![(0, 3.35), (8, 2.25), (24, 1.85)]);
+    for b in [spine1, spine2, neck, head] {
+        set_const(&mut t10, b, 4, 0.0);
+        set_const(&mut t10, b, 5, 0.0);
+    }
+    set_lin(&mut t10, lthigh, 4, vec![(0, -0.36), (8, -0.42), (24, -0.42)]);
+    set_lin(&mut t10, rthigh, 4, vec![(0, -0.34), (8, 0.12), (24, 0.05)]);
+    set_lin(&mut t10, rthigh, 5, vec![(0, 0.0), (8, -0.18), (24, -0.22)]);
+    set_lin(&mut t10, Some(lfoot), 0, vec![(0, 0.10), (8, 0.10), (24, 0.10)]);
+    set_lin(&mut t10, Some(lfoot), 1, vec![(0, 4.45), (24, 4.55)]);
+    set_lin(&mut t10, Some(lfoot), 2, vec![(0, 3.35), (8, 2.35), (24, 2.05)]);
     set_foot_lin(
         &mut t10,
         lfoot,
@@ -2803,7 +2810,7 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         &mut t10,
         Some(rfoot),
         0,
-        vec![(0, -0.10), (4, -3.10), (8, -4.35), (16, -4.35), (24, -4.35)],
+        vec![(0, -0.10), (4, -3.40), (8, -4.90), (16, -4.90), (24, -4.90)],
     );
     set_lin(
         &mut t10,
@@ -2815,7 +2822,7 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         &mut t10,
         Some(rfoot),
         2,
-        vec![(0, -3.35), (4, -3.70), (8, -3.90), (16, -3.75), (24, -3.60)],
+        vec![(0, -3.35), (4, -3.50), (8, -3.10), (16, -2.55), (24, -2.20)],
     );
     set_foot_lin(
         &mut t10,
@@ -2824,18 +2831,18 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
             (0, 0.0, -0.97),
             (4, 0.0, -0.90),
             (8, -0.10, -0.88),
-            (16, -0.15, -0.94),
-            (24, -0.18, -0.97),
+            (16, -0.13, -0.94),
+            (24, -0.15, -0.97),
         ],
     );
-    set_lin(&mut t10, l_arm, 3, vec![(0, -0.05), (8, -0.10), (24, -0.12)]);
-    set_lin(&mut t10, l_arm, 4, vec![(0, 0.30), (24, 0.40)]);
-    set_lin(&mut t10, l_arm, 5, vec![(0, -0.52), (8, -0.70), (24, -0.88)]);
-    set_lin(&mut t10, l_forearm, 4, vec![(0, -0.35), (8, -0.32), (24, -0.28)]);
-    set_lin(&mut t10, r_arm, 3, vec![(0, 0.05), (8, 0.16), (24, 0.25)]);
-    set_lin(&mut t10, r_arm, 4, vec![(0, 0.30), (24, 0.40)]);
-    set_lin(&mut t10, r_arm, 5, vec![(0, 0.34), (8, 0.44), (24, 0.56)]);
-    set_lin(&mut t10, r_forearm, 4, vec![(0, -0.40), (8, -0.42), (24, -0.36)]);
+    set_lin(&mut t10, l_arm, 3, vec![(0, -0.05), (24, -0.05)]);
+    set_lin(&mut t10, l_arm, 4, vec![(0, 0.30), (24, 0.25)]);
+    set_lin(&mut t10, l_arm, 5, vec![(0, -0.52), (8, -0.74), (24, -0.92)]);
+    set_lin(&mut t10, l_forearm, 4, vec![(0, -0.35), (24, -0.24)]);
+    set_lin(&mut t10, r_arm, 3, vec![(0, 0.05), (24, 0.05)]);
+    set_lin(&mut t10, r_arm, 4, vec![(0, 0.30), (24, 0.25)]);
+    set_lin(&mut t10, r_arm, 5, vec![(0, 0.34), (8, 0.60), (24, 0.82)]);
+    set_lin(&mut t10, r_forearm, 4, vec![(0, -0.40), (24, -0.24)]);
     let m10 = encode_gf1_motion(bones_count, 24, &t10);
 
     let mut out = sub1.to_vec();
@@ -4282,12 +4289,13 @@ pub(crate) mod tests {
         // Native standing idle slot 1 preserved cleanly
         assert!((eval0(1, "Waist", 1) - 12.0).abs() < 1e-3);
 
-        // Slot 7: Clean Square Pose 8 Idle — zero Waist.Rx twist, LFoot on deck (4.45), RFoot clear off rear-right (-4.35, 1.60, -3.60)
+        // Slot 7: Clean Upright Pose 8 Idle — zero Waist.Rx/Spine2.Ry backward lean, LFoot on deck (4.55), RFoot clear outside board (-4.90, 1.60, -2.20)
         assert!(eval0(7, "Waist", 3).abs() < 1e-3);
-        assert!((eval0(7, "LFoot", 1) - 4.45).abs() < 1e-3);
+        assert!((eval0(7, "Waist", 4) - (-0.05)).abs() < 1e-3);
+        assert!((eval0(7, "LFoot", 1) - 4.55).abs() < 1e-3);
         assert!((eval0(7, "RFoot", 1) - 1.60).abs() < 1e-3);
-        assert!(eval0(7, "RFoot", 0) <= -4.30);
-        assert!(eval0(7, "RFoot", 2) <= -3.50);
+        assert!(eval0(7, "RFoot", 0) <= -4.85);
+        assert!(eval0(7, "RFoot", 2) <= -2.10);
 
         // Slot 8: 108-frame Kick-Push + Sideways Cruise/Carve composite loop
         assert_eq!(pack.find_slot(8).unwrap().frames_count, 108);
