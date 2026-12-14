@@ -1038,64 +1038,348 @@ pub fn patch_bch_custom_boy_textures(bch: &mut [u8]) -> Vec<String> {
     patched
 }
 
-/// Paints a detailed 4-quadrant Grayscale Skateboard material atlas directly into a BCH texture using
-/// exact PICA200 Morton tiling:
-/// - Top-Left (`x < w/2, y < h/2`): Textured Charcoal Grip Tape w/ mounting bolt highlights
-/// - Top-Right (`x >= w/2, y < h/2`): Multi-ply Warm Maple wood w/ crimson-cyan-gold stripe
-/// - Bottom-Left (`x < w/2, y >= h/2`): Brushed Silver / Steel Trucks
-/// - Bottom-Right (`x >= w/2, y >= h/2`): Cream Urethane Wheels w/ dark crimson bearing hub center
-pub fn paint_skateboard_atlas_in_place(bch: &mut [u8], tex: &BchTextureInfo) -> bool {
-    const GRIP: [u8; 3] = [0x2B, 0x2C, 0x32];
-    const GRIP_HI: [u8; 3] = [0x44, 0x46, 0x50];
-    const BOLT: [u8; 3] = [0xC6, 0xCC, 0xD4];
-    const MAPLE: [u8; 3] = [0xB8, 0x84, 0x3C];
-    const MAPLE_STRIPE: [u8; 3] = [0xC8, 0x36, 0x3E];
-    const SILVER: [u8; 3] = [0xA4, 0xAC, 0xB8];
-    const SILVER_SHADE: [u8; 3] = [0x78, 0x80, 0x8C];
-    const WHEEL: [u8; 3] = [0xF2, 0xF0, 0xE6];
-    const HUB: [u8; 3] = [0xB4, 0x32, 0x38];
+/// Independent board-deck and urethane-wheel colorway indices (`0..=9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SkateboardStyle {
+    pub board_color: u8,
+    pub wheel_color: u8,
+}
+
+impl SkateboardStyle {
+    /// Returns `(primary, shadow, highlight)` RGB for the chosen board colorway (`0..=9`).
+    pub fn board_rgb(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        match self.board_color.min(9) {
+            0 => ([0xD6, 0x33, 0x3B], [0x8E, 0x1B, 0x24], [0xFF, 0x6B, 0x73]), // Crimson Red
+            1 => ([0x25, 0x63, 0xEB], [0x16, 0x3A, 0x96], [0x60, 0xA5, 0xFA]), // Cobalt Blue
+            2 => ([0x1E, 0x82, 0x4C], [0x0F, 0x4C, 0x2A], [0x4A, 0xDE, 0x80]), // Forest Green
+            3 => ([0xEA, 0xB3, 0x08], [0x9A, 0x6E, 0x04], [0xFD, 0xE0, 0x47]), // Golden Yellow
+            4 => ([0x7C, 0x3A, 0xED], [0x4C, 0x1D, 0x95], [0xC0, 0x84, 0xFC]), // Royal Purple
+            5 => ([0xEA, 0x58, 0x0C], [0x9A, 0x34, 0x12], [0xFB, 0x92, 0x3C]), // Blaze Orange
+            6 => ([0xEC, 0x48, 0x99], [0x9D, 0x17, 0x4D], [0xF9, 0xA8, 0xD4]), // Sakura Pink
+            7 => ([0x06, 0xB6, 0xD4], [0x0E, 0x74, 0x90], [0x67, 0xE8, 0xF9]), // Ice Cyan
+            8 => ([0xC8, 0x92, 0x4A], [0x7D, 0x53, 0x22], [0xE8, 0xBF, 0x7C]), // Natural Maple
+            _ => ([0x26, 0x29, 0x32], [0x12, 0x14, 0x1A], [0x4E, 0x54, 0x66]), // Stealth Black
+        }
+    }
+
+    /// Returns `(primary, tread_shade, highlight)` RGB for the chosen wheel colorway (`0..=9`).
+    pub fn wheel_rgb(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
+        match self.wheel_color.min(9) {
+            0 => ([0xF2, 0xEF, 0xE4], [0xC4, 0xBE, 0xAC], [0xFF, 0xFF, 0xF8]), // Classic Cream
+            1 => ([0xE0, 0x3B, 0x44], [0x9B, 0x1C, 0x24], [0xFF, 0x7A, 0x82]), // Crimson Red
+            2 => ([0x2D, 0x72, 0xF6], [0x18, 0x42, 0xA3], [0x75, 0xAF, 0xFF]), // Electric Blue
+            3 => ([0x22, 0xC5, 0x5E], [0x15, 0x80, 0x3D], [0x86, 0xEF, 0xAC]), // Neon Green
+            4 => ([0xFA, 0xCC, 0x15], [0xB4, 0x84, 0x06], [0xFE, 0xF0, 0x8A]), // Solar Yellow
+            5 => ([0x93, 0x33, 0xEA], [0x58, 0x1C, 0x87], [0xD8, 0xB4, 0xFE]), // Violet Purple
+            6 => ([0xF9, 0x73, 0x16], [0xB4, 0x43, 0x09], [0xFD, 0xBA, 0x74]), // Tangerine Orange
+            7 => ([0xF4, 0x3F, 0x8E], [0xA6, 0x1B, 0x5B], [0xFD, 0xA4, 0xCA]), // Hot Pink
+            8 => ([0x22, 0xD3, 0xEE], [0x0E, 0x84, 0x9C], [0xA5, 0xF3, 0xFC]), // Aqua Cyan
+            _ => ([0x2C, 0x30, 0x3A], [0x16, 0x18, 0x1F], [0x59, 0x60, 0x70]), // Midnight Black
+        }
+    }
+}
+
+const ETC1_MODIFIERS: [[i32; 4]; 8] = [
+    [2, 8, -2, -8],
+    [5, 17, -5, -17],
+    [9, 29, -9, -29],
+    [13, 42, -13, -42],
+    [18, 60, -18, -60],
+    [24, 80, -24, -80],
+    [33, 106, -33, -106],
+    [47, 183, -47, -183],
+];
+
+/// Encodes a 4×4 RGB block (`pixels[y * 4 + x]`) into a PICA200 little-endian 64-bit ETC1 word.
+fn encode_etc1_block_4x4(pixels: &[[u8; 3]; 16]) -> u64 {
+    let first = pixels[0];
+    if pixels.iter().all(|&p| p == first) {
+        let high: u32 = ((first[0] as u32 >> 3) << 27)
+            | ((first[1] as u32 >> 3) << 19)
+            | ((first[2] as u32 >> 3) << 11)
+            | 0x02;
+        return ((high as u64) << 32) | 0xFFFF_0000u64;
+    }
+
+    let expand4 = |v: u8| -> i32 { ((v << 4) | v) as i32 };
+    let expand5 = |v: u8| -> i32 { ((v << 3) | (v >> 2)) as i32 };
+    let avg_rgb = |idxs: &[usize]| -> [f32; 3] {
+        let mut s = [0.0f32; 3];
+        for &idx in idxs {
+            s[0] += pixels[idx][0] as f32;
+            s[1] += pixels[idx][1] as f32;
+            s[2] += pixels[idx][2] as f32;
+        }
+        let inv = 1.0 / idxs.len() as f32;
+        [s[0] * inv, s[1] * inv, s[2] * inv]
+    };
+    let fit_half = |idxs: &[usize], base: [i32; 3]| -> (usize, [usize; 8], u64) {
+        let mut best_err = u64::MAX;
+        let mut best_tbl = 0usize;
+        let mut best_mods = [0usize; 8];
+        for tbl in 0..8usize {
+            let mut tbl_err = 0u64;
+            let mut mods = [0usize; 8];
+            for (slot, &pidx) in idxs.iter().enumerate() {
+                let target = pixels[pidx];
+                let mut pe_best = u64::MAX;
+                let mut pm_best = 0usize;
+                for m in 0..4usize {
+                    let d = ETC1_MODIFIERS[tbl][m];
+                    let r = (base[0] + d).clamp(0, 255) - target[0] as i32;
+                    let g = (base[1] + d).clamp(0, 255) - target[1] as i32;
+                    let b = (base[2] + d).clamp(0, 255) - target[2] as i32;
+                    let e = (r * r + g * g + b * b) as u64;
+                    if e < pe_best {
+                        pe_best = e;
+                        pm_best = m;
+                    }
+                }
+                tbl_err += pe_best;
+                mods[slot] = pm_best;
+                if tbl_err >= best_err {
+                    break;
+                }
+            }
+            if tbl_err < best_err {
+                best_err = tbl_err;
+                best_tbl = tbl;
+                best_mods = mods;
+            }
+        }
+        (best_tbl, best_mods, best_err)
+    };
+    let pack_low = |h0: &[usize; 8], m0: &[usize; 8], h1: &[usize; 8], m1: &[usize; 8]| -> u32 {
+        let mut low = 0u32;
+        for (slot, &pidx) in h0.iter().enumerate() {
+            let (px, py) = (pidx % 4, pidx / 4);
+            let bit = px * 4 + py;
+            low |= ((m0[slot] as u32) & 1) << bit;
+            low |= (((m0[slot] as u32) >> 1) & 1) << (bit + 16);
+        }
+        for (slot, &pidx) in h1.iter().enumerate() {
+            let (px, py) = (pidx % 4, pidx / 4);
+            let bit = px * 4 + py;
+            low |= ((m1[slot] as u32) & 1) << bit;
+            low |= (((m1[slot] as u32) >> 1) & 1) << (bit + 16);
+        }
+        low
+    };
+
+    let mut best_total_err = u64::MAX;
+    let mut best_word = 0u64;
+
+    for flip in [false, true] {
+        let mut h0 = [0usize; 8];
+        let mut h1 = [0usize; 8];
+        let (mut n0, mut n1) = (0usize, 0usize);
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let first_half = if flip { y < 2 } else { x < 2 };
+                let pidx = y * 4 + x;
+                if first_half {
+                    h0[n0] = pidx;
+                    n0 += 1;
+                } else {
+                    h1[n1] = pidx;
+                    n1 += 1;
+                }
+            }
+        }
+        let a0 = avg_rgb(&h0);
+        let a1 = avg_rgb(&h1);
+
+        // Mode 0: individual 4-bit colors
+        {
+            let q0 = [
+                (a0[0] / 17.0).round().clamp(0.0, 15.0) as u8,
+                (a0[1] / 17.0).round().clamp(0.0, 15.0) as u8,
+                (a0[2] / 17.0).round().clamp(0.0, 15.0) as u8,
+            ];
+            let q1 = [
+                (a1[0] / 17.0).round().clamp(0.0, 15.0) as u8,
+                (a1[1] / 17.0).round().clamp(0.0, 15.0) as u8,
+                (a1[2] / 17.0).round().clamp(0.0, 15.0) as u8,
+            ];
+            let (t0, m0, e0) = fit_half(&h0, [expand4(q0[0]), expand4(q0[1]), expand4(q0[2])]);
+            let (t1, m1, e1) = fit_half(&h1, [expand4(q1[0]), expand4(q1[1]), expand4(q1[2])]);
+            let err = e0 + e1;
+            if err < best_total_err {
+                best_total_err = err;
+                let high: u32 = ((q0[0] as u32) << 28)
+                    | ((q1[0] as u32) << 24)
+                    | ((q0[1] as u32) << 20)
+                    | ((q1[1] as u32) << 16)
+                    | ((q0[2] as u32) << 12)
+                    | ((q1[2] as u32) << 8)
+                    | ((t0 as u32) << 5)
+                    | ((t1 as u32) << 2)
+                    | (flip as u32);
+                best_word = ((high as u64) << 32) | (pack_low(&h0, &m0, &h1, &m1) as u64);
+            }
+        }
+
+        // Mode 1: differential 5-bit + 3-bit signed delta
+        {
+            let q0 = [
+                (a0[0] * 31.0 / 255.0).round().clamp(0.0, 31.0) as i32,
+                (a0[1] * 31.0 / 255.0).round().clamp(0.0, 31.0) as i32,
+                (a0[2] * 31.0 / 255.0).round().clamp(0.0, 31.0) as i32,
+            ];
+            let q1_raw = [
+                (a1[0] * 31.0 / 255.0).round().clamp(0.0, 31.0) as i32,
+                (a1[1] * 31.0 / 255.0).round().clamp(0.0, 31.0) as i32,
+                (a1[2] * 31.0 / 255.0).round().clamp(0.0, 31.0) as i32,
+            ];
+            let d = [q1_raw[0] - q0[0], q1_raw[1] - q0[1], q1_raw[2] - q0[2]];
+            if d.iter().all(|&v| (-4..=3).contains(&v)) {
+                let (t0, m0, e0) =
+                    fit_half(&h0, [expand5(q0[0] as u8), expand5(q0[1] as u8), expand5(q0[2] as u8)]);
+                let (t1, m1, e1) = fit_half(
+                    &h1,
+                    [expand5(q1_raw[0] as u8), expand5(q1_raw[1] as u8), expand5(q1_raw[2] as u8)],
+                );
+                let err = e0 + e1;
+                if err < best_total_err {
+                    best_total_err = err;
+                    let high: u32 = ((q0[0] as u32) << 27)
+                        | (((d[0] as u32) & 0x7) << 24)
+                        | ((q0[1] as u32) << 19)
+                        | (((d[1] as u32) & 0x7) << 16)
+                        | ((q0[2] as u32) << 11)
+                        | (((d[2] as u32) & 0x7) << 8)
+                        | ((t0 as u32) << 5)
+                        | ((t1 as u32) << 2)
+                        | 0x02
+                        | (flip as u32);
+                    best_word = ((high as u64) << 32) | (pack_low(&h0, &m0, &h1, &m1) as u64);
+                }
+            }
+        }
+    }
+
+    best_word
+}
+
+/// Paints a high-detail 4-quadrant custom-colored Skateboard material atlas directly into a BCH
+/// texture using exact PICA200 Morton tiling + true 4×4 ETC1 compression:
+/// - Top-Left (`u ∈ [0, 0.5], v ∈ [0.5, 1.0]`): Grip Tape w/ Board-Color rim, nose stripe & 8 silver bolts
+/// - Top-Right (`u ∈ [0.5, 1.0], v ∈ [0.5, 1.0]`): 7-ply laminated wood rail (`v > 0.75`) + Board-Color underside (`v <= 0.75`)
+/// - Bottom-Left (`u ∈ [0, 0.5], v ∈ [0, 0.5]`): Chrome truck hanger (`v > 0.26`), Board-Color bushing (`0.16..0.26`), dark baseplate
+/// - Bottom-Right (`u ∈ [0.5, 1.0], v ∈ [0, 0.5]`): Custom Wheel-Color urethane tire, bearing ring, & chrome axle nut
+pub fn paint_skateboard_atlas_in_place(
+    bch: &mut [u8],
+    tex: &BchTextureInfo,
+    style: SkateboardStyle,
+) -> bool {
+    let (board_pri, board_shd, board_hi) = style.board_rgb();
+    let (wheel_pri, wheel_shd, wheel_hi) = style.wheel_rgb();
+
+    const GRIP: [u8; 3] = [0x22, 0x24, 0x2A];
+    const GRIP_HI: [u8; 3] = [0x33, 0x36, 0x40];
+    const BOLT: [u8; 3] = [0xDC, 0xE2, 0xEA];
+    const MAPLE_LIGHT: [u8; 3] = [0xD4, 0xA8, 0x6A];
+    const MAPLE_DARK: [u8; 3] = [0x6E, 0x4B, 0x24];
+    const SILVER: [u8; 3] = [0xC2, 0xCA, 0xD6];
+    const SILVER_HI: [u8; 3] = [0xE6, 0xEC, 0xF4];
+    const SILVER_SHD: [u8; 3] = [0x78, 0x82, 0x90];
+    const BASEPLATE: [u8; 3] = [0x34, 0x3A, 0x46];
+    const BEARING: [u8; 3] = [0x26, 0x2A, 0x32];
 
     let quadrant_rgb = |x: u32, y: u32, w: u32, h: u32| -> [u8; 3] {
         let hw = (w / 2).max(1);
         let hh = (h / 2).max(1);
         match (x >= hw, y >= hh) {
             (false, false) => {
-                // Fine grip grain + silver hardware bolt specks near quadrant center
+                // Top-Left (`y = 0` is nose `v = 1.0`, `y = hh-1` is tail `v = 0.5`)
                 let lx = (x as f32 + 0.5) / hw as f32;
                 let ly = (y as f32 + 0.5) / hh as f32;
-                if ((lx - 0.35).abs() < 0.08 && (ly - 0.35).abs() < 0.08)
-                    || ((lx - 0.65).abs() < 0.08 && (ly - 0.65).abs() < 0.08)
-                {
-                    BOLT
-                } else if (x ^ y) & 1 == 0 {
-                    GRIP_HI
+                if lx < 0.08 || lx > 0.92 || ly < 0.07 || ly > 0.93 {
+                    board_shd
+                } else if lx < 0.14 || lx > 0.86 || ly < 0.12 || ly > 0.88 {
+                    board_pri
+                } else if lx < 0.165 || lx > 0.835 || ly < 0.145 || ly > 0.855 {
+                    board_hi
+                } else if (0.18..=0.25).contains(&ly) {
+                    board_pri
+                } else if (0.24..=0.27).contains(&ly) || (0.81..=0.84).contains(&ly) {
+                    board_hi
                 } else {
-                    GRIP
+                    let near_x = (lx - 0.36).abs() < 0.038 || (lx - 0.64).abs() < 0.038;
+                    let near_y = (ly - 0.30).abs() < 0.028
+                        || (ly - 0.36).abs() < 0.028
+                        || (ly - 0.66).abs() < 0.028
+                        || (ly - 0.72).abs() < 0.028;
+                    if near_x && near_y {
+                        BOLT
+                    } else if ((x.wrapping_mul(7) ^ y.wrapping_mul(13)) & 3) == 0 {
+                        GRIP_HI
+                    } else {
+                        GRIP
+                    }
                 }
             }
             (true, false) => {
+                let lx = ((x - hw) as f32 + 0.5) / (w - hw).max(1) as f32;
                 let ly = (y as f32 + 0.5) / hh as f32;
-                if (ly - 0.5).abs() < 0.14 {
-                    MAPLE_STRIPE
+                if ly < 0.50 {
+                    // Upper half (`v ∈ [0.75, 1.0]`): 7-ply laminated wood + colored plies
+                    let band = ((ly / 0.50) * 7.0).floor() as i32;
+                    match band {
+                        0 | 6 => board_pri,
+                        1 | 5 => MAPLE_LIGHT,
+                        2 | 4 => MAPLE_DARK,
+                        _ => board_hi,
+                    }
                 } else {
-                    MAPLE
+                    // Lower half (`v ∈ [0.50, 0.75]`): Board-color underside + diagonal stripe
+                    let uy = (ly - 0.50) / 0.50;
+                    if lx < 0.06 || lx > 0.94 || uy < 0.06 || uy > 0.94 {
+                        board_shd
+                    } else if (lx + uy - 1.0).abs() < 0.14 {
+                        board_hi
+                    } else if (lx - 0.5).abs() < 0.14 && (uy - 0.5).abs() < 0.14 {
+                        BOLT
+                    } else {
+                        board_pri
+                    }
                 }
             }
             (false, true) => {
                 let lx = (x as f32 + 0.5) / hw as f32;
-                if (lx - 0.5).abs() < 0.18 {
-                    SILVER_SHADE
+                let ly = ((y - hh) as f32 + 0.5) / (h - hh).max(1) as f32;
+                if ly < 0.48 {
+                    if (lx - 0.5).abs() < 0.12 {
+                        SILVER_HI
+                    } else if lx < 0.12 || lx > 0.88 {
+                        SILVER_SHD
+                    } else {
+                        SILVER
+                    }
+                } else if ly < 0.68 {
+                    if lx < 0.25 || lx > 0.75 {
+                        board_shd
+                    } else {
+                        board_pri
+                    }
                 } else {
-                    SILVER
+                    BASEPLATE
                 }
             }
             (true, true) => {
-                let lx = (x as f32 + 0.5) / hw as f32 - 0.5;
-                let ly = (y as f32 + 0.5) / hh as f32 - 0.5;
-                if lx * lx + ly * ly < 0.035 {
-                    HUB
+                let lx = ((x - hw) as f32 + 0.5) / (w - hw).max(1) as f32 - 0.5;
+                let ly = ((y - hh) as f32 + 0.5) / (h - hh).max(1) as f32 - 0.5;
+                let r = (lx * lx + ly * ly).sqrt();
+                if r < 0.105 {
+                    SILVER_HI
+                } else if r < 0.195 {
+                    BEARING
+                } else if r < 0.24 {
+                    wheel_hi
+                } else if r < 0.365 {
+                    wheel_pri
                 } else {
-                    WHEEL
+                    wheel_shd
                 }
             }
         }
@@ -1184,22 +1468,28 @@ pub fn paint_skateboard_atlas_in_place(bch: &mut [u8], tex: &BchTextureInfo) -> 
                     for tx in 0..tiles_x {
                         let tile = ty * tiles_x + tx;
                         for sub in 0..4u32 {
-                            let cx = tx * 8 + (sub % 2) * 4 + 2;
-                            let cy = ty * 8 + (sub / 2) * 4 + 2;
-                            let [r, g, b] = quadrant_rgb(cx, cy, w, h);
+                            let bx = tx * 8 + (sub % 2) * 4;
+                            let by = ty * 8 + (sub / 2) * 4;
+                            let mut pixels = [[0u8; 3]; 16];
+                            for py in 0..4u32 {
+                                for px in 0..4u32 {
+                                    pixels[(py * 4 + px) as usize] =
+                                        quadrant_rgb(bx + px, by + py, w, h);
+                                }
+                            }
                             let block_off = (tile * 4 + sub) as usize * block_size;
                             if block_off + block_size <= slice.len() {
                                 if tex.format == 13 {
-                                    // Opaque alpha (0xFF per pixel = all F nibbles)
                                     slice[block_off..block_off + 8].fill(0xFF);
                                 }
-                                let color_off = if tex.format == 13 { block_off + 8 } else { block_off };
-                                let high: u32 = ((r as u32 >> 3) << 27)
-                                    | ((g as u32 >> 3) << 19)
-                                    | ((b as u32 >> 3) << 11)
-                                    | 0x02; // diff=1, dr=dg=db=0, table0=0, table1=0
-                                let word: u64 = ((high as u64) << 32) | 0xFFFF_0000u64; // modifier -2
-                                slice[color_off..color_off + 8].copy_from_slice(&word.to_le_bytes());
+                                let color_off = if tex.format == 13 {
+                                    block_off + 8
+                                } else {
+                                    block_off
+                                };
+                                let word = encode_etc1_block_4x4(&pixels);
+                                slice[color_off..color_off + 8]
+                                    .copy_from_slice(&word.to_le_bytes());
                             }
                         }
                     }
@@ -1759,9 +2049,397 @@ struct Sk8Vert {
     uv: [f32; 2],
 }
 
-/// Builds a detailed tapered-deck 3D Skateboard (`100` vertices, `408` indices / `136` triangles)
-/// with tapered popsicle kicktails, beveled truck hangers, and 6-sided cylindrical urethane wheels,
-/// fitting cleanly inside both real Pokémon X/Y Bicycle BCHs and compact synthetic test budgets.
+#[inline]
+fn push_sk8_tri(indices: &mut Vec<u16>, a: u16, b: u16, c: u16, flip: bool) {
+    if flip {
+        indices.extend_from_slice(&[a, c, b]);
+    } else {
+        indices.extend_from_slice(&[a, b, c]);
+    }
+}
+
+/// Appends an axis-aligned box with 24 vertices (sharp outward face normals) and 36 indices.
+#[allow(clippy::too_many_arguments)]
+fn add_sk8_box(
+    verts: &mut Vec<Sk8Vert>,
+    indices: &mut Vec<u16>,
+    s0: f32,
+    s1: f32,
+    y0: f32,
+    y1: f32,
+    f0: f32,
+    f1: f32,
+    u0: f32,
+    u1: f32,
+    v0: f32,
+    v1: f32,
+    map_pt: &impl Fn(f32, f32, f32) -> [f32; 3],
+    map_nrm: &impl Fn(f32, f32, f32) -> [f32; 3],
+    flip: bool,
+) {
+    let mut quad = |p: [[f32; 3]; 4], n: [f32; 3]| {
+        let base = verts.len() as u16;
+        let uvs = [[u0, v0], [u0, v1], [u1, v1], [u1, v0]];
+        for i in 0..4 {
+            verts.push(Sk8Vert {
+                pos: map_pt(p[i][0], p[i][1], p[i][2]),
+                nrm: map_nrm(n[0], n[1], n[2]),
+                uv: uvs[i],
+            });
+        }
+        push_sk8_tri(indices, base, base + 1, base + 2, flip);
+        push_sk8_tri(indices, base, base + 2, base + 3, flip);
+    };
+    quad([[s0, y1, f0], [s0, y1, f1], [s1, y1, f1], [s1, y1, f0]], [0.0, 1.0, 0.0]);
+    quad([[s0, y0, f0], [s1, y0, f0], [s1, y0, f1], [s0, y0, f1]], [0.0, -1.0, 0.0]);
+    quad([[s0, y1, f0], [s0, y0, f0], [s0, y0, f1], [s0, y1, f1]], [-1.0, 0.0, 0.0]);
+    quad([[s1, y1, f1], [s1, y0, f1], [s1, y0, f0], [s1, y1, f0]], [1.0, 0.0, 0.0]);
+    quad([[s0, y1, f1], [s0, y0, f1], [s1, y0, f1], [s1, y1, f1]], [0.0, 0.0, 1.0]);
+    quad([[s1, y1, f0], [s1, y0, f0], [s0, y0, f0], [s0, y1, f0]], [0.0, 0.0, -1.0]);
+}
+
+/// Builds a high-detail sculpted 3D Skateboard (`558` vertices, `1,788` indices / `596` tris)
+/// fitting comfortably inside real Pokémon X/Y Bicycle BCHs (`1,034` verts / `2,058` indices) with:
+/// - 11×5 curved popsicle deck with concave side rails, rounded nose/tail & 7-ply laminated rim
+/// - Front & rear sculpted truck baseplates, colored bushings & brushed silver T-hangers
+/// - Four 10-sided beveled urethane wheels with radial bearing hubs & 100% outward CCW winding
+fn build_skateboard_geometry_detailed(
+    min: [f32; 3],
+    max: [f32; 3],
+    along_z: bool,
+) -> (Vec<Sk8Vert>, Vec<u16>) {
+    let cx = (min[0] + max[0]) * 0.5;
+    let cz = (min[2] + max[2]) * 0.5;
+    let span_x = (max[0] - min[0]).max(0.05);
+    let span_y = (max[1] - min[1]).max(0.05);
+    let span_z = (max[2] - min[2]).max(0.05);
+
+    let board_len = if along_z { span_z } else { span_x } * 0.90;
+    let board_wid = (board_len * 0.245).min(if along_z { span_x } else { span_z } * 0.85);
+    let half_w = board_wid * 0.5;
+
+    let ground_y = min[1];
+    let wheel_r = (span_y * 0.056).clamp(0.022 * board_len, 0.052 * board_len);
+    let wheel_w = wheel_r * 0.86;
+    let truck_h = wheel_r * 1.00;
+    let deck_bot = ground_y + wheel_r * 2.0 + truck_h * 0.35;
+    let deck_thk = (wheel_r * 0.38).max(0.008 * board_len);
+    let deck_top = deck_bot + deck_thk;
+    let kick_lift = wheel_r * 1.25;
+
+    let map_pt = |side: f32, y: f32, fwd: f32| -> [f32; 3] {
+        if along_z {
+            [cx + side, y, cz + fwd]
+        } else {
+            [cx + fwd, y, cz + side]
+        }
+    };
+    let map_nrm = |ns: f32, ny: f32, nf: f32| -> [f32; 3] {
+        if along_z {
+            [ns, ny, nf]
+        } else {
+            [nf, ny, ns]
+        }
+    };
+    let flip = !along_z;
+
+    let mut verts = Vec::with_capacity(560);
+    let mut indices = Vec::with_capacity(1820);
+
+    // 1. Sculpted 11×5 Popsicle Deck
+    const STATIONS: [(f32, f32, f32); 11] = [
+        (-0.50, 0.26, 1.12),
+        (-0.47, 0.68, 0.86),
+        (-0.42, 0.92, 0.48),
+        (-0.34, 1.00, 0.06),
+        (-0.20, 1.00, 0.00),
+        (0.00, 1.00, 0.00),
+        (0.20, 1.00, 0.00),
+        (0.34, 1.00, 0.06),
+        (0.42, 0.92, 0.48),
+        (0.47, 0.68, 0.86),
+        (0.50, 0.26, 1.12),
+    ];
+    const T_COLS: [f32; 5] = [-1.0, -0.58, 0.0, 0.58, 1.0];
+
+    let mut top_grid = [[0u16; 5]; 11];
+    let mut bot_grid = [[0u16; 5]; 11];
+
+    let mut station_slopes = [(0.0f32, 1.0f32); 11];
+    for si in 0..11usize {
+        let p0 = si.saturating_sub(1);
+        let p1 = (si + 1).min(10);
+        let df = (STATIONS[p1].0 - STATIONS[p0].0) * board_len;
+        let dy = (STATIONS[p1].2 - STATIONS[p0].2) * kick_lift;
+        let len = (df * df + dy * dy).sqrt().max(1e-6);
+        station_slopes[si] = (-dy / len, df / len);
+    }
+
+    for (si, &(ff, ws, ks)) in STATIONS.iter().enumerate() {
+        let fwd = ff * board_len;
+        let hw = half_w * ws;
+        let y_lift = kick_lift * ks;
+        let (nf_base, ny_base) = station_slopes[si];
+        let v_frac = ff + 0.50;
+        for (ci, &t) in T_COLS.iter().enumerate() {
+            let side = hw * t;
+            let concave = if ks < 0.1 { deck_thk * 0.14 * t * t } else { 0.0 };
+            let yt = deck_top + y_lift + concave;
+            let yb = deck_bot + y_lift + concave * 0.7;
+
+            let ns_top = (-0.20 * t).clamp(-0.35, 0.35);
+            let nlen = (ns_top * ns_top + ny_base * ny_base + nf_base * nf_base).sqrt();
+
+            top_grid[si][ci] = verts.len() as u16;
+            verts.push(Sk8Vert {
+                pos: map_pt(side, yt, fwd),
+                nrm: map_nrm(ns_top / nlen, ny_base / nlen, nf_base / nlen),
+                uv: [0.03 + (t * 0.5 + 0.5) * 0.44, 0.53 + v_frac * 0.44],
+            });
+
+            bot_grid[si][ci] = verts.len() as u16;
+            verts.push(Sk8Vert {
+                pos: map_pt(side, yb, fwd),
+                nrm: map_nrm(ns_top / nlen, -ny_base / nlen, -nf_base / nlen),
+                uv: [0.53 + (t * 0.5 + 0.5) * 0.44, 0.52 + v_frac * 0.21],
+            });
+        }
+    }
+
+    for si in 0..10usize {
+        for ci in 0..4usize {
+            let t00 = top_grid[si][ci];
+            let t10 = top_grid[si + 1][ci];
+            let t11 = top_grid[si + 1][ci + 1];
+            let t01 = top_grid[si][ci + 1];
+            push_sk8_tri(&mut indices, t00, t10, t11, flip);
+            push_sk8_tri(&mut indices, t00, t11, t01, flip);
+
+            let b00 = bot_grid[si][ci];
+            let b10 = bot_grid[si + 1][ci];
+            let b11 = bot_grid[si + 1][ci + 1];
+            let b01 = bot_grid[si][ci + 1];
+            push_sk8_tri(&mut indices, b00, b11, b10, flip);
+            push_sk8_tri(&mut indices, b00, b01, b11, flip);
+        }
+    }
+
+    let mut perim: Vec<(usize, usize)> = Vec::with_capacity(29);
+    for si in 0..=10usize {
+        perim.push((si, 0));
+    }
+    for ci in 1..=4usize {
+        perim.push((10, ci));
+    }
+    for si in (0..=9usize).rev() {
+        perim.push((si, 4));
+    }
+    for ci in (0..=3usize).rev() {
+        perim.push((0, ci));
+    }
+
+    let n_perim = perim.len() - 1;
+    let rail_base = verts.len() as u16;
+    for pi in 0..n_perim {
+        let (si, ci) = perim[pi];
+        let (si_next, ci_next) = perim[pi + 1];
+        let ff = STATIONS[si].0;
+        let hw = half_w * STATIONS[si].1;
+        let y_lift = kick_lift * STATIONS[si].2;
+        let t = T_COLS[ci];
+        let concave = if STATIONS[si].2 < 0.1 {
+            deck_thk * 0.14 * t * t
+        } else {
+            0.0
+        };
+        let side = hw * t;
+        let fwd = ff * board_len;
+        let yt = deck_top + y_lift + concave;
+        let yb = deck_bot + y_lift + concave * 0.7;
+
+        let side_next = half_w * STATIONS[si_next].1 * T_COLS[ci_next];
+        let fwd_next = STATIONS[si_next].0 * board_len;
+        let ds = side_next - side;
+        let df = fwd_next - fwd;
+        let n_len = (df * df + ds * ds).sqrt().max(1e-6);
+        let ns = -df / n_len;
+        let nf = ds / n_len;
+        let u_rail = 0.54 + (pi as f32 / n_perim as f32) * 0.42;
+
+        verts.push(Sk8Vert {
+            pos: map_pt(side, yt, fwd),
+            nrm: map_nrm(ns, 0.12, nf),
+            uv: [u_rail, 0.96],
+        });
+        verts.push(Sk8Vert {
+            pos: map_pt(side, yb, fwd),
+            nrm: map_nrm(ns, -0.12, nf),
+            uv: [u_rail, 0.77],
+        });
+    }
+    for pi in 0..n_perim {
+        let npi = (pi + 1) % n_perim;
+        let a_top = rail_base + (pi * 2) as u16;
+        let a_bot = a_top + 1;
+        let b_top = rail_base + (npi * 2) as u16;
+        let b_bot = b_top + 1;
+        push_sk8_tri(&mut indices, a_top, a_bot, b_bot, flip);
+        push_sk8_tri(&mut indices, a_top, b_bot, b_top, flip);
+    }
+
+    // 2. Sculpted Front & Rear Trucks
+    let truck_fwd = board_len * 0.275;
+    let wy_center = ground_y + wheel_r;
+    let base_y0 = deck_bot - truck_h * 0.26;
+    let bush_y0 = wy_center + wheel_r * 0.18;
+    let axle_y0 = wy_center - wheel_r * 0.34;
+    let axle_y1 = wy_center + wheel_r * 0.34;
+    let axle_w = half_w * 0.96;
+
+    for &fz in &[truck_fwd, -truck_fwd] {
+        add_sk8_box(
+            &mut verts,
+            &mut indices,
+            -half_w * 0.42,
+            half_w * 0.42,
+            base_y0,
+            deck_bot + 0.002 * board_len,
+            fz - wheel_r * 0.72,
+            fz + wheel_r * 0.72,
+            0.08,
+            0.42,
+            0.04,
+            0.12,
+            &map_pt,
+            &map_nrm,
+            flip,
+        );
+        add_sk8_box(
+            &mut verts,
+            &mut indices,
+            -half_w * 0.20,
+            half_w * 0.20,
+            bush_y0,
+            base_y0 + 0.001 * board_len,
+            fz - wheel_r * 0.38,
+            fz + wheel_r * 0.38,
+            0.14,
+            0.36,
+            0.18,
+            0.24,
+            &map_pt,
+            &map_nrm,
+            flip,
+        );
+        add_sk8_box(
+            &mut verts,
+            &mut indices,
+            -axle_w,
+            axle_w,
+            axle_y0,
+            axle_y1,
+            fz - wheel_r * 0.34,
+            fz + wheel_r * 0.34,
+            0.06,
+            0.44,
+            0.30,
+            0.46,
+            &map_pt,
+            &map_nrm,
+            flip,
+        );
+    }
+
+    // 3. Four 10-Sided Beveled Urethane Wheels
+    const N_SEG: usize = 10;
+    let wx_out = half_w * 0.99;
+    let wx_in = wx_out - wheel_w;
+    let bevel = wheel_w * 0.14;
+    let r_lip = wheel_r * 0.84;
+
+    for &fz in &[truck_fwd, -truck_fwd] {
+        for &(s_min, s_max) in &[(-wx_out, -wx_in), (wx_in, wx_out)] {
+            let s_rings = [s_min, s_min + bevel, s_max - bevel, s_max];
+            let r_rings = [r_lip, wheel_r, wheel_r, r_lip];
+            let v_tread = [0.46f32, 0.43, 0.43, 0.46];
+            let s_nrm = [-0.55f32, -0.18, 0.18, 0.55];
+
+            let mut tread_rings = [[0u16; N_SEG]; 4];
+            for ri in 0..4usize {
+                for k in 0..N_SEG {
+                    let ang = (k as f32) * (std::f32::consts::TAU / N_SEG as f32);
+                    let (sy, cf) = ang.sin_cos();
+                    let n_rad = (1.0 - s_nrm[ri] * s_nrm[ri]).sqrt();
+                    tread_rings[ri][k] = verts.len() as u16;
+                    verts.push(Sk8Vert {
+                        pos: map_pt(
+                            s_rings[ri],
+                            wy_center + sy * r_rings[ri],
+                            fz + cf * r_rings[ri],
+                        ),
+                        nrm: map_nrm(s_nrm[ri], sy * n_rad, cf * n_rad),
+                        uv: [0.92, v_tread[ri]],
+                    });
+                }
+            }
+            for ri in 0..3usize {
+                for k in 0..N_SEG {
+                    let nk = (k + 1) % N_SEG;
+                    let v0 = tread_rings[ri][k];
+                    let v1 = tread_rings[ri + 1][k];
+                    let v2 = tread_rings[ri + 1][nk];
+                    let v3 = tread_rings[ri][nk];
+                    push_sk8_tri(&mut indices, v0, v1, v2, flip);
+                    push_sk8_tri(&mut indices, v0, v2, v3, flip);
+                }
+            }
+
+            for &(s_cap, nrm_s, face_pos_s) in &[(s_min, -1.0f32, false), (s_max, 1.0f32, true)] {
+                let center_idx = verts.len() as u16;
+                verts.push(Sk8Vert {
+                    pos: map_pt(s_cap, wy_center, fz),
+                    nrm: map_nrm(nrm_s, 0.0, 0.0),
+                    uv: [0.75, 0.25],
+                });
+                let rim_base = verts.len() as u16;
+                for k in 0..N_SEG {
+                    let ang = (k as f32) * (std::f32::consts::TAU / N_SEG as f32);
+                    let (sy, cf) = ang.sin_cos();
+                    verts.push(Sk8Vert {
+                        pos: map_pt(s_cap, wy_center + sy * r_lip, fz + cf * r_lip),
+                        nrm: map_nrm(nrm_s, 0.0, 0.0),
+                        uv: [0.75 + 0.17 * cf, 0.25 + 0.17 * sy],
+                    });
+                }
+                for k in 0..N_SEG {
+                    let nk = (k + 1) % N_SEG;
+                    if face_pos_s {
+                        push_sk8_tri(
+                            &mut indices,
+                            center_idx,
+                            rim_base + nk as u16,
+                            rim_base + k as u16,
+                            flip,
+                        );
+                    } else {
+                        push_sk8_tri(
+                            &mut indices,
+                            center_idx,
+                            rim_base + k as u16,
+                            rim_base + nk as u16,
+                            flip,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    (verts, indices)
+}
+
+/// Builds a compact tapered-deck 3D Skateboard (`100` vertices, `408` indices / `136` triangles)
+/// with **corrected outward CCW winding** for tight synthetic/custom BCH test budgets.
 fn build_skateboard_geometry(
     min: [f32; 3],
     max: [f32; 3],
@@ -1800,11 +2478,11 @@ fn build_skateboard_geometry(
             [nf, ny, ns]
         }
     };
+    let flip = !along_z;
 
     let mut verts = Vec::with_capacity(108);
     let mut indices = Vec::with_capacity(420);
 
-    // Tapered & pitched slab helper (12 verts, 36 or 30 indices when open-top)
     let mut add_taper_slab = |hw_f0: f32,
                               hw_f1: f32,
                               y_f0_bot: f32,
@@ -1814,15 +2492,16 @@ fn build_skateboard_geometry(
                               f0: f32,
                               f1: f32,
                               top_uv: [f32; 2],
-                              side_uv: [f32; 2],
+                              bot_uv: [f32; 2],
+                              rail_uv: [f32; 2],
                               emit_top: bool| {
         if emit_top {
             let base = verts.len() as u16;
             let t_corners = [
                 [-hw_f0, y_f0_top, f0],
-                [hw_f0, y_f0_top, f0],
-                [hw_f1, y_f1_top, f1],
                 [-hw_f1, y_f1_top, f1],
+                [hw_f1, y_f1_top, f1],
+                [hw_f0, y_f0_top, f0],
             ];
             for c in t_corners {
                 verts.push(Sk8Vert {
@@ -1831,43 +2510,46 @@ fn build_skateboard_geometry(
                     uv: top_uv,
                 });
             }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            push_sk8_tri(&mut indices, base, base + 1, base + 2, flip);
+            push_sk8_tri(&mut indices, base, base + 2, base + 3, flip);
         }
 
         let s_base = verts.len() as u16;
         let corners = [
-            (-hw_f0, y_f0_bot, f0, -0.6f32, -0.7f32),
-            (hw_f0, y_f0_bot, f0, 0.6, -0.7),
-            (hw_f1, y_f1_bot, f1, 0.6, -0.7),
-            (-hw_f1, y_f1_bot, f1, -0.6, -0.7),
-            (-hw_f0, y_f0_top, f0, -0.6, 0.4),
-            (hw_f0, y_f0_top, f0, 0.6, 0.4),
-            (hw_f1, y_f1_top, f1, 0.6, 0.4),
-            (-hw_f1, y_f1_top, f1, -0.6, 0.4),
+            (-hw_f0, y_f0_bot, f0, -0.55f32, -0.65f32, -0.35f32, bot_uv),
+            (hw_f0, y_f0_bot, f0, 0.55, -0.65, -0.35, bot_uv),
+            (hw_f1, y_f1_bot, f1, 0.55, -0.65, 0.35, bot_uv),
+            (-hw_f1, y_f1_bot, f1, -0.55, -0.65, 0.35, bot_uv),
+            (-hw_f0, y_f0_top, f0, -0.55, 0.45, -0.35, rail_uv),
+            (hw_f0, y_f0_top, f0, 0.55, 0.45, -0.35, rail_uv),
+            (hw_f1, y_f1_top, f1, 0.55, 0.45, 0.35, rail_uv),
+            (-hw_f1, y_f1_top, f1, -0.55, 0.45, 0.35, rail_uv),
         ];
-        for (sx, sy, sf, ns, ny) in corners {
+        for (sx, sy, sf, ns, ny, nf, uv) in corners {
             verts.push(Sk8Vert {
                 pos: map_pt(sx, sy, sf),
-                nrm: map_nrm(ns, ny, 0.2),
-                uv: side_uv,
+                nrm: map_nrm(ns, ny, nf),
+                uv,
             });
         }
-        indices.extend_from_slice(&[
-            s_base, s_base + 3, s_base + 2, s_base, s_base + 2, s_base + 1,
-            s_base + 3, s_base + 7, s_base + 6, s_base + 3, s_base + 6, s_base + 2,
-            s_base + 1, s_base + 5, s_base + 4, s_base + 1, s_base + 4, s_base,
-            s_base, s_base + 4, s_base + 7, s_base, s_base + 7, s_base + 3,
-            s_base + 2, s_base + 6, s_base + 5, s_base + 2, s_base + 5, s_base + 1,
-        ]);
+        for &(a, b, c) in &[
+            (0, 1, 2), (0, 2, 3),
+            (4, 0, 3), (4, 3, 7),
+            (6, 2, 1), (6, 1, 5),
+            (7, 3, 2), (7, 2, 6),
+            (5, 1, 0), (5, 0, 4),
+        ] {
+            push_sk8_tri(&mut indices, s_base + a, s_base + b, s_base + c, flip);
+        }
     };
 
-    const UV_GRIP: [f32; 2] = [0.22, 0.72];
-    const UV_MAPLE: [f32; 2] = [0.75, 0.75];
-    const UV_SILVER: [f32; 2] = [0.25, 0.25];
-    const UV_WHEEL: [f32; 2] = [0.78, 0.28];
+    const UV_GRIP: [f32; 2] = [0.25, 0.72];
+    const UV_UNDERSIDE: [f32; 2] = [0.75, 0.62];
+    const UV_RAIL: [f32; 2] = [0.75, 0.88];
+    const UV_SILVER: [f32; 2] = [0.25, 0.38];
+    const UV_WHEEL: [f32; 2] = [0.92, 0.44];
     const UV_HUB: [f32; 2] = [0.75, 0.25];
 
-    // 1. Main flat skateboard deck (36 verts total across center + tapered nose/tail kicktails)
     let flat_half_l = board_len * 0.33;
     let kick_half_l = board_len * 0.50;
     add_taper_slab(
@@ -1875,26 +2557,23 @@ fn build_skateboard_geometry(
         deck_bot, deck_top,
         deck_bot, deck_top,
         -flat_half_l, flat_half_l,
-        UV_GRIP, UV_MAPLE, true,
+        UV_GRIP, UV_UNDERSIDE, UV_RAIL, true,
     );
-    // Tapered nose kicktail (angled cleanly upward & rounded to 60% width)
     add_taper_slab(
         half_w, half_w * 0.60,
         deck_bot, deck_top,
         deck_bot + kick_lift, deck_top + kick_lift,
         flat_half_l * 0.95, kick_half_l,
-        UV_GRIP, UV_MAPLE, true,
+        UV_GRIP, UV_UNDERSIDE, UV_RAIL, true,
     );
-    // Tapered tail kicktail
     add_taper_slab(
         half_w * 0.60, half_w,
         deck_bot + kick_lift, deck_top + kick_lift,
         deck_bot, deck_top,
         -kick_half_l, -flat_half_l * 0.95,
-        UV_GRIP, UV_MAPLE, true,
+        UV_GRIP, UV_UNDERSIDE, UV_RAIL, true,
     );
 
-    // 2. Two sculpted silver truck hangers + kingpins (open-top under deck -> 8 verts, 30 indices each = 16 verts, 60 indices)
     let truck_fwd = board_len * 0.27;
     let axle_y0 = ground_y + wheel_r * 0.62;
     let axle_y1 = deck_bot + 0.001 * board_len;
@@ -1906,54 +2585,43 @@ fn build_skateboard_geometry(
             axle_y0, axle_y1,
             axle_y0, axle_y1,
             fz - axle_thk_f, fz + axle_thk_f,
-            UV_SILVER, UV_SILVER, false,
+            UV_SILVER, UV_SILVER, UV_SILVER, false,
         );
     }
 
-    // 3. Four 6-sided cylindrical urethane wheels (12 verts, 60 indices each = 48 verts, 240 indices)
     let wy_center = ground_y + wheel_r;
     let wx_out = half_w * 0.99;
     let wx_in = wx_out - wheel_w;
     for &fz in &[truck_fwd, -truck_fwd] {
-        for &(sx_in, sx_out, outer_neg) in &[(-wx_in, -wx_out, true), (wx_in, wx_out, false)] {
-            let in_base = verts.len() as u16;
+        for &(s_min, s_max) in &[(-wx_out, -wx_in), (wx_in, wx_out)] {
+            let min_base = verts.len() as u16;
             for k in 0..6u16 {
                 let ang = (k as f32) * (std::f32::consts::TAU / 6.0);
-                let dy = ang.sin() * wheel_r;
-                let df = ang.cos() * wheel_r;
+                let (dy, df) = (ang.sin() * wheel_r, ang.cos() * wheel_r);
                 verts.push(Sk8Vert {
-                    pos: map_pt(sx_in, wy_center + dy, fz + df),
-                    nrm: map_nrm(if outer_neg { 0.4 } else { -0.4 }, ang.sin() * 0.7, ang.cos() * 0.7),
-                    uv: UV_WHEEL,
+                    pos: map_pt(s_min, wy_center + dy, fz + df),
+                    nrm: map_nrm(-0.5, ang.sin() * 0.7, ang.cos() * 0.7),
+                    uv: if s_min < 0.0 { UV_HUB } else { UV_WHEEL },
                 });
             }
-            let out_base = verts.len() as u16;
+            let max_base = verts.len() as u16;
             for k in 0..6u16 {
                 let ang = (k as f32) * (std::f32::consts::TAU / 6.0);
-                let dy = ang.sin() * wheel_r;
-                let df = ang.cos() * wheel_r;
+                let (dy, df) = (ang.sin() * wheel_r, ang.cos() * wheel_r);
                 verts.push(Sk8Vert {
-                    pos: map_pt(sx_out, wy_center + dy, fz + df),
-                    nrm: map_nrm(if outer_neg { -0.8 } else { 0.8 }, ang.sin() * 0.4, ang.cos() * 0.4),
-                    uv: UV_HUB,
+                    pos: map_pt(s_max, wy_center + dy, fz + df),
+                    nrm: map_nrm(0.5, ang.sin() * 0.7, ang.cos() * 0.7),
+                    uv: if s_max > 0.0 { UV_HUB } else { UV_WHEEL },
                 });
             }
-            // Side tread quads (6 quads = 12 tris = 36 indices)
             for k in 0..6u16 {
                 let nk = (k + 1) % 6;
-                indices.extend_from_slice(&[
-                    in_base + k,
-                    in_base + nk,
-                    out_base + nk,
-                    in_base + k,
-                    out_base + nk,
-                    out_base + k,
-                ]);
+                push_sk8_tri(&mut indices, min_base + k, max_base + k, max_base + nk, flip);
+                push_sk8_tri(&mut indices, min_base + k, max_base + nk, min_base + nk, flip);
             }
-            // Outer & inner hexagonal caps (4 tris each = 24 indices)
             for k in 1..5u16 {
-                indices.extend_from_slice(&[in_base, in_base + k + 1, in_base + k]);
-                indices.extend_from_slice(&[out_base, out_base + k, out_base + k + 1]);
+                push_sk8_tri(&mut indices, min_base, min_base + k, min_base + k + 1, flip);
+                push_sk8_tri(&mut indices, max_base, max_base + k + 1, max_base + k, flip);
             }
         }
     }
@@ -1963,7 +2631,10 @@ fn build_skateboard_geometry(
 
 /// Replaces a Bicycle `BCH\0` in-place with a procedural 3D Skateboard fitted into the Bicycle's
 /// exact bounding box + a 4-quadrant Grayscale Skateboard diffuse texture.
-pub fn patch_bch_bicycle_to_skateboard(bch: &mut [u8]) -> Result<(), String> {
+pub fn patch_bch_bicycle_to_skateboard(
+    bch: &mut [u8],
+    style: SkateboardStyle,
+) -> Result<(), String> {
     let hdr = BchHeader::parse(bch).ok_or_else(|| "invalid BCH header".to_owned())?;
     let reloc = hdr
         .build_reloc_map(bch)
@@ -2017,7 +2688,13 @@ pub fn patch_bch_bicycle_to_skateboard(bch: &mut [u8]) -> Result<(), String> {
     let along_z = span_z >= span_x;
 
     let prim_mesh = &meshes[prim_mi];
-    let (sk8_verts, sk8_indices) = build_skateboard_geometry(min_pt, max_pt, along_z);
+    let prim_submesh = &prim_mesh.submeshes[prim_si];
+    let (sk8_verts, sk8_indices) =
+        if prim_mesh.vertex_count >= 560 && prim_submesh.index_count >= 1800 {
+            build_skateboard_geometry_detailed(min_pt, max_pt, along_z)
+        } else {
+            build_skateboard_geometry(min_pt, max_pt, along_z)
+        };
 
     // Clone bone indices & weights from vertex 0 of the primary mesh so skinning follows root bone.
     let mut template_buf = vec![0u8; prim_mesh.vertex_stride];
@@ -2077,7 +2754,7 @@ pub fn patch_bch_bicycle_to_skateboard(bch: &mut [u8]) -> Result<(), String> {
     let textures = parse_textures(bch, &hdr, &reloc);
     for tex in textures {
         if !is_mask_or_helper_texture(&tex.name) {
-            paint_skateboard_atlas_in_place(bch, &tex);
+            paint_skateboard_atlas_in_place(bch, &tex, style);
         }
     }
 
@@ -2989,6 +3666,7 @@ fn transform_decompressed_entry(
     buf: &mut [u8],
     custom_boy: bool,
     skateboard: bool,
+    skateboard_style: SkateboardStyle,
     patched_textures: &mut Vec<String>,
     skateboard_patched: &mut bool,
 ) -> bool {
@@ -3003,7 +3681,7 @@ fn transform_decompressed_entry(
             }
         }
         if skateboard && is_bicycle_bch(bch) {
-            match patch_bch_bicycle_to_skateboard(bch) {
+            match patch_bch_bicycle_to_skateboard(bch, skateboard_style) {
                 Ok(()) => {
                     *skateboard_patched = true;
                     changed = true;
@@ -3023,6 +3701,7 @@ pub fn process_garc_entry(
     entry: &[u8],
     custom_boy: bool,
     skateboard: bool,
+    skateboard_style: SkateboardStyle,
 ) -> Option<(Vec<u8>, Vec<String>, bool)> {
     let mut patched_textures = Vec::new();
     let mut skateboard_patched = false;
@@ -3048,6 +3727,7 @@ pub fn process_garc_entry(
                         &mut decomp,
                         custom_boy,
                         skateboard,
+                        skateboard_style,
                         &mut patched_textures,
                         &mut skateboard_patched,
                     );
@@ -3076,6 +3756,7 @@ pub fn process_garc_entry(
             &mut owned,
             custom_boy,
             skateboard,
+            skateboard_style,
             &mut patched_textures,
             &mut skateboard_patched,
         );
@@ -4142,7 +4823,8 @@ pub(crate) mod tests {
         let mut bch = build_synthetic_bch("o_bicycle_diff", 12, true);
         let tex_before = bch[0x280 + 0x80..0x280 + 0x80 + 32].to_vec();
         assert!(is_bicycle_bch(&bch));
-        patch_bch_bicycle_to_skateboard(&mut bch).expect("skateboard mesh patch");
+        patch_bch_bicycle_to_skateboard(&mut bch, SkateboardStyle::default())
+            .expect("skateboard mesh patch");
 
         let hdr = BchHeader::parse(&bch).unwrap();
         let reloc = hdr.build_reloc_map(&bch).unwrap();
@@ -4160,6 +4842,100 @@ pub(crate) mod tests {
             assert!(p[1] >= -0.01 && p[1] <= 1.51, "y out of bounds: {}", p[1]);
             assert!(p[2] >= -2.01 && p[2] <= 2.01, "z out of bounds: {}", p[2]);
         }
+    }
+
+    #[test]
+    fn builds_high_detail_skateboard_with_outward_winding_and_custom_colors() {
+        let min = [-1.0f32, 0.0, -3.5];
+        let max = [1.0f32, 3.0, 3.5];
+        for along_z in [true, false] {
+            let (d_verts, d_idx) = build_skateboard_geometry_detailed(min, max, along_z);
+            assert!(
+                d_verts.len() <= 600 && d_idx.len() <= 1860,
+                "detailed mesh exceeded ROM headroom: {} verts, {} idx",
+                d_verts.len(),
+                d_idx.len()
+            );
+            let (c_verts, c_idx) = build_skateboard_geometry(min, max, along_z);
+
+            for (label, verts, idx) in [
+                ("detailed", &d_verts, &d_idx),
+                ("compact", &c_verts, &c_idx),
+            ] {
+                assert_eq!(idx.len() % 3, 0);
+                for (ti, tri) in idx.chunks_exact(3).enumerate() {
+                    let v0 = &verts[tri[0] as usize];
+                    let v1 = &verts[tri[1] as usize];
+                    let v2 = &verts[tri[2] as usize];
+                    let e1 = [
+                        v1.pos[0] - v0.pos[0],
+                        v1.pos[1] - v0.pos[1],
+                        v1.pos[2] - v0.pos[2],
+                    ];
+                    let e2 = [
+                        v2.pos[0] - v0.pos[0],
+                        v2.pos[1] - v0.pos[1],
+                        v2.pos[2] - v0.pos[2],
+                    ];
+                    let ng = [
+                        e1[1] * e2[2] - e1[2] * e2[1],
+                        e1[2] * e2[0] - e1[0] * e2[2],
+                        e1[0] * e2[1] - e1[1] * e2[0],
+                    ];
+                    let na = [
+                        v0.nrm[0] + v1.nrm[0] + v2.nrm[0],
+                        v0.nrm[1] + v1.nrm[1] + v2.nrm[1],
+                        v0.nrm[2] + v1.nrm[2] + v2.nrm[2],
+                    ];
+                    let dot = ng[0] * na[0] + ng[1] * na[1] + ng[2] * na[2];
+                    assert!(
+                        dot > 0.0,
+                        "{label} (along_z={along_z}) tri #{ti} has inward/degenerate winding: dot={dot}, ng={ng:?}, na={na:?}"
+                    );
+                }
+            }
+        }
+
+        // Verify true 4x4 ETC1A4 painting reflects distinct custom Board & Wheel colors
+        let mut bch_red = build_synthetic_bch("ob0001_00_fi", 13, true);
+        let mut bch_blue_green = bch_red.clone();
+        patch_bch_bicycle_to_skateboard(
+            &mut bch_red,
+            SkateboardStyle {
+                board_color: 0,
+                wheel_color: 0,
+            },
+        )
+        .expect("patch red/cream");
+        patch_bch_bicycle_to_skateboard(
+            &mut bch_blue_green,
+            SkateboardStyle {
+                board_color: 1,
+                wheel_color: 3,
+            },
+        )
+        .expect("patch blue/green");
+
+        let tex_map = extract_bch_textures(&bch_blue_green);
+        let tex = tex_map.get("ob0001_00_fi").expect("decoded ETC1A4 tex");
+        let tex_red_map = extract_bch_textures(&bch_red);
+        let tex_red = tex_red_map.get("ob0001_00_fi").expect("decoded red tex");
+        assert_ne!(tex.texels.as_ref(), tex_red.texels.as_ref());
+
+        let w = tex.width as usize;
+        let sample_rgba = |x: usize, y: usize| -> [u8; 4] { tex.texels[y * w + x] };
+        // Top-Left border (`x=2, y=2`) should be Cobalt Blue (`B > R + 60`)
+        let border = sample_rgba(2, 2);
+        assert!(
+            border[2] > border[0].saturating_add(60),
+            "expected cobalt blue deck rim, got {border:?}"
+        );
+        // Wheel sidewall ring (`r ≈ 0.30` of quadrant -> `x = 0.90*w, y = 0.75*h`)
+        let wheel_px = sample_rgba((w * 9) / 10, (tex.height as usize * 3) / 4);
+        assert!(
+            wheel_px[1] > wheel_px[0].saturating_add(60),
+            "expected neon green wheel, got {wheel_px:?}"
+        );
     }
 
     #[test]

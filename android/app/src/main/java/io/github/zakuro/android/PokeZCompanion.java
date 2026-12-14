@@ -4,6 +4,9 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -33,6 +36,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntConsumer;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -1474,8 +1478,18 @@ final class PokeZCompanion {
                 cfg.noOutlines, true, v -> { cfg.noOutlines = v; saveQolConfig(cfg); });
         qolSwitchRow(qolCard, "Turbo Movement / Fast Skates", "2× walking, running, and roller skate speed (Live)",
                 cfg.fastMovement, true, v -> { cfg.fastMovement = v; saveQolConfig(cfg); });
+        final LinearLayout[] sk8CustomizerHolder = {null};
         qolSwitchRow(qolCard, "3D Skateboard", "Replaces Bicycle & cycling text with a Skateboard (Restart to apply)",
-                cfg.skateboardMode, true, v -> { cfg.skateboardMode = v; saveQolConfig(cfg); });
+                cfg.skateboardMode, true, v -> {
+                    cfg.skateboardMode = v;
+                    saveQolConfig(cfg);
+                    if (sk8CustomizerHolder[0] != null) {
+                        sk8CustomizerHolder[0].setAlpha(v ? 1f : 0.45f);
+                    }
+                });
+        LinearLayout sk8Customizer = buildSkateboardCustomizerCard(cfg);
+        sk8CustomizerHolder[0] = sk8Customizer;
+        qolCard.addView(sk8Customizer);
         if (gameRunning) {
             Button cheatBtn = new Button(activity);
             cheatBtn.setText("Give Skateboard Now (Test Cheat)");
@@ -1883,6 +1897,183 @@ final class PokeZCompanion {
         swLp.setMarginStart(dp(10));
         row.addView(sw, swLp);
         parent.addView(row, rlp);
+    }
+
+    private LinearLayout buildSkateboardCustomizerCard(PokeZConfig cfg) {
+        LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(PokeZTheme.glassPanel(activity, 0xff16294b, 0xff101f3a, 0xff34548a, 1, 10));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+        clp.topMargin = dp(6);
+        card.setLayoutParams(clp);
+        card.setAlpha(cfg.skateboardMode ? 1f : 0.45f);
+
+        LinearLayout hdrRow = new LinearLayout(activity);
+        hdrRow.setOrientation(LinearLayout.HORIZONTAL);
+        hdrRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout hdrText = new LinearLayout(activity);
+        hdrText.setOrientation(LinearLayout.VERTICAL);
+        hdrText.addView(label("Skateboard Board & Wheel Colors", 13.5f, 0xffffffff, true));
+        TextView hintTv = label("Customize deck & wheels separately (Restart to apply)", 10.5f, 0xffcbd5e1, false);
+        hintTv.setPadding(0, dp(2), 0, 0);
+        hdrText.addView(hintTv);
+        hdrRow.addView(hdrText, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        View preview = new View(activity) {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF rect = new RectF();
+
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                float w = getWidth();
+                float h = getHeight();
+                if (w <= 4f || h <= 4f) return;
+
+                int boardCol = PokeZConfig.SKATEBOARD_BOARD_COLOR_ARGB[
+                        Math.max(0, Math.min(9, cfg.skateboardBoardColor))];
+                int wheelCol = PokeZConfig.SKATEBOARD_WHEEL_COLOR_ARGB[
+                        Math.max(0, Math.min(9, cfg.skateboardWheelColor))];
+
+                float deckW = w * 0.84f;
+                float deckH = h * 0.44f;
+                float cx = w * 0.5f;
+                float cy = h * 0.5f;
+                float dl = cx - deckW * 0.5f;
+                float dr = cx + deckW * 0.5f;
+                float dt = cy - deckH * 0.5f;
+                float db = cy + deckH * 0.5f;
+
+                // Wheels peeking past top & bottom rail at front/back trucks
+                float wheelW = deckW * 0.14f;
+                float wheelH = h * 0.17f;
+                float[] truckX = {cx - deckW * 0.27f, cx + deckW * 0.27f};
+                for (float tx : truckX) {
+                    paint.setColor(0xff94a3b8);
+                    canvas.drawRect(tx - dp(2), dt - wheelH * 0.7f, tx + dp(2), db + wheelH * 0.7f, paint);
+                    for (float wy : new float[]{dt - wheelH * 0.85f, db - wheelH * 0.15f}) {
+                        rect.set(tx - wheelW * 0.5f, wy, tx + wheelW * 0.5f, wy + wheelH);
+                        paint.setColor(wheelCol);
+                        canvas.drawRoundRect(rect, dp(3), dp(3), paint);
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(dp(1));
+                        paint.setColor(0xff1e293b);
+                        canvas.drawRoundRect(rect, dp(3), dp(3), paint);
+                        paint.setStyle(Paint.Style.FILL);
+                    }
+                }
+
+                // Popsicle deck outline in chosen board color
+                rect.set(dl, dt, dr, db);
+                paint.setColor(boardCol);
+                canvas.drawRoundRect(rect, deckH * 0.5f, deckH * 0.5f, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(1));
+                paint.setColor(0x88ffffff);
+                canvas.drawRoundRect(rect, deckH * 0.5f, deckH * 0.5f, paint);
+                paint.setStyle(Paint.Style.FILL);
+
+                // Inner charcoal grip pad + nose racing stripe + bolts
+                float inset = dp(2.5f);
+                rect.set(dl + inset, dt + inset, dr - inset, db - inset);
+                paint.setColor(0xff20242c);
+                canvas.drawRoundRect(rect, (deckH - inset * 2f) * 0.5f, (deckH - inset * 2f) * 0.5f, paint);
+
+                paint.setColor(boardCol);
+                float stripeX = cx + deckW * 0.24f;
+                canvas.drawRect(stripeX - dp(2.5f), dt + inset, stripeX + dp(2.5f), db - inset, paint);
+
+                paint.setColor(0xffcbd5e1);
+                for (float bx : new float[]{cx - deckW * 0.23f, cx + deckW * 0.16f}) {
+                    for (float by : new float[]{cy - dp(3), cy + dp(3)}) {
+                        canvas.drawCircle(bx - dp(2), by, dp(0.9f), paint);
+                        canvas.drawCircle(bx + dp(2), by, dp(0.9f), paint);
+                    }
+                }
+            }
+        };
+        LinearLayout.LayoutParams pvLp = new LinearLayout.LayoutParams(dp(118), dp(44));
+        pvLp.setMarginStart(dp(10));
+        hdrRow.addView(preview, pvLp);
+        card.addView(hdrRow);
+
+        addSkateboardColorSwatchGrid(
+                card,
+                "Board Color",
+                PokeZConfig.SKATEBOARD_BOARD_COLOR_NAMES,
+                PokeZConfig.SKATEBOARD_BOARD_COLOR_ARGB,
+                cfg.skateboardBoardColor,
+                idx -> {
+                    if (!cfg.skateboardMode) return;
+                    cfg.skateboardBoardColor = idx;
+                    saveQolConfig(cfg);
+                    preview.invalidate();
+                });
+
+        addSkateboardColorSwatchGrid(
+                card,
+                "Wheel Color",
+                PokeZConfig.SKATEBOARD_WHEEL_COLOR_NAMES,
+                PokeZConfig.SKATEBOARD_WHEEL_COLOR_ARGB,
+                cfg.skateboardWheelColor,
+                idx -> {
+                    if (!cfg.skateboardMode) return;
+                    cfg.skateboardWheelColor = idx;
+                    saveQolConfig(cfg);
+                    preview.invalidate();
+                });
+
+        return card;
+    }
+
+    private void addSkateboardColorSwatchGrid(
+            LinearLayout parent,
+            String titlePrefix,
+            String[] names,
+            int[] argbs,
+            int selectedIdx,
+            IntConsumer onPick) {
+        int clampedSel = Math.max(0, Math.min(names.length - 1, selectedIdx));
+        TextView lbl = label(titlePrefix + " · " + names[clampedSel], 12f, 0xffe2e8f0, true);
+        lbl.setPadding(0, dp(8), 0, dp(4));
+        parent.addView(lbl);
+
+        final View[] swatches = new View[names.length];
+        // Draw 2 clean rows of 5 circular swatches so every colorway fits without scrolling
+        for (int row = 0; row < 2; row++) {
+            LinearLayout rowLayout = new LinearLayout(activity);
+            rowLayout.setOrientation(LinearLayout.HORIZONTAL);
+            rowLayout.setGravity(Gravity.START);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+            if (row > 0) rlp.topMargin = dp(6);
+            for (int col = 0; col < 5; col++) {
+                int idx = row * 5 + col;
+                if (idx >= names.length) break;
+                FrameLayout chip = new FrameLayout(activity);
+                GradientDrawable bg = new GradientDrawable();
+                bg.setShape(GradientDrawable.OVAL);
+                bg.setColor(argbs[idx]);
+                bg.setStroke(idx == clampedSel ? dp(2.5f) : dp(1), idx == clampedSel ? 0xfffacc15 : 0x66ffffff);
+                chip.setBackground(bg);
+                chip.setContentDescription(titlePrefix + ": " + names[idx]);
+                swatches[idx] = chip;
+                chip.setOnClickListener(v -> {
+                    onPick.accept(idx);
+                    lbl.setText(titlePrefix + " · " + names[idx]);
+                    for (int i = 0; i < swatches.length; i++) {
+                        if (swatches[i] != null && swatches[i].getBackground() instanceof GradientDrawable) {
+                            GradientDrawable gd = (GradientDrawable) swatches[i].getBackground();
+                            gd.setStroke(i == idx ? dp(2.5f) : dp(1), i == idx ? 0xfffacc15 : 0x66ffffff);
+                        }
+                    }
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(28), dp(28));
+                if (col > 0) clp.setMarginStart(dp(10));
+                rowLayout.addView(chip, clp);
+            }
+            parent.addView(rowLayout, rlp);
+        }
     }
 
     private void qolSliderRow(

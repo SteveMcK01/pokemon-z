@@ -922,11 +922,44 @@ final class PokeZFashionDialog {
         skateboardCb.setChecked(cfg.skateboardMode);
         c.addView(skateboardCb);
 
+        Spinner[] sk8Spinners = new Spinner[2];
+        String[] sk8Labels = {"Board Color", "Wheel Color"};
+        String[][] sk8Names = {
+            PokeZConfig.SKATEBOARD_BOARD_COLOR_NAMES,
+            PokeZConfig.SKATEBOARD_WHEEL_COLOR_NAMES
+        };
+        int[] sk8Selected = {cfg.skateboardBoardColor, cfg.skateboardWheelColor};
+        for (int si = 0; si < 2; si++) {
+            LinearLayout row = new LinearLayout(activity);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView lbl = label(sk8Labels[si], 12, p.muted, false);
+            row.addView(lbl, new LinearLayout.LayoutParams(dp(96), -2));
+            Spinner sp = new Spinner(activity);
+            ArrayAdapter<String> ad = new ArrayAdapter<String>(
+                    activity, android.R.layout.simple_spinner_dropdown_item, sk8Names[si]) {
+                @Override
+                public View getView(int pos, View conv, ViewGroup parentView) {
+                    TextView tv = (TextView) super.getView(pos, conv, parentView);
+                    tv.setTextColor(p.ink);
+                    tv.setTextSize(12.5f);
+                    return tv;
+                }
+            };
+            sp.setAdapter(ad);
+            sp.setSelection(Math.max(0, Math.min(sk8Names[si].length - 1, sk8Selected[si])));
+            row.addView(sp, new LinearLayout.LayoutParams(0, -2, 1f));
+            c.addView(row);
+            sk8Spinners[si] = sp;
+        }
+
         Runnable saveLiveFlags = () -> {
             cfg.noOutlines = noOutlinesCb.isChecked();
             cfg.fastMovement = fastMoveCb.isChecked();
             cfg.grayscaleCustomBoy = grayscaleBoyCb.isChecked();
             cfg.skateboardMode = skateboardCb.isChecked();
+            cfg.skateboardBoardColor = Math.max(0, Math.min(9, sk8Spinners[0].getSelectedItemPosition()));
+            cfg.skateboardWheelColor = Math.max(0, Math.min(9, sk8Spinners[1].getSelectedItemPosition()));
             try {
                 cfg.save(activity);
                 if (onConfigReload != null) onConfigReload.run();
@@ -938,6 +971,21 @@ final class PokeZFashionDialog {
         fastMoveCb.setOnClickListener(v -> saveLiveFlags.run());
         grayscaleBoyCb.setOnClickListener(v -> saveLiveFlags.run());
         skateboardCb.setOnClickListener(v -> saveLiveFlags.run());
+        android.widget.AdapterView.OnItemSelectedListener sk8SelectListener =
+                new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parentView, View view, int pos, long id) {
+                int bPos = Math.max(0, Math.min(9, sk8Spinners[0].getSelectedItemPosition()));
+                int wPos = Math.max(0, Math.min(9, sk8Spinners[1].getSelectedItemPosition()));
+                if (bPos != cfg.skateboardBoardColor || wPos != cfg.skateboardWheelColor) {
+                    saveLiveFlags.run();
+                }
+            }
+            @Override
+            public void onNothingSelected(android.widget.AdapterView<?> parentView) {}
+        };
+        sk8Spinners[0].setOnItemSelectedListener(sk8SelectListener);
+        sk8Spinners[1].setOnItemSelectedListener(sk8SelectListener);
 
         String customSummary = "Grayscale 3D Assets: Ready (loaded at ROM boot)";
         String followerSummary = "";

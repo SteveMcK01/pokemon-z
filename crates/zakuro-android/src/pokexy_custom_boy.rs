@@ -128,10 +128,15 @@ pub fn apply_custom_boy_and_skateboard(title: &Title, cfg: &PokeZConfig) -> Vec<
                 continue;
             }
 
+            let sk8_style = pokexy_bch::SkateboardStyle {
+                board_color: cfg.skateboard_board_color,
+                wheel_color: cfg.skateboard_wheel_color,
+            };
             if let Some((new_bytes, tex_names, sk8_hit)) = pokexy_bch::process_garc_entry(
                 slice,
                 cfg.grayscale_custom_boy,
                 cfg.skateboard_mode,
+                sk8_style,
             ) {
                 if !tex_names.is_empty() {
                     garc_boy_hits += tex_names.len();

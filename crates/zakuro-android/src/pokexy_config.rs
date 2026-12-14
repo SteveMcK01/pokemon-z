@@ -41,6 +41,8 @@ pub struct PokeZConfig {
     pub fast_movement: bool,
     pub grayscale_custom_boy: bool,
     pub skateboard_mode: bool,
+    pub skateboard_board_color: u8,
+    pub skateboard_wheel_color: u8,
     pub following_pokemon: bool,
     pub overworld_wilds: bool,
     pub overworld_wild_density: u8,
@@ -79,6 +81,8 @@ impl Default for PokeZConfig {
             fast_movement: false,
             grayscale_custom_boy: true,
             skateboard_mode: true,
+            skateboard_board_color: 0,
+            skateboard_wheel_color: 0,
             following_pokemon: true,
             overworld_wilds: true,
             overworld_wild_density: 4,
@@ -102,6 +106,8 @@ impl PokeZConfig {
         self.shiny_odds_mode = self.shiny_odds_mode.min(6);
         self.repel_mode = self.repel_mode.min(2);
         self.overworld_wild_density = self.overworld_wild_density.clamp(1, 6);
+        self.skateboard_board_color = self.skateboard_board_color.min(9);
+        self.skateboard_wheel_color = self.skateboard_wheel_color.min(9);
         if self.last_pokeball_id == 0 || self.last_pokeball_id > 750 {
             self.last_pokeball_id = 4;
         }
@@ -204,6 +210,8 @@ mod tests {
             fast_movement: true,
             grayscale_custom_boy: false,
             skateboard_mode: false,
+            skateboard_board_color: 42,
+            skateboard_wheel_color: 99,
             following_pokemon: false,
             overworld_wilds: false,
             overworld_wild_density: 99,
@@ -228,6 +236,8 @@ mod tests {
         assert!(cfg.fast_movement);
         assert!(!cfg.grayscale_custom_boy);
         assert!(!cfg.skateboard_mode);
+        assert_eq!(cfg.skateboard_board_color, 9);
+        assert_eq!(cfg.skateboard_wheel_color, 9);
         assert!(!cfg.following_pokemon);
         assert!(!cfg.overworld_wilds);
         assert_eq!(cfg.overworld_wild_density, 6);

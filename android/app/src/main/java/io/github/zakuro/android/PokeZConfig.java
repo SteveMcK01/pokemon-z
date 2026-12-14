@@ -44,6 +44,22 @@ final class PokeZConfig {
     static final String[] WILD_DENSITY_NAMES = {
         "1 (Sparse)", "2 (Light)", "3 (Balanced)", "4 (Standard)", "5 (Lively)", "6 (Dense)"
     };
+    static final String[] SKATEBOARD_BOARD_COLOR_NAMES = {
+        "Crimson Red", "Cobalt Blue", "Forest Green", "Golden Yellow", "Royal Purple",
+        "Blaze Orange", "Sakura Pink", "Ice Cyan", "Natural Maple", "Stealth Black"
+    };
+    static final int[] SKATEBOARD_BOARD_COLOR_ARGB = {
+        0xFFD6333B, 0xFF2563EB, 0xFF1E824C, 0xFFEAB308, 0xFF7C3AED,
+        0xFFEA580C, 0xFFEC4899, 0xFF06B6D4, 0xFFC8924A, 0xFF262932
+    };
+    static final String[] SKATEBOARD_WHEEL_COLOR_NAMES = {
+        "Classic Cream", "Crimson Red", "Electric Blue", "Neon Green", "Solar Yellow",
+        "Violet Purple", "Tangerine Orange", "Hot Pink", "Aqua Cyan", "Midnight Black"
+    };
+    static final int[] SKATEBOARD_WHEEL_COLOR_ARGB = {
+        0xFFF2EFE4, 0xFFE03B44, 0xFF2D72F6, 0xFF22C55E, 0xFFFACC15,
+        0xFF9333EA, 0xFFF97316, 0xFFF43F8E, 0xFF22D3EE, 0xFF2C303A
+    };
 
     int uiTheme = 0; // 0 = Gen 1 Kanto Pokedex (default), 1 = Classic Slate
     boolean touchVisible = true;
@@ -72,6 +88,8 @@ final class PokeZConfig {
     boolean unlockAllClothes = false;
     boolean customTrainerPortrait = true;
     boolean skateboardMode = true;
+    int skateboardBoardColor = 0; // 0..9
+    int skateboardWheelColor = 0; // 0..9
     boolean followingPokemon = true;
     boolean overworldWilds = true;
     int overworldWildDensity = 4;
@@ -90,6 +108,8 @@ final class PokeZConfig {
         clockOverride = Math.max(0, Math.min(5, clockOverride));
         shinyOddsMode = Math.max(0, Math.min(6, shinyOddsMode));
         repelMode = Math.max(0, Math.min(2, repelMode));
+        skateboardBoardColor = Math.max(0, Math.min(9, skateboardBoardColor));
+        skateboardWheelColor = Math.max(0, Math.min(9, skateboardWheelColor));
         overworldWildDensity = Math.max(1, Math.min(6, overworldWildDensity));
         if (lastPokeballId <= 0 || lastPokeballId > 750) lastPokeballId = 4;
         if (externalSaveUri == null) externalSaveUri = "";
@@ -138,6 +158,8 @@ final class PokeZConfig {
             cfg.unlockAllClothes = obj.optBoolean("unlock_all_clothes", cfg.unlockAllClothes);
             cfg.customTrainerPortrait = obj.optBoolean("custom_trainer_portrait", cfg.customTrainerPortrait);
             cfg.skateboardMode = obj.optBoolean("skateboard_mode", cfg.skateboardMode);
+            cfg.skateboardBoardColor = obj.optInt("skateboard_board_color", cfg.skateboardBoardColor);
+            cfg.skateboardWheelColor = obj.optInt("skateboard_wheel_color", cfg.skateboardWheelColor);
             cfg.followingPokemon = obj.optBoolean("following_pokemon", cfg.followingPokemon);
             cfg.overworldWilds = obj.optBoolean("overworld_wilds", cfg.overworldWilds);
             cfg.overworldWildDensity = obj.optInt("overworld_wild_density", cfg.overworldWildDensity);
@@ -184,6 +206,8 @@ final class PokeZConfig {
             obj.put("unlock_all_clothes", unlockAllClothes);
             obj.put("custom_trainer_portrait", customTrainerPortrait);
             obj.put("skateboard_mode", skateboardMode);
+            obj.put("skateboard_board_color", skateboardBoardColor);
+            obj.put("skateboard_wheel_color", skateboardWheelColor);
             obj.put("following_pokemon", followingPokemon);
             obj.put("overworld_wilds", overworldWilds);
             obj.put("overworld_wild_density", overworldWildDensity);
@@ -373,6 +397,11 @@ final class PokeZConfig {
         skateboardCheck.setChecked(cfg.skateboardMode);
         skateboardCheck.setMinHeight(p.dp(46));
         content.addView(skateboardCheck);
+
+        Spinner boardColorSpinner = addThemedSpinnerRow(
+                activity, content, p, "Skateboard Board Color", SKATEBOARD_BOARD_COLOR_NAMES, cfg.skateboardBoardColor);
+        Spinner wheelColorSpinner = addThemedSpinnerRow(
+                activity, content, p, "Skateboard Wheel Color", SKATEBOARD_WHEEL_COLOR_NAMES, cfg.skateboardWheelColor);
 
         CheckBox followerCheck = new CheckBox(activity);
         followerCheck.setText("3D Following Pokémon (Gen 1–6 lead party follower, live)");
@@ -574,6 +603,8 @@ final class PokeZConfig {
                     cfg.unlockAllClothes = unlockClothesCheck.isChecked();
                     cfg.customTrainerPortrait = customPortraitCheck.isChecked();
                     cfg.skateboardMode = skateboardCheck.isChecked();
+                    cfg.skateboardBoardColor = Math.max(0, Math.min(9, boardColorSpinner.getSelectedItemPosition()));
+                    cfg.skateboardWheelColor = Math.max(0, Math.min(9, wheelColorSpinner.getSelectedItemPosition()));
                     cfg.followingPokemon = followerCheck.isChecked();
                     cfg.overworldWilds = wildsCheck.isChecked();
                     cfg.overworldWildDensity = Math.max(1, Math.min(6, wildDensitySpinner.getSelectedItemPosition() + 1));
@@ -603,5 +634,36 @@ final class PokeZConfig {
         holder[0] = dialog;
         dialog.show();
         p.dialog(dialog, false);
+    }
+
+    private static Spinner addThemedSpinnerRow(
+            Activity activity,
+            LinearLayout parent,
+            Palette p,
+            String labelText,
+            String[] names,
+            int selected) {
+        TextView lbl = new TextView(activity);
+        lbl.setText(labelText);
+        lbl.setTextSize(14);
+        lbl.setTextColor(p.ink);
+        lbl.setPadding(0, p.dp(4), 0, p.dp(2));
+        parent.addView(lbl);
+
+        Spinner spinner = new Spinner(activity);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(
+                activity, android.R.layout.simple_spinner_dropdown_item, names) {
+            @Override
+            public View getView(int pos, View conv, ViewGroup parentView) {
+                TextView tv = (TextView) super.getView(pos, conv, parentView);
+                tv.setTextColor(p.ink);
+                return tv;
+            }
+        };
+        spinner.setAdapter(adapter);
+        spinner.setSelection(Math.max(0, Math.min(names.length - 1, selected)));
+        spinner.setMinimumHeight(p.dp(44));
+        parent.addView(spinner);
+        return spinner;
     }
 }
