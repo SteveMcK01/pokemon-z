@@ -2,6 +2,7 @@ package io.github.zakuro.android;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -19,6 +20,7 @@ import android.util.LruCache;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.Toast;
+import java.io.File;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
@@ -35,6 +37,7 @@ final class PokeZSprites {
     private static final int MAX_MODEL_CACHE_ENTRIES = 64;
     private static final LruCache<Integer, Bitmap> POKEMON_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
     private static final LruCache<String, Bitmap> MODEL_CACHE = new LruCache<>(MAX_MODEL_CACHE_ENTRIES);
+    private static final LruCache<String, Bitmap> TRAINER_PORTRAIT_CACHE = new LruCache<>(8);
     private static final LruCache<String, byte[]> CRY_CACHE = new LruCache<>(16);
     private static final LruCache<Integer, Bitmap> ITEM_CACHE = new LruCache<>(MAX_CACHE_ENTRIES);
     private static final Set<Integer> MISSING_MONS = Collections.synchronizedSet(new HashSet<>());
@@ -65,6 +68,7 @@ final class PokeZSprites {
     static void clearCache() {
         POKEMON_CACHE.evictAll();
         MODEL_CACHE.evictAll();
+        TRAINER_PORTRAIT_CACHE.evictAll();
         CRY_CACHE.evictAll();
         ITEM_CACHE.evictAll();
         MISSING_MONS.clear();
@@ -174,6 +178,51 @@ final class PokeZSprites {
             }
         }
         return bmp;
+    }
+
+    private static String trainerPortraitKey(String fashionJson, int widthPx, int heightPx, int yawDeg) {
+        return (fashionJson != null ? fashionJson : "") + "|" + widthPx + "x" + heightPx + "|" + yawDeg;
+    }
+
+    static Bitmap cachedTrainerPortraitBitmap(String fashionJson, int widthPx, int heightPx, int yawDeg) {
+        return TRAINER_PORTRAIT_CACHE.get(trainerPortraitKey(fashionJson, widthPx, heightPx, yawDeg));
+    }
+
+    static Bitmap trainerPortraitBitmap(
+            Context ctx, String fashionJson, int widthPx, int heightPx, int yawDeg) {
+        String safeJson = fashionJson != null ? fashionJson : "";
+        String key = trainerPortraitKey(safeJson, widthPx, heightPx, yawDeg);
+        Bitmap cached = TRAINER_PORTRAIT_CACHE.get(key);
+        if (cached != null) return cached;
+        int[] packed;
+        try {
+            packed = PokeZCompanion.nativeTrainerPortraitArgb(safeJson, widthPx, heightPx, yawDeg);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
+        Bitmap bmp = decodePacked(packed);
+        if (bmp != null) {
+            TRAINER_PORTRAIT_CACHE.put(key, bmp);
+            if (ctx != null) {
+                File out = new File(ctx.getFilesDir(), "trainer_portrait_3d.png");
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return bmp;
+    }
+
+    static Bitmap cachedDiskTrainerPortraitBitmap(Context ctx) {
+        if (ctx == null) return null;
+        try {
+            File f = new File(ctx.getFilesDir(), "trainer_portrait_3d.png");
+            if (!f.isFile()) return null;
+            return BitmapFactory.decodeFile(f.getAbsolutePath());
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     static void postModelTask(Runnable task) {

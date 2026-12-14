@@ -100,6 +100,7 @@ final class PokeZCompanion {
     static native void nativeBottomTouchTap(int x, int y);
     static native int[] nativePokemonSpriteArgb(int speciesId);
     static native int[] nativePokemonModelArgb(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick);
+    static native int[] nativeTrainerPortraitArgb(String fashionJson, int widthPx, int heightPx, int yawDeg);
     static native byte[] nativePokemonCryWav(int speciesId, int form);
     static native int[] nativeItemSpriteArgb(int itemId);
     static native String nativeLiveBagJson();
@@ -1530,7 +1531,7 @@ final class PokeZCompanion {
                     }
                 });
         qolSwitchRow(trainerCard, "Custom Trainer Card Portrait",
-                "On: Custom artwork · Off: Standard portrait matching your character",
+                "On: Custom artwork · Off: 3D waist-up player model",
                 cfg.customTrainerPortrait, true, v -> { cfg.customTrainerPortrait = v; saveQolConfig(cfg); });
 
         // 4. 3D Following & Overworld Pokémon (Requires Sun/Moon or USUM ROM)

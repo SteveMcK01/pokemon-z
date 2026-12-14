@@ -79,6 +79,8 @@ mod pokexy_strinput_hook;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_text;
 #[cfg(any(target_os = "android", test))]
+pub mod pokexy_trainer_render;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_types;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_wild;

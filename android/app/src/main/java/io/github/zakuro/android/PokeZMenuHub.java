@@ -3662,25 +3662,46 @@ final class PokeZMenuHub {
 
         final PokeZConfig cfg = PokeZConfig.load(activity);
         int pGender = 0, pSkin = 1, pHairColor = 1, pContactColor = 2, pHat = 3, pTop = 1;
+        JSONObject fashionFieldsObj = null;
         if (trainerFashionObj != null && trainerFashionObj.optBoolean("ok", false)) {
-            JSONObject f = trainerFashionObj.optJSONObject("fields");
-            pGender = f != null ? f.optInt("gender", trainerFashionObj.optInt("gender", 0))
+            fashionFieldsObj = trainerFashionObj.optJSONObject("fields");
+            pGender = fashionFieldsObj != null
+                    ? fashionFieldsObj.optInt("gender", trainerFashionObj.optInt("gender", 0))
                     : trainerFashionObj.optInt("gender", 0);
-            if (f != null) {
-                pSkin = f.optInt("skin", pSkin);
-                pHairColor = f.optInt("hair_color", pHairColor);
-                pContactColor = f.optInt("contact_color", pContactColor);
-                pHat = f.optInt("hat", pHat);
-                pTop = f.optInt("top", pTop);
+            if (fashionFieldsObj != null) {
+                pSkin = fashionFieldsObj.optInt("skin", pSkin);
+                pHairColor = fashionFieldsObj.optInt("hair_color", pHairColor);
+                pContactColor = fashionFieldsObj.optInt("contact_color", pContactColor);
+                pHat = fashionFieldsObj.optInt("hat", pHat);
+                pTop = fashionFieldsObj.optInt("top", pTop);
             }
         }
 
         // Portrait + subtle right-edge dusk scrim blend
         FrameLayout portraitHost = new FrameLayout(activity);
         ImageView portraitIv = new ImageView(activity);
-        portraitIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
-                activity, cfg.customTrainerPortrait, pGender, pSkin, pHairColor, pContactColor, pHat, pTop));
+        boolean useCustomArtwork = cfg.customTrainerPortrait && PokeZTheme.hasCustomTrainerPortrait(activity);
+        if (useCustomArtwork) {
+            portraitIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(activity));
+        } else {
+            portraitHost.setBackground(PokeZTheme.trainerPortraitBackdropDrawable(activity));
+            final String fashionJson = fashionFieldsObj != null ? fashionFieldsObj.toString() : "";
+            Bitmap cachedPortrait = PokeZSprites.cachedTrainerPortraitBitmap(fashionJson, 220, 260, 14);
+            if (cachedPortrait != null) {
+                PokeZTheme.bindBottomFitPortraitBitmap(portraitIv, cachedPortrait);
+            } else {
+                portraitIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                portraitIv.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
+                        activity, false, pGender, pSkin, pHairColor, pContactColor, pHat, pTop));
+                PokeZSprites.postModelTask(() -> {
+                    Bitmap rendered = PokeZSprites.trainerPortraitBitmap(activity, fashionJson, 220, 260, 14);
+                    if (rendered != null) {
+                        activity.runOnUiThread(() -> PokeZTheme.bindBottomFitPortraitBitmap(portraitIv, rendered));
+                    }
+                });
+            }
+        }
         portraitHost.addView(portraitIv, new FrameLayout.LayoutParams(-1, -1));
 
         View portraitScrim = new View(activity);

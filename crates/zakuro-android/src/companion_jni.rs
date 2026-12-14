@@ -439,6 +439,36 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeTrainerPortraitArgb(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    fashion_json: JString<'_>,
+    width_px: jint,
+    height_px: jint,
+    yaw_deg: jint,
+) -> jintArray {
+    let raw_json: String = env.get_string(&fashion_json).map(Into::into).unwrap_or_default();
+    let trimmed = raw_json.trim();
+    let fields = if !trimmed.is_empty() && trimmed != "{}" {
+        serde_json::from_str::<pokexy_fashion::FashionFields>(trimmed)
+            .ok()
+            .or_else(pokexy_fashion::live_fields)
+            .unwrap_or_default()
+    } else {
+        pokexy_fashion::live_fields().unwrap_or_default()
+    };
+    let w = u32::try_from(width_px.max(48)).unwrap_or(220);
+    let h = u32::try_from(height_px.max(48)).unwrap_or(260);
+    let decoded = crate::pokexy_trainer_render::render_trainer_portrait_argb(
+        &fields,
+        w,
+        h,
+        yaw_deg as f32,
+    );
+    return_sprite_argb(env, decoded)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemonCryWav(
     env: JNIEnv<'_>,
     _: JObject<'_>,

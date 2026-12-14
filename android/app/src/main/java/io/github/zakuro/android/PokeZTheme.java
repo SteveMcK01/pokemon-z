@@ -11,6 +11,7 @@ import android.graphics.ColorFilter;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -1107,6 +1108,50 @@ final class PokeZTheme {
         int px = dp(ctx, sizeDp);
         iv.setLayoutParams(new LinearLayout.LayoutParams(px, px));
         return iv;
+    }
+
+    static boolean hasCustomTrainerPortrait(Context ctx) {
+        return optionalResDrawable(ctx, "trainer_card_portrait") != null;
+    }
+
+    static Drawable trainerPortraitBackdropDrawable(Context ctx) {
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xff121e3d, 0xff1e315c, 0xff312c5e});
+        GradientDrawable glow = new GradientDrawable();
+        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        glow.setGradientCenter(0.50f, 0.72f);
+        glow.setGradientRadius(dp(ctx, 110));
+        glow.setColors(new int[]{0x5538bdf8, 0x226366f1, 0x00000000});
+        return new LayerDrawable(new Drawable[]{base, glow});
+    }
+
+    static void bindBottomFitPortraitBitmap(final ImageView iv, final Bitmap bmp) {
+        if (iv == null || bmp == null) return;
+        iv.setScaleType(ImageView.ScaleType.MATRIX);
+        iv.setImageBitmap(bmp);
+        final Runnable applyMatrix = () -> {
+            int vw = iv.getWidth() - iv.getPaddingLeft() - iv.getPaddingRight();
+            int vh = iv.getHeight() - iv.getPaddingTop() - iv.getPaddingBottom();
+            int bw = bmp.getWidth();
+            int bh = bmp.getHeight();
+            if (vw <= 0 || vh <= 0 || bw <= 0 || bh <= 0) return;
+            float scale = Math.min((float) vw / bw, (float) vh / bh);
+            float dx = (vw - bw * scale) * 0.5f;
+            float dy = vh - bh * scale;
+            Matrix m = new Matrix();
+            m.setScale(scale, scale);
+            m.postTranslate(dx, dy);
+            iv.setImageMatrix(m);
+        };
+        if (iv.getWidth() > 0 && iv.getHeight() > 0) {
+            applyMatrix.run();
+        }
+        iv.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
+            if (iv.getScaleType() == ImageView.ScaleType.MATRIX && iv.getDrawable() != null) {
+                applyMatrix.run();
+            }
+        });
     }
 
     static Drawable trainerPortraitDrawable(Context ctx) {

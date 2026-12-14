@@ -1415,11 +1415,19 @@ public final class Launcher extends Activity {
         int top = fashion != null ? fashion.optInt("top_id", 1) : 1;
 
         ImageView portrait = new ImageView(this);
-        portrait.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        portrait.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
-                this, cfg.customTrainerPortrait, gender, skin, hair, eye, hat, top));
-        portrait.setBackground(PokeZTheme.settingsSegmentTrackBg(this));
-        portrait.setPadding(dp(2), dp(2), dp(2), dp(2));
+        boolean useCustom = cfg.customTrainerPortrait && PokeZTheme.hasCustomTrainerPortrait(this);
+        Bitmap cached3d = !useCustom ? PokeZSprites.cachedDiskTrainerPortraitBitmap(this) : null;
+        if (cached3d != null) {
+            portrait.setBackground(PokeZTheme.trainerPortraitBackdropDrawable(this));
+            portrait.setPadding(dp(1), dp(1), dp(1), 0);
+            PokeZTheme.bindBottomFitPortraitBitmap(portrait, cached3d);
+        } else {
+            portrait.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            portrait.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
+                    this, cfg.customTrainerPortrait, gender, skin, hair, eye, hat, top));
+            portrait.setBackground(PokeZTheme.settingsSegmentTrackBg(this));
+            portrait.setPadding(dp(2), dp(2), dp(2), dp(2));
+        }
         LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(56), dp(64));
         pLp.setMarginEnd(dp(12));
         topRow.addView(portrait, pLp);

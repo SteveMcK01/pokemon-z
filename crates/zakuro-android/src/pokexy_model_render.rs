@@ -20,7 +20,7 @@ struct UiModelState {
 
 static UI_MODELS: Mutex<Option<UiModelState>> = Mutex::new(None);
 
-/// Mounts the zero-copy `a/0/0/7` 3D model library when an X/Y title loads.
+/// Mounts the zero-copy `a/0/0/7` 3D model library and `a/0/8/9` trainer dress-up library.
 pub fn attach_title(title: &Title) {
     let mounted = PokemonModelLibrary::open(title).map(|library| UiModelState {
         library,
@@ -28,12 +28,14 @@ pub fn attach_title(title: &Title) {
     });
     let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     *guard = mounted;
+    crate::pokexy_trainer_render::attach_title(title);
 }
 
 /// Releases cached UI 3D models & animators when stopping or switching games.
 pub fn clear() {
     let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
+    crate::pokexy_trainer_render::clear();
 }
 
 /// Evaluates `species` (`1..=721`, `form`, `shiny`) at idle animation frame `anim_tick` and
@@ -194,35 +196,44 @@ struct ProjVert {
     valid: bool,
 }
 
+#[derive(Clone, Copy)]
+struct CameraSpec {
+    width: u32,
+    height: u32,
+    yaw_deg: f32,
+    pitch_rad: f32,
+    center: [f32; 3],
+    eye: [f32; 3],
+    target: [f32; 3],
+    tan_half_y: f32,
+    draw_shadow: Option<(f32, f32)>, // (floor_y_rel, bound_x)
+    key_light: [f32; 3],
+    ambient_base: f32,
+    diffuse_gain: f32,
+    rim_gain: f32,
+}
+
 /// Software-rasterizes `model` into a `size x size` straight-RGBA `ARGB_8888` buffer.
 pub fn render_scene3d_model_argb(
     model: &Scene3DModel,
     size: u32,
     yaw_deg: f32,
 ) -> (u32, u32, Vec<u32>) {
-    let sz = size.max(1) as usize;
-    let total = sz * sz;
-    let mut color_buf = vec![[0.0f32; 4]; total];
-    let mut depth_buf = vec![0.0f32; total];
-
+    let sz = size.max(1);
     let mut min_p = [f32::INFINITY; 3];
     let mut max_p = [f32::NEG_INFINITY; 3];
     for sm in &model.submeshes {
         for &p in &sm.positions {
             if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
                 for k in 0..3 {
-                    if p[k] < min_p[k] {
-                        min_p[k] = p[k];
-                    }
-                    if p[k] > max_p[k] {
-                        max_p[k] = p[k];
-                    }
+                    min_p[k] = min_p[k].min(p[k]);
+                    max_p[k] = max_p[k].max(p[k]);
                 }
             }
         }
     }
     if !min_p[0].is_finite() || !max_p[0].is_finite() {
-        return (size, size, vec![0u32; total]);
+        return (sz, sz, vec![0u32; (sz * sz) as usize]);
     }
 
     let center = [
@@ -234,21 +245,120 @@ pub fn render_scene3d_model_argb(
     let hy = ((max_p[1] - min_p[1]) * 0.5).max(0.05);
     let hz = ((max_p[2] - min_p[2]) * 0.5).max(0.05);
 
-    let (sin_yaw, cos_yaw) = yaw_deg.to_radians().sin_cos();
-    let fov_half = 16.0f32.to_radians();
-    let tan_half = fov_half.tan();
-    let pitch = 10.0f32.to_radians();
-
+    let tan_half_y = 16.0f32.to_radians().tan();
+    let pitch_rad = 10.0f32.to_radians();
     let bound_x = (hx * hx + hz * hz).sqrt();
     let diag = (hx * hx + hy * hy + hz * hz).sqrt();
-    let dist = (hy.max(bound_x * 0.92) / tan_half) * 1.24 + diag * 0.45;
+    let dist = (hy.max(bound_x * 0.92) / tan_half_y) * 1.24 + diag * 0.45;
 
-    let eye = [0.0f32, dist * pitch.sin(), dist * pitch.cos()];
-    let target = [0.0f32, -hy * 0.04, 0.0f32];
-    let cam_f = norm3(sub3(target, eye));
+    let cam = CameraSpec {
+        width: sz,
+        height: sz,
+        yaw_deg,
+        pitch_rad,
+        center,
+        eye: [0.0f32, dist * pitch_rad.sin(), dist * pitch_rad.cos()],
+        target: [0.0f32, -hy * 0.04, 0.0f32],
+        tan_half_y,
+        draw_shadow: Some((min_p[1] - center[1], bound_x)),
+        key_light: norm3([0.36, 0.72, 0.59]),
+        ambient_base: 0.72,
+        diffuse_gain: 0.30,
+        rim_gain: 0.09,
+    };
+    rasterize_scene3d_argb(model, &cam)
+}
+
+/// Software-rasterizes `model` into a rectangular waist-up studio portrait (`width x height`)
+/// spanning vertically from `waist_y` (bottom edge) to `top_y` with soft headroom and transparent alpha.
+pub fn render_scene3d_waist_portrait_argb(
+    model: &Scene3DModel,
+    width: u32,
+    height: u32,
+    yaw_deg: f32,
+    waist_y: f32,
+    top_y: f32,
+) -> (u32, u32, Vec<u32>) {
+    let w = width.clamp(48, 360);
+    let h = height.clamp(48, 420);
+    let span_y = (top_y - waist_y).max(1.0);
+    let cutoff_y = waist_y - span_y * 0.06;
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for sm in &model.submeshes {
+        for &vi in &sm.indices {
+            let Some(&p) = sm.positions.get(vi as usize) else {
+                continue;
+            };
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[1] >= cutoff_y {
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_z = min_z.min(p[2]);
+                max_z = max_z.max(p[2]);
+            }
+        }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return (w, h, vec![0u32; (w * h) as usize]);
+    }
+
+    let frame_bottom_y = waist_y;
+    let frame_top_y = top_y + span_y * 0.08;
+    let center = [
+        (min_x + max_x) * 0.5,
+        (frame_bottom_y + frame_top_y) * 0.5,
+        (min_z + max_z) * 0.5,
+    ];
+    let half_y = ((frame_top_y - frame_bottom_y) * 0.5).max(0.5);
+    let hx = ((max_x - min_x) * 0.5).max(0.5);
+    let hz = ((max_z - min_z) * 0.5).max(0.5);
+    let bound_r = (hx * hx + hz * hz).sqrt();
+
+    let aspect = (w as f32) / (h as f32);
+    let tan_half_y = 13.5f32.to_radians().tan();
+    let pitch_rad = 2.5f32.to_radians();
+    let dist_y = half_y / tan_half_y;
+    let dist_x = (bound_r * 1.10) / (tan_half_y * aspect);
+    let dist = dist_y.max(dist_x) + bound_r * 0.45;
+
+    let cam = CameraSpec {
+        width: w,
+        height: h,
+        yaw_deg,
+        pitch_rad,
+        center,
+        eye: [0.0f32, dist * pitch_rad.sin(), dist * pitch_rad.cos()],
+        target: [0.0f32, 0.0f32, 0.0f32],
+        tan_half_y,
+        draw_shadow: None,
+        key_light: norm3([0.32, 0.52, 0.79]),
+        ambient_base: 0.78,
+        diffuse_gain: 0.25,
+        rim_gain: 0.11,
+    };
+    rasterize_scene3d_argb(model, &cam)
+}
+
+fn rasterize_scene3d_argb(model: &Scene3DModel, cam: &CameraSpec) -> (u32, u32, Vec<u32>) {
+    let w_usize = cam.width.max(1) as usize;
+    let h_usize = cam.height.max(1) as usize;
+    let total = w_usize * h_usize;
+    let mut color_buf = vec![[0.0f32; 4]; total];
+    let mut depth_buf = vec![0.0f32; total];
+
+    let (sin_yaw, cos_yaw) = cam.yaw_deg.to_radians().sin_cos();
+    let w_f = cam.width as f32;
+    let h_f = cam.height as f32;
+    let tan_half_y = cam.tan_half_y;
+    let tan_half_x = tan_half_y * (w_f / h_f);
+    let center = cam.center;
+    let eye = cam.eye;
+    let cam_f = norm3(sub3(cam.target, eye));
     let cam_r = norm3(cross3(cam_f, [0.0, 1.0, 0.0]));
     let cam_u = cross3(cam_r, cam_f);
-    let size_f = size as f32;
 
     let project_point = |wp: [f32; 3]| -> (f32, f32, f32, bool) {
         let rel = sub3(wp, eye);
@@ -259,43 +369,46 @@ pub fn render_scene3d_model_argb(
         let ex = dot3(rel, cam_r);
         let ey = dot3(rel, cam_u);
         let inv_z = 1.0 / ez;
-        let ndc_x = (ex * inv_z) / tan_half;
-        let ndc_y = (ey * inv_z) / tan_half;
-        let sx = (0.5 + 0.5 * ndc_x) * size_f;
-        let sy = (0.5 - 0.5 * ndc_y) * size_f;
+        let ndc_x = (ex * inv_z) / tan_half_x;
+        let ndc_y = (ey * inv_z) / tan_half_y;
+        let sx = (0.5 + 0.5 * ndc_x) * w_f;
+        let sy = (0.5 - 0.5 * ndc_y) * h_f;
         (sx, sy, inv_z, sx.is_finite() && sy.is_finite())
     };
 
-    // Subtle grounded contact shadow beneath feet
-    let (sh_cx, sh_cy, _, sh_ok) = project_point([0.0, min_p[1] - center[1], 0.0]);
-    if sh_ok {
-        let (rx_px, _, _, rx_ok) = project_point([bound_x * 0.72, min_p[1] - center[1], 0.0]);
-        let sh_rx = if rx_ok {
-            (rx_px - sh_cx).abs().clamp(size_f * 0.14, size_f * 0.40)
-        } else {
-            size_f * 0.24
-        };
-        let sh_ry = (sh_rx * 0.34).max(2.0);
-        let y0 = ((sh_cy - sh_ry).floor() as isize).max(0);
-        let y1 = ((sh_cy + sh_ry).ceil() as isize).min((sz as isize) - 1);
-        let x0 = ((sh_cx - sh_rx).floor() as isize).max(0);
-        let x1 = ((sh_cx + sh_rx).ceil() as isize).min((sz as isize) - 1);
-        for py in y0..=y1 {
-            let dy = ((py as f32) + 0.5 - sh_cy) / sh_ry;
-            for px in x0..=x1 {
-                let dx = ((px as f32) + 0.5 - sh_cx) / sh_rx;
-                let r2 = dx * dx + dy * dy;
-                if r2 < 1.0 {
-                    let falloff = (1.0 - r2) * (1.0 - r2);
-                    let dst = &mut color_buf[(py as usize) * sz + (px as usize)];
-                    blend_over(dst, [0.02, 0.05, 0.12], falloff * 0.34);
+    // Subtle grounded contact shadow beneath feet (used for full-body Pokémon renders)
+    if let Some((floor_y_rel, bound_x)) = cam.draw_shadow {
+        let (sh_cx, sh_cy, _, sh_ok) = project_point([0.0, floor_y_rel, 0.0]);
+        if sh_ok {
+            let min_dim = w_f.min(h_f);
+            let (rx_px, _, _, rx_ok) = project_point([bound_x * 0.72, floor_y_rel, 0.0]);
+            let sh_rx = if rx_ok {
+                (rx_px - sh_cx).abs().clamp(min_dim * 0.14, min_dim * 0.40)
+            } else {
+                min_dim * 0.24
+            };
+            let sh_ry = (sh_rx * 0.34).max(2.0);
+            let y0 = ((sh_cy - sh_ry).floor() as isize).max(0);
+            let y1 = ((sh_cy + sh_ry).ceil() as isize).min((h_usize as isize) - 1);
+            let x0 = ((sh_cx - sh_rx).floor() as isize).max(0);
+            let x1 = ((sh_cx + sh_rx).ceil() as isize).min((w_usize as isize) - 1);
+            for py in y0..=y1 {
+                let dy = ((py as f32) + 0.5 - sh_cy) / sh_ry;
+                for px in x0..=x1 {
+                    let dx = ((px as f32) + 0.5 - sh_cx) / sh_rx;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 < 1.0 {
+                        let falloff = (1.0 - r2) * (1.0 - r2);
+                        let dst = &mut color_buf[(py as usize) * w_usize + (px as usize)];
+                        blend_over(dst, [0.02, 0.05, 0.12], falloff * 0.34);
+                    }
                 }
             }
         }
     }
 
-    let key_light = norm3([0.36, 0.72, 0.59]);
-    let view_dir = norm3([0.0, pitch.sin(), pitch.cos()]);
+    let key_light = cam.key_light;
+    let view_dir = norm3([0.0, cam.pitch_rad.sin(), cam.pitch_rad.cos()]);
     let mut projected: Vec<ProjVert> = Vec::new();
 
     for pass_alpha in [false, true] {
@@ -388,9 +501,9 @@ pub fn render_scene3d_model_argb(
                 };
 
                 let min_x = (a.sx.min(b.sx).min(c.sx).floor() as isize).max(0);
-                let max_x = (a.sx.max(b.sx).max(c.sx).ceil() as isize).min((sz as isize) - 1);
+                let max_x = (a.sx.max(b.sx).max(c.sx).ceil() as isize).min((w_usize as isize) - 1);
                 let min_y = (a.sy.min(b.sy).min(c.sy).floor() as isize).max(0);
-                let max_y = (a.sy.max(b.sy).max(c.sy).ceil() as isize).min((sz as isize) - 1);
+                let max_y = (a.sy.max(b.sy).max(c.sy).ceil() as isize).min((h_usize as isize) - 1);
                 if min_x > max_x || min_y > max_y {
                     continue;
                 }
@@ -410,7 +523,7 @@ pub fn render_scene3d_model_argb(
                         if !inv_z.is_finite() || inv_z <= 0.0 {
                             continue;
                         }
-                        let pix_idx = (py as usize) * sz + (px as usize);
+                        let pix_idx = (py as usize) * w_usize + (px as usize);
                         if inv_z <= depth_buf[pix_idx] {
                             continue;
                         }
@@ -453,8 +566,8 @@ pub fn render_scene3d_model_argb(
                         };
 
                         let ndl = dot3(n, key_light).max(0.0);
-                        let shade = (0.72 + 0.30 * ndl).min(1.06);
-                        let rim = (1.0 - dot3(n, view_dir).abs()).clamp(0.0, 1.0).powi(2) * 0.09;
+                        let shade = (cam.ambient_base + cam.diffuse_gain * ndl).min(1.06);
+                        let rim = (1.0 - dot3(n, view_dir).abs()).clamp(0.0, 1.0).powi(2) * cam.rim_gain;
                         let lit_rgb = [
                             (texel[0] * shade + rim * 0.35).clamp(0.0, 1.0),
                             (texel[1] * shade + rim * 0.72).clamp(0.0, 1.0),
@@ -481,7 +594,7 @@ pub fn render_scene3d_model_argb(
         let a = (px[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
         out.push((a << 24) | (r << 16) | (g << 8) | b);
     }
-    (size, size, out)
+    (cam.width, cam.height, out)
 }
 
 #[cfg(test)]

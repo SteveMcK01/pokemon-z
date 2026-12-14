@@ -28,7 +28,7 @@ pub const ALL_ACCESSORIES_XY: [u8; 108] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct FashionFields {
     pub gender: u8,
@@ -359,6 +359,15 @@ pub fn maybe_auto_equip_grayscale_boy(
         fields: decode_fashion(&encoded, 0),
     });
     Some("Equipped Pokémon Grayscale Custom Boy outfit! Step through a doorway to update 3D model.".to_owned())
+}
+
+/// Returns the latest live RAM `FashionFields`, if available.
+pub fn live_fields() -> Option<FashionFields> {
+    LIVE_FASHION
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.fields.clone())
 }
 
 pub fn live_fashion_json() -> String {

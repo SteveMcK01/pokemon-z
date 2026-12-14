@@ -1569,6 +1569,7 @@ struct SubMeshRef {
 #[derive(Debug, Clone)]
 struct MeshRef {
     material_index: u16,
+    node_index: u16,
     visible: bool,
     vertex_offset: usize,
     vertex_stride: usize,
@@ -1962,6 +1963,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
             }
             out.push(MeshRef {
                 material_index,
+                node_index: node_index as u16,
                 visible,
                 vertex_offset,
                 vertex_stride,
@@ -3825,6 +3827,21 @@ pub struct ExtractedBchSkinnedModel {
     pub meshes: Vec<ExtractedSkinnedMesh>,
 }
 
+/// Skinned mesh paired with BCH mesh-node metadata (`node_index`, `visible`) for modular
+/// multi-part character assembly (face, hair hat-on/hat-off, clothes).
+#[derive(Debug, Clone)]
+pub struct ExtractedSkinnedPartMesh {
+    pub mesh: ExtractedSkinnedMesh,
+    pub node_index: u16,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedBchSkinnedParts {
+    pub bones: Vec<BchBone>,
+    pub parts: Vec<ExtractedSkinnedPartMesh>,
+}
+
 #[derive(Debug, Clone)]
 struct ExtractedMaterialInfo {
     tex_name: String,
@@ -4167,6 +4184,15 @@ pub fn decode_bch_texture_rgba(bch: &[u8], tex: &BchTextureInfo) -> Option<Scene
 
 /// Decodes all non-mask textures inside a `BCH\0` keyed by lowercase texture name.
 pub fn extract_bch_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
+    extract_bch_textures_filtered(bch, true)
+}
+
+/// Decodes every texture inside a `BCH\0` keyed by lowercase texture name, including mask/L8/A8 textures.
+pub fn extract_bch_all_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
+    extract_bch_textures_filtered(bch, false)
+}
+
+fn extract_bch_textures_filtered(bch: &[u8], skip_masks: bool) -> HashMap<String, Scene3DTexture> {
     let mut map = HashMap::new();
     let Some(hdr) = BchHeader::parse(bch) else {
         return map;
@@ -4175,7 +4201,7 @@ pub fn extract_bch_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
         return map;
     };
     for tex in parse_textures(bch, &hdr, &reloc) {
-        if is_mask_or_helper_texture(&tex.name) || matches!(tex.format, 6 | 8 | 11) {
+        if skip_masks && (is_mask_or_helper_texture(&tex.name) || matches!(tex.format, 6 | 8 | 11)) {
             continue;
         }
         if let Some(decoded) = decode_bch_texture_rgba(bch, &tex) {
@@ -4377,6 +4403,29 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
 /// Extracts all visible meshes in unbaked bind space along with full skeleton bones,
 /// `inv_bind` matrices, per-vertex bone indices/weights, and submesh bone palettes.
 pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel> {
+    let mut parts = extract_skinned_parts_inner(bch, false)?;
+    let any_visible = parts.parts.iter().any(|p| p.visible);
+    let meshes: Vec<ExtractedSkinnedMesh> = parts
+        .parts
+        .drain(..)
+        .filter(|p| !any_visible || p.visible)
+        .map(|p| p.mesh)
+        .collect();
+    if meshes.is_empty() {
+        return None;
+    }
+    Some(ExtractedBchSkinnedModel {
+        bones: parts.bones,
+        meshes,
+    })
+}
+
+/// Extracts all meshes (including hidden `nohat`/paint nodes) with node metadata for modular dress-up assembly.
+pub fn extract_bch_skinned_parts(bch: &[u8]) -> Option<ExtractedBchSkinnedParts> {
+    extract_skinned_parts_inner(bch, true)
+}
+
+fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<ExtractedBchSkinnedParts> {
     let hdr = BchHeader::parse(bch)?;
     let reloc = hdr.build_reloc_map(bch)?;
     let model0_ptr = {
@@ -4393,9 +4442,9 @@ pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel>
 
     let meshes = parse_meshes(bch, &hdr, &reloc);
     let any_visible = meshes.iter().any(|m| m.visible);
-    let mut out_meshes = Vec::with_capacity(meshes.len());
+    let mut parts = Vec::with_capacity(meshes.len());
     for mesh in meshes {
-        if any_visible && !mesh.visible {
+        if !include_hidden && any_visible && !mesh.visible {
             continue;
         }
         let Some(pos_attr) = mesh.attrs.iter().find(|a| a.name == 0) else {
@@ -4493,26 +4542,27 @@ pub fn extract_bch_skinned_model(bch: &[u8]) -> Option<ExtractedBchSkinnedModel>
         }
         let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
         let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
-        out_meshes.push(ExtractedSkinnedMesh {
-            material_tex_name,
-            bind_positions,
-            bind_normals,
-            uvs,
-            bone_indices,
-            bone_weights,
-            weight_elements,
-            submeshes,
-            wrap_s,
-            wrap_t,
+        parts.push(ExtractedSkinnedPartMesh {
+            mesh: ExtractedSkinnedMesh {
+                material_tex_name,
+                bind_positions,
+                bind_normals,
+                uvs,
+                bone_indices,
+                bone_weights,
+                weight_elements,
+                submeshes,
+                wrap_s,
+                wrap_t,
+            },
+            node_index: mesh.node_index,
+            visible: mesh.visible,
         });
     }
-    if out_meshes.is_empty() {
+    if parts.is_empty() {
         return None;
     }
-    Some(ExtractedBchSkinnedModel {
-        bones,
-        meshes: out_meshes,
-    })
+    Some(ExtractedBchSkinnedParts { bones, parts })
 }
 
 /// Scans raw bytes for an ASCII `pmXXXX_YY` or `pmXXX_YY` tag with `1 <= id <= 999`.
