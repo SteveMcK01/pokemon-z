@@ -901,12 +901,15 @@ fn classify_bm_names(names_lower: &str) -> (Option<&'static str>, Option<&'stati
         None
     };
 
-    let indoor_kind = if contains_any(&["heal", "pc_cnt"]) {
-        Some("Furn:HealCounter")
-    } else if contains_any(&["pasocon", "pc"]) && !is_building {
-        Some("Furn:PC")
-    } else if contains_any(&["fitting"]) {
+    let is_indoor_structural = contains_any(&["wall", "mado", "window", "door", "display", "ray", "light"]);
+    let indoor_kind = if contains_any(&["fitting", "kisekae"]) {
         Some("Furn:FitRoom")
+    } else if is_indoor_structural {
+        None
+    } else if contains_any(&["heal", "pc_cnt"]) {
+        Some("Furn:HealCounter")
+    } else if contains_any(&["pasocon", "bm_pc0", "_pc01", "_pc02", "_pc03"]) && !is_building {
+        Some("Furn:PC")
     } else if contains_any(&["bed"]) {
         Some("Furn:Bed")
     } else if contains_any(&["tv"]) {
@@ -1282,9 +1285,23 @@ fn classify_bch_material(mat_name: &str, is_indoor: bool, is_walkable_slot: bool
             || lower.contains("cobble")
         {
             Some((31, 70))
-        } else if lower.contains("michi") || lower.contains("dirt") || lower.contains("soil") || lower.contains("tsuchi") {
+        } else if lower.contains("michi")
+            || lower.contains("dirt")
+            || lower.contains("soil")
+            || lower.contains("tsuchi")
+            || lower.contains("jari")
+            || lower.contains("suna")
+            || lower.contains("sand")
+        {
             Some((32, 60))
-        } else if lower.contains("kusa") || lower.contains("grass") || lower.contains("shiba") || lower.contains("sibafu") || lower.contains("lawn") {
+        } else if lower.contains("kusa")
+            || lower.contains("grass")
+            || lower.contains("shiba")
+            || lower.contains("sibafu")
+            || lower.contains("lawn")
+            || lower.contains("ohana")
+            || lower.contains("hana")
+        {
             Some((27, 50))
         } else {
             None
@@ -1310,6 +1327,19 @@ fn classify_bch_material(mat_name: &str, is_indoor: bool, is_walkable_slot: bool
     }
 }
 
+fn point_to_segment_dist_sq(px: f32, pz: f32, x0: f32, z0: f32, x1: f32, z1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dz = z1 - z0;
+    let len_sq = dx * dx + dz * dz;
+    if len_sq <= 1e-6 {
+        return (px - x0) * (px - x0) + (pz - z0) * (pz - z0);
+    }
+    let t = (((px - x0) * dx + (pz - z0) * dz) / len_sq).clamp(0.0, 1.0);
+    let qx = x0 + t * dx;
+    let qz = z0 + t * dz;
+    (px - qx) * (px - qx) + (pz - qz) * (pz - qz)
+}
+
 fn rasterize_bch_materials(
     bch: &[u8],
     grid: &mut [u8],
@@ -1323,6 +1353,18 @@ fn rasterize_bch_materials(
         return;
     }
     let meshes = crate::pokexy_bch::extract_bch_meshes(bch);
+    rasterize_bch_mesh_slice(&meshes, grid, gw, gh, chunk_origin_x, chunk_origin_y, is_indoor);
+}
+
+fn rasterize_bch_mesh_slice(
+    meshes: &[crate::pokexy_bch::ExtractedBchMesh],
+    grid: &mut [u8],
+    gw: usize,
+    gh: usize,
+    chunk_origin_x: usize,
+    chunk_origin_y: usize,
+    is_indoor: bool,
+) {
     if meshes.is_empty() {
         return;
     }
@@ -1331,7 +1373,7 @@ fn rasterize_bch_materials(
     let mut score_centered = 0i32;
     let mut score_origin = 0i32;
     let mut has_neg = false;
-    for m in &meshes {
+    for m in meshes {
         for p in &m.positions {
             if p[0] < -18.0 || p[2] < -18.0 {
                 has_neg = true;
@@ -1355,8 +1397,19 @@ fn rasterize_bch_materials(
         0.0f32
     };
 
-    let mut best = vec![(0u8, 0u8); 40 * 40]; // (priority, tile_id)
-    for m in &meshes {
+    const SAMPLE_OFFSETS: [(f32, f32); 5] = [
+        (0.0, 0.0),
+        (-4.5, -4.5),
+        (4.5, -4.5),
+        (-4.5, 4.5),
+        (4.5, 4.5),
+    ];
+    const SAMPLE_WEIGHTS: [u8; 5] = [2, 1, 1, 1, 1];
+    const EDGE_THRESH_SQ: f32 = 9.5 * 9.5;
+
+    let mut sample_best = vec![[(0u8, 0u8); 5]; 40 * 40]; // (priority, tile_id) per tile sub-sample
+    let mut wall_best = vec![(0u8, 0u8); 40 * 40]; // (priority, tile_id) for barriers
+    for m in meshes {
         let walk_cls = classify_bch_material(&m.material_tex_name, is_indoor, true);
         let wall_cls = classify_bch_material(&m.material_tex_name, is_indoor, false);
         if walk_cls.is_none() && wall_cls.is_none() {
@@ -1379,16 +1432,17 @@ fn rasterize_bch_materials(
             if ln < 1e-3 || !ln.is_finite() {
                 continue;
             }
-            let horiz = (ny / ln).abs() > 0.42;
+            let horiz = (ny / ln).abs() > 0.25;
 
             let minx = p0[0].min(p1[0]).min(p2[0]);
             let maxx = p0[0].max(p1[0]).max(p2[0]);
             let minz = p0[2].min(p1[2]).min(p2[2]);
             let maxz = p0[2].max(p1[2]).max(p2[2]);
-            let tx0 = (((minx + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
-            let tx1 = (((maxx + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
-            let tz0 = (((minz + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
-            let tz1 = (((maxz + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+            let pad = if wall_cls.is_some() { 0.5f32 } else { 0.0f32 };
+            let tx0 = (((minx - pad + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let tx1 = (((maxx + pad + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+            let tz0 = (((minz - pad + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let tz1 = (((maxz + pad + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
 
             let cent_x = (p0[0] + p1[0] + p2[0]) / 3.0;
             let cent_z = (p0[2] + p1[2] + p2[2]) / 3.0;
@@ -1400,6 +1454,18 @@ fn rasterize_bch_materials(
             let (cx_v, cz) = (p2[0], p2[2]);
             let area2 = (bx - ax) * (cz - az) - (cx_v - ax) * (bz - az);
 
+            let pt_in_tri = |sx: f32, sz: f32| -> bool {
+                if area2.abs() <= 1e-2 {
+                    return false;
+                }
+                let s0 = (bx - ax) * (sz - az) - (sx - ax) * (bz - az);
+                let s1 = (cx_v - bx) * (sz - bz) - (sx - bx) * (cz - bz);
+                let s2 = (ax - cx_v) * (sz - cz) - (sx - cx_v) * (az - cz);
+                let sign = area2.signum();
+                let eps = area2.abs() * 0.015;
+                s0 * sign >= -eps && s1 * sign >= -eps && s2 * sign >= -eps
+            };
+
             for tz in tz0..=tz1 {
                 for tx in tx0..=tx1 {
                     let gx = chunk_origin_x + tx as usize;
@@ -1408,34 +1474,34 @@ fn rasterize_bch_materials(
                         continue;
                     }
                     let slot = grid[gy * gw + gx];
-                    let cls = if slot == 1 && horiz {
-                        walk_cls
-                    } else if slot == 2 {
-                        wall_cls
-                    } else {
-                        None
-                    };
-                    let Some((tid, prio)) = cls else {
-                        continue;
-                    };
-
                     let px = (tx as f32 + 0.5) * 18.0 - coord_offset;
                     let pz = (tz as f32 + 0.5) * 18.0 - coord_offset;
-                    let hit = if area2.abs() > 1e-2 {
-                        let s0 = (bx - ax) * (pz - az) - (px - ax) * (bz - az);
-                        let s1 = (cx_v - bx) * (pz - bz) - (px - bx) * (cz - bz);
-                        let s2 = (ax - cx_v) * (pz - cz) - (px - cx_v) * (az - cz);
-                        let sign = area2.signum();
-                        let eps = area2.abs() * 0.015;
-                        (tx == ctx && tz == ctz)
-                            || (s0 * sign >= -eps && s1 * sign >= -eps && s2 * sign >= -eps)
-                    } else {
-                        false
-                    };
-                    if hit {
-                        let bidx = (tz as usize) * 40 + (tx as usize);
-                        if prio >= best[bidx].0 {
-                            best[bidx] = (prio, tid);
+                    let bidx = (tz as usize) * 40 + (tx as usize);
+
+                    if slot == 1 && horiz {
+                        if let Some((tid, prio)) = walk_cls {
+                            let mut any_sample = false;
+                            for (si, &(ox, oz)) in SAMPLE_OFFSETS.iter().enumerate() {
+                                if pt_in_tri(px + ox, pz + oz) {
+                                    any_sample = true;
+                                    if prio >= sample_best[bidx][si].0 {
+                                        sample_best[bidx][si] = (prio, tid);
+                                    }
+                                }
+                            }
+                            if !any_sample && tx == ctx && tz == ctz && sample_best[bidx][0].0 == 0 {
+                                sample_best[bidx][0] = (prio.saturating_sub(1).max(1), tid);
+                            }
+                        }
+                    } else if slot == 2 {
+                        if let Some((tid, prio)) = wall_cls {
+                            let hit = (area2.abs() > 1e-2 && (pt_in_tri(px, pz) || (tx == ctx && tz == ctz)))
+                                || point_to_segment_dist_sq(px, pz, ax, az, bx, bz) <= EDGE_THRESH_SQ
+                                || point_to_segment_dist_sq(px, pz, bx, bz, cx_v, cz) <= EDGE_THRESH_SQ
+                                || point_to_segment_dist_sq(px, pz, cx_v, cz, ax, az) <= EDGE_THRESH_SQ;
+                            if hit && prio >= wall_best[bidx].0 {
+                                wall_best[bidx] = (prio, tid);
+                            }
                         }
                     }
                 }
@@ -1443,16 +1509,112 @@ fn rasterize_bch_materials(
         }
     }
 
+    let mut wrote_outdoor_walk = false;
     for tz in 0..40usize {
         for tx in 0..40usize {
-            let (prio, tid) = best[tz * 40 + tx];
-            if prio == 0 {
-                continue;
-            }
             let gx = chunk_origin_x + tx;
             let gy = chunk_origin_y + tz;
-            if gx < gw && gy < gh {
-                grid[gy * gw + gx] = tid;
+            if gx >= gw || gy >= gh {
+                continue;
+            }
+            let bidx = tz * 40 + tx;
+            let idx = gy * gw + gx;
+            if grid[idx] == 1 {
+                let mut candidates: [(u8, u8, u8); 5] = [(0, 0, 0); 5]; // (tid, weight, max_prio)
+                let mut n_cand = 0usize;
+                for (si, &(prio, tid)) in sample_best[bidx].iter().enumerate() {
+                    if prio == 0 || tid == 0 {
+                        continue;
+                    }
+                    let w = SAMPLE_WEIGHTS[si];
+                    if let Some(c) = candidates[..n_cand].iter_mut().find(|c| c.0 == tid) {
+                        c.1 = c.1.saturating_add(w);
+                        c.2 = c.2.max(prio);
+                    } else {
+                        candidates[n_cand] = (tid, w, prio);
+                        n_cand += 1;
+                    }
+                }
+                if let Some(&(best_tid, _, _)) = candidates[..n_cand]
+                    .iter()
+                    .max_by_key(|&&(_, weight, max_prio)| (weight, max_prio))
+                {
+                    grid[idx] = best_tid;
+                    if !is_indoor && matches!(best_tid, 23 | 27 | 31 | 32) {
+                        wrote_outdoor_walk = true;
+                    }
+                }
+            } else if grid[idx] == 2 {
+                let (prio, tid) = wall_best[bidx];
+                if prio > 0 && tid != 0 {
+                    grid[idx] = tid;
+                }
+            }
+        }
+    }
+
+    if !is_indoor && wrote_outdoor_walk {
+        let min_votes = [2u8, 1u8];
+        for &req in &min_votes {
+            let mut next_chunk = vec![0u8; 40 * 40];
+            for tz in 0..40usize {
+                for tx in 0..40usize {
+                    let gx = chunk_origin_x + tx;
+                    let gy = chunk_origin_y + tz;
+                    if gx >= gw || gy >= gh {
+                        continue;
+                    }
+                    next_chunk[tz * 40 + tx] = grid[gy * gw + gx];
+                }
+            }
+            for tz in 0..40usize {
+                for tx in 0..40usize {
+                    let gx = chunk_origin_x + tx;
+                    let gy = chunk_origin_y + tz;
+                    if gx >= gw || gy >= gh || grid[gy * gw + gx] != 1 {
+                        continue;
+                    }
+                    // Counts for [32 Dirt, 27 Grass, 31 Brick, 23 Mosaic]
+                    let mut counts = [0u8; 4];
+                    for (nx, ny) in [
+                        (gx.wrapping_sub(1), gy),
+                        (gx + 1, gy),
+                        (gx, gy.wrapping_sub(1)),
+                        (gx, gy + 1),
+                    ] {
+                        if nx >= gw || ny >= gh {
+                            continue;
+                        }
+                        let nt = if nx >= chunk_origin_x
+                            && nx < chunk_origin_x + 40
+                            && ny >= chunk_origin_y
+                            && ny < chunk_origin_y + 40
+                        {
+                            next_chunk[(ny - chunk_origin_y) * 40 + (nx - chunk_origin_x)]
+                        } else {
+                            grid[ny * gw + nx]
+                        };
+                        match nt {
+                            32 => counts[0] += 1,
+                            27 => counts[1] += 1,
+                            31 => counts[2] += 1,
+                            23 => counts[3] += 1,
+                            _ => {}
+                        }
+                    }
+                    const ORDER: [u8; 4] = [32, 27, 31, 23];
+                    let mut best_c = 0u8;
+                    let mut best_t = 0u8;
+                    for (i, &c) in counts.iter().enumerate() {
+                        if c > best_c {
+                            best_c = c;
+                            best_t = ORDER[i];
+                        }
+                    }
+                    if best_c >= req {
+                        grid[gy * gw + gx] = best_t;
+                    }
+                }
             }
         }
     }
@@ -1687,6 +1849,7 @@ pub fn extract_zone_map_from_garcs_full(
                         tid = match t[3] {
                             0xD4 | 0xD5 | 0xD7 | 0xD8 | 0xD9 | 0xDA | 0xDC | 0xDD | 0xDE => 25,
                             0xE7..=0xEF => 26,
+                            _ if tid == 23 => 1,
                             _ => tid,
                         };
                     }
@@ -2277,6 +2440,8 @@ pub fn extract_zone_map_from_garcs_full(
                 }
             }
         }
+        // Outdoor route Sign / Billboard records do not apply inside interiors (e.g. Trainer's School blackboard)
+        npcs.retain(|p| !matches!(p.kind, "Sign" | "Billboard"));
         for &bm in &bm_placements {
             let meta = bm_meta
                 .as_deref()
@@ -2343,8 +2508,9 @@ pub fn extract_zone_map_from_garcs_full(
         }
 
         // 2. Cluster connected tile-25 fixtures across all indoor zones (counters/tables/desks)
+        // wall_mask bits: 1 = North, 2 = South, 4 = West, 8 = East
         let cluster_grid_tiles =
-            |grid: &mut [u8], target_tid: u8| -> Vec<(usize, f32, f32, f32, f32, bool)> {
+            |grid: &mut [u8], target_tid: u8| -> Vec<(usize, f32, f32, f32, f32, u8)> {
                 let mut visited = vec![false; gw * gh];
                 let mut clusters = Vec::new();
                 let mut queue = Vec::new();
@@ -2359,7 +2525,7 @@ pub fn extract_zone_map_from_garcs_full(
                         queue.push((sx, sy));
                         let mut head = 0usize;
                         let (mut min_cx, mut max_cx, mut min_cy, mut max_cy) = (sx, sx, sy, sy);
-                        let mut has_north_wall = false;
+                        let mut wall_mask = 0u8;
                         while head < queue.len() {
                             let (cx, cy) = queue[head];
                             head += 1;
@@ -2367,8 +2533,18 @@ pub fn extract_zone_map_from_garcs_full(
                             max_cx = max_cx.max(cx);
                             min_cy = min_cy.min(cy);
                             max_cy = max_cy.max(cy);
-                            if cy > 0 && grid[(cy - 1) * gw + cx] == 2 {
-                                has_north_wall = true;
+                            let is_wall = |nx: usize, ny: usize| matches!(grid[ny * gw + nx], 0 | 2);
+                            if cy > 0 && is_wall(cx, cy - 1) {
+                                wall_mask |= 1;
+                            }
+                            if cy + 1 < gh && is_wall(cx, cy + 1) {
+                                wall_mask |= 2;
+                            }
+                            if cx > 0 && is_wall(cx - 1, cy) {
+                                wall_mask |= 4;
+                            }
+                            if cx + 1 < gw && is_wall(cx + 1, cy) {
+                                wall_mask |= 8;
                             }
                             for (nx, ny) in [
                                 (cx.wrapping_sub(1), cy),
@@ -2393,7 +2569,7 @@ pub fn extract_zone_map_from_garcs_full(
                             let cy_f = base_tile_y as f32 + (min_cy + max_cy) as f32 * 0.5;
                             let cw = (max_cx - min_cx + 1) as f32;
                             let ch = (max_cy - min_cy + 1) as f32;
-                            clusters.push((queue.len(), cx_f, cy_f, cw, ch, has_north_wall));
+                            clusters.push((queue.len(), cx_f, cy_f, cw, ch, wall_mask));
                         }
                     }
                 }
@@ -2441,9 +2617,10 @@ pub fn extract_zone_map_from_garcs_full(
                     }
                 }
             }
-            for (ci, (_cnt, cx_f, cy_f, cw, ch, has_north_wall)) in
+            for (ci, (_cnt, cx_f, cy_f, cw, ch, wall_mask)) in
                 clusters_25.into_iter().enumerate()
             {
+                let has_north_wall = (wall_mask & 1) != 0;
                 let kind = if name.contains("Pokémon Center") {
                     if Some(ci) == heal_idx {
                         let med_x = ((cx_f.round() as isize) - base_tile_x as isize)
@@ -2482,6 +2659,13 @@ pub fn extract_zone_map_from_garcs_full(
                 } else {
                     "Furn:Table"
                 };
+                let rot = if ch > cw + 0.1
+                    && matches!(kind, "Furn:Table" | "Furn:Desk" | "Furn:CafeTable")
+                {
+                    90
+                } else {
+                    0
+                };
                 npcs.push(MapPoint {
                     x: cx_f.round().clamp(0.0, 65535.0) as u16,
                     y: cy_f.round().clamp(0.0, 65535.0) as u16,
@@ -2490,7 +2674,7 @@ pub fn extract_zone_map_from_garcs_full(
                     kind,
                     fx: cx_f,
                     fy: cy_f,
-                    rot: 0,
+                    rot,
                     w: cw,
                     h: ch,
                 });
@@ -2508,7 +2692,20 @@ pub fn extract_zone_map_from_garcs_full(
         } else {
             "Furn:Sofa"
         };
-        for (_cnt, cx_f, cy_f, cw, ch, _) in cluster_grid_tiles(&mut grid, 26) {
+        for (_cnt, cx_f, cy_f, cw, ch, wall_mask) in cluster_grid_tiles(&mut grid, 26) {
+            let rot = if ch > cw + 0.1 {
+                let w_wall = (wall_mask & 4) != 0;
+                let e_wall = (wall_mask & 8) != 0;
+                if w_wall && !e_wall {
+                    90
+                } else if e_wall && !w_wall {
+                    270
+                } else {
+                    90
+                }
+            } else {
+                0
+            };
             npcs.push(MapPoint {
                 x: cx_f.round().clamp(0.0, 65535.0) as u16,
                 y: cy_f.round().clamp(0.0, 65535.0) as u16,
@@ -2517,7 +2714,7 @@ pub fn extract_zone_map_from_garcs_full(
                 kind: seat_kind,
                 fx: cx_f,
                 fy: cy_f,
-                rot: 0,
+                rot,
                 w: cw,
                 h: ch,
             });
@@ -3200,6 +3397,10 @@ mod tests {
         assert_eq!(classify_bm_names(" c01_bm_benchmatome "), (None, None, false));
         assert_eq!(classify_bm_names(" t02_bm_gaitohmatomes "), (None, None, false));
         assert_eq!(classify_bm_names(" room_bed01 "), (None, Some("Furn:Bed"), false));
+        // Wall / structural BMs must NOT match loose "pc" or furniture substrings
+        assert_eq!(classify_bm_names(" pc_bm_hk01@room01_bm_wall "), (None, None, false));
+        assert_eq!(classify_bm_names(" com_bm_pc01 "), (None, Some("Furn:PC"), false));
+        assert_eq!(classify_bm_names(" room01_bm_kisekaedoor "), (None, Some("Furn:FitRoom"), false));
     }
 
     #[test]
@@ -3208,7 +3409,8 @@ mod tests {
         // - Top-left 4x1 tile 25 counter (heal counter near warp (8, 12))
         // - Top-right 3x2 tile 25 counter (mart counter maximizing cx - cy)
         // - Left 2x1 tile 25 table (small cluster -> Furn:Table, not MartCounter!)
-        // - Right 1x3 tile 26 waiting bench (-> single Furn:Bench)
+        // - Right 1x3 tile 26 waiting bench (-> single Furn:Bench, rot=270 facing West away from East wall)
+        // - Diagonal/curved collision cell (0x28, 0x00) at (6, 8) must stay floor 33, NOT outdoor mosaic 23
         let mut gr0 = Vec::with_capacity(4 + 40 * 40 * 4);
         gr0.extend_from_slice(&40u16.to_le_bytes());
         gr0.extend_from_slice(&40u16.to_le_bytes());
@@ -3222,6 +3424,8 @@ mod tests {
                     [0x21, 0x00, 0x00, 0xD4] // Small lounge table (2 cells)
                 } else if (9..=11).contains(&y) && x == 14 {
                     [0x21, 0x00, 0x00, 0xEA] // Waiting bench (3 cells of tile 26)
+                } else if x == 6 && y == 8 {
+                    [0x28, 0x00, 0x00, 0x00] // Indoor diagonal/curved floor collision (not tile 23)
                 } else if y == 0 || x == 0 || x >= 15 || y >= 15 {
                     [0x21, 0x00, 0x00, 0x01]
                 } else {
@@ -3238,8 +3442,14 @@ mod tests {
 
         let mut ent = Vec::new();
         ent.extend_from_slice(&0u32.to_le_bytes());
-        ent.extend_from_slice(&[0, 0, 1, 0]);
+        ent.extend_from_slice(&[1, 0, 1, 0]); // 1 furniture trigger (whiteboard/sign), 0 NPCs, 1 warp, 0 triggers
         ent.extend_from_slice(&0u32.to_le_bytes());
+        // 20-byte indoor furniture sign record (script=1 -> Sign; must be suppressed indoors!)
+        let mut furn = [0u8; 0x14];
+        furn[0..2].copy_from_slice(&1u16.to_le_bytes()); // script = 1
+        furn[0x0C..0x0E].copy_from_slice(&7u16.to_le_bytes());
+        furn[0x10..0x12].copy_from_slice(&4u16.to_le_bytes());
+        ent.extend_from_slice(&furn);
         let mut rec = [0u8; 0x18];
         rec[0..2].copy_from_slice(&1u16.to_le_bytes());
         rec[8..10].copy_from_slice(&((8 * 18i16).to_le_bytes()));
@@ -3260,9 +3470,109 @@ mod tests {
         assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:HealCounter").count(), 1);
         assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:MartCounter").count(), 1);
         assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:Table").count(), 1);
-        assert_eq!(snap.npcs.iter().filter(|n| n.kind == "Furn:Bench").count(), 1);
-        // Raw tile 25/26 cleared to ice-white floor (33)
+        let benches: Vec<&MapPoint> = snap.npcs.iter().filter(|n| n.kind == "Furn:Bench").collect();
+        assert_eq!(benches.len(), 1);
+        assert_eq!(benches[0].rot, 270);
+        // No outdoor wooden signs leaked indoors
+        assert_eq!(snap.npcs.iter().filter(|n| matches!(n.kind, "Sign" | "Billboard")).count(), 0);
+        // Raw tile 25/26 cleared to ice-white floor (33), and 0x28 indoor cells normalized to 1 (not outdoor mosaic 23)
         assert_eq!(snap.tile_at(6, 5), 33);
         assert_eq!(snap.tile_at(14, 10), 33);
+        assert_eq!(snap.tile_at(6, 8), 1);
+    }
+
+    #[test]
+    fn rasterizes_vertical_bch_walls_votes_tile_coverage_and_fills_neighbors() {
+        use crate::pokexy_bch::ExtractedBchMesh;
+
+        let mut grid = vec![0u8; 40 * 40];
+        // Walkable ground patch at (5..=7, 5..=7) and barrier column at x=4, y=5..=7
+        for y in 5..=7 {
+            grid[y * 40 + 4] = 2;
+            for x in 5..=7 {
+                grid[y * 40 + x] = 1;
+            }
+        }
+
+        // Tile (5,5) spans world x=[90,108], z=[90,108] (positive origin 0..720).
+        // Tile (6,5) spans world x=[108,126], z=[90,108].
+        let meshes = vec![
+            // Vertical stone wall at x=72 (inside tile x=4 centered around x=81, within <=9.5 world units)
+            ExtractedBchMesh {
+                material_tex_name: "c01_jouheki01".to_owned(),
+                positions: vec![
+                    [72.0, 0.0, 90.0],
+                    [72.0, 20.0, 90.0],
+                    [72.0, 0.0, 144.0],
+                ],
+                normals: vec![[1.0, 0.0, 0.0]; 3],
+                uvs: vec![[0.0, 0.0]; 3],
+                indices: vec![0, 1, 2],
+                wrap_s: 0,
+                wrap_t: 0,
+            },
+            // Full grass tile covering (5,5) and all 5 sample points
+            ExtractedBchMesh {
+                material_tex_name: "kusa01".to_owned(),
+                positions: vec![
+                    [90.0, 0.0, 90.0],
+                    [108.0, 0.0, 90.0],
+                    [90.0, 0.0, 108.0],
+                    [108.0, 0.0, 108.0],
+                ],
+                normals: vec![[0.0, 1.0, 0.0]; 4],
+                uvs: vec![[0.0, 0.0]; 4],
+                indices: vec![0, 1, 2, 1, 3, 2],
+                wrap_s: 0,
+                wrap_t: 0,
+            },
+            // Small brick sliver touching only the NE sub-sample (103.5, 94.5) of (5,5)
+            ExtractedBchMesh {
+                material_tex_name: "c01_isidatami01".to_owned(),
+                positions: vec![
+                    [102.0, 0.0, 92.0],
+                    [107.0, 0.0, 92.0],
+                    [104.5, 0.0, 97.0],
+                ],
+                normals: vec![[0.0, 1.0, 0.0]; 3],
+                uvs: vec![[0.0, 0.0]; 3],
+                indices: vec![0, 1, 2],
+                wrap_s: 0,
+                wrap_t: 0,
+            },
+            // Dirt path tiles around (6,6): cover (6,5), (7,6), (6,7), leaving (6,6) missed for neighbor fill
+            ExtractedBchMesh {
+                material_tex_name: "r02_michi01".to_owned(),
+                positions: vec![
+                    [108.0, 0.0, 90.0],
+                    [126.0, 0.0, 90.0],
+                    [108.0, 0.0, 108.0],
+                    [126.0, 0.0, 108.0],
+                    [126.0, 0.0, 108.0],
+                    [144.0, 0.0, 108.0],
+                    [126.0, 0.0, 126.0],
+                    [144.0, 0.0, 126.0],
+                    [108.0, 0.0, 126.0],
+                    [126.0, 0.0, 126.0],
+                    [108.0, 0.0, 144.0],
+                    [126.0, 0.0, 144.0],
+                ],
+                normals: vec![[0.0, 1.0, 0.0]; 12],
+                uvs: vec![[0.0, 0.0]; 12],
+                indices: vec![0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6, 8, 9, 10, 9, 11, 10],
+                wrap_s: 0,
+                wrap_t: 0,
+            },
+        ];
+
+        rasterize_bch_mesh_slice(&meshes, &mut grid, 40, 40, 0, 0, false);
+
+        // Vertical stone wall triangle (area2 == 0) rasterized on slot==2 column x=4
+        assert_eq!(grid[5 * 40 + 4], 28);
+        assert_eq!(grid[6 * 40 + 4], 28);
+        // 5-point voting preserves grass (27) on (5,5) over corner brick sliver (31)
+        assert_eq!(grid[5 * 40 + 5], 27);
+        // Missed tile (6,6) surrounded by dirt path (32) inherits dirt (32) via neighbor fill
+        assert_eq!(grid[6 * 40 + 6], 32);
     }
 }

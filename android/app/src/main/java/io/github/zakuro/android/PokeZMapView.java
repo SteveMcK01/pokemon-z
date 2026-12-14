@@ -101,6 +101,7 @@ final class PokeZMapView extends View {
     private boolean isGymZone = false;
     private boolean isReflectionCave = false;
     private boolean isRoute9 = false;
+    private boolean hasBchBrickTiles = false;
     private final List<Poi> pois = new ArrayList<>();
     private final List<TrainerCone> trainers = new ArrayList<>();
 
@@ -469,12 +470,14 @@ final class PokeZMapView extends View {
             isGymZone = false;
             isReflectionCave = false;
             isRoute9 = false;
+            hasBchBrickTiles = false;
             pois.clear();
             trainers.clear();
             invalidate();
             return;
         }
         classifyZoneBiome(map.optString("name", ""), map.optBoolean("is_indoor", false));
+        hasBchBrickTiles = false;
         originX = map.optInt("origin_x");
         originY = map.optInt("origin_y");
         mapW = Math.max(0, map.optInt("width"));
@@ -485,6 +488,9 @@ final class PokeZMapView extends View {
         for (int i = 0; i < n; i++) {
             try {
                 tiles[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+                if ((tiles[i] & 0xFF) == 31) {
+                    hasBchBrickTiles = true;
+                }
             } catch (Exception ignored) {
             }
         }
@@ -621,19 +627,8 @@ final class PokeZMapView extends View {
         return tiles[y * mapW + x] & 0xFF;
     }
 
-    private boolean isTownBorderWall(int x, int y) {
-        return isTownWalkableTile(tileAtGrid(x - 1, y))
-                || isTownWalkableTile(tileAtGrid(x + 1, y))
-                || isTownWalkableTile(tileAtGrid(x, y - 1))
-                || isTownWalkableTile(tileAtGrid(x, y + 1));
-    }
-
     private boolean isBarrierTile(int x, int y, int group) {
-        int t = tileAtGrid(x, y);
-        if (group == 28) {
-            return t == 28 || (t == 2 && zoneBiome == BIOME_TOWN && isTownBorderWall(x, y));
-        }
-        return t == group;
+        return tileAtGrid(x, y) == group;
     }
 
     private boolean isVerticalBarrier(int x, int y, int group) {
@@ -723,8 +718,15 @@ final class PokeZMapView extends View {
             w *= mult;
             h *= mult;
         }
+        boolean isDirectional = "Furn:WarpPad".equals(kind)
+                || "Furn:Bed".equals(kind)
+                || "Furn:Sofa".equals(kind)
+                || "Furn:Bench".equals(kind)
+                || "Furn:Table".equals(kind)
+                || "Furn:Desk".equals(kind)
+                || "Furn:CafeTable".equals(kind);
         if (sheet != null) {
-            if (rot != 0 && "Furn:WarpPad".equals(kind)) {
+            if (rot != 0 && isDirectional) {
                 float cwDeg = (360 - (rot % 360)) % 360;
                 canvas.save();
                 canvas.rotate(cwDeg, px, py);
@@ -873,10 +875,10 @@ final class PokeZMapView extends View {
                             quadrant = true;
                         }
                     } else if (zoneBiome == BIOME_TOWN) {
-                        if (isTownEdgeGrass(x, y)) {
-                            col = 0; row = 0; // Mown grass border beside town walls/paths
+                        if (hasBchBrickTiles || isTownEdgeGrass(x, y)) {
+                            col = 0; row = 0; // Mown grass (explicit BCH brick uses tid 31)
                         } else if (bmpTerrainC != null) {
-                            sheet = bmpTerrainC; col = 0; row = 1; // Terracotta herringbone brick
+                            sheet = bmpTerrainC; col = 0; row = 1; // Terracotta brick fallback when no BCH brick data
                         } else {
                             col = 1; row = 0; // Cobblestone fallback
                         }
@@ -1043,9 +1045,6 @@ final class PokeZMapView extends View {
                     } else if (zoneBiome == BIOME_AUTUMN) {
                         sheet = bmpTerrainB; col = 3; row = 1; // Autumn trees
                         quadrant = true;
-                    } else if (zoneBiome == BIOME_TOWN && bmpTerrainC != null && isTownBorderWall(x, y)) {
-                        sheet = bmpTerrainC; col = 1; row = 0; // Low stone & brick perimeter wall
-                        if (isVerticalBarrier(x, y, 28)) rotDeg = 90f;
                     } else {
                         col = 2; row = 0; // Dense lush trees
                         quadrant = true;
@@ -1393,9 +1392,9 @@ final class PokeZMapView extends View {
                 }
                 if (bmpProps != null) {
                     if ("Fountain".equals(poi.kind)) {
-                        float baseSpan = poi.footW > 0.5f ? Math.max(poi.footW, poi.footH) : poi.span;
-                        float fSize = zoom * Math.max(3.6f, baseSpan * 0.95f);
-                        float bot = py + fSize * 0.45f;
+                        float baseSpan = Math.max(poi.span, Math.max(poi.footW, poi.footH));
+                        float fSize = zoom * Math.max(4.6f, baseSpan * 0.98f);
+                        float bot = py + fSize * 0.50f;
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 0,
                                 px, bot, fSize, fSize, true, spritePaint);
                     } else if ("Billboard".equals(poi.kind)) {
