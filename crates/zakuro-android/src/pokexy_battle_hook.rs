@@ -994,6 +994,7 @@ pub struct BattleHook {
     last_pokelist_out_ptr: u32,
     last_pokelist_lr: u32,
     mega_used_in_battle: bool,
+    last_move_was_multi_target: bool,
 }
 
 impl Default for BattleHook {
@@ -1016,6 +1017,7 @@ impl Default for BattleHook {
             last_pokelist_out_ptr: 0,
             last_pokelist_lr: 0,
             mega_used_in_battle: false,
+            last_move_was_multi_target: false,
         }
     }
 }
@@ -1032,6 +1034,10 @@ impl BattleHook {
 
     pub fn last_fallback_reason(&self) -> &'static str {
         self.last_fallback_reason
+    }
+
+    pub fn last_move_was_multi_target(&self) -> bool {
+        self.last_move_was_multi_target
     }
 
     pub fn is_root_menu_live(&self) -> bool {
@@ -1502,6 +1508,7 @@ impl BattleHook {
 
         let word0 = pack_act_fight(waza_id, resolved_target);
         let flags = FLAG_CHECK_LEGAL | if allow_mega { FLAG_MEGA_EVO } else { 0 };
+        self.last_move_was_multi_target = target_pos.is_some();
         if self.write_mailbox(mem, word0, flags, waza_id as u32, CMD_ACTION) {
             DirectResult::HandledMsg(format!(
                 "[HOOK] Direct {}Move #{}",

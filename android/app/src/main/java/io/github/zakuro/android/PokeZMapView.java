@@ -157,18 +157,24 @@ final class PokeZMapView extends View {
         final int color;
         final int span;
         final int model;
+        final int rot;
         final float footW, footH;
 
         Poi(float x, float y, String kind, String label, int color) {
-            this(x, y, kind, label, color, 1, 0, 0f, 0f);
+            this(x, y, kind, label, color, 1, 0, 0, 0f, 0f);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model) {
-            this(x, y, kind, label, color, span, model, 0f, 0f);
+            this(x, y, kind, label, color, span, model, 0, 0f, 0f);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model,
                 float footW, float footH) {
+            this(x, y, kind, label, color, span, model, 0, footW, footH);
+        }
+
+        Poi(float x, float y, String kind, String label, int color, int span, int model,
+                int rot, float footW, float footH) {
             this.x = x;
             this.y = y;
             this.kind = kind;
@@ -176,6 +182,7 @@ final class PokeZMapView extends View {
             this.color = color;
             this.span = Math.max(1, span);
             this.model = Math.max(0, model);
+            this.rot = ((rot % 360) + 360) % 360;
             this.footW = footW;
             this.footH = footH;
         }
@@ -521,18 +528,23 @@ final class PokeZMapView extends View {
                 int col = "Fountain".equals(kind) ? 0xff38bdf8
                         : ("Billboard".equals(kind) || "Sign".equals(kind)) ? 0xff60a5fa
                         : "BgBldg".equals(kind) ? 0xffa8a29e
-                        : "CafeTable".equals(kind) ? 0xffd97706
+                        : ("CafeTable".equals(kind) || "Bench".equals(kind)) ? 0xffd97706
                         : "GymStatue".equals(kind) ? 0xfffbbf24
                         : kind.startsWith("Furn:") ? 0xff93c5fd
                         : 0xffcbd5e1;
                 String lbl = "Fountain".equals(kind) ? "Plaza Fountain"
                         : "BgBldg".equals(kind) ? "Building"
                         : "CafeTable".equals(kind) ? "Café Table"
+                        : "Bench".equals(kind) ? "Park Bench"
                         : "GymStatue".equals(kind) ? "Gym Statue"
                         : kind.startsWith("Furn:") ? kind.substring(5)
                         : (kind + " #" + npc.optInt("script"));
-                pois.add(new Poi((float) npc.optDouble("x"), (float) npc.optDouble("y"),
-                        kind, lbl, col, span, model));
+                float fx = (float) npc.optDouble("fx", npc.optDouble("x"));
+                float fy = (float) npc.optDouble("fy", npc.optDouble("y"));
+                int rot = npc.optInt("rot", 0);
+                float fw = (float) npc.optDouble("w", 0.0);
+                float fh = (float) npc.optDouble("h", 0.0);
+                pois.add(new Poi(fx, fy, kind, lbl, col, span, model, rot, fw, fh));
             }
         }
         Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
@@ -637,7 +649,8 @@ final class PokeZMapView extends View {
         return 1;
     }
 
-    private void drawIndoorFixture(Canvas canvas, String kind, float px, float py, float z) {
+    private void drawIndoorFixture(Canvas canvas, String kind, float px, float py, float z,
+            int rot, float footW, float footH) {
         Bitmap sheet = null;
         int cols = 4, rows = 4, col = 0, row = 0;
         float w = z * 1.4f, h = z * 1.4f;
@@ -668,12 +681,36 @@ final class PokeZMapView extends View {
             case "Furn:Elevator":    sheet = bmpInteriorPropsB; rows = 3; col = 3; row = 1; w = z * 2.2f; h = z * 2.1f; break;
             case "Furn:WarpPad":     sheet = bmpInteriorPropsB; rows = 3; col = 0; row = 2; w = z * 1.8f; h = z * 1.3f; break;
             case "Furn:Bench":       sheet = bmpInteriorPropsB; rows = 3; col = 1; row = 2; w = z * 2.2f; h = z * 1.4f; break;
+            case "Furn:GymStatue":   sheet = bmpInteriorPropsB; rows = 3; col = 2; row = 2; w = z * 1.15f; h = z * 1.95f; break;
             case "Furn:Crate":       sheet = bmpInteriorPropsB; rows = 3; col = 3; row = 2; w = z * 1.1f; h = z * 1.5f; break;
             default: break;
         }
+        if (footW > 0.6f && footH > 0.6f) {
+            float targetW = Math.max(z * 0.85f, Math.min(z * 5.5f, footW * z));
+            float targetH = Math.max(z * 0.85f, Math.min(z * 5.5f, footH * z));
+            w = w * 0.45f + targetW * 0.55f;
+            h = h * 0.45f + targetH * 0.55f;
+        }
         if (sheet != null) {
-            float botY = py + h * 0.42f;
-            drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+            boolean rotatable = rot != 0 && ("Furn:Bed".equals(kind)
+                    || "Furn:Sofa".equals(kind)
+                    || "Furn:Chair".equals(kind)
+                    || "Furn:CafeChair".equals(kind)
+                    || "Furn:Bench".equals(kind)
+                    || "Furn:Table".equals(kind)
+                    || "Furn:Desk".equals(kind)
+                    || "Furn:CafeTable".equals(kind)
+                    || "Furn:WarpPad".equals(kind));
+            if (rotatable) {
+                float cwDeg = (360 - (rot % 360)) % 360;
+                canvas.save();
+                canvas.rotate(cwDeg, px, py);
+                drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, py + h * 0.5f, w, h, true, spritePaint);
+                canvas.restore();
+            } else {
+                float botY = py + h * 0.42f;
+                drawAtlasCellTight(canvas, sheet, cols, rows, col, row, px, botY, w, h, true, spritePaint);
+            }
             return;
         }
         float hw = z * 0.42f;
@@ -1246,6 +1283,7 @@ final class PokeZMapView extends View {
                     || "Sign".equals(poi.kind)
                     || "BgBldg".equals(poi.kind)
                     || "CafeTable".equals(poi.kind)
+                    || "Bench".equals(poi.kind)
                     || "GymStatue".equals(poi.kind)
                     || poi.kind.startsWith("Furn:");
             boolean isNpc = !isExit && !isTr && !isItem && !isProp;
@@ -1258,7 +1296,7 @@ final class PokeZMapView extends View {
 
             if (isProp) {
                 if (poi.kind.startsWith("Furn:")) {
-                    drawIndoorFixture(canvas, poi.kind, px, py, zoom);
+                    drawIndoorFixture(canvas, poi.kind, px, py, zoom, poi.rot, poi.footW, poi.footH);
                     continue;
                 }
                 if ("GymStatue".equals(poi.kind)) {
@@ -1273,8 +1311,27 @@ final class PokeZMapView extends View {
                 }
                 if ("CafeTable".equals(poi.kind)) {
                     if (bmpProps != null) {
+                        float cw = poi.footW > 0.5f ? zoom * Math.max(1.8f, poi.footW) : zoom * 2.8f;
+                        float ch = poi.footH > 0.5f ? zoom * Math.max(1.3f, poi.footH) : zoom * 1.65f;
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 0, 1,
-                                px, py + zoom * 0.45f, zoom * 2.8f, zoom * 1.65f, false, spritePaint);
+                                px, py + ch * 0.28f, cw, ch, false, spritePaint);
+                    }
+                    continue;
+                }
+                if ("Bench".equals(poi.kind)) {
+                    if (bmpProps != null) {
+                        float bw = poi.footW > 0.5f ? zoom * Math.max(1.2f, poi.footW) : zoom * 1.8f;
+                        float bh = poi.footH > 0.5f ? zoom * Math.max(0.95f, poi.footH) : zoom * 1.15f;
+                        if (poi.rot != 0) {
+                            canvas.save();
+                            canvas.rotate((360 - (poi.rot % 360)) % 360, px, py);
+                            drawAtlasCellTight(canvas, bmpProps, 4, 3, 3, 0,
+                                    px, py + bh * 0.5f, bw, bh, true, spritePaint);
+                            canvas.restore();
+                        } else {
+                            drawAtlasCellTight(canvas, bmpProps, 4, 3, 3, 0,
+                                    px, py + zoom * 0.35f, bw, bh, true, spritePaint);
+                        }
                     }
                     continue;
                 }
@@ -1293,20 +1350,22 @@ final class PokeZMapView extends View {
                 }
                 if (bmpProps != null) {
                     if ("Fountain".equals(poi.kind)) {
-                        float fSize = zoom * Math.max(3.6f, poi.span * 0.95f);
+                        float baseSpan = poi.footW > 0.5f ? Math.max(poi.footW, poi.footH) : poi.span;
+                        float fSize = zoom * Math.max(3.6f, baseSpan * 0.95f);
                         float bot = py + fSize * 0.45f;
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 0,
                                 px, bot, fSize, fSize, true, spritePaint);
                     } else if ("Billboard".equals(poi.kind)) {
-                        float bx = px + (poi.span - 1) * 0.5f * zoom;
-                        float bw = zoom * Math.max(1.75f, poi.span * 0.96f);
-                        float bh = zoom * 1.85f;
+                        boolean hasBch = poi.footW > 0.5f;
+                        float bx = hasBch ? px : px + (poi.span - 1) * 0.5f * zoom;
+                        float bw = zoom * Math.max(1.75f, (hasBch ? poi.footW : poi.span) * 0.96f);
+                        float bh = hasBch && poi.footH > 0.5f ? zoom * Math.max(1.5f, poi.footH) : zoom * 1.85f;
                         float bot = py + zoom * 0.25f;
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 2, 0,
                                 bx, bot, bw, bh, true, spritePaint);
                     } else {
-                        float sw = zoom * 1.05f;
-                        float sh = zoom * 1.25f;
+                        float sw = poi.footW > 0.5f ? zoom * Math.max(0.95f, poi.footW) : zoom * 1.05f;
+                        float sh = poi.footH > 0.5f ? zoom * Math.max(1.05f, poi.footH) : zoom * 1.25f;
                         float bot = py + zoom * 0.25f;
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 1,
                                 px, bot, sw, sh, true, spritePaint);

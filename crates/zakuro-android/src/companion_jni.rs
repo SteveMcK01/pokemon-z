@@ -865,3 +865,79 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeBattle
 ) {
     pokexy_facility_hook::request_battle_party_select(choice.max(0) as u32);
 }
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeGrantMegaStonesLive(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    mode: jint,
+) {
+    pokexy_live::request_grant_mega_stones(mode.clamp(1, 2) as u8);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeGrantMegaStonesSave(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    save_path: JString<'_>,
+    include_all: jni::sys::jboolean,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&save_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let path = Path::new(&path_str);
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_save::grant_mega_stones_in_save(&mut raw, None, include_all != 0) {
+        Ok(added) => match write_atomic(path, &raw) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "added": added,
+                "message": if added > 0 {
+                    format!("Added {added} missing Mega Stone(s) to your main save!")
+                } else {
+                    "All requested Mega Stones are already in your Bag!".to_owned()
+                }
+            })
+            .to_string(),
+            Err(e) => error_json(&e),
+        },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUnlockFriendSafariSave(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    save_path: JString<'_>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&save_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let path = Path::new(&path_str);
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_save::unlock_friend_safari_slots_in_save(&mut raw) {
+        Ok(updated) => match write_atomic(path, &raw) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "updated": updated,
+                "message": if updated > 0 {
+                    format!("Unlocked {updated} offline Friend Safari slots (with 3rd slots active)!")
+                } else {
+                    "All 18+ Friend Safari slots are already unlocked!".to_owned()
+                }
+            })
+            .to_string(),
+            Err(e) => error_json(&e),
+        },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}

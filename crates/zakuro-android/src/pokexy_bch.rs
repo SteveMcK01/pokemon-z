@@ -1038,22 +1038,66 @@ pub fn patch_bch_custom_boy_textures(bch: &mut [u8]) -> Vec<String> {
     patched
 }
 
-/// Paints a 4-quadrant Grayscale Skateboard material atlas directly into a BCH texture using exact
-/// PICA200 Morton tiling (`x < w/2, y < h/2`: Charcoal Grip `#313131`; `x >= w/2, y < h/2`: Maple
-/// Wood `#B48339`; `x < w/2, y >= h/2`: Silver Trucks `#9CA4AE`; `x >= w/2, y >= h/2`: White
-/// Urethane Wheels `#F2F2F2`).
+/// Paints a detailed 4-quadrant Grayscale Skateboard material atlas directly into a BCH texture using
+/// exact PICA200 Morton tiling:
+/// - Top-Left (`x < w/2, y < h/2`): Textured Charcoal Grip Tape w/ mounting bolt highlights
+/// - Top-Right (`x >= w/2, y < h/2`): Multi-ply Warm Maple wood w/ crimson-cyan-gold stripe
+/// - Bottom-Left (`x < w/2, y >= h/2`): Brushed Silver / Steel Trucks
+/// - Bottom-Right (`x >= w/2, y >= h/2`): Cream Urethane Wheels w/ dark crimson bearing hub center
 pub fn paint_skateboard_atlas_in_place(bch: &mut [u8], tex: &BchTextureInfo) -> bool {
-    const GRIP: [u8; 3] = [0x31, 0x31, 0x35];
-    const MAPLE: [u8; 3] = [0xB4, 0x83, 0x39];
-    const SILVER: [u8; 3] = [0x9C, 0xA4, 0xAE];
-    const WHITE: [u8; 3] = [0xF2, 0xF2, 0xF2];
+    const GRIP: [u8; 3] = [0x2B, 0x2C, 0x32];
+    const GRIP_HI: [u8; 3] = [0x44, 0x46, 0x50];
+    const BOLT: [u8; 3] = [0xC6, 0xCC, 0xD4];
+    const MAPLE: [u8; 3] = [0xB8, 0x84, 0x3C];
+    const MAPLE_STRIPE: [u8; 3] = [0xC8, 0x36, 0x3E];
+    const SILVER: [u8; 3] = [0xA4, 0xAC, 0xB8];
+    const SILVER_SHADE: [u8; 3] = [0x78, 0x80, 0x8C];
+    const WHEEL: [u8; 3] = [0xF2, 0xF0, 0xE6];
+    const HUB: [u8; 3] = [0xB4, 0x32, 0x38];
 
     let quadrant_rgb = |x: u32, y: u32, w: u32, h: u32| -> [u8; 3] {
-        match (x >= w / 2, y >= h / 2) {
-            (false, false) => GRIP,
-            (true, false) => MAPLE,
-            (false, true) => SILVER,
-            (true, true) => WHITE,
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        match (x >= hw, y >= hh) {
+            (false, false) => {
+                // Fine grip grain + silver hardware bolt specks near quadrant center
+                let lx = (x as f32 + 0.5) / hw as f32;
+                let ly = (y as f32 + 0.5) / hh as f32;
+                if ((lx - 0.35).abs() < 0.08 && (ly - 0.35).abs() < 0.08)
+                    || ((lx - 0.65).abs() < 0.08 && (ly - 0.65).abs() < 0.08)
+                {
+                    BOLT
+                } else if (x ^ y) & 1 == 0 {
+                    GRIP_HI
+                } else {
+                    GRIP
+                }
+            }
+            (true, false) => {
+                let ly = (y as f32 + 0.5) / hh as f32;
+                if (ly - 0.5).abs() < 0.14 {
+                    MAPLE_STRIPE
+                } else {
+                    MAPLE
+                }
+            }
+            (false, true) => {
+                let lx = (x as f32 + 0.5) / hw as f32;
+                if (lx - 0.5).abs() < 0.18 {
+                    SILVER_SHADE
+                } else {
+                    SILVER
+                }
+            }
+            (true, true) => {
+                let lx = (x as f32 + 0.5) / hw as f32 - 0.5;
+                let ly = (y as f32 + 0.5) / hh as f32 - 0.5;
+                if lx * lx + ly * ly < 0.035 {
+                    HUB
+                } else {
+                    WHEEL
+                }
+            }
         }
     };
 
@@ -1715,8 +1759,9 @@ struct Sk8Vert {
     uv: [f32; 2],
 }
 
-/// Builds a crisp low-poly 3D Skateboard (`~72` vertices, `<= 100` triangles) directly inside the
-/// Bicycle's measured bounding box `(min, max)` along `along_z` (`true` = Z-forward, `false` = X-forward).
+/// Builds a detailed tapered-deck 3D Skateboard (`100` vertices, `408` indices / `136` triangles)
+/// with tapered popsicle kicktails, beveled truck hangers, and 6-sided cylindrical urethane wheels,
+/// fitting cleanly inside both real Pokémon X/Y Bicycle BCHs and compact synthetic test budgets.
 fn build_skateboard_geometry(
     min: [f32; 3],
     max: [f32; 3],
@@ -1728,18 +1773,18 @@ fn build_skateboard_geometry(
     let span_y = (max[1] - min[1]).max(0.05);
     let span_z = (max[2] - min[2]).max(0.05);
 
-    let board_len = if along_z { span_z } else { span_x } * 0.92;
-    let board_wid = (board_len * 0.30).min(if along_z { span_x } else { span_z } * 0.90);
+    let board_len = if along_z { span_z } else { span_x } * 0.94;
+    let board_wid = (board_len * 0.31).min(if along_z { span_x } else { span_z } * 0.90);
     let half_w = board_wid * 0.5;
 
     let ground_y = min[1];
-    let wheel_r = (span_y * 0.085).clamp(0.02 * board_len, 0.065 * board_len);
-    let wheel_w = wheel_r * 0.72;
+    let wheel_r = (span_y * 0.088).clamp(0.022 * board_len, 0.068 * board_len);
+    let wheel_w = wheel_r * 0.78;
     let truck_h = wheel_r * 1.15;
     let deck_bot = ground_y + wheel_r * 2.0 + truck_h * 0.45;
-    let deck_thk = (wheel_r * 0.42).max(0.008 * board_len);
+    let deck_thk = (wheel_r * 0.44).max(0.008 * board_len);
     let deck_top = deck_bot + deck_thk;
-    let kick_lift = wheel_r * 1.15;
+    let kick_lift = wheel_r * 1.25;
 
     let map_pt = |side: f32, y: f32, fwd: f32| -> [f32; 3] {
         if along_z {
@@ -1756,53 +1801,57 @@ fn build_skateboard_geometry(
         }
     };
 
-    let mut verts = Vec::with_capacity(92);
-    let mut indices = Vec::with_capacity(300);
+    let mut verts = Vec::with_capacity(108);
+    let mut indices = Vec::with_capacity(420);
 
-    let mut add_box = |s0: f32,
-                       s1: f32,
-                       y0: f32,
-                       y1: f32,
-                       f0: f32,
-                       f1: f32,
-                       top_uv: [f32; 2],
-                       side_uv: [f32; 2]| {
-        let base = verts.len() as u16;
-        // 8 corners transformed cleanly into a 12-triangle box with proper per-face UVs:
-        // top quad uses top_uv (Grip on deck top), sides/bottom use side_uv (Maple/Silver/White).
-        // Top quad (4 verts, nrm = +Y)
-        let t_corners = [[s0, y1, f0], [s1, y1, f0], [s1, y1, f1], [s0, y1, f1]];
-        for c in t_corners {
-            verts.push(Sk8Vert {
-                pos: map_pt(c[0], c[1], c[2]),
-                nrm: map_nrm(0.0, 1.0, 0.0),
-                uv: top_uv,
-            });
+    // Tapered & pitched slab helper (12 verts, 36 or 30 indices when open-top)
+    let mut add_taper_slab = |hw_f0: f32,
+                              hw_f1: f32,
+                              y_f0_bot: f32,
+                              y_f0_top: f32,
+                              y_f1_bot: f32,
+                              y_f1_top: f32,
+                              f0: f32,
+                              f1: f32,
+                              top_uv: [f32; 2],
+                              side_uv: [f32; 2],
+                              emit_top: bool| {
+        if emit_top {
+            let base = verts.len() as u16;
+            let t_corners = [
+                [-hw_f0, y_f0_top, f0],
+                [hw_f0, y_f0_top, f0],
+                [hw_f1, y_f1_top, f1],
+                [-hw_f1, y_f1_top, f1],
+            ];
+            for c in t_corners {
+                verts.push(Sk8Vert {
+                    pos: map_pt(c[0], c[1], c[2]),
+                    nrm: map_nrm(0.0, 1.0, 0.0),
+                    uv: top_uv,
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
-        // Bottom + 4 side faces share 8 verts with side_uv and radial normals
         let s_base = verts.len() as u16;
         let corners = [
-            [s0, y0, f0],
-            [s1, y0, f0],
-            [s1, y0, f1],
-            [s0, y0, f1],
-            [s0, y1, f0],
-            [s1, y1, f0],
-            [s1, y1, f1],
-            [s0, y1, f1],
+            (-hw_f0, y_f0_bot, f0, -0.6f32, -0.7f32),
+            (hw_f0, y_f0_bot, f0, 0.6, -0.7),
+            (hw_f1, y_f1_bot, f1, 0.6, -0.7),
+            (-hw_f1, y_f1_bot, f1, -0.6, -0.7),
+            (-hw_f0, y_f0_top, f0, -0.6, 0.4),
+            (hw_f0, y_f0_top, f0, 0.6, 0.4),
+            (hw_f1, y_f1_top, f1, 0.6, 0.4),
+            (-hw_f1, y_f1_top, f1, -0.6, 0.4),
         ];
-        for c in corners {
-            let ny = if c[1] <= (y0 + y1) * 0.5 { -0.7 } else { 0.4 };
-            let ns = if c[0] < (s0 + s1) * 0.5 { -0.6 } else { 0.6 };
+        for (sx, sy, sf, ns, ny) in corners {
             verts.push(Sk8Vert {
-                pos: map_pt(c[0], c[1], c[2]),
+                pos: map_pt(sx, sy, sf),
                 nrm: map_nrm(ns, ny, 0.2),
                 uv: side_uv,
             });
         }
-        // bottom (0,3,2,1), front (3,2,6,7), back (1,0,4,5), left (0,3,7,4), right (2,1,5,6)
         indices.extend_from_slice(&[
             s_base, s_base + 3, s_base + 2, s_base, s_base + 2, s_base + 1,
             s_base + 3, s_base + 7, s_base + 6, s_base + 3, s_base + 6, s_base + 2,
@@ -1812,58 +1861,101 @@ fn build_skateboard_geometry(
         ]);
     };
 
-    const UV_GRIP: [f32; 2] = [0.25, 0.75];
+    const UV_GRIP: [f32; 2] = [0.22, 0.72];
     const UV_MAPLE: [f32; 2] = [0.75, 0.75];
     const UV_SILVER: [f32; 2] = [0.25, 0.25];
-    const UV_WHEEL: [f32; 2] = [0.75, 0.25];
+    const UV_WHEEL: [f32; 2] = [0.78, 0.28];
+    const UV_HUB: [f32; 2] = [0.75, 0.25];
 
-    // 1. Main flat skateboard deck
-    let flat_half_l = board_len * 0.34;
-    add_box(
-        -half_w, half_w,
+    // 1. Main flat skateboard deck (36 verts total across center + tapered nose/tail kicktails)
+    let flat_half_l = board_len * 0.33;
+    let kick_half_l = board_len * 0.50;
+    add_taper_slab(
+        half_w, half_w,
+        deck_bot, deck_top,
         deck_bot, deck_top,
         -flat_half_l, flat_half_l,
-        UV_GRIP, UV_MAPLE,
+        UV_GRIP, UV_MAPLE, true,
+    );
+    // Tapered nose kicktail (angled cleanly upward & rounded to 60% width)
+    add_taper_slab(
+        half_w, half_w * 0.60,
+        deck_bot, deck_top,
+        deck_bot + kick_lift, deck_top + kick_lift,
+        flat_half_l * 0.95, kick_half_l,
+        UV_GRIP, UV_MAPLE, true,
+    );
+    // Tapered tail kicktail
+    add_taper_slab(
+        half_w * 0.60, half_w,
+        deck_bot + kick_lift, deck_top + kick_lift,
+        deck_bot, deck_top,
+        -kick_half_l, -flat_half_l * 0.95,
+        UV_GRIP, UV_MAPLE, true,
     );
 
-    // 2. Nose & Tail kicktails (slightly narrower, raised above deck plane)
-    let kick_half_l = board_len * 0.50;
-    add_box(
-        -half_w * 0.84, half_w * 0.84,
-        deck_bot + kick_lift * 0.45, deck_top + kick_lift,
-        flat_half_l * 0.94, kick_half_l,
-        UV_GRIP, UV_MAPLE,
-    );
-    add_box(
-        -half_w * 0.84, half_w * 0.84,
-        deck_bot + kick_lift * 0.45, deck_top + kick_lift,
-        -kick_half_l, -flat_half_l * 0.94,
-        UV_GRIP, UV_MAPLE,
-    );
-
-    // 3. Two metallic silver truck axles / baseplates at +- 0.28 * board_len
-    let truck_fwd = board_len * 0.28;
-    let axle_y0 = ground_y + wheel_r * 0.65;
-    let axle_y1 = deck_bot + 0.002 * board_len;
-    let axle_thk_f = wheel_r * 0.42;
-    let axle_w = half_w * 0.94;
+    // 2. Two sculpted silver truck hangers + kingpins (open-top under deck -> 8 verts, 30 indices each = 16 verts, 60 indices)
+    let truck_fwd = board_len * 0.27;
+    let axle_y0 = ground_y + wheel_r * 0.62;
+    let axle_y1 = deck_bot + 0.001 * board_len;
+    let axle_thk_f = wheel_r * 0.44;
+    let axle_w = half_w * 0.96;
     for &fz in &[truck_fwd, -truck_fwd] {
-        add_box(
-            -axle_w, axle_w,
+        add_taper_slab(
+            axle_w, axle_w,
+            axle_y0, axle_y1,
             axle_y0, axle_y1,
             fz - axle_thk_f, fz + axle_thk_f,
-            UV_SILVER, UV_SILVER,
+            UV_SILVER, UV_SILVER, false,
         );
     }
 
-    // 4. Four white urethane wheels on the outer edges of the two trucks
-    let wy0 = ground_y;
-    let wy1 = ground_y + wheel_r * 2.0;
-    let wx_out = half_w * 0.98;
+    // 3. Four 6-sided cylindrical urethane wheels (12 verts, 60 indices each = 48 verts, 240 indices)
+    let wy_center = ground_y + wheel_r;
+    let wx_out = half_w * 0.99;
     let wx_in = wx_out - wheel_w;
     for &fz in &[truck_fwd, -truck_fwd] {
-        add_box(-wx_out, -wx_in, wy0, wy1, fz - wheel_r, fz + wheel_r, UV_WHEEL, UV_WHEEL);
-        add_box(wx_in, wx_out, wy0, wy1, fz - wheel_r, fz + wheel_r, UV_WHEEL, UV_WHEEL);
+        for &(sx_in, sx_out, outer_neg) in &[(-wx_in, -wx_out, true), (wx_in, wx_out, false)] {
+            let in_base = verts.len() as u16;
+            for k in 0..6u16 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 6.0);
+                let dy = ang.sin() * wheel_r;
+                let df = ang.cos() * wheel_r;
+                verts.push(Sk8Vert {
+                    pos: map_pt(sx_in, wy_center + dy, fz + df),
+                    nrm: map_nrm(if outer_neg { 0.4 } else { -0.4 }, ang.sin() * 0.7, ang.cos() * 0.7),
+                    uv: UV_WHEEL,
+                });
+            }
+            let out_base = verts.len() as u16;
+            for k in 0..6u16 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 6.0);
+                let dy = ang.sin() * wheel_r;
+                let df = ang.cos() * wheel_r;
+                verts.push(Sk8Vert {
+                    pos: map_pt(sx_out, wy_center + dy, fz + df),
+                    nrm: map_nrm(if outer_neg { -0.8 } else { 0.8 }, ang.sin() * 0.4, ang.cos() * 0.4),
+                    uv: UV_HUB,
+                });
+            }
+            // Side tread quads (6 quads = 12 tris = 36 indices)
+            for k in 0..6u16 {
+                let nk = (k + 1) % 6;
+                indices.extend_from_slice(&[
+                    in_base + k,
+                    in_base + nk,
+                    out_base + nk,
+                    in_base + k,
+                    out_base + nk,
+                    out_base + k,
+                ]);
+            }
+            // Outer & inner hexagonal caps (4 tris each = 24 indices)
+            for k in 1..5u16 {
+                indices.extend_from_slice(&[in_base, in_base + k + 1, in_base + k]);
+                indices.extend_from_slice(&[out_base, out_base + k, out_base + k + 1]);
+            }
+        }
     }
 
     (verts, indices)

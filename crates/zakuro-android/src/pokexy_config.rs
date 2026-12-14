@@ -31,6 +31,7 @@ pub struct PokeZConfig {
     pub shiny_odds_mode: u8,
     pub disable_shiny_lock: bool,
     pub no_random_encounters: bool,
+    pub always_bite_fishing: bool,
     pub hard_level_cap: bool,
     /// 0 = Off (Vanilla), 1 = Quick Prompt (<=5 steps), 2 = Auto-Renew
     pub repel_mode: u8,
@@ -69,6 +70,7 @@ impl Default for PokeZConfig {
             shiny_odds_mode: 0,
             disable_shiny_lock: false,
             no_random_encounters: false,
+            always_bite_fishing: true,
             hard_level_cap: false,
             repel_mode: 1,
             hm_freedom: true,
@@ -193,6 +195,7 @@ mod tests {
             shiny_odds_mode: 9,
             disable_shiny_lock: true,
             no_random_encounters: true,
+            always_bite_fishing: false,
             hard_level_cap: true,
             repel_mode: 9,
             hm_freedom: true,

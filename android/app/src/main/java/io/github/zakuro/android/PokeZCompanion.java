@@ -108,6 +108,9 @@ final class PokeZCompanion {
     static native void nativeSortBagPouch(int pouchIdx);
     static native void nativeSetLiveGameConfig(int rawBits);
     static native void nativeSetLiveAudioMute(boolean muted);
+    static native void nativeGrantMegaStonesLive(int mode);
+    static native String nativeGrantMegaStonesSave(String savePath, boolean includeAll);
+    static native String nativeUnlockFriendSafariSave(String savePath);
 
     private static final int KALOS_BLUE = 0xff2563eb;
     private static final int KALOS_CYAN = 0xff38bdf8;
@@ -1432,8 +1435,35 @@ final class PokeZCompanion {
                 8);
         qolSwitchRow(qolCard, "Trade Evolution Fixes", "Evolve trade Pokémon offline (Restart game to apply)",
                 cfg.tradeEvoFixes, true, v -> { cfg.tradeEvoFixes = v; saveQolConfig(cfg); });
-        qolSwitchRow(qolCard, "Gotta Catch 'Em All", "Unlock both X/Y exclusives, starters & mythicals (Restart to apply)",
+        qolSwitchRow(qolCard, "Gotta Catch 'Em All", "Unlock both X/Y exclusives, starters, Safari Pokémon & mythicals (Restart to apply)",
                 cfg.catchEmAll, true, v -> { cfg.catchEmAll = v; saveQolConfig(cfg); });
+        LinearLayout extraCatchRow = new LinearLayout(activity);
+        extraCatchRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams extraLp = new LinearLayout.LayoutParams(-1, -2);
+        extraLp.topMargin = dp(6);
+        Button megaBtn = new Button(activity);
+        megaBtn.setText("Claim Mega Stones…");
+        megaBtn.setAllCaps(false);
+        megaBtn.setTextSize(12.5f);
+        megaBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        megaBtn.setTextColor(0xffffffff);
+        megaBtn.setMinimumHeight(dp(40));
+        megaBtn.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff60a5fa, 9));
+        megaBtn.setOnClickListener(v -> showClaimMegaStonesDialog());
+        extraCatchRow.addView(megaBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button fsBtn = new Button(activity);
+        fsBtn.setText("Unlock Friend Safari");
+        fsBtn.setAllCaps(false);
+        fsBtn.setTextSize(12.5f);
+        fsBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        fsBtn.setTextColor(0xffffffff);
+        fsBtn.setMinimumHeight(dp(40));
+        fsBtn.setBackground(PokeZTheme.glossButton(activity, 0xff0f766e, 0xff115e59, 0xff2dd4bf, 9));
+        fsBtn.setOnClickListener(v -> unlockFriendSafariFromCompanion());
+        LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        fsLp.setMarginStart(dp(8));
+        extraCatchRow.addView(fsBtn, fsLp);
+        qolCard.addView(extraCatchRow, extraLp);
         qolSwitchRow(qolCard, "HM Freedom", "Use Field Moves quickly without occupying move slots (Live)",
                 cfg.hmFreedom, true, v -> { cfg.hmFreedom = v; saveQolConfig(cfg); });
         qolSwitchRow(qolCard, "Fly Anywhere", "Fly to destinations anytime from your Bag / Town Map (Live)",
@@ -1534,6 +1564,8 @@ final class PokeZCompanion {
                 cfg.hardLevelCap, true, v -> { cfg.hardLevelCap = v; saveQolConfig(cfg); });
         qolSwitchRow(challengeCard, "No Random Encounters", "Disable grass, cave, and surf random battles (Live)",
                 cfg.noRandomEncounters, true, v -> { cfg.noRandomEncounters = v; saveQolConfig(cfg); });
+        qolSwitchRow(challengeCard, "Always-Bite Fishing", "Guarantee a Pokémon bite on every fishing cast (Live)",
+                cfg.alwaysBiteFishing, true, v -> { cfg.alwaysBiteFishing = v; saveQolConfig(cfg); });
         qolSwitchRow(challengeCard, "Remove Shiny Locks", "Allow legendaries and gift Pokémon to shine (Live)",
                 cfg.disableShinyLock, true, v -> { cfg.disableShinyLock = v; saveQolConfig(cfg); });
 
@@ -1686,6 +1718,83 @@ final class PokeZCompanion {
             final String finalMsg = msg;
             uiHandler.post(() -> Toast.makeText(activity, finalMsg, Toast.LENGTH_LONG).show());
         }, "pokez-qol-unlock-clothes").start();
+    }
+
+    private void showClaimMegaStonesDialog() {
+        String[] choices = {"Opposite-Version + Blazikenite", "All 28 Gen 6 Mega Stones"};
+        AlertDialog dlg = new AlertDialog.Builder(activity, p.dialogTheme())
+                .setTitle("Claim Missing Mega Stones")
+                .setItems(choices, (d, which) -> {
+                    boolean includeAll = which == 1;
+                    if (gameRunning) {
+                        nativeGrantMegaStonesLive(includeAll ? 2 : 1);
+                        Toast.makeText(activity,
+                                "Requested Mega Stones — check Bag -> Items!",
+                                Toast.LENGTH_SHORT).show();
+                    } else {
+                        grantMegaStonesInSaveFromCompanion(includeAll);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        dlg.show();
+        p.dialog(dlg, false);
+    }
+
+    private void grantMegaStonesInSaveFromCompanion(boolean includeAll) {
+        new Thread(() -> {
+            String msg;
+            try (SaveArchive.Guard ignored = SaveArchive.lock(activity.getFilesDir(), titleId)) {
+                SaveArchive.recover(activity.getFilesDir(), titleId);
+                File main = SaveManager.findMainSaveFile(activity, titleId);
+                if (!main.isFile()) throw new IllegalStateException("No main save found yet.");
+                byte[] backup = SaveManager.readFileBytes(main);
+                File safety = new File(activity.getFilesDir(), "savedata/" + titleId + "/backups/pre_mega_main");
+                SaveManager.writeFileAtomic(safety, backup, System.currentTimeMillis());
+
+                String resRaw = nativeGrantMegaStonesSave(main.getAbsolutePath(), includeAll);
+                JSONObject res = new JSONObject(resRaw == null ? "{}" : resRaw);
+                if (!res.optBoolean("ok", false)) {
+                    throw new IllegalStateException(res.optString("error", "Mega Stone claim failed"));
+                }
+                msg = res.optString("message", "Mega Stones updated!");
+            } catch (Exception e) {
+                msg = "Claim skipped: " + e.getMessage();
+            }
+            final String finalMsg = msg;
+            uiHandler.post(() -> Toast.makeText(activity, finalMsg, Toast.LENGTH_LONG).show());
+        }, "pokez-qol-mega-stones").start();
+    }
+
+    private void unlockFriendSafariFromCompanion() {
+        if (gameRunning) {
+            Toast.makeText(activity,
+                    "Quit to Title/Main Menu first so Friend Safari Block 45 writes cleanly to your main save.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        new Thread(() -> {
+            String msg;
+            try (SaveArchive.Guard ignored = SaveArchive.lock(activity.getFilesDir(), titleId)) {
+                SaveArchive.recover(activity.getFilesDir(), titleId);
+                File main = SaveManager.findMainSaveFile(activity, titleId);
+                if (!main.isFile()) throw new IllegalStateException("No main save found yet.");
+                byte[] backup = SaveManager.readFileBytes(main);
+                File safety = new File(activity.getFilesDir(), "savedata/" + titleId + "/backups/pre_safari_main");
+                SaveManager.writeFileAtomic(safety, backup, System.currentTimeMillis());
+
+                String resRaw = nativeUnlockFriendSafariSave(main.getAbsolutePath());
+                JSONObject res = new JSONObject(resRaw == null ? "{}" : resRaw);
+                if (!res.optBoolean("ok", false)) {
+                    throw new IllegalStateException(res.optString("error", "Friend Safari unlock failed"));
+                }
+                msg = res.optString("message", "Offline Friend Safari unlocked!");
+            } catch (Exception e) {
+                msg = "Friend Safari unlock skipped: " + e.getMessage();
+            }
+            final String finalMsg = msg;
+            uiHandler.post(() -> Toast.makeText(activity, finalMsg, Toast.LENGTH_LONG).show());
+        }, "pokez-qol-friend-safari").start();
     }
 
     private LinearLayout darkGlassCard() {

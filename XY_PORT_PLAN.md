@@ -31,11 +31,10 @@
 5. **Smart One-Screen Mode & Aspect-Adaptive Full-Screen 3D (`one_screen.rs` + `runtime.rs`):**
    - Default `one_screen_mode = true`, `full_screen_3d = true` with `CameraAspectPatcher` matching landscape/foldable displays cleanly and state-driven screen presentation across overworld, combat, and facility screens.
 
-### Phase 1B: Battle Auto-Hide & Core Gameplay QoL (Core Completed — 2 Deferred Items)
+### Phase 1B: Battle Auto-Hide & Core Gameplay QoL (Completed)
 1. **Controller Battle Auto-Hide (Completed):** Auto-hides D-pad/Circle Pad/face buttons during `DllBattle` scenes while preserving `touch_visible` on disk.
-2. **Core Gameplay QoL (`garc.rs`, `pokexy_qol.rs`, `pokexy_patches.rs`, `zakuro-fs`):**
-   - **Completed:** Trade Evolution Fixes (`a/2/1/5`), Live Clock Override (`System::set_clock_override`), Gotta Catch 'Em All! base version-exclusive/starter/fossil/legendary encounters (`a/0/1/2`), Hard Badge Level Caps (live `Misc6XY` badge caps + `.text` EXP gating + PK6 clamping), Shiny Odds Multiplier (`2×..Always`) & Shiny Lock Removal, No Random Encounters.
-   - **Deferred to Phase 6B:** **Always-Bite Fishing** (`DllField` disassembly signature needed) and **Gotta Catch 'Em All! Mega Stones & Friend Safari** expansions.
+2. **Core Gameplay QoL (`garc.rs`, `pokexy_qol.rs`, `pokexy_patches.rs`, `pokexy_save.rs`, `pokexy_live.rs`, `zakuro-fs` — Completed):**
+   - Trade Evolution Fixes (`a/2/1/5`), Live Clock Override (`System::set_clock_override`), Gotta Catch 'Em All! version-exclusive/starter/fossil/legendary + 52 Friend Safari-exclusive encounters (`a/0/1/2`), offline Mega Stone claiming (live RAM + `SAV6XY`) & Friend Safari slot unlock (`SAV6XY` Block 45), Hard Badge Level Caps (live `Misc6XY` badge caps + `.text` EXP gating + PK6 clamping), Shiny Odds Multiplier (`2×..Always`) & Shiny Lock Removal, No Random Encounters, and Always-Bite Fishing (`DllField.cro` `EventFishing` hook).
 
 ### Phase 2: Kalos Companion Suite, Top-Right PiP HUD & Persistent Battle Deck (Completed)
 1. **Gen 1 Kanto Pokédex Companion Shell (`PokeZCompanion.java`, `pokexy_dex.rs`, `pokexy_types.rs`, `pokexy_live.rs`, `pokexy_save.rs`):**
@@ -48,19 +47,20 @@
 1. **Quick / Auto-Renew Repel Helper & Live Zukan/Poké Ball Strip (Completed):** Live `ITEMS_POUCH_ADDR` + `ENCOUNT_REPEL_STEPS_ADDR` + `ZUKAN_PTR_ADDR` tracker with expired Repel toast/banner and Auto-Renew support.
 2. **Portable PC Box Storage & Sorter (Screen 10 — Completed):** 60/40 PC Box Storage (`pokexy_pc.rs`) with live 3D sprite preview, Party dock tap-to-preview, Box rename via Screen 32 IME, and live **Sort Box / Sort Entire PC**.
 3. **HM Freedom & Fly Anywhere + Town Map Y-Shortcut (Completed):** `CanUseFlyAnywhere` hook, 9-move field drawer with Slot-4 PK6 borrow & auto-restore, plus direct Town Map Y trigger via `ItemInfo6.SelectItems`.
-4. **46 Native CRO Function Hooks (`hook_input_tracker.md` — 46/46 Implemented, 21/46 Device-Tested):**
+4. **46 Native CRO Function Hooks (`hook_input_tracker.md` — 46/46 Implemented, 21/46 Device-Tested, Scenario-Verified Popups Enabled):**
    - `DllTitle.cro` & `DllStartMenu.cro`: Skip title movie/splash, Auto-Continue straight to Overworld, Direct New Game, Direct Mystery Gift.
    - `DllBattle.cro`: Direct Battle Move (Single, Mega, Multi-target), Poké Ball Quick-Throw + `BagSave::SubItem`, In-Battle Bag Item + `BagSave::SubItem`, Voluntary/Forced/Shift Party Switch, Shift Yes/No, Move Learn & Give Up Move Yes/No, Direct Battle Run.
    - `DllField.cro`: Direct PSS / Pokémon-Amie / Super Training Hub tab switches (`RequestChangeTab`), direct PSS Menu / O-Powers / Holo Caster (plus `cecd:u` offline StreetPass box fix) / PSS Profile (with fullscreen banner) / PSS Settings, Direct Save (`EventReport`), all X-Menu entries (`40..45`), Super Training Regimens & Summary, and Photo Spots `app::camera3d` state telemetry.
    - `DllStrInput.cro`, `DllLangSelect.cro`, `DllIntro.cro`, `DllPoke3Select.cro`, `DllWazaOboe.cro`, `DllWazaOmoidashi.cro`, `DllBattlePartySelect.cro`, `DllHologramMail.cro`, `DllPromotion.cro`: Direct handlers and live layout telemetry covering Screens 14, 29–32, 38–40, 43–48.
-5. **Kalos Cartography Overhead Map (`pokexy_map.rs`, `PokeZMapView.java` — Upgraded & Pending Commit/QA):**
-   - Upgraded with Gemini pixel-art terrain, building, & prop atlases, real ROM building footprints & `BgBldg` auto-detection, town brick walls & grass strips, plus the newly built **BCH Material-to-Tile Rasterizer** (`GR sub[1]` mesh classification) and **3 Gemini interior floor/prop sheets** (`pz_map_interior_floors.png`, `pz_map_interior_props_a.png`, `pz_map_interior_props_b.png`) compiled into local signed APK `VERSION_CODE=9300163`.
+   - **Scenario-Verified Toast Filtering (`pokexy_hook_verify.rs`):** All 21 tested hooks and generic `[MACRO]` banners are silenced; the 25 untested hooks emit `"✓ HOOK VERIFIED — Tick off: <Exact Tracker Name>"` (or timeout/fallback diagnostics) only after observing the expected live state transition.
+5. **Kalos Cartography Overhead Map (`pokexy_map.rs`, `PokeZMapView.java` — Upgraded):**
+   - Upgraded with Gemini pixel-art terrain, building, & prop atlases, **BCH Material-to-Tile Rasterizer** (`GR sub[1]`), **3 Gemini interior floor/prop sheets**, plus **GR sub[3] BM + `a/0/2/4` BCH Footprint & Rotation Accuracy** (`MapPoint` `fx`/`fy`/`rot`/`w`/`h`, `(px - 9.0) / 18.0` tile centers, 90° quantized `(360 - rot) % 360` Canvas rotation, XZ bounding-box building/prop matching & deduplication).
 
-### Phase 4: Custom Player Outfits & 3D Living Overworld (Core Completed — 3 Deferred Polish Items)
-1. **Kalos Wardrobe Studio, Boutique Unlocker, 3D Grayscale Custom Boy, 3D Skateboard, HD No Outlines & Turbo Movement (Completed — Phase 4A).**
+### Phase 4: Custom Player Outfits & 3D Living Overworld (Completed — Kalos Poké Ride Dropped)
+1. **Kalos Wardrobe Studio, Boutique Unlocker, 3D Grayscale Custom Boy, Upgraded 3D Skateboard (concave tapered deck + 6-sided wheels + detailed grip/truck/hub atlas, cheat button removed), HD No Outlines & Turbo Movement (Completed — Phase 4A).**
 2. **3D Following Pokémon (`pokexy_follower.rs`, `pokexy_bch.rs`, `pokexy_anim.rs`, `pokexy_sm_anim.rs` — Completed — Phase 4B):** Renders all 721 Gen 1–6 Pokémon along a terrain-aware trail with optional Sun/Moon / USUM Walk/Run animations, cleanly gated to Overworld scenes only (hidden in Boutique/Shop/menus).
-3. **Roaming 3D Overworld Wild Pokémon (`pokexy_wild.rs` — Completed — Phase 4C):** Terrain-matched roaming wild spawns with live Shiny Odds sync, `DllField.cro` collision encounter trigger, and live `ZO` encounter sync.
-4. *(Deferred Polish Items 4A-3, 4C-2, and 4D are tracked in **Phase 6B** below.)*
+3. **Roaming 3D Overworld Wild Pokémon & Grass/Flower Rustle Burst (`pokexy_wild.rs` — Completed — Phase 4C):** Terrain-matched roaming wild spawns, procedural 3D grass-blade & flower-petal `GrassRustleBurst` footstep effects, live Shiny Odds sync, `DllField.cro` collision encounter trigger, and live `ZO` encounter sync.
+4. *(Kalos Poké Ride was dropped per project scope decision.)*
 
 ### Phase 5: Master UI Specification (51/51 Screens) & Visual Polish (Completed)
 1. **All 51/51 Master Spec Screens Implemented (Sheets 1–9):**
@@ -79,26 +79,21 @@
 
 ### Phase 6: Remaining Bugs, Deferred Features, Polish & QA (Open)
 
-#### 6A. Known Bugs & Pending Release Housekeeping
+#### 6A. Known Bugs
 1. **Fast-Forward Speeds Up Sound (`crates/zakuro-android/src/runtime.rs`):**
    - **Symptom:** Reported live on device — audio still speeds up/pitches abnormally when Fast-Forward (`2×/3×/4×/Max`) is active.
    - **Root Cause:** `runtime.rs` currently paces `audio.push(&sound, volume)` with a `>= 15.5 ms` wall-clock interval (`effective_speed == 100 || last_audio_push.elapsed() >= Duration::from_micros(15_500)`), which drops intermediate frames' DSP buffers rather than resampling/decoupling guest DSP/sequencer cadence, causing audible time-compression / speed-up artifacts.
    - **Planned Fix:** Decouple or time-stretch/resample audio cleanly at true 1× playback speed (or freeze/pace guest CSND/DSP timing vs. presentation rate, with optional automatic mute/attenuation toggle during `Max` speed-up).
-2. **Commit, Push & Verify BCH Map Rasterizer + 3 Interior Sheets (`VERSION_CODE=9300163`):**
-   - Already implemented, unit-tested (`175` `zakuro-core` + `233` `zakuro-android`), and packaged locally in `/mnt/d/Visual Studio Outputs/pokemon-z.apk`; awaiting `git commit` / `git push` to `android-handheld`, GitHub Actions `build_android` verification, and on-device interior/exterior map inspection.
-3. **Pre-Release Debug UI Cleanup:**
-   - Remove the temporary `Give Skateboard Now (Test Cheat)` button in `PokeZFashionDialog.java` once Skateboard animations/polish are complete (or move behind a dev toggle).
-   - Disable/gate `[HOOK]` and `[MACRO]` diagnostic testing toasts by default once all hooks in `hook_input_tracker.md` are verified.
 
-#### 6B. Deferred Gameplay & Overworld Features
-4. **Always-Bite Fishing (Phase 1B):** Disassemble `DllField.cro` to locate and patch vanilla X/Y's fishing bite RNG check so fishing rods always hook on the first cast.
-5. **Gotta Catch 'Em All! Mega Stones & Friend Safari (Phase 1B):** Add offline availability/obtention paths for version-exclusive/post-game Mega Stones and Friend Safari species.
-6. **Wild Overworld Pokémon Grass Rustle Effect (Phase 4C-2):** Trigger X/Y's tall-grass rustling particles/effects as roaming 3D wild Pokémon walk through tall grass.
-7. **Skateboard Polish (Phase 4A-3 — Low Priority):** Dedicated skateboarding stance/pushing animation and higher-detail 3D Skateboard model.
-8. **Kalos Poké Ride (Phase 4D — Low Priority):** Rideable animated 3D Pokémon mounts reusing `scene3d` + Sun/Moon Walk/Run animations + speed boost / HM field convenience.
+#### 6B. Deferred Gameplay & Overworld Features (Completed — Kalos Poké Ride Dropped)
+2. **Always-Bite Fishing (`pokexy_config.rs`, `PokeZConfig.java`, `PokeZCompanion.java`, `pokexy_patches.rs` — Completed):** Toggleable `always_bite_fishing` patch in `DllField.cro` (`0x3A00_0002` -> `0xEA00_0002`).
+3. **Gotta Catch 'Em All! Mega Stones & Friend Safari (`pokexy_qol.rs`, `pokexy_save.rs`, `pokexy_live.rs`, `companion_jni.rs`, `PokeZCompanion.java` — Completed):** 52 Friend Safari exclusives seeded into Kalos encounter tables (`a/0/1/2`), offline Mega Stone claiming (live RAM + `SAV6XY`), and Friend Safari slot unlock (`SAV6XY` Block 45).
+4. **Wild Overworld Pokémon Grass & Flower Rustle Effect (`pokexy_wild.rs` — Completed):** Procedural 3D grass-blade & flower-petal `GrassRustleBurst` particles (`shadow_radius: 0.0`) emitted by walking wild Pokémon.
+5. **Skateboard Polish & Test Cheat Cleanup (`pokexy_bch.rs`, `PokeZFashionDialog.java` — Completed):** Detailed concave tapered popsicle deck, 6-sided urethane wheels, detailed 4-quadrant grip/maple/truck/hub atlas, and removed temporary test cheat button.
 
 #### 6C. On-Device Verification & Visual QA
-9. **Verify Remaining 25/46 Native CRO Hooks (`hook_input_tracker.md`):**
+6. **Verify Remaining 25/46 Native CRO Hooks (`hook_input_tracker.md` — Scenario-Verified Popups Active):**
+   - `pokexy_hook_verify.rs` silences all 21 already-tested hooks and emits `"✓ HOOK VERIFIED — Tick off: <Exact Name>"` as each of the remaining 25 passes live verification on device:
    - **Boot:** Direct Mystery Gift Launch (`DllStartMenu`).
    - **Battle (`DllBattle`):** Move + Mega Evolution, Multi-Battle Move Target, In-Battle Bag Item, Voluntary Party Switch, Forced Switch on KO, Shift Switch & Cancel, Shift Battle Yes/No Prompt, Move Learn Yes/No + Live Pending Move ID, Give Up Learning Move Yes/No.
    - **Field (`DllField`):** Direct Super Training Regimens (`ui_act=58`), Direct Super Training Party/Summary (`ui_act=80`).
@@ -106,4 +101,4 @@
    - **New Game Intro (`DllLangSelect`, `DllIntro`, `DllPoke3Select`):** Language Select, Appearance Select, Starter Selection (Screens 29–31).
    - **Move Learning & Facilities (`DllWazaOboe`, `DllWazaOmoidashi`, `DllBattlePartySelect`):** 5-Move Replacement, Move Deleter, Move Relearner, Battle Maison / Institute Registration (Screens 14, 38–40).
    - **Telemetry (`DllHologramMail`, `DllField` `app::camera3d`, `DllPromotion`):** Holo Caster Archive vs Playback, Photo Spots Viewfinder vs Review, PR Video Studio Timeline vs Asset Editor (Screens 43–48).
-10. **Visual QA Pass:** Confirm interior floor/furniture tiles (`pz_map_interior_floors.png`, `pz_map_interior_props_a/b.png`) + BCH rasterizer rendering, Overworld HUD Gemini icons, conditional fallback lower-DS toggle, and Sheets 7–9 screens live on device.
+7. **Visual QA Pass:** Confirm BCH BM footprint/rotation placement + 3 interior sheets, Overworld HUD Gemini icons, conditional fallback lower-DS toggle, and Sheets 7–9 screens live on device.

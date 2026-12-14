@@ -107,6 +107,14 @@ fn publish_snapshot(snap: StrInputSnapshot) {
     }
 }
 
+pub fn is_session_live() -> bool {
+    LIVE_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.active && s.max_len > 0))
+        .unwrap_or(false)
+}
+
 pub fn strinput_state_json() -> String {
     let snap = LIVE_SNAPSHOT
         .lock()

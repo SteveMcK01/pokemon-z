@@ -1276,6 +1276,143 @@ pub fn sort_bag(raw: &mut [u8], mode: u8) -> Result<SortReport, String> {
     })
 }
 
+const ALL_XY_MEGA_STONES: [u16; 28] = [
+    656, 657, 658, 659, 660, 661, 662, 663, 664, 665, 666, 667, 668, 669, 670, 671, 672, 673, 674,
+    675, 676, 677, 678, 679, 680, 681, 682, 683,
+];
+const X_EXCLUSIVE_MEGA_TARGET: [u16; 6] = [663, 666, 667, 678, 680, 664]; // Y exclusives + Blazikenite
+const Y_EXCLUSIVE_MEGA_TARGET: [u16; 6] = [660, 662, 669, 671, 682, 664]; // X exclusives + Blazikenite
+
+/// Grants missing Gen 6 Mega Stones (`656..=683`) into an XY Items pouch slice (4 bytes per slot).
+/// Returns the number of newly added Mega Stones.
+pub fn grant_mega_stones_in_pouch(
+    pouch: &mut [u8],
+    slots: usize,
+    is_pokemon_y: Option<bool>,
+    include_all: bool,
+) -> Result<usize, String> {
+    if pouch.len() < slots * 4 {
+        return Err("Items pouch buffer truncated".to_owned());
+    }
+    let desired: &[u16] = if include_all {
+        &ALL_XY_MEGA_STONES
+    } else if is_pokemon_y == Some(true) {
+        &Y_EXCLUSIVE_MEGA_TARGET
+    } else if is_pokemon_y == Some(false) {
+        &X_EXCLUSIVE_MEGA_TARGET
+    } else {
+        &ALL_XY_MEGA_STONES
+    };
+
+    let mut owned = std::collections::HashSet::with_capacity(64);
+    for i in 0..slots {
+        let off = i * 4;
+        let id = u16::from_le_bytes([pouch[off], pouch[off + 1]]);
+        let qty = u16::from_le_bytes([pouch[off + 2], pouch[off + 3]]);
+        if id > 750 || qty > 999 {
+            return Err("Items pouch is not initialized yet".to_owned());
+        }
+        if id != 0 && qty > 0 {
+            owned.insert(id);
+        }
+    }
+
+    let mut added = 0usize;
+    for &stone_id in desired {
+        if owned.contains(&stone_id) {
+            continue;
+        }
+        let Some(empty_idx) = (0..slots).find(|&i| {
+            let off = i * 4;
+            u16::from_le_bytes([pouch[off], pouch[off + 1]]) == 0
+                && u16::from_le_bytes([pouch[off + 2], pouch[off + 3]]) == 0
+        }) else {
+            break;
+        };
+        let off = empty_idx * 4;
+        pouch[off..off + 2].copy_from_slice(&stone_id.to_le_bytes());
+        pouch[off + 2..off + 4].copy_from_slice(&1u16.to_le_bytes());
+        owned.insert(stone_id);
+        added += 1;
+    }
+    Ok(added)
+}
+
+/// Grants missing Gen 6 Mega Stones in `SAV6XY` Block 1 (`MyItem`) and updates its CRC-16-CCITT.
+pub fn grant_mega_stones_in_save(
+    raw: &mut [u8],
+    is_pokemon_y: Option<bool>,
+    include_all: bool,
+) -> Result<usize, String> {
+    if raw.len() != SAV6XY_SIZE {
+        return Err("invalid Gen 6 save size".to_owned());
+    }
+    let (_, items_off, items_cap) = POUCHES[0];
+    let byte_start = MY_ITEM_OFFSET + items_off;
+    let byte_end = byte_start + items_cap * 4;
+    let detected_y = is_pokemon_y.or_else(|| match raw[MY_STATUS_OFFSET + 0x04] {
+        24 => Some(false),
+        25 => Some(true),
+        _ => None,
+    });
+    let added = grant_mega_stones_in_pouch(
+        &mut raw[byte_start..byte_end],
+        items_cap,
+        detected_y,
+        include_all,
+    )?;
+    if added > 0 {
+        update_block_checksum(raw, 1)?;
+    }
+    Ok(added)
+}
+
+/// Unlocks 3rd Pokémon slots & visited status (`0x3D`) for populated Friend Safari slots in Block 45
+/// (`0x1E800`, 100 × 21 bytes) and seeds offline multi-type Safari keys if fewer than 18 exist.
+pub fn unlock_friend_safari_slots_in_save(raw: &mut [u8]) -> Result<usize, String> {
+    if raw.len() != SAV6XY_SIZE {
+        return Err("invalid Gen 6 save size".to_owned());
+    }
+    let (fs_off, fs_len) = BLOCKS_XY[45];
+    let slot_count = fs_len / 21;
+    let mut updated = 0usize;
+    let mut active = 0usize;
+    for i in 0..slot_count {
+        let base = fs_off + i * 21;
+        let slot = &mut raw[base..base + 21];
+        if slot[0..8].iter().any(|&b| b != 0) {
+            active += 1;
+            if slot[0x14] != 0x3D {
+                slot[0x14] = 0x3D;
+                updated += 1;
+            }
+        }
+    }
+    if active < 18 {
+        let mut idx = 0usize;
+        for seed in 1u64..=36 {
+            while idx < slot_count && raw[fs_off + idx * 21..fs_off + idx * 21 + 8].iter().any(|&b| b != 0) {
+                idx += 1;
+            }
+            if idx >= slot_count || active >= 18 {
+                break;
+            }
+            let base = fs_off + idx * 21;
+            let key = 0x0001_0000_0000_0000u64 | seed.wrapping_mul(0x9E37_79B1);
+            raw[base..base + 8].copy_from_slice(&key.to_le_bytes());
+            raw[base + 8..base + 20].fill(0);
+            raw[base + 0x14] = 0x3D;
+            active += 1;
+            updated += 1;
+            idx += 1;
+        }
+    }
+    if updated > 0 {
+        update_block_checksum(raw, 45)?;
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,5 +1684,25 @@ mod tests {
         stored_ht = enc_ht;
         let parsed_ht = parse_pk6_summary(2, &stored_ht, false).unwrap();
         assert_eq!((parsed_ht.affection, parsed_ht.fullness, parsed_ht.enjoyment), (155, 90, 120));
+    }
+
+    #[test]
+    fn grants_mega_stones_and_unlocks_friend_safari_in_save() {
+        let mut raw = vec![0u8; SAV6XY_SIZE];
+        raw[MY_STATUS_OFFSET + 0x04] = 24; // Pokemon X
+        for id in 0..BLOCKS_XY.len() {
+            update_block_checksum(&mut raw, id).unwrap();
+        }
+        let added = grant_mega_stones_in_save(&mut raw, None, false).unwrap();
+        assert_eq!(added, 6);
+        assert_eq!(count_invalid_blocks(&raw), 0);
+        assert_eq!(grant_mega_stones_in_save(&mut raw, None, false).unwrap(), 0);
+        assert_eq!(grant_mega_stones_in_save(&mut raw, None, true).unwrap(), 22);
+        assert_eq!(count_invalid_blocks(&raw), 0);
+
+        let updated_fs = unlock_friend_safari_slots_in_save(&mut raw).unwrap();
+        assert_eq!(updated_fs, 18);
+        assert_eq!(count_invalid_blocks(&raw), 0);
+        assert_eq!(unlock_friend_safari_slots_in_save(&mut raw).unwrap(), 0);
     }
 }

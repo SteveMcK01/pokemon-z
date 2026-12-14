@@ -6,7 +6,7 @@ use crate::pokexy_dex::{cached_loc_names, cached_zone_names, try_decompress_lz11
 use serde::Serialize;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 static LIVE_ZONE_MAP: RwLock<Option<ZoneMapSnapshot>> = RwLock::new(None);
 static LIVE_ZONE_MAP_JSON: RwLock<String> = RwLock::new(String::new());
@@ -37,13 +37,35 @@ pub struct MapTrainer {
     pub id: u16,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MapPoint {
     pub x: u16,
     pub y: u16,
     pub script: u16,
     pub model: u16,
     pub kind: &'static str,
+    pub fx: f32,
+    pub fy: f32,
+    pub rot: u16,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl MapPoint {
+    fn simple(x: u16, y: u16, script: u16, model: u16, kind: &'static str) -> Self {
+        Self {
+            x,
+            y,
+            script,
+            model,
+            kind,
+            fx: x as f32,
+            fy: y as f32,
+            rot: 0,
+            w: 0.0,
+            h: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -716,26 +738,14 @@ fn parse_zone_entities(
         let fh = u16::from_le_bytes([rec[14], rec[15]]).max(1);
         if x < 1024 && y < 1024 && script != 0 {
             if script >= 8000 {
-                items.push(MapPoint {
-                    x,
-                    y,
-                    script,
-                    model: 0,
-                    kind: "Hidden",
-                });
+                items.push(MapPoint::simple(x, y, script, 0, "Hidden"));
             } else {
                 let kind = if fw >= 2 || fh >= 2 || u2 == 4 {
                     "Billboard"
                 } else {
                     "Sign"
                 };
-                npcs.push(MapPoint {
-                    x,
-                    y,
-                    script,
-                    model: fw,
-                    kind,
-                });
+                npcs.push(MapPoint::simple(x, y, script, fw, kind));
             }
         }
     }
@@ -765,21 +775,9 @@ fn parse_zone_entities(
                 id,
             });
         } else if (7000..=7999).contains(&script) || model == 0x001D {
-            items.push(MapPoint {
-                x,
-                y,
-                script,
-                model,
-                kind: "Item",
-            });
+            items.push(MapPoint::simple(x, y, script, model, "Item"));
         } else {
-            npcs.push(MapPoint {
-                x,
-                y,
-                script,
-                model,
-                kind: "NPC",
-            });
+            npcs.push(MapPoint::simple(x, y, script, model, "NPC"));
         }
     }
 
@@ -818,7 +816,235 @@ fn parse_zone_entities(
     let _ = cur.saturating_add((trig1_count + trig2_count) * 0x18);
 }
 
-fn parse_gr_bm_placements(sub3: &[u8], out: &mut Vec<(u32, f32, f32)>) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BmPlacement {
+    model_id: u32,
+    tx: f32,
+    tz: f32,
+    rot_y_deg: u16,
+    scale_x: f32,
+    scale_z: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BmModelMeta {
+    indoor_kind: Option<&'static str>,
+    outdoor_kind: Option<&'static str>,
+    is_building: bool,
+    width_tiles: f32,
+    depth_tiles: f32,
+}
+
+static BM_META_CACHE: OnceLock<Vec<Option<BmModelMeta>>> = OnceLock::new();
+
+fn rotated_footprint(
+    meta_w: f32,
+    meta_d: f32,
+    scale_x: f32,
+    scale_z: f32,
+    rot_y_deg: u16,
+) -> (f32, f32) {
+    let w = (meta_w * scale_x).clamp(0.5, 24.0);
+    let d = (meta_d * scale_z).clamp(0.5, 24.0);
+    if rot_y_deg == 90 || rot_y_deg == 270 {
+        (d, w)
+    } else {
+        (w, d)
+    }
+}
+
+fn classify_bm_names(names_lower: &str) -> (Option<&'static str>, Option<&'static str>, bool) {
+    let contains_any = |kws: &[&str]| kws.iter().any(|k| names_lower.contains(k));
+
+    let is_building = contains_any(&[
+        "pokecen",
+        "gymoutside",
+        "boutique",
+        "battlehouse",
+        "castle",
+        "house",
+        "labo",
+        "gate",
+        "tower",
+        "hotel",
+        "museum",
+        "cafe",
+        "salon",
+        "shop",
+        "mart",
+        "bldg",
+    ]);
+
+    let outdoor_kind = if contains_any(&["lamp", "gaitou"]) {
+        Some("LampPost")
+    } else if contains_any(&["hunsui", "fountain"]) {
+        Some("Fountain")
+    } else if contains_any(&["murekanban", "kanban"]) {
+        Some("Billboard")
+    } else if contains_any(&["roadsign", "sign"]) {
+        Some("Sign")
+    } else if contains_any(&["stbench", "bench"]) {
+        Some("Bench")
+    } else if contains_any(&["tableset", "cafe_table"]) {
+        Some("CafeTable")
+    } else if contains_any(&["gymstatue", "sekizou", "statue"]) {
+        Some("GymStatue")
+    } else {
+        None
+    };
+
+    let indoor_kind = if contains_any(&["heal", "pc_cnt"]) {
+        Some("Furn:HealCounter")
+    } else if contains_any(&["pasocon", "pc"]) && !is_building {
+        Some("Furn:PC")
+    } else if contains_any(&["fitting"]) {
+        Some("Furn:FitRoom")
+    } else if contains_any(&["bed"]) {
+        Some("Furn:Bed")
+    } else if contains_any(&["tv"]) {
+        Some("Furn:TV")
+    } else if contains_any(&["hondana", "book"]) {
+        Some("Furn:Bookshelf")
+    } else if contains_any(&["cabinet", "tansu", "shelf"]) {
+        Some("Furn:Cabinet")
+    } else if contains_any(&["kitchen", "sink"]) {
+        Some("Furn:Kitchen")
+    } else if contains_any(&["reizouko", "fridge"]) {
+        Some("Furn:Fridge")
+    } else if contains_any(&["sofa", "couch"]) {
+        Some("Furn:Sofa")
+    } else if contains_any(&["chair", "isu"]) {
+        Some("Furn:Chair")
+    } else if contains_any(&["table", "desk"]) {
+        Some("Furn:Table")
+    } else if contains_any(&["plant", "kan'you", "ueki"]) {
+        Some("Furn:Plant")
+    } else if contains_any(&["trash", "gomi"]) {
+        Some("Furn:Trash")
+    } else if contains_any(&["warp"]) {
+        Some("Furn:WarpPad")
+    } else if contains_any(&["bench"]) {
+        Some("Furn:Bench")
+    } else if contains_any(&["statue"]) {
+        Some("Furn:GymStatue")
+    } else {
+        None
+    };
+
+    (outdoor_kind, indoor_kind, is_building)
+}
+
+fn append_bch_string_table(bch: &[u8], out: &mut String) {
+    if bch.get(0..4) != Some(b"BCH\0") || bch.len() < 0x30 {
+        return;
+    }
+    let bc = bch[0x04];
+    let strings_off = u32::from_le_bytes([bch[0x0C], bch[0x0D], bch[0x0E], bch[0x0F]]) as usize;
+    let strings_end = if bc >= 0x21 && bch.len() >= 0x28 {
+        let len = u32::from_le_bytes([bch[0x24], bch[0x25], bch[0x26], bch[0x27]]) as usize;
+        strings_off.saturating_add(len)
+    } else {
+        u32::from_le_bytes([bch[0x10], bch[0x11], bch[0x12], bch[0x13]]) as usize
+    };
+    let Some(tbl) = bch.get(strings_off..strings_end.min(bch.len())) else {
+        return;
+    };
+    for s in tbl.split(|&b| b == 0) {
+        if let Ok(text) = std::str::from_utf8(s) {
+            if !text.is_empty() {
+                out.push(' ');
+                for ch in text.chars() {
+                    out.push(ch.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+}
+
+fn locate_bch_slice(entry: &[u8]) -> Option<&[u8]> {
+    if entry.len() < 0x38 {
+        return None;
+    }
+    if entry.starts_with(b"BCH\0") {
+        return Some(entry);
+    }
+    for pos in (0..=entry.len() - 0x38).step_by(4) {
+        if &entry[pos..pos + 4] == b"BCH\0" {
+            return Some(&entry[pos..]);
+        }
+    }
+    None
+}
+
+fn parse_bm_model_meta(model_id: u32, entry: &[u8]) -> Option<BmModelMeta> {
+    let bch = locate_bch_slice(entry)?;
+    let meshes = crate::pokexy_bch::extract_bch_meshes(bch);
+    let mut names = String::new();
+    append_bch_string_table(bch, &mut names);
+    let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+    let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+    for m in &meshes {
+        if !m.material_tex_name.is_empty() {
+            names.push(' ');
+            for ch in m.material_tex_name.chars() {
+                names.push(ch.to_ascii_lowercase());
+            }
+        }
+        for p in &m.positions {
+            if p[0].is_finite() && p[2].is_finite() {
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_z = min_z.min(p[2]);
+                max_z = max_z.max(p[2]);
+            }
+        }
+    }
+    let width_tiles = if max_x > min_x {
+        ((max_x - min_x) / 18.0).clamp(0.5, 24.0)
+    } else {
+        1.0
+    };
+    let depth_tiles = if max_z > min_z {
+        ((max_z - min_z) / 18.0).clamp(0.5, 24.0)
+    } else {
+        1.0
+    };
+    let (outdoor_kind, parsed_indoor, is_building) = classify_bm_names(&names);
+    let indoor_kind = classify_indoor_bm_model(model_id).or(parsed_indoor);
+    Some(BmModelMeta {
+        indoor_kind,
+        outdoor_kind,
+        is_building,
+        width_tiles,
+        depth_tiles,
+    })
+}
+
+fn build_bm_meta_vec(bm_garc: &[u8]) -> Vec<Option<BmModelMeta>> {
+    let Ok(idx) = GarcIndex::parse(bm_garc) else {
+        return Vec::new();
+    };
+    let n = idx.entries().len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let meta = entry_decoded(bm_garc, &idx, i)
+            .and_then(|bytes| parse_bm_model_meta(i as u32, &bytes));
+        out.push(meta);
+    }
+    out
+}
+
+fn bm_meta_table(bm_garc: &[u8]) -> Cow<'static, [Option<BmModelMeta>]> {
+    if let Ok(idx) = GarcIndex::parse(bm_garc) {
+        if idx.entries().len() >= 64 {
+            let cached = BM_META_CACHE.get_or_init(|| build_bm_meta_vec(bm_garc));
+            return Cow::Borrowed(cached.as_slice());
+        }
+    }
+    Cow::Owned(build_bm_meta_vec(bm_garc))
+}
+
+fn parse_gr_bm_placements(sub3: &[u8], out: &mut Vec<BmPlacement>) {
     if sub3.len() < 4 {
         return;
     }
@@ -827,10 +1053,35 @@ fn parse_gr_bm_placements(sub3: &[u8], out: &mut Vec<(u32, f32, f32)>) {
     for i in 0..count.min(max_count) {
         let o = 4 + i * 44;
         let model_id = u32::from_le_bytes([sub3[o], sub3[o + 1], sub3[o + 2], sub3[o + 3]]);
+        let raw_sx = f32::from_le_bytes([sub3[o + 4], sub3[o + 5], sub3[o + 6], sub3[o + 7]]);
+        let raw_sz = f32::from_le_bytes([sub3[o + 12], sub3[o + 13], sub3[o + 14], sub3[o + 15]]);
+        let raw_rot = f32::from_le_bytes([sub3[o + 20], sub3[o + 21], sub3[o + 22], sub3[o + 23]]);
         let px = f32::from_le_bytes([sub3[o + 28], sub3[o + 29], sub3[o + 30], sub3[o + 31]]);
         let pz = f32::from_le_bytes([sub3[o + 36], sub3[o + 37], sub3[o + 38], sub3[o + 39]]);
         if px.is_finite() && pz.is_finite() {
-            out.push((model_id, px / 18.0, pz / 18.0));
+            let scale_x = if raw_sx.is_finite() && raw_sx > 0.05 {
+                raw_sx.clamp(0.2, 8.0)
+            } else {
+                1.0
+            };
+            let scale_z = if raw_sz.is_finite() && raw_sz > 0.05 {
+                raw_sz.clamp(0.2, 8.0)
+            } else {
+                1.0
+            };
+            let rot_y_deg = if raw_rot.is_finite() {
+                ((raw_rot.rem_euclid(360.0) / 90.0).round() as u16 * 90) % 360
+            } else {
+                0
+            };
+            out.push(BmPlacement {
+                model_id,
+                tx: (px - 9.0) / 18.0,
+                tz: (pz - 9.0) / 18.0,
+                rot_y_deg,
+                scale_x,
+                scale_z,
+            });
         }
     }
 }
@@ -1207,7 +1458,7 @@ pub fn extract_zone_map_from_garcs(
     map_gr: &[u8],
     zone_names: &[String],
 ) -> Option<ZoneMapSnapshot> {
-    extract_zone_map_from_garcs_centered(zone_id, encdata, map_matrix, map_gr, zone_names, None)
+    extract_zone_map_from_garcs_full(zone_id, encdata, map_matrix, map_gr, None, zone_names, None)
 }
 
 /// Extracts a `ZoneMapSnapshot` using the true `MapMatrix` stride (never clamped to 16) and,
@@ -1217,6 +1468,26 @@ pub fn extract_zone_map_from_garcs_centered(
     encdata: &[u8],
     map_matrix: &[u8],
     map_gr: &[u8],
+    zone_names: &[String],
+    player_tile: Option<(f32, f32)>,
+) -> Option<ZoneMapSnapshot> {
+    extract_zone_map_from_garcs_full(
+        zone_id,
+        encdata,
+        map_matrix,
+        map_gr,
+        None,
+        zone_names,
+        player_tile,
+    )
+}
+
+pub fn extract_zone_map_from_garcs_full(
+    zone_id: u16,
+    encdata: &[u8],
+    map_matrix: &[u8],
+    map_gr: &[u8],
+    bm_garc: Option<&[u8]>,
     zone_names: &[String],
     player_tile: Option<(f32, f32)>,
 ) -> Option<ZoneMapSnapshot> {
@@ -1368,7 +1639,7 @@ pub fn extract_zone_map_from_garcs_centered(
     let base_tile_y = cy0 * 40;
     let mut grid = vec![0u8; gw * gh];
 
-    let mut bm_placements: Vec<(u32, f32, f32)> = Vec::new();
+    let mut bm_placements: Vec<BmPlacement> = Vec::new();
     let gr_idx = GarcIndex::parse(map_gr).ok()?;
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
@@ -1454,13 +1725,13 @@ pub fn extract_zone_map_from_garcs_centered(
                     grid[idx - 1] = under;
                     grid[idx] = under;
                     grid[idx + 1] = under;
-                    npcs.push(MapPoint {
-                        x: (base_tile_x + x) as u16,
-                        y: (base_tile_y + y) as u16,
-                        script: 0,
-                        model: 3,
-                        kind: "CafeTable",
-                    });
+                    npcs.push(MapPoint::simple(
+                        (base_tile_x + x) as u16,
+                        (base_tile_y + y) as u16,
+                        0,
+                        3,
+                        "CafeTable",
+                    ));
                 }
             }
         }
@@ -1558,13 +1829,13 @@ pub fn extract_zone_map_from_garcs_centered(
                     let span = ((max_cx - min_cx + 1).max(max_cy - min_cy + 1)) as u16;
                     let center_x = (base_tile_x + (min_cx + max_cx) / 2) as u16;
                     let center_y = (base_tile_y + (min_cy + max_cy) / 2) as u16;
-                    npcs.push(MapPoint {
-                        x: center_x,
-                        y: center_y,
-                        script: span,
-                        model: 0,
-                        kind: "Fountain",
-                    });
+                    npcs.push(MapPoint::simple(
+                        center_x,
+                        center_y,
+                        span,
+                        0,
+                        "Fountain",
+                    ));
                 }
             }
         }
@@ -1592,6 +1863,8 @@ pub fn extract_zone_map_from_garcs_centered(
         }
     }
 
+    let bm_meta = bm_garc.map(bm_meta_table);
+
     // Measure real footprints for outdoor enterable buildings & detect non-enterable town buildings
     if !cur_is_indoor {
         let is_walkable_street = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24 | 27 | 31 | 32);
@@ -1603,15 +1876,42 @@ pub fn extract_zone_map_from_garcs_centered(
             if !is_outdoor_building_warp(w.kind) {
                 continue;
             }
-            let (min_w, def_w, max_half, def_h) = outdoor_building_size_spec(w.kind);
+            let (min_w, mut def_w, mut max_half, mut def_h) = outdoor_building_size_spec(w.kind);
             let mut cx = w.x;
-            let mut best_dist = f32::MAX;
-            for &(_mid, bx, bz) in &bm_placements {
-                let dy = w.y - bz;
-                let dx = (bx - w.x).abs();
-                if (0.8..=3.2).contains(&dy) && dx <= 1.6 && dx < best_dist {
-                    best_dist = dx;
-                    cx = bx;
+            let mut best_score = f32::MAX;
+            for &bm in &bm_placements {
+                let meta = bm_meta
+                    .as_deref()
+                    .and_then(|t| t.get(bm.model_id as usize))
+                    .and_then(|o| o.as_ref());
+                if let Some(m) = meta {
+                    if m.outdoor_kind.is_some() && !m.is_building {
+                        continue;
+                    }
+                }
+                let dy = w.y - bm.tz;
+                let dx = (bm.tx - w.x).abs();
+                if (0.8..=4.0).contains(&dy) && dx <= 2.2 {
+                    let bldg_bonus = if meta.is_some_and(|m| m.is_building) { 0.0 } else { 1.0 };
+                    let score = bldg_bonus * 4.0 + dx;
+                    if score < best_score {
+                        best_score = score;
+                        cx = bm.tx;
+                        if let Some(m) = meta.filter(|m| m.is_building) {
+                            let (bw_bch, bh_bch) = rotated_footprint(
+                                m.width_tiles,
+                                m.depth_tiles,
+                                bm.scale_x,
+                                bm.scale_z,
+                                bm.rot_y_deg,
+                            );
+                            if bw_bch >= 2.5 {
+                                def_w = bw_bch.clamp(min_w, 12.0);
+                                def_h = bh_bch.clamp(3.2, 10.0);
+                                max_half = max_half.max(def_w * 0.55);
+                            }
+                        }
+                    }
                 }
             }
             bldg_meta[i] = Some((cx, min_w, def_w, max_half, def_h));
@@ -1733,13 +2033,13 @@ pub fn extract_zone_map_from_garcs_centered(
                         {
                             covered[idx] = true;
                             grid[idx] = 19;
-                            npcs.push(MapPoint {
-                                x: (base_tile_x + sx) as u16,
-                                y: (base_tile_y + sy) as u16,
-                                script: 0,
-                                model: 0,
-                                kind: "GymStatue",
-                            });
+                            npcs.push(MapPoint::simple(
+                                (base_tile_x + sx) as u16,
+                                (base_tile_y + sy) as u16,
+                                0,
+                                0,
+                                "GymStatue",
+                            ));
                         }
                     }
                 }
@@ -1834,14 +2134,91 @@ pub fn extract_zone_map_from_garcs_centered(
                                 }
                             }
                         }
-                        npcs.push(MapPoint {
-                            x: swx0 as u16,
-                            y: wy_world as u16,
-                            script: sub_len as u16,
+                        npcs.push(MapPoint::simple(
+                            swx0 as u16,
+                            wy_world as u16,
+                            sub_len as u16,
                             model,
-                            kind: "BgBldg",
-                        });
+                            "BgBldg",
+                        ));
                     }
+                }
+            }
+        }
+
+        // Enrich outdoor props from GR sub[3] BM placements & a/0/2/4 BCH footprints
+        if let Some(meta_tbl) = bm_meta.as_deref() {
+            for &bm in &bm_placements {
+                let Some(Some(meta)) = meta_tbl.get(bm.model_id as usize) else {
+                    continue;
+                };
+                let Some(okind) = meta.outdoor_kind else {
+                    continue;
+                };
+                let tx = bm.tx.floor() as isize;
+                let ty = bm.tz.floor() as isize;
+                if tx < base_tile_x as isize
+                    || tx >= (base_tile_x + gw) as isize
+                    || ty < base_tile_y as isize
+                    || ty >= (base_tile_y + gh) as isize
+                {
+                    continue;
+                }
+                let gx = (tx - base_tile_x as isize) as usize;
+                let gy = (ty - base_tile_y as isize) as usize;
+                if okind == "LampPost" {
+                    let idx = gy * gw + gx;
+                    if matches!(grid[idx], 0 | 2 | 28 | 29 | 30) && grid[idx] != 24 {
+                        grid[idx] = 24;
+                    }
+                    continue;
+                }
+                if !matches!(
+                    okind,
+                    "Fountain" | "Billboard" | "Sign" | "Bench" | "CafeTable" | "GymStatue"
+                ) {
+                    continue;
+                }
+                let (fw, fh) = rotated_footprint(
+                    meta.width_tiles,
+                    meta.depth_tiles,
+                    bm.scale_x,
+                    bm.scale_z,
+                    bm.rot_y_deg,
+                );
+                let mut existing_idx: Option<usize> = None;
+                let mut best_d2 = 2.2f32 * 2.2f32;
+                for (ni, pt) in npcs.iter().enumerate() {
+                    if pt.kind == okind {
+                        let dx = pt.fx - bm.tx;
+                        let dy = pt.fy - bm.tz;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= best_d2 {
+                            best_d2 = d2;
+                            existing_idx = Some(ni);
+                        }
+                    }
+                }
+                if let Some(ni) = existing_idx {
+                    let pt = &mut npcs[ni];
+                    pt.fx = bm.tx;
+                    pt.fy = bm.tz;
+                    pt.rot = bm.rot_y_deg;
+                    pt.w = fw;
+                    pt.h = fh;
+                } else {
+                    npcs.push(MapPoint {
+                        x: bm.tx.round().clamp(0.0, 65535.0) as u16,
+                        y: bm.tz.round().clamp(0.0, 65535.0) as u16,
+                        script: fw.round().clamp(1.0, 12.0) as u16,
+                        model: bm.model_id as u16,
+                        kind: okind,
+                        fx: bm.tx,
+                        fy: bm.tz,
+                        rot: bm.rot_y_deg,
+                        w: fw,
+                        h: fh,
+                    });
                 }
             }
         }
@@ -1854,19 +2231,25 @@ pub fn extract_zone_map_from_garcs_centered(
                 }
             }
         }
-        for &(mid, bx, bz) in &bm_placements {
-            let Some(fkind) = classify_indoor_bm_model(mid) else {
+        for &bm in &bm_placements {
+            let meta = bm_meta
+                .as_deref()
+                .and_then(|t| t.get(bm.model_id as usize))
+                .and_then(|o| o.as_ref());
+            let Some(fkind) = classify_indoor_bm_model(bm.model_id)
+                .or_else(|| meta.and_then(|m| m.indoor_kind))
+            else {
                 continue;
             };
-            let tx = bx.floor() as isize;
-            let ty = bz.floor() as isize;
+            let tx = bm.tx.floor() as isize;
+            let ty = bm.tz.floor() as isize;
             if tx >= base_tile_x as isize
                 && tx < (base_tile_x + gw) as isize
                 && ty >= base_tile_y as isize
                 && ty < (base_tile_y + gh) as isize
             {
-                let rx = bx.round().max(0.0) as u16;
-                let ry = bz.round().max(0.0) as u16;
+                let rx = bm.tx.round().max(0.0) as u16;
+                let ry = bm.tz.round().max(0.0) as u16;
                 if fkind == "Furn:HealCounter" {
                     let gx0 = (tx - base_tile_x as isize - 2).max(0) as usize;
                     let gx1 = (tx - base_tile_x as isize + 2).min(gw as isize - 1) as usize;
@@ -1885,12 +2268,28 @@ pub fn extract_zone_map_from_garcs_centered(
                         grid[med_y * gw + med_x] = 34;
                     }
                 }
+                let (fw, fh) = meta
+                    .map(|m| {
+                        rotated_footprint(
+                            m.width_tiles,
+                            m.depth_tiles,
+                            bm.scale_x,
+                            bm.scale_z,
+                            bm.rot_y_deg,
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0));
                 npcs.push(MapPoint {
                     x: rx,
                     y: ry,
                     script: 0,
-                    model: mid as u16,
+                    model: bm.model_id as u16,
                     kind: fkind,
+                    fx: bm.tx,
+                    fy: bm.tz,
+                    rot: bm.rot_y_deg,
+                    w: fw,
+                    h: fh,
                 });
             }
         }
@@ -2001,12 +2400,14 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Op
     let Some(map_gr) = title.romfs_file_slice("a/0/4/1") else {
         return;
     };
+    let bm_garc = title.romfs_file_slice("a/0/2/4");
     let zone_names = cached_zone_names();
-    if let Some(snap) = extract_zone_map_from_garcs_centered(
+    if let Some(snap) = extract_zone_map_from_garcs_full(
         target as u16,
         encdata,
         map_matrix,
         map_gr,
+        bm_garc,
         &zone_names,
         player_tile,
     ) {
@@ -2511,5 +2912,55 @@ mod tests {
         assert_eq!(classify_bch_material("comb_carpet01", true, true), Some((39, 80)));
         assert_eq!(classify_bch_material("coma_mat01", true, true), Some((44, 90)));
         assert_eq!(classify_bch_material("c01_kage", false, true), None);
+    }
+
+    #[test]
+    fn parses_44byte_gr_bm_placements_with_center_offset_scale_and_rotation() {
+        let mut sub3 = Vec::new();
+        sub3.extend_from_slice(&4u32.to_le_bytes());
+        let push_rec = |buf: &mut Vec<u8>, mid: u32, sx: f32, sz: f32, rot: f32, px: f32, pz: f32| {
+            let mut rec = [0u8; 44];
+            rec[0..4].copy_from_slice(&mid.to_le_bytes());
+            rec[4..8].copy_from_slice(&sx.to_le_bytes());
+            rec[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+            rec[12..16].copy_from_slice(&sz.to_le_bytes());
+            rec[20..24].copy_from_slice(&rot.to_le_bytes());
+            rec[28..32].copy_from_slice(&px.to_le_bytes());
+            rec[36..40].copy_from_slice(&pz.to_le_bytes());
+            buf.extend_from_slice(&rec);
+        };
+        push_rec(&mut sub3, 10, 1.0, 1.0, 0.0, 10.0 * 18.0 + 9.0, 20.0 * 18.0 + 9.0);
+        push_rec(&mut sub3, 11, 1.5, 2.0, 90.0, 5.5 * 18.0 + 9.0, 7.5 * 18.0 + 9.0);
+        push_rec(&mut sub3, 12, 1.0, 1.0, 180.0, 2.0 * 18.0 + 9.0, 3.0 * 18.0 + 9.0);
+        push_rec(&mut sub3, 13, 1.0, 1.0, -90.0, 4.0 * 18.0 + 9.0, 8.0 * 18.0 + 9.0);
+
+        let mut out = Vec::new();
+        parse_gr_bm_placements(&sub3, &mut out);
+        assert_eq!(out.len(), 4);
+        assert!((out[0].tx - 10.0).abs() < 1e-4 && (out[0].tz - 20.0).abs() < 1e-4);
+        assert_eq!(out[0].rot_y_deg, 0);
+        assert!((out[1].tx - 5.5).abs() < 1e-4 && (out[1].tz - 7.5).abs() < 1e-4);
+        assert_eq!(out[1].rot_y_deg, 90);
+        assert!((out[1].scale_x - 1.5).abs() < 1e-4 && (out[1].scale_z - 2.0).abs() < 1e-4);
+        assert_eq!(out[2].rot_y_deg, 180);
+        assert_eq!(out[3].rot_y_deg, 270);
+    }
+
+    #[test]
+    fn swaps_rotated_footprint_for_90_and_270_degrees() {
+        assert_eq!(rotated_footprint(4.0, 2.0, 1.0, 1.0, 0), (4.0, 2.0));
+        assert_eq!(rotated_footprint(4.0, 2.0, 1.0, 1.0, 90), (2.0, 4.0));
+        assert_eq!(rotated_footprint(4.0, 2.0, 1.0, 1.0, 180), (4.0, 2.0));
+        assert_eq!(rotated_footprint(4.0, 2.0, 1.5, 1.0, 270), (2.0, 6.0));
+    }
+
+    #[test]
+    fn classifies_bch_bm_prop_names() {
+        assert_eq!(classify_bm_names(" c01_murekanban "), (Some("Billboard"), None, false));
+        assert_eq!(classify_bm_names(" stbench_01 "), (Some("Bench"), Some("Furn:Bench"), false));
+        assert_eq!(classify_bm_names(" c01_hunsui "), (Some("Fountain"), None, false));
+        assert_eq!(classify_bm_names(" c01_lamp01 "), (Some("LampPost"), None, false));
+        assert_eq!(classify_bm_names(" pokecen_s "), (None, None, true));
+        assert_eq!(classify_bm_names(" room_bed01 "), (None, Some("Furn:Bed"), false));
     }
 }

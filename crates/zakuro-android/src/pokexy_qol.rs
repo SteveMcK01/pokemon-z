@@ -150,6 +150,7 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
     let mut patched_zones = 0usize;
 
     let mut early_zones = Vec::<(usize, usize)>::new(); // (garc_entry_idx, ed_offset)
+    let mut mid_zones = Vec::<(usize, usize)>::new();
     let mut mid_rock_or_cave = Vec::<(usize, usize)>::new();
     let mut late_zones = Vec::<(usize, usize)>::new();
 
@@ -218,6 +219,8 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
             let _ = sp;
             if lo <= 12 && read_enc_slot(ed, 11).0 != 0 {
                 early_zones.push((i, ed_off));
+            } else if (13..=41).contains(&lo) && read_enc_slot(ed, 11).0 != 0 {
+                mid_zones.push((i, ed_off));
             } else if lo >= 42 && read_enc_slot(ed, 11).0 != 0 {
                 late_zones.push((i, ed_off));
             }
@@ -280,6 +283,33 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
             if lo > 0 {
                 write_enc_slot(ed, slot, species, 0, lo, hi);
                 patched_zones += 1;
+            }
+        }
+    }
+
+    // 4. Seed Friend Safari-exclusive Gen 1–6 species across mid/late routes so every species is catchable offline
+    let safari_seeds: &[u16] = &[
+        35, 37, 46, 48, 56, 58, 77, 86, 88, 96, 98, 113, 114, 125, 126, 175, 177, 190, 191, 203,
+        204, 231, 236, 273, 285, 322, 331, 355, 357, 361, 363, 374, 403, 422, 436, 442, 506, 517,
+        519, 522, 529, 535, 540, 548, 556, 572, 585, 595, 599, 627, 629, 636,
+    ];
+    let safari_targets: Vec<(usize, usize)> = mid_zones
+        .iter()
+        .chain(late_zones.iter())
+        .chain(mid_rock_or_cave.iter())
+        .copied()
+        .collect();
+    if !safari_targets.is_empty() {
+        for (idx, &species) in safari_seeds.iter().enumerate() {
+            let (ei, ed_off) = safari_targets[idx % safari_targets.len()];
+            if let Some(entry) = index.entry_slice_mut(garc_data, ei) {
+                let ed = &mut entry[ed_off..ed_off + ENC_DATA_BYTES];
+                let slot = 8 + ((idx / safari_targets.len()) % 3); // slots 8..=10, preserving 11 and rare starters/legendaries
+                let (_, lo, hi) = read_enc_slot(ed, slot);
+                if lo > 0 {
+                    write_enc_slot(ed, slot, species, 0, lo, hi);
+                    patched_zones += 1;
+                }
             }
         }
     }
@@ -402,5 +432,26 @@ mod tests {
         assert!((79..84).any(|s| read_enc_slot(ed, s).0 == 684));
         // Chespin starter seeded in slot 11
         assert_eq!(read_enc_slot(ed, 11).0, 650);
+    }
+
+    #[test]
+    fn seeds_friend_safari_exclusives_in_mid_zones() {
+        let mut mid = vec![0u8; 0x20 + ENC_DATA_BYTES];
+        mid[0x10..0x14].copy_from_slice(&(0x10u32).to_le_bytes());
+        {
+            let ed = &mut mid[0x20..0x20 + ENC_DATA_BYTES];
+            for s in 0..12 {
+                write_enc_slot(ed, s, 16, 0, 22, 24);
+            }
+        }
+        let mut garc = build_test_garc(&[&b"zonedata"[..], &mid[..]]);
+        let touched = patch_catch_em_all(&mut garc, false).unwrap();
+        assert!(touched >= 1);
+        let idx = GarcIndex::parse(&garc).unwrap();
+        let entry = idx.entry_slice(&garc, 1).unwrap();
+        let ed = &entry[0x20..0x20 + ENC_DATA_BYTES];
+        // At least one Friend Safari species placed into slots 8..=10 without clearing slots 0..7
+        assert!((8..=10).any(|s| read_enc_slot(ed, s).0 != 16));
+        assert_eq!(read_enc_slot(ed, 0).0, 16);
     }
 }

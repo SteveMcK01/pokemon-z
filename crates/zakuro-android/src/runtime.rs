@@ -1683,15 +1683,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let user_active = !configured.buttons.is_empty() || configured.touch.is_some();
         let raw_bottom_visible = one_screen.bottom_visible(&pz_cfg);
-        let (battle_hook, field_hook) = patcher.hooks_mut();
-        if let Some(msg) = field_ctrl.sync_before_frame(
-            &mut system.memory,
-            battle_hook,
-            field_hook,
-            &pz_cfg,
-            in_battle,
-            raw_bottom_visible,
-        ) {
+        let field_toast = {
+            let (battle_hook, field_hook) = patcher.hooks_mut();
+            field_ctrl.sync_before_frame(
+                &mut system.memory,
+                battle_hook,
+                field_hook,
+                &pz_cfg,
+                in_battle,
+                raw_bottom_visible,
+            )
+        };
+        if let Some(msg) = field_toast.and_then(|m| patcher.process_external_toast(m, system, in_battle)) {
             platform::message(app, &msg);
         }
         let sync_req = one_screen::take_subscreen_tab_sync();
@@ -1954,7 +1957,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let cycles_before = system.cpu.cycles;
         let outcome = system.run_frame();
         patcher.sync_after_frame(system, &pz_cfg, in_battle);
-        if let Some(msg) = patcher.poll_battle_hook_after_frame(&mut system.memory) {
+        while let Some(msg) = patcher.take_hook_toast() {
             platform::message(app, &msg);
         }
         let cycles = system.cpu.cycles.saturating_sub(cycles_before);

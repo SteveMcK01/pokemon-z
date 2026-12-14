@@ -75,6 +75,17 @@ const DLLFIELD_ENC_CANDIDATES: [(u32, u32); 4] = [
 ];
 const TEXT_ENC_V10_ADDRS: [u32; 2] = [0x0072_C9A8, 0x0072_C9B0];
 
+// Verified DllField.cro `EventFishing::TryFishingEncounter` (seg[0]+0xA19AC in X):
+//   mov r6, r1        (0xE1A06001)
+//   mov r0, #100      (0xE3A00064)
+//   bl  rand          (0xEBxxxxxx)
+//   cmp r0, r6        (0xE1500006)
+//   nop               (0xE320F000)
+//   blo +8            (0x3A000002) -> patched to `b +8` (0xEA000002)
+//   mov r0, #0        (0xE3A00000)
+const FISHING_BITE_ORIG: u32 = 0x3A00_0002;
+const FISHING_BITE_PATCH: u32 = 0xEA00_0002;
+
 // Active zone ZO encounter table pointer in RAM (`Battle.cpp` InitPokemon):
 const LIVE_ZO_ENC_PTR_ADDR: u32 = 0x08CE_C564;
 const LIVE_ZO_ENC_TABLE_LEN: usize = 0x178;
@@ -278,6 +289,43 @@ fn scan_pattern_encounter_hook(
     None
 }
 
+/// Scans loaded `DllField.cro` machine code for the verified `EventFishing` RNG bite gate
+/// (`blo +8` -> `b +8`) using a position-independent 7-word ARM32 signature.
+pub fn scan_dllfield_fishing_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
+    if cro_code.len() < 28 {
+        return None;
+    }
+    for off in (0..=cro_code.len() - 28).step_by(4) {
+        if read_u32_le(cro_code, off) != Some(0xE1A0_6001)
+            || read_u32_le(cro_code, off + 4) != Some(0xE3A0_0064)
+        {
+            continue;
+        }
+        let Some(bl_word) = read_u32_le(cro_code, off + 8) else {
+            continue;
+        };
+        if (bl_word & 0xFF00_0000) != 0xEB00_0000 {
+            continue;
+        }
+        if read_u32_le(cro_code, off + 12) != Some(0xE150_0006)
+            || read_u32_le(cro_code, off + 16) != Some(0xE320_F000)
+            || read_u32_le(cro_code, off + 24) != Some(0xE3A0_0000)
+        {
+            continue;
+        }
+        let Some(branch_word) = read_u32_le(cro_code, off + 20) else {
+            continue;
+        };
+        if branch_word == FISHING_BITE_ORIG || branch_word == FISHING_BITE_PATCH {
+            return Some(HookSite {
+                addr: cro_base.wrapping_add((off + 20) as u32),
+                original: FISHING_BITE_ORIG,
+            });
+        }
+    }
+    None
+}
+
 /// Scans loaded `DllField.cro` machine code for the verified encounter-rate gate `(patch, check + 8)`
 /// with a position-independent ARM32 pattern fallback when relocated.
 pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
@@ -384,6 +432,7 @@ pub struct PokeZPatcher {
     dllfield_base: Option<u32>,
     speed_sites: Option<(u32, u32)>,
     speed_applied: bool,
+    fishing_slot: PatchSlot,
     dllfield_enc_site: Option<HookSite>,
     dllfield_enc_applied: Option<u32>,
     dllfield_enc_cro: Option<(String, u32)>,
@@ -405,6 +454,7 @@ pub struct PokeZPatcher {
     intro_hook: crate::pokexy_intro_hook::IntroHookSuite,
     facility_hook: crate::pokexy_facility_hook::FacilityHookSuite,
     hook_toasts: std::collections::VecDeque<String>,
+    hook_verify: crate::pokexy_hook_verify::HookVerifyTracker,
 }
 
 impl PokeZPatcher {
@@ -440,7 +490,15 @@ impl PokeZPatcher {
     }
 
     pub fn take_boot_skip_toast(&mut self) -> Option<String> {
-        self.boot_skip.take_toast()
+        while let Some(msg) = self.boot_skip.take_toast() {
+            if let Some(filtered) = self
+                .hook_verify
+                .observe_toast(msg, &crate::pokexy_hook_verify::VerifySnapshot::default())
+            {
+                self.hook_toasts.push_back(filtered);
+            }
+        }
+        None
     }
 
     pub fn take_hook_toast(&mut self) -> Option<String> {
@@ -451,9 +509,72 @@ impl PokeZPatcher {
         self.boot_skip.is_enabled()
     }
 
-    pub fn poll_battle_hook_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
-        self.field_hook.sync_after_frame(mem);
-        self.battle_hook.sync_after_frame(mem)
+    pub fn poll_battle_hook_after_frame(&mut self, _mem: &mut Memory) -> Option<String> {
+        self.take_hook_toast()
+    }
+
+    fn build_verify_snapshot(
+        &self,
+        system: &System,
+        in_battle: bool,
+    ) -> crate::pokexy_hook_verify::VerifySnapshot {
+        let has_cro = |target: &str| {
+            system.cro.modules.iter().any(|m| {
+                let base = m.name.strip_suffix(".cro").unwrap_or(&m.name);
+                base.eq_ignore_ascii_case(target)
+            })
+        };
+        let str_live = crate::pokexy_strinput_hook::is_session_live();
+        crate::pokexy_hook_verify::VerifySnapshot {
+            cro_start_menu: has_cro("DllStartMenu"),
+            cro_strinput: has_cro("DllStrInput"),
+            cro_lang: has_cro("DllLangSelect"),
+            cro_intro: has_cro("DllIntro"),
+            cro_starter: has_cro("DllPoke3Select"),
+            cro_waza_oboe: has_cro("DllWazaOboe"),
+            cro_waza_omoidashi: has_cro("DllWazaOmoidashi"),
+            cro_bps: has_cro("DllBattlePartySelect"),
+            cro_training: has_cro("DllSparringMenu")
+                || has_cro("DllSparring")
+                || has_cro("DllTraining"),
+            cro_pokelist: has_cro("DllPokeList") || has_cro("DllBox"),
+            cro_hologram: has_cro("DllHologramMail"),
+            cro_promotion: has_cro("DllPromotion"),
+            battle_root_live: self.battle_hook.is_root_menu_live(),
+            battle_yesno_live: self.battle_hook.is_yesno_live(),
+            battle_pokelist_live: self.battle_hook.is_pokelist_live(),
+            battle_prompt_code: self.battle_hook.prompt_state_code(),
+            pending_learn_move: crate::pokexy_battle_hook::pending_learn_move_id(),
+            in_battle,
+            strinput_active: str_live,
+            strinput_live: str_live,
+            intro_step: crate::pokexy_intro_hook::intro_step_code(),
+            camera3d_state: crate::pokexy_field_hook::camera3d_state(),
+            hologram_playing: crate::pokexy_facility_hook::is_hologram_playing(),
+            promo_edit_mode: crate::pokexy_facility_hook::promotion_edit_mode(),
+            facility_kind: crate::pokexy_facility_hook::active_facility_kind(),
+            last_move_multi_target: self.battle_hook.last_move_was_multi_target(),
+        }
+    }
+
+    fn push_filtered_toast(
+        &mut self,
+        msg: String,
+        snap: &crate::pokexy_hook_verify::VerifySnapshot,
+    ) {
+        if let Some(filtered) = self.hook_verify.observe_toast(msg, snap) {
+            self.hook_toasts.push_back(filtered);
+        }
+    }
+
+    pub fn process_external_toast(
+        &mut self,
+        msg: String,
+        system: &System,
+        in_battle: bool,
+    ) -> Option<String> {
+        let snap = self.build_verify_snapshot(system, in_battle);
+        self.hook_verify.observe_toast(msg, &snap)
     }
 
     pub fn wild_hook_status(&self) -> &'static str {
@@ -785,6 +906,7 @@ impl PokeZPatcher {
                 self.dllfield_base = None;
                 self.speed_sites = None;
                 self.speed_applied = false;
+                self.fishing_slot = PatchSlot::default();
                 self.dllfield_enc_site = None;
                 self.dllfield_enc_applied = None;
                 self.dllfield_enc_cro = None;
@@ -794,12 +916,14 @@ impl PokeZPatcher {
                     self.dllfield_base = Some(cro_base);
                     self.speed_sites = None;
                     self.speed_applied = false;
+                    self.fishing_slot = PatchSlot::default();
                     self.dllfield_enc_site = None;
                     self.dllfield_enc_applied = None;
                     self.dllfield_enc_cro = None;
                     let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
                     if cro_buf.len() >= 0x1000 {
                         self.speed_sites = scan_dllfield_speed_hooks(cro_base, &cro_buf);
+                        self.fishing_slot.site = scan_dllfield_fishing_hook(cro_base, &cro_buf);
                         self.dllfield_enc_site = scan_dllfield_encounter_hook(cro_base, &cro_buf);
                         if self.dllfield_enc_site.is_some() {
                             self.dllfield_enc_cro = Some(("DllField".to_owned(), cro_base));
@@ -825,12 +949,21 @@ impl PokeZPatcher {
                         }
                     }
                     log::info!(
-                        "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}): speed_hooks={} wild_enc_hook={:?} @ {:?}",
+                        "PokeZPatcher scanned DllField.cro 0x{cro_base:08X}+0x{cro_size:X} (mapped=0x{:X}): speed_hooks={}, fishing_hook={}, wild_enc_hook={:?} @ {:?}",
                         cro_buf.len(),
                         self.speed_sites.is_some(),
+                        self.fishing_slot.site.is_some(),
                         self.dllfield_enc_site.map(|s| s.addr),
                         self.dllfield_enc_cro.as_ref().map(|(n, _)| n.as_str()),
                     );
+                }
+                let want_fishing = cfg.always_bite_fishing.then_some(FISHING_BITE_PATCH);
+                if self.fishing_slot.sync(&mut system.memory, want_fishing)
+                    && !cro_dirty
+                        .iter()
+                        .any(|(n, b)| *b == cro_base && n == "DllField")
+                {
+                    cro_dirty.push(("DllField".to_owned(), cro_base));
                 }
                 if let (Some(site), Some((enc_cro_name, enc_cro_base))) =
                     (self.dllfield_enc_site, self.dllfield_enc_cro.clone())
@@ -927,6 +1060,7 @@ impl PokeZPatcher {
                 cro_dirty.push(dirty);
             }
         }
+        let mut raw_hook_msgs = Vec::new();
         for dirty in self.boot_skip.sync_before_frame(system) {
             if !cro_dirty
                 .iter()
@@ -934,6 +1068,9 @@ impl PokeZPatcher {
             {
                 cro_dirty.push(dirty);
             }
+        }
+        while let Some(msg) = self.boot_skip.take_toast() {
+            raw_hook_msgs.push(msg);
         }
         let (str_dirty, str_toast) = self.strinput_hook.sync_before_frame(system);
         if let Some(dirty) = str_dirty {
@@ -945,7 +1082,7 @@ impl PokeZPatcher {
             }
         }
         if let Some(msg) = str_toast {
-            self.hook_toasts.push_back(msg);
+            raw_hook_msgs.push(msg);
         }
 
         let (intro_dirty, intro_toasts) = self.intro_hook.sync_before_frame(system);
@@ -957,7 +1094,7 @@ impl PokeZPatcher {
                 cro_dirty.push(dirty);
             }
         }
-        self.hook_toasts.extend(intro_toasts);
+        raw_hook_msgs.extend(intro_toasts);
 
         let (fac_dirty, fac_toasts) = self.facility_hook.sync_before_frame(system);
         for dirty in fac_dirty {
@@ -968,7 +1105,14 @@ impl PokeZPatcher {
                 cro_dirty.push(dirty);
             }
         }
-        self.hook_toasts.extend(fac_toasts);
+        raw_hook_msgs.extend(fac_toasts);
+
+        if !raw_hook_msgs.is_empty() {
+            let snap = self.build_verify_snapshot(system, in_battle);
+            for msg in raw_hook_msgs {
+                self.push_filtered_toast(msg, &snap);
+            }
+        }
 
         if let Some(lib) = system.recompiled.as_mut() {
             if text_dirty {
@@ -1026,6 +1170,14 @@ impl PokeZPatcher {
                 }
             }
         }
+        self.field_hook.sync_after_frame(&mut system.memory);
+        let battle_msg = self.battle_hook.sync_after_frame(&mut system.memory);
+        let snap = self.build_verify_snapshot(system, in_battle);
+        if let Some(msg) = battle_msg {
+            self.push_filtered_toast(msg, &snap);
+        }
+        let verified_msgs = self.hook_verify.poll_after_frame(&snap);
+        self.hook_toasts.extend(verified_msgs);
         self.was_in_battle = in_battle;
     }
 }
@@ -1300,6 +1452,41 @@ mod tests {
             Some(HookSite {
                 addr: 0x0072_C9A8,
                 original: 0xE3A0_B014,
+            })
+        );
+    }
+
+    #[test]
+    fn scans_dllfield_always_bite_fishing_hook() {
+        let cro_base = 0x0807_0000u32;
+        let mut cro = vec![0u8; 0x1000];
+        let off = 0x240usize;
+        let words = [
+            0xE1A0_6001u32,
+            0xE3A0_0064u32,
+            0xEBFF_9999u32,
+            0xE150_0006u32,
+            0xE320_F000u32,
+            FISHING_BITE_ORIG,
+            0xE3A0_0000u32,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            cro[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(
+            scan_dllfield_fishing_hook(cro_base, &cro),
+            Some(HookSite {
+                addr: cro_base + (off + 20) as u32,
+                original: FISHING_BITE_ORIG,
+            })
+        );
+        // Also recognizes already-patched `b +8` for toggle-off
+        cro[off + 20..off + 24].copy_from_slice(&FISHING_BITE_PATCH.to_le_bytes());
+        assert_eq!(
+            scan_dllfield_fishing_hook(cro_base, &cro),
+            Some(HookSite {
+                addr: cro_base + (off + 20) as u32,
+                original: FISHING_BITE_ORIG,
             })
         );
     }

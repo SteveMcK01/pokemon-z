@@ -19,6 +19,7 @@ static LIVE_RAM_DELTA: AtomicI32 = AtomicI32::new(0);
 static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
 static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
 static PENDING_GRANT_SKATEBOARD: AtomicBool = AtomicBool::new(false);
+static PENDING_GRANT_MEGA_STONES: AtomicU8 = AtomicU8::new(0);
 static DISMISS_REPEL_FLAG: AtomicBool = AtomicBool::new(false);
 static LIVE_SELECT_ITEMS_ADDR: AtomicU32 = AtomicU32::new(0);
 static LIVE_SELECT_ITEMS_DELTA: AtomicI32 = AtomicI32::new(i32::MIN);
@@ -179,6 +180,11 @@ pub fn request_grant_skateboard() {
     PENDING_GRANT_SKATEBOARD.store(true, Ordering::Release);
 }
 
+/// Queues a live Items-pouch Mega Stone grant (`1` = opposite-version + Blazikenite, `2` = all 28).
+pub fn request_grant_mega_stones(mode: u8) {
+    PENDING_GRANT_MEGA_STONES.store(mode.clamp(1, 2), Ordering::Release);
+}
+
 /// Inserts `item_id` (qty 1) into the Key Items pouch if neither `item_id` nor `alt_id` is already owned.
 pub fn grant_key_item_in_pouch(raw: &mut [u8], item_id: u16, alt_id: u16) -> Result<bool, String> {
     if raw.len() < KEY_ITEMS_POUCH_LEN {
@@ -216,6 +222,32 @@ fn grant_skateboard_in_ram(mem: &mut zakuro_core::memory::Memory, delta: i32) ->
     mem.read_bytes(addr, &mut buf);
     let added = grant_key_item_in_pouch(&mut buf, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW)?;
     if added {
+        mem.write_bytes(addr, &buf);
+    }
+    Ok(added)
+}
+
+fn grant_mega_stones_in_ram(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    include_all: bool,
+) -> Result<usize, String> {
+    let addr = addr_with_delta(ITEMS_POUCH_ADDR, delta);
+    if !mem.is_readable(addr, ITEMS_POUCH_LEN as u32)
+        || !mem.is_writable(addr, ITEMS_POUCH_LEN as u32)
+    {
+        return Err("Items pouch RAM unavailable right now".to_owned());
+    }
+    let mut buf = vec![0u8; ITEMS_POUCH_LEN];
+    mem.read_bytes(addr, &mut buf);
+    let ms_addr = addr_with_delta(crate::pokexy_fashion::MY_STATUS_RAM_V15, delta);
+    let is_y = read_u8(mem, ms_addr.wrapping_add(4)).and_then(|v| match v {
+        24 => Some(false),
+        25 => Some(true),
+        _ => None,
+    });
+    let added = pokexy_save::grant_mega_stones_in_pouch(&mut buf, ITEMS_POUCH_SLOTS, is_y, include_all)?;
+    if added > 0 {
         mem.write_bytes(addr, &buf);
     }
     Ok(added)
@@ -1980,6 +2012,16 @@ impl LiveZoneTracker {
                 Ok(true) => "Added Skateboard to Key Items! Check Bag -> Key Items.".to_owned(),
                 Ok(false) => "Skateboard is already in your Key Items pocket!".to_owned(),
                 Err(e) => format!("Skateboard cheat skipped: {e}"),
+            });
+            force_refresh = true;
+        }
+        let mega_mode = PENDING_GRANT_MEGA_STONES.swap(0, Ordering::AcqRel);
+        if mega_mode != 0 {
+            let include_all = mega_mode == 2;
+            toast = Some(match grant_mega_stones_in_ram(mem, delta, include_all) {
+                Ok(n) if n > 0 => format!("Added {n} Mega Stone(s) to Bag -> Items!"),
+                Ok(_) => "All requested Mega Stones are already in your Bag!".to_owned(),
+                Err(e) => format!("Mega Stone claim skipped: {e}"),
             });
             force_refresh = true;
         }

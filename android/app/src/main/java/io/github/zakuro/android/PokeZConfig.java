@@ -61,6 +61,7 @@ final class PokeZConfig {
     int shinyOddsMode = 0; // 0..6
     boolean disableShinyLock = false;
     boolean noRandomEncounters = false;
+    boolean alwaysBiteFishing = true;
     boolean hardLevelCap = false;
     int repelMode = 1; // 0..2
     boolean hmFreedom = true;
@@ -126,6 +127,7 @@ final class PokeZConfig {
             cfg.shinyOddsMode = obj.optInt("shiny_odds_mode", cfg.shinyOddsMode);
             cfg.disableShinyLock = obj.optBoolean("disable_shiny_lock", cfg.disableShinyLock);
             cfg.noRandomEncounters = obj.optBoolean("no_random_encounters", cfg.noRandomEncounters);
+            cfg.alwaysBiteFishing = obj.optBoolean("always_bite_fishing", cfg.alwaysBiteFishing);
             cfg.hardLevelCap = obj.optBoolean("hard_level_cap", cfg.hardLevelCap);
             cfg.repelMode = obj.optInt("repel_mode", cfg.repelMode);
             cfg.hmFreedom = obj.optBoolean("hm_freedom", cfg.hmFreedom);
@@ -171,6 +173,7 @@ final class PokeZConfig {
             obj.put("shiny_odds_mode", shinyOddsMode);
             obj.put("disable_shiny_lock", disableShinyLock);
             obj.put("no_random_encounters", noRandomEncounters);
+            obj.put("always_bite_fishing", alwaysBiteFishing);
             obj.put("hard_level_cap", hardLevelCap);
             obj.put("repel_mode", repelMode);
             obj.put("hm_freedom", hmFreedom);

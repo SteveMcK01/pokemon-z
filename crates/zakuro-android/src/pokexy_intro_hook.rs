@@ -193,6 +193,22 @@ pub fn reset_intro_state() {
     }
 }
 
+pub fn intro_step_code() -> u8 {
+    INTRO_BRIDGE
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|s| {
+                if !s.snapshot.intro_active {
+                    0
+                } else {
+                    (s.snapshot.intro_state.min(254) as u8).saturating_add(1)
+                }
+            })
+        })
+        .unwrap_or(0)
+}
+
 pub fn intro_state_json() -> String {
     let snap = INTRO_BRIDGE
         .lock()

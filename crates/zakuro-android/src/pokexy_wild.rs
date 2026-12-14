@@ -14,7 +14,7 @@ use crate::pokexy_map;
 use crate::pokexy_models::PokemonModelLibrary;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
-use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel};
+use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel, Scene3DSubMesh, Scene3DTexture};
 
 const TILE_SIZE: f32 = 18.0;
 const TILE_HALF: f32 = 9.0;
@@ -39,6 +39,110 @@ const SPAWN_COOLDOWN_FRAMES: u32 = 25;
 const POST_BATTLE_COOLDOWN_FRAMES: u32 = 150;
 const TRIGGER_TTL_FRAMES: u32 = 120;
 const WANDER_SPEED: f32 = 0.42;
+const MAX_RUSTLES: usize = 16;
+const RUSTLE_TTL_FRAMES: u32 = 22;
+
+struct GrassRustleBurst {
+    pos: [f32; 3],
+    yaw_rad: f32,
+    age: u32,
+    kind: u8,
+}
+
+fn rustle_kind_for_tile(tile: u8) -> Option<u8> {
+    match tile {
+        3 | 4 => Some(0), // Tall grass
+        5 => Some(1),     // Yellow flowers
+        6 => Some(2),     // Purple flowers
+        7 => Some(3),     // Red flowers
+        _ => None,
+    }
+}
+
+fn build_rustle_model(kind: u8) -> Arc<Scene3DModel> {
+    let (primary, highlight): ([u8; 3], [u8; 3]) = match kind {
+        1 => ([0xE5, 0xB8, 0x22], [0xFF, 0xEA, 0x70]), // Yellow flower petals
+        2 => ([0x93, 0x4C, 0xD8], [0xD8, 0xA8, 0xFF]), // Purple flower petals
+        3 => ([0xD9, 0x38, 0x3A], [0xFF, 0x90, 0x8C]), // Red flower petals
+        _ => ([0x35, 0x9E, 0x42], [0x7E, 0xDF, 0x62]), // Lush tall grass blades
+    };
+    let stem: [u8; 3] = [0x26, 0x78, 0x34];
+
+    // 16x16 alpha-masked curved blade / petal tuft texture
+    let mut texels = vec![[0u8, 0, 0, 0]; 16 * 16];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let u = (x as f32 + 0.5) / 16.0;
+            let v = (y as f32 + 0.5) / 16.0; // 0 = top, 1 = bottom
+            let blade_l = (u - (0.34 - v * 0.08)).abs() < (0.14 * (0.25 + v));
+            let blade_c = (u - 0.50).abs() < (0.13 * (0.20 + v));
+            let blade_r = (u - (0.66 + v * 0.08)).abs() < (0.14 * (0.25 + v));
+            let in_leaf = v > 0.14 && (blade_l || blade_c || blade_r);
+            let speck = kind != 0
+                && v < 0.42
+                && ((u - 0.28).powi(2) + (v - 0.24).powi(2) < 0.018
+                    || (u - 0.72).powi(2) + (v - 0.20).powi(2) < 0.018);
+            if in_leaf || speck {
+                let rgb = if kind != 0 && v < 0.55 {
+                    if v < 0.30 { highlight } else { primary }
+                } else if v > 0.72 {
+                    stem
+                } else if (x + y) % 3 == 0 {
+                    highlight
+                } else {
+                    primary
+                };
+                texels[y * 16 + x] = [rgb[0], rgb[1], rgb[2], 0xEE];
+            }
+        }
+    }
+
+    let mut positions = Vec::with_capacity(16);
+    let mut normals = Vec::with_capacity(16);
+    let mut uvs = Vec::with_capacity(16);
+    let mut indices = Vec::with_capacity(24);
+    let r = 6.2f32;
+    let h = 8.5f32;
+    for plane in 0..4usize {
+        let ang = (plane as f32) * (std::f32::consts::FRAC_PI_4);
+        let dx = ang.cos() * r;
+        let dz = ang.sin() * r;
+        let base = (plane * 4) as u32;
+        positions.push([-dx, 0.0, -dz]);
+        positions.push([dx, 0.0, dz]);
+        positions.push([dx * 1.18, h, dz * 1.18]);
+        positions.push([-dx * 1.18, h, -dz * 1.18]);
+        let n = [-ang.sin(), 0.35, ang.cos()];
+        for _ in 0..4 {
+            normals.push(n);
+        }
+        uvs.push([0.0, 1.0]);
+        uvs.push([1.0, 1.0]);
+        uvs.push([1.0, 0.0]);
+        uvs.push([0.0, 0.0]);
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    Arc::new(Scene3DModel {
+        submeshes: vec![Scene3DSubMesh {
+            positions,
+            normals,
+            uvs,
+            indices,
+            texture: Some(Scene3DTexture {
+                width: 16,
+                height: 16,
+                texels: Arc::from(texels),
+            }),
+            alpha_blend: true,
+            wrap_s: 0,
+            wrap_t: 0,
+        }],
+        min_y: 0.0,
+        height: h,
+        max_radius: r * 1.18,
+    })
+}
 
 static WILD_STATUS: RwLock<String> = RwLock::new(String::new());
 
@@ -218,6 +322,7 @@ struct ActiveWild {
     offscreen_frames: u32,
     lifetime_frames: u32,
     hop_phase: f32,
+    rustle_cooldown: u8,
     model: Arc<Scene3DModel>,
     animator: Option<PokemonAnimator>,
 }
@@ -291,6 +396,8 @@ pub struct WildOverworldController {
     cached_nearby_tiles: usize,
     cached_has_explicit: bool,
     hook_label: &'static str,
+    rustles: Vec<GrassRustleBurst>,
+    rustle_models: [Option<Arc<Scene3DModel>>; 4],
 }
 
 impl Default for WildOverworldController {
@@ -321,11 +428,14 @@ impl WildOverworldController {
             cached_nearby_tiles: 0,
             cached_has_explicit: false,
             hook_label: "Init",
+            rustles: Vec::with_capacity(MAX_RUSTLES),
+            rustle_models: [None, None, None, None],
         }
     }
 
     pub fn clear(&mut self) {
         self.wilds.clear();
+        self.rustles.clear();
         self.active_zone = -1;
         self.ground_ref_y = 0.0;
         self.has_ground_ref = false;
@@ -372,6 +482,7 @@ impl WildOverworldController {
 
         if !cfg.overworld_wilds {
             self.wilds.clear();
+            self.rustles.clear();
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
@@ -418,6 +529,7 @@ impl WildOverworldController {
 
         if pose.zone_id as i32 != self.active_zone {
             self.wilds.clear();
+            self.rustles.clear();
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
@@ -448,6 +560,7 @@ impl WildOverworldController {
         let density = cfg.overworld_wild_density.clamp(1, 6) as usize;
         if slots.is_empty() {
             self.wilds.clear();
+            self.rustles.clear();
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.contact_frames = 0;
@@ -604,6 +717,7 @@ impl WildOverworldController {
                 }
 
                 if w.is_walking {
+                    let prev_tile = world_to_tile(w.world_pos[0], w.world_pos[2]);
                     let dx = w.target_pos[0] - w.world_pos[0];
                     let dz = w.target_pos[2] - w.world_pos[2];
                     let rem = (dx * dx + dz * dz).sqrt();
@@ -612,10 +726,27 @@ impl WildOverworldController {
                         let nx = w.world_pos[0] + (dx / rem) * step;
                         let nz = w.world_pos[2] + (dz / rem) * step;
                         let (ntx, nty) = world_to_tile(nx, nz);
-                        if compatible_habitat(w.habitat_tile, provider.tile_at(ntx, nty)) {
+                        let ntile = provider.tile_at(ntx, nty);
+                        if compatible_habitat(w.habitat_tile, ntile) {
                             w.world_pos[0] = nx;
                             w.world_pos[2] = nz;
                             w.yaw_rad = lerp_angle(w.yaw_rad, dx.atan2(dz), 0.18);
+                            w.rustle_cooldown = w.rustle_cooldown.saturating_sub(1);
+                            if let Some(kind) = rustle_kind_for_tile(ntile) {
+                                if (ntx, nty) != prev_tile || w.rustle_cooldown == 0 {
+                                    w.rustle_cooldown = 14;
+                                    let ryaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
+                                    if self.rustles.len() >= MAX_RUSTLES {
+                                        self.rustles.remove(0);
+                                    }
+                                    self.rustles.push(GrassRustleBurst {
+                                        pos: [nx, w.base_y + 0.6, nz],
+                                        yaw_rad: ryaw,
+                                        age: 0,
+                                        kind,
+                                    });
+                                }
+                            }
                         } else {
                             w.is_walking = false;
                             w.state_timer = 45;
@@ -817,8 +948,8 @@ impl WildOverworldController {
 
         self.prev_player_pos = Some(p_pos);
 
-        // 4. Emit Scene3DInstance descriptors
-        let mut instances = Vec::with_capacity(self.wilds.len());
+        // 4. Emit Scene3DInstance descriptors (active wilds + grass/flower rustle bursts)
+        let mut instances = Vec::with_capacity(self.wilds.len() + self.rustles.len());
         for w in &self.wilds {
             let model = Arc::clone(&w.model);
             let target_height =
@@ -857,6 +988,33 @@ impl WildOverworldController {
                 bob_y,
                 tilt_rad: 0.0,
                 shadow_radius,
+            });
+        }
+
+        // Advance and emit active tall-grass / flower rustle bursts
+        self.rustles.retain_mut(|b| {
+            b.age += 1;
+            b.age <= RUSTLE_TTL_FRAMES
+        });
+        for b in &self.rustles {
+            let slot = &mut self.rustle_models[(b.kind as usize).min(3)];
+            let model = Arc::clone(slot.get_or_insert_with(|| build_rustle_model(b.kind)));
+            let frac = (b.age as f32 / RUSTLE_TTL_FRAMES as f32).clamp(0.0, 1.0);
+            let scale = if frac < 0.35 {
+                0.55 + (frac / 0.35) * 0.65
+            } else {
+                (1.20 - ((frac - 0.35) / 0.65) * 0.95).max(0.15)
+            };
+            let bob_y = (frac * std::f32::consts::PI).sin() * 3.0;
+            let tilt_rad = (frac * std::f32::consts::TAU).sin() * 0.22;
+            instances.push(Scene3DInstance {
+                model,
+                world_pos: b.pos,
+                yaw_rad: b.yaw_rad + frac * 0.35,
+                scale,
+                bob_y,
+                tilt_rad,
+                shadow_radius: 0.0,
             });
         }
 
@@ -1012,6 +1170,7 @@ impl WildOverworldController {
                 offscreen_frames: 0,
                 lifetime_frames,
                 hop_phase: (id as f32) * 0.9,
+                rustle_cooldown: 0,
                 model,
                 animator,
             },
@@ -1149,7 +1308,8 @@ mod tests {
             last_insts = insts;
         }
         assert!(seen_toast);
-        assert_eq!(last_insts.len(), 3);
+        assert_eq!(ctrl.wilds.len(), 3);
+        assert!(last_insts.iter().filter(|i| i.shadow_radius > 0.0).count() == 3);
         for w in &ctrl.wilds {
             assert_eq!(w.species, 653);
             assert!(w.is_shiny);
@@ -1633,5 +1793,44 @@ mod tests {
         ctrl.spawn_cooldown = 999;
         ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert!(ctrl.wilds.is_empty());
+    }
+
+    #[test]
+    fn walking_wilds_emit_and_expire_grass_and_flower_rustles() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert!(rustle_kind_for_tile(3) == Some(0));
+        assert!(rustle_kind_for_tile(6) == Some(2));
+        assert_eq!(rustle_kind_for_tile(8), None); // Water does not emit grass rustles
+
+        ctrl.wilds[0].is_walking = true;
+        ctrl.wilds[0].rustle_cooldown = 0;
+        ctrl.wilds[0].target_pos = [
+            ctrl.wilds[0].world_pos[0] + 36.0,
+            ctrl.wilds[0].base_y,
+            ctrl.wilds[0].world_pos[2],
+        ];
+        ctrl.wilds[0].state_timer = 120;
+
+        let (insts, _, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        assert!(!ctrl.rustles.is_empty());
+        assert!(insts.iter().any(|i| i.shadow_radius == 0.0));
+
+        // Stop walking and advance past RUSTLE_TTL_FRAMES -> burst expires cleanly
+        ctrl.wilds[0].is_walking = false;
+        ctrl.wilds[0].state_timer = 999;
+        for _ in 0..=RUSTLE_TTL_FRAMES {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(ctrl.rustles.is_empty());
     }
 }
