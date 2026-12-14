@@ -946,6 +946,259 @@ fn classify_indoor_bm_model(model_id: u32) -> Option<&'static str> {
     }
 }
 
+fn classify_bch_material(mat_name: &str, is_indoor: bool, is_walkable_slot: bool) -> Option<(u8, u8)> {
+    let lower = mat_name.to_ascii_lowercase();
+    if [
+        "kage", "shadow", "hikari", "light", "mado", "window", "glass", "ray", "kaze",
+        "kokage", "dummy", "mirror", "fure", "smoke", "cloud",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        return None;
+    }
+
+    if is_indoor {
+        if !is_walkable_slot {
+            return None;
+        }
+        if lower.contains("mat01") || lower.contains("doormat") || lower.contains("genkan") {
+            Some((44, 90))
+        } else if lower.contains("room01_yuka01") || lower.contains("pokeball") {
+            Some((34, 85))
+        } else if lower.contains("comb_carpet") {
+            Some((39, 80))
+        } else if lower.contains("coma_carpet") {
+            Some((38, 80))
+        } else if lower.contains("carpet02") {
+            Some((39, 80))
+        } else if lower.contains("carpet01") {
+            Some((38, 80))
+        } else if lower.contains("carpet") || lower.contains("juutan") || lower.contains("velvet") {
+            Some((40, 75))
+        } else if lower.contains("kit_yuka") || lower.contains("entyuka") || lower.contains("kitchen") {
+            Some((37, 70))
+        } else if lower.contains("yukawaku") {
+            Some((46, 65))
+        } else if lower.contains("btq_floor") || lower.contains("salon") || lower.contains("marble") {
+            Some((36, 60))
+        } else if lower.contains("room01_yuka") {
+            Some((33, 60))
+        } else if lower.contains("d15_floor")
+            || lower.contains("factory")
+            || lower.contains("plant")
+            || lower.contains("steel")
+        {
+            Some((47, 60))
+        } else if lower.contains("d16_floor") || lower.contains("gym") {
+            Some((48, 60))
+        } else if lower.contains("c02r01") || lower.contains("lab") || lower.contains("kenkyu") {
+            Some((42, 60))
+        } else if lower.contains("cafe") || lower.contains("rest") || lower.contains("hotel") {
+            Some((43, 55))
+        } else if lower.contains("coma_yuka")
+            || lower.contains("flooring")
+            || lower.contains("wood")
+            || lower.contains("mokume")
+        {
+            Some((35, 50))
+        } else if lower.contains("d_com_yuka")
+            || lower.contains("yuka")
+            || lower.contains("floor")
+            || lower.contains("stone")
+        {
+            Some((41, 45))
+        } else {
+            None
+        }
+    } else if is_walkable_slot {
+        if lower.contains("hunsuiyuka") || lower.contains("plaza") || lower.contains("mosaic") {
+            Some((23, 80))
+        } else if lower.contains("isidatami")
+            || lower.contains("ishidatami")
+            || lower.contains("brick")
+            || lower.contains("pave")
+            || lower.contains("hodo")
+            || lower.contains("cobble")
+        {
+            Some((31, 70))
+        } else if lower.contains("michi") || lower.contains("dirt") || lower.contains("soil") || lower.contains("tsuchi") {
+            Some((32, 60))
+        } else if lower.contains("kusa") || lower.contains("grass") || lower.contains("shiba") || lower.contains("sibafu") || lower.contains("lawn") {
+            Some((27, 50))
+        } else {
+            None
+        }
+    } else if lower.contains("fence") || lower.contains("saku") {
+        Some((30, 80))
+    } else if lower.contains("jouheki")
+        || lower.contains("renga")
+        || lower.contains("wall")
+        || lower.contains("kabe")
+    {
+        Some((28, 75))
+    } else if lower.contains("bara")
+        || lower.contains("rose")
+        || lower.contains("ikegaki")
+        || lower.contains("hedge")
+    {
+        Some((29, 70))
+    } else if lower.contains("tree") || lower.contains("han_tree") {
+        Some((2, 40))
+    } else {
+        None
+    }
+}
+
+fn rasterize_bch_materials(
+    bch: &[u8],
+    grid: &mut [u8],
+    gw: usize,
+    gh: usize,
+    chunk_origin_x: usize,
+    chunk_origin_y: usize,
+    is_indoor: bool,
+) {
+    if bch.len() < 0x38 || !bch.starts_with(b"BCH\0") {
+        return;
+    }
+    let meshes = crate::pokexy_bch::extract_bch_meshes(bch);
+    if meshes.is_empty() {
+        return;
+    }
+
+    // Detect whether chunk meshes use centered (-360..+360) or positive (0..+720) tile coordinates
+    let mut score_centered = 0i32;
+    let mut score_origin = 0i32;
+    let mut has_neg = false;
+    for m in &meshes {
+        for p in &m.positions {
+            if p[0] < -18.0 || p[2] < -18.0 {
+                has_neg = true;
+            }
+            for (cand_off, score) in [(360.0f32, &mut score_centered), (0.0f32, &mut score_origin)] {
+                let tx = ((p[0] + cand_off) / 18.0).floor() as isize;
+                let tz = ((p[2] + cand_off) / 18.0).floor() as isize;
+                if (0..40).contains(&tx) && (0..40).contains(&tz) {
+                    let gx = chunk_origin_x + tx as usize;
+                    let gy = chunk_origin_y + tz as usize;
+                    if gx < gw && gy < gh && matches!(grid[gy * gw + gx], 1 | 20 | 23 | 25 | 26) {
+                        *score += 1;
+                    }
+                }
+            }
+        }
+    }
+    let coord_offset = if has_neg || score_centered >= score_origin {
+        360.0f32
+    } else {
+        0.0f32
+    };
+
+    let mut best = vec![(0u8, 0u8); 40 * 40]; // (priority, tile_id)
+    for m in &meshes {
+        let walk_cls = classify_bch_material(&m.material_tex_name, is_indoor, true);
+        let wall_cls = classify_bch_material(&m.material_tex_name, is_indoor, false);
+        if walk_cls.is_none() && wall_cls.is_none() {
+            continue;
+        }
+        for tri in m.indices.chunks_exact(3) {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                m.positions.get(tri[0] as usize),
+                m.positions.get(tri[1] as usize),
+                m.positions.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let ln = (nx * nx + ny * ny + nz * nz).sqrt();
+            if ln < 1e-3 || !ln.is_finite() {
+                continue;
+            }
+            let horiz = (ny / ln).abs() > 0.42;
+
+            let minx = p0[0].min(p1[0]).min(p2[0]);
+            let maxx = p0[0].max(p1[0]).max(p2[0]);
+            let minz = p0[2].min(p1[2]).min(p2[2]);
+            let maxz = p0[2].max(p1[2]).max(p2[2]);
+            let tx0 = (((minx + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let tx1 = (((maxx + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+            let tz0 = (((minz + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let tz1 = (((maxz + coord_offset - 0.01) / 18.0).floor() as isize).clamp(0, 39);
+
+            let cent_x = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cent_z = (p0[2] + p1[2] + p2[2]) / 3.0;
+            let ctx = (((cent_x + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+            let ctz = (((cent_z + coord_offset) / 18.0).floor() as isize).clamp(0, 39);
+
+            let (ax, az) = (p0[0], p0[2]);
+            let (bx, bz) = (p1[0], p1[2]);
+            let (cx_v, cz) = (p2[0], p2[2]);
+            let area2 = (bx - ax) * (cz - az) - (cx_v - ax) * (bz - az);
+
+            for tz in tz0..=tz1 {
+                for tx in tx0..=tx1 {
+                    let gx = chunk_origin_x + tx as usize;
+                    let gy = chunk_origin_y + tz as usize;
+                    if gx >= gw || gy >= gh {
+                        continue;
+                    }
+                    let slot = grid[gy * gw + gx];
+                    let cls = if slot == 1 && horiz {
+                        walk_cls
+                    } else if slot == 2 {
+                        wall_cls
+                    } else {
+                        None
+                    };
+                    let Some((tid, prio)) = cls else {
+                        continue;
+                    };
+
+                    let px = (tx as f32 + 0.5) * 18.0 - coord_offset;
+                    let pz = (tz as f32 + 0.5) * 18.0 - coord_offset;
+                    let hit = if tx == ctx && tz == ctz {
+                        true
+                    } else if area2.abs() > 1e-2 {
+                        let s0 = (bx - ax) * (pz - az) - (px - ax) * (bz - az);
+                        let s1 = (cx_v - bx) * (pz - bz) - (px - bx) * (cz - bz);
+                        let s2 = (ax - cx_v) * (pz - cz) - (px - cx_v) * (az - cz);
+                        let sign = area2.signum();
+                        let eps = area2.abs() * 0.14;
+                        s0 * sign >= -eps && s1 * sign >= -eps && s2 * sign >= -eps
+                    } else {
+                        false
+                    };
+                    if hit {
+                        let bidx = (tz as usize) * 40 + (tx as usize);
+                        if prio >= best[bidx].0 {
+                            best[bidx] = (prio, tid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for tz in 0..40usize {
+        for tx in 0..40usize {
+            let (prio, tid) = best[tz * 40 + tx];
+            if prio == 0 {
+                continue;
+            }
+            let gx = chunk_origin_x + tx;
+            let gy = chunk_origin_y + tz;
+            if gx < gw && gy < gh {
+                grid[gy * gw + gx] = tid;
+            }
+        }
+    }
+}
+
 /// Extracts a compact, tight-cropped `ZoneMapSnapshot` from X/Y GARC archives.
 pub fn extract_zone_map_from_garcs(
     zone_id: u16,
@@ -1170,6 +1423,17 @@ pub fn extract_zone_map_from_garcs_centered(
                     (cy - cy0) * 40,
                 );
             }
+            if let Some(bch) = gr.get(1) {
+                rasterize_bch_materials(
+                    bch,
+                    &mut grid,
+                    gw,
+                    gh,
+                    (cx - cx0) * 40,
+                    (cy - cy0) * 40,
+                    cur_is_indoor,
+                );
+            }
             if let Some(sub3) = gr.get(3) {
                 parse_gr_bm_placements(sub3, &mut bm_placements);
             }
@@ -1182,9 +1446,14 @@ pub fn extract_zone_map_from_garcs_centered(
             for x in 1..gw.saturating_sub(1) {
                 let idx = y * gw + x;
                 if grid[idx] == 18 && grid[idx - 1] == 21 && grid[idx + 1] == 21 {
-                    grid[idx - 1] = 1;
-                    grid[idx] = 1;
-                    grid[idx + 1] = 1;
+                    let under = if y + 1 < gh && matches!(grid[(y + 1) * gw + x], 1 | 23 | 27 | 31 | 32) {
+                        grid[(y + 1) * gw + x]
+                    } else {
+                        1
+                    };
+                    grid[idx - 1] = under;
+                    grid[idx] = under;
+                    grid[idx + 1] = under;
                     npcs.push(MapPoint {
                         x: (base_tile_x + x) as u16,
                         y: (base_tile_y + y) as u16,
@@ -1200,8 +1469,9 @@ pub fn extract_zone_map_from_garcs_centered(
     // Outdoor Lamp Post & Plaza Fountain detection (before 5-ring tree dilation)
     if !cur_is_indoor {
         let raw_grid = grid.clone();
-        let is_walkable_plaza = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24);
-        let is_walkable_cardinal = |v: u8| matches!(v, 1 | 20 | 23);
+        let is_walkable_plaza = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24 | 27 | 31 | 32);
+        let is_walkable_cardinal = |v: u8| matches!(v, 1 | 20 | 23 | 27 | 31 | 32);
+        let is_blocked_tile = |v: u8| matches!(v, 0 | 2 | 28 | 29 | 30);
         let mut visited = vec![false; gw * gh];
         let mut queue = Vec::new();
         let mut comp = Vec::new();
@@ -1210,7 +1480,7 @@ pub fn extract_zone_map_from_garcs_centered(
         for sy in 1..gh.saturating_sub(1) {
             for sx in 1..gw.saturating_sub(1) {
                 let start = sy * gw + sx;
-                if visited[start] || !matches!(raw_grid[start], 0 | 2) {
+                if visited[start] || !is_blocked_tile(raw_grid[start]) {
                     continue;
                 }
                 let n = raw_grid[(sy - 1) * gw + sx];
@@ -1257,7 +1527,7 @@ pub fn extract_zone_map_from_garcs_centered(
                     for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
                         let nidx = ny * gw + nx;
                         let nv = raw_grid[nidx];
-                        if matches!(nv, 0 | 2) {
+                        if is_blocked_tile(nv) {
                             if !visited[nidx] {
                                 visited[nidx] = true;
                                 queue.push((nx, ny));
@@ -1324,7 +1594,8 @@ pub fn extract_zone_map_from_garcs_centered(
 
     // Measure real footprints for outdoor enterable buildings & detect non-enterable town buildings
     if !cur_is_indoor {
-        let is_walkable_street = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24);
+        let is_walkable_street = |v: u8| matches!(v, 1 | 20 | 23 | 21 | 24 | 27 | 31 | 32);
+        let is_wall_tile = |v: u8| matches!(v, 2 | 28 | 29 | 30);
         let mut covered = vec![false; gw * gh];
         let mut bldg_meta: Vec<Option<(f32, f32, f32, f32, f32)>> = vec![None; warps.len()];
 
@@ -1387,7 +1658,7 @@ pub fn extract_zone_map_from_garcs_centered(
                 }
                 let v0 = grid[(y_wall as usize) * gw + (tx as usize)];
                 let v1 = grid[((y_wall - 1) as usize) * gw + (tx as usize)];
-                if !matches!(v0, 0 | 2 | 19) || !matches!(v1, 0 | 2 | 19) {
+                if !matches!(v0, 0 | 2 | 19 | 28 | 29 | 30) || !matches!(v1, 0 | 2 | 19 | 28 | 29 | 30) {
                     return false;
                 }
                 for yf in (y_wall + 1)..=(y_wall + 3) {
@@ -1441,7 +1712,7 @@ pub fn extract_zone_map_from_garcs_centered(
                 for gx in gx0..gx1 {
                     let idx = (gy as usize) * gw + (gx as usize);
                     covered[idx] = true;
-                    if matches!(grid[idx], 0 | 2) {
+                    if matches!(grid[idx], 0 | 2 | 28 | 29 | 30) {
                         grid[idx] = 19;
                     }
                 }
@@ -1453,11 +1724,11 @@ pub fn extract_zone_map_from_garcs_centered(
                 let scan_x1 = (gx1 + 1).min(gw as isize - 2) as usize;
                 for sx in scan_x0..=scan_x1 {
                     let idx = sy * gw + sx;
-                    if grid[idx] == 2 {
+                    if is_wall_tile(grid[idx]) {
                         let lw = grid[idx - 1];
                         let rw = grid[idx + 1];
                         let sw = grid[(sy + 1) * gw + sx];
-                        if !(lw == 2 && rw == 2)
+                        if !(is_wall_tile(lw) && is_wall_tile(rw))
                             && (is_walkable_street(sw) || is_walkable_street(lw) || is_walkable_street(rw))
                         {
                             covered[idx] = true;
@@ -1492,13 +1763,13 @@ pub fn extract_zone_map_from_garcs_centered(
                 while x < gw {
                     let is_run_col = |cx_loc: usize| -> bool {
                         let idx = y * gw + cx_loc;
-                        grid[idx] == 2
+                        is_wall_tile(grid[idx])
                             && !covered[idx]
-                            && matches!(grid[(y + 1) * gw + cx_loc], 1 | 20 | 23)
-                            && matches!(grid[(y - 1) * gw + cx_loc], 0 | 2)
+                            && is_walkable_street(grid[(y + 1) * gw + cx_loc])
+                            && (grid[(y - 1) * gw + cx_loc] == 0 || is_wall_tile(grid[(y - 1) * gw + cx_loc]))
                             && !covered[(y - 1) * gw + cx_loc]
-                            && matches!(grid[(y - 2) * gw + cx_loc], 0 | 2)
-                            && matches!(grid[(y - 3) * gw + cx_loc], 0 | 2)
+                            && (grid[(y - 2) * gw + cx_loc] == 0 || is_wall_tile(grid[(y - 2) * gw + cx_loc]))
+                            && (grid[(y - 3) * gw + cx_loc] == 0 || is_wall_tile(grid[(y - 3) * gw + cx_loc]))
                     };
                     if !is_run_col(x) {
                         x += 1;
@@ -1518,8 +1789,8 @@ pub fn extract_zone_map_from_garcs_centered(
 
                     let mut top_street_cols = 0usize;
                     for cx_loc in x0..=x1 {
-                        let has_top = (y >= 5 && matches!(grid[(y - 5) * gw + cx_loc], 1 | 20 | 23))
-                            || (y >= 6 && matches!(grid[(y - 6) * gw + cx_loc], 1 | 20 | 23));
+                        let has_top = (y >= 5 && is_walkable_street(grid[(y - 5) * gw + cx_loc]))
+                            || (y >= 6 && is_walkable_street(grid[(y - 6) * gw + cx_loc]));
                         if has_top {
                             top_street_cols += 1;
                         }
@@ -1558,7 +1829,7 @@ pub fn extract_zone_map_from_garcs_centered(
                             for gx in sx0..=sx1 {
                                 let idx = gy * gw + gx;
                                 covered[idx] = true;
-                                if matches!(grid[idx], 0 | 2) {
+                                if matches!(grid[idx], 0 | 2 | 28 | 29 | 30) {
                                     grid[idx] = 19;
                                 }
                             }
@@ -1594,9 +1865,29 @@ pub fn extract_zone_map_from_garcs_centered(
                 && ty >= base_tile_y as isize
                 && ty < (base_tile_y + gh) as isize
             {
+                let rx = bx.round().max(0.0) as u16;
+                let ry = bz.round().max(0.0) as u16;
+                if fkind == "Furn:HealCounter" {
+                    let gx0 = (tx - base_tile_x as isize - 2).max(0) as usize;
+                    let gx1 = (tx - base_tile_x as isize + 2).min(gw as isize - 1) as usize;
+                    let gy0 = (ty - base_tile_y as isize - 1).max(0) as usize;
+                    let gy1 = (ty - base_tile_y as isize + 1).min(gh as isize - 1) as usize;
+                    for gy in gy0..=gy1 {
+                        for gx in gx0..=gx1 {
+                            if grid[gy * gw + gx] == 25 {
+                                grid[gy * gw + gx] = 33;
+                            }
+                        }
+                    }
+                    let med_x = (tx - base_tile_x as isize).clamp(0, gw as isize - 1) as usize;
+                    let med_y = (ty - base_tile_y as isize + 4).clamp(0, gh as isize - 1) as usize;
+                    if !grid.contains(&34) && matches!(grid[med_y * gw + med_x], 1 | 33 | 41) {
+                        grid[med_y * gw + med_x] = 34;
+                    }
+                }
                 npcs.push(MapPoint {
-                    x: bx.round().max(0.0) as u16,
-                    y: bz.round().max(0.0) as u16,
+                    x: rx,
+                    y: ry,
                     script: 0,
                     model: mid as u16,
                     kind: fkind,
@@ -2201,5 +2492,24 @@ mod tests {
         assert_eq!(zone_facility_suffix(&zd), Some("Hotel"));
         zd[2..4].copy_from_slice(&111u16.to_le_bytes()); // House
         assert_eq!(zone_facility_suffix(&zd), Some("House"));
+
+        // Outdoor BCH material classifications
+        assert_eq!(classify_bch_material("c01_isidatami01", false, true), Some((31, 70)));
+        assert_eq!(classify_bch_material("r02_michi01", false, true), Some((32, 60)));
+        assert_eq!(classify_bch_material("kusa01", false, true), Some((27, 50)));
+        assert_eq!(classify_bch_material("c01_jouheki01", false, false), Some((28, 75)));
+        assert_eq!(classify_bch_material("c01_bara01", false, false), Some((29, 70)));
+        assert_eq!(classify_bch_material("c_fence1", false, false), Some((30, 80)));
+
+        // Indoor BCH material classifications
+        assert_eq!(classify_bch_material("room01_yuka", true, true), Some((33, 60)));
+        assert_eq!(classify_bch_material("room01_yuka01", true, true), Some((34, 85)));
+        assert_eq!(classify_bch_material("coma_yuka01", true, true), Some((35, 50)));
+        assert_eq!(classify_bch_material("c01_btq_floor_00", true, true), Some((36, 60)));
+        assert_eq!(classify_bch_material("com_kit_yuka01", true, true), Some((37, 70)));
+        assert_eq!(classify_bch_material("coma_carpet01", true, true), Some((38, 80)));
+        assert_eq!(classify_bch_material("comb_carpet01", true, true), Some((39, 80)));
+        assert_eq!(classify_bch_material("coma_mat01", true, true), Some((44, 90)));
+        assert_eq!(classify_bch_material("c01_kage", false, true), None);
     }
 }
