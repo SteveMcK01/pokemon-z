@@ -115,6 +115,7 @@ pub struct LivePlayerBattler {
 pub struct LiveBagSnapshot {
     pub valid: bool,
     pub in_battle: bool,
+    pub select_items: [u16; 4],
     pub items: Vec<LiveBagItem>,
     pub medicine: Vec<LiveBagItem>,
     pub tmhm: Vec<LiveBagItem>,
@@ -133,6 +134,7 @@ enum MenuRamCommand {
     UseBagItem { pouch: u8, item_id: u16, party_slot: usize },
     SetPartyHeldItem { party_slot: usize, item_id: u16 },
     PinBagItem { pouch: u8, item_id: u16 },
+    SetRegisteredKeyItem { item_id: u16, register: bool },
     SortBagPouch { pouch: u8 },
     SetGameConfig { raw: u32 },
 }
@@ -224,6 +226,13 @@ fn grant_skateboard_in_ram(mem: &mut zakuro_core::memory::Memory, delta: i32) ->
     if added {
         mem.write_bytes(addr, &buf);
     }
+    let owned_bike_id = if added || key_items_has_item(mem, delta, ITEM_BICYCLE_GREEN) == Some(true) {
+        ITEM_BICYCLE_GREEN
+    } else {
+        ITEM_BICYCLE_YELLOW
+    };
+    let _ = write_live_select_item(mem, delta, owned_bike_id, true);
+    refresh_bag_snapshot(mem, false);
     Ok(added)
 }
 
@@ -448,6 +457,81 @@ pub fn key_items_has_item(
         }
     }
     Some(false)
+}
+
+/// Pure helper updating XY's 4-slot `ItemInfo6.SelectItems` (`Y`-button) registration table.
+pub fn set_select_item_slot(slots: &mut [u16; 4], item_id: u16, register: bool) -> bool {
+    if item_id == 0 {
+        return false;
+    }
+    if register {
+        if slots.contains(&item_id) {
+            return true;
+        }
+        if let Some(empty) = slots.iter_mut().find(|s| **s == 0) {
+            *empty = item_id;
+            return true;
+        }
+        *slots = [item_id, slots[0], slots[1], slots[2]];
+        return true;
+    }
+    let mut kept = [0u16; 4];
+    let mut out_idx = 0usize;
+    let mut removed = false;
+    for &id in slots.iter() {
+        if id == item_id {
+            removed = true;
+        } else if id != 0 && out_idx < 4 {
+            kept[out_idx] = id;
+            out_idx += 1;
+        }
+    }
+    if removed {
+        *slots = kept;
+    }
+    removed
+}
+
+pub fn read_live_select_items(mem: &mut zakuro_core::memory::Memory, delta: i32) -> [u16; 4] {
+    let Some(select_addr) = find_live_item_info_select_addr(mem, delta) else {
+        return [0u16; 4];
+    };
+    let mut raw = [0u8; 8];
+    mem.read_bytes(select_addr, &mut raw);
+    [
+        u16::from_le_bytes([raw[0], raw[1]]),
+        u16::from_le_bytes([raw[2], raw[3]]),
+        u16::from_le_bytes([raw[4], raw[5]]),
+        u16::from_le_bytes([raw[6], raw[7]]),
+    ]
+}
+
+fn write_live_select_item(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    item_id: u16,
+    register: bool,
+) -> Option<[u16; 4]> {
+    let select_addr = find_live_item_info_select_addr(mem, delta)?;
+    let mut raw = [0u8; 8];
+    mem.read_bytes(select_addr, &mut raw);
+    let mut slots = [
+        u16::from_le_bytes([raw[0], raw[1]]),
+        u16::from_le_bytes([raw[2], raw[3]]),
+        u16::from_le_bytes([raw[4], raw[5]]),
+        u16::from_le_bytes([raw[6], raw[7]]),
+    ];
+    let changed = set_select_item_slot(&mut slots, item_id, register);
+    if !changed {
+        return Some(slots);
+    }
+    let mut out = [0u8; 8];
+    for (i, id) in slots.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&id.to_le_bytes());
+    }
+    mem.write_bytes(select_addr, &out);
+    crate::pokexy_field::cancel_y_item_borrow();
+    Some(slots)
 }
 
 pub fn live_player_pose() -> Option<SituationPose> {
@@ -774,6 +858,7 @@ pub fn live_bag_json() -> String {
     serde_json::json!({
         "valid": false,
         "in_battle": false,
+        "select_items": [0, 0, 0, 0],
         "items": [],
         "medicine": [],
         "tmhm": [],
@@ -813,6 +898,11 @@ pub fn request_set_held_item(party_slot: usize, item_id: u16) {
 pub fn request_pin_bag_item(pouch: u8, item_id: u16) {
     *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(MenuRamCommand::PinBagItem { pouch, item_id });
+}
+
+pub fn request_set_registered_key_item(item_id: u16, register: bool) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::SetRegisteredKeyItem { item_id, register });
 }
 
 pub fn request_sort_bag_pouch(pouch: u8) {
@@ -2009,8 +2099,8 @@ impl LiveZoneTracker {
         }
         if PENDING_GRANT_SKATEBOARD.swap(false, Ordering::AcqRel) {
             toast = Some(match grant_skateboard_in_ram(mem, delta) {
-                Ok(true) => "Added Skateboard to Key Items! Check Bag -> Key Items.".to_owned(),
-                Ok(false) => "Skateboard is already in your Key Items pocket!".to_owned(),
+                Ok(true) => "Added & registered Skateboard to Y! Press Y outdoors or check Bag -> Key Items.".to_owned(),
+                Ok(false) => "Skateboard ready & registered to Y button! Press Y outdoors.".to_owned(),
                 Err(e) => format!("Skateboard cheat skipped: {e}"),
             });
             force_refresh = true;
@@ -2429,6 +2519,7 @@ fn refresh_bag_snapshot(mem: &mut zakuro_core::memory::Memory, in_battle: bool) 
     let snap = LiveBagSnapshot {
         valid,
         in_battle,
+        select_items: read_live_select_items(mem, delta),
         items: items.unwrap_or_default(),
         medicine: read_pouch_from_ram(mem, MEDICINE_POUCH_ADDR, delta, MEDICINE_POUCH_SLOTS)
             .unwrap_or_default(),
@@ -2845,6 +2936,27 @@ pub fn process_menu_commands(
             refresh_bag_snapshot(mem, in_battle);
             Some("Registered item to top of pocket".to_owned())
         }
+        MenuRamCommand::SetRegisteredKeyItem { item_id, register } => {
+            if in_battle {
+                return Some("Cannot register Key Items during battle".to_owned());
+            }
+            if register && key_items_has_item(mem, delta, item_id) == Some(false) {
+                return Some("Key item not found in Bag".to_owned());
+            }
+            if write_live_select_item(mem, delta, item_id, register).is_some() {
+                refresh_bag_snapshot(mem, in_battle);
+                Some(
+                    if register {
+                        "Registered Key Item to Y button"
+                    } else {
+                        "Unregistered Key Item from Y button"
+                    }
+                    .to_owned(),
+                )
+            } else {
+                Some("Y-button registration RAM not ready yet".to_owned())
+            }
+        }
         MenuRamCommand::SortBagPouch { pouch } => {
             if in_battle {
                 return Some("Cannot sort Bag during battle".to_owned());
@@ -3003,6 +3115,31 @@ mod tests {
             grant_key_item_in_pouch(&mut raw, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn select_item_slot_helper_registers_shifts_and_compacts() {
+        let mut slots = [0u16; 4];
+        assert!(!set_select_item_slot(&mut slots, 0, true));
+        assert!(set_select_item_slot(&mut slots, ITEM_BICYCLE_GREEN, true));
+        assert_eq!(slots, [ITEM_BICYCLE_GREEN, 0, 0, 0]);
+
+        // Duplicate registration is idempotent
+        assert!(set_select_item_slot(&mut slots, ITEM_BICYCLE_GREEN, true));
+        assert_eq!(slots, [ITEM_BICYCLE_GREEN, 0, 0, 0]);
+
+        // Fill remaining slots and verify 5th item shifts oldest down
+        assert!(set_select_item_slot(&mut slots, 442, true));
+        assert!(set_select_item_slot(&mut slots, 471, true));
+        assert!(set_select_item_slot(&mut slots, 445, true));
+        assert_eq!(slots, [ITEM_BICYCLE_GREEN, 442, 471, 445]);
+        assert!(set_select_item_slot(&mut slots, 714, true));
+        assert_eq!(slots, [714, ITEM_BICYCLE_GREEN, 442, 471]);
+
+        // Unregister compacts remaining entries cleanly
+        assert!(set_select_item_slot(&mut slots, 442, false));
+        assert_eq!(slots, [714, ITEM_BICYCLE_GREEN, 471, 0]);
+        assert!(!set_select_item_slot(&mut slots, 442, false));
     }
 
     struct MockRam(Vec<(u32, Vec<u8>)>);

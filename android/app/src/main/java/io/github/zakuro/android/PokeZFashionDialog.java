@@ -989,7 +989,7 @@ final class PokeZFashionDialog {
             cheatBtn.setOnClickListener(v -> {
                 nativeGrantSkateboardLive();
                 Toast.makeText(activity,
-                        "Skateboard requested! Close menu & check Bag -> Key Items.",
+                        "Skateboard granted & registered to Y! Press Y outdoors or use it from Bag → Key Items.",
                         Toast.LENGTH_LONG).show();
             });
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, dp(38));

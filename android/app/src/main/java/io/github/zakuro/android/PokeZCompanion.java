@@ -105,6 +105,8 @@ final class PokeZCompanion {
     static native void nativeUseBagItem(int pouchIdx, int itemId, int partySlot);
     static native void nativeSetPartyHeldItem(int partySlot, int itemId);
     static native void nativePinBagItem(int pouchIdx, int itemId);
+    static native void nativeSetKeyItemRegistered(int itemId, boolean register);
+    static native void nativeUseKeyItem(int itemId);
     static native void nativeSortBagPouch(int pouchIdx);
     static native void nativeSetLiveGameConfig(int rawBits);
     static native void nativeSetLiveAudioMute(boolean muted);
@@ -1474,6 +1476,25 @@ final class PokeZCompanion {
                 cfg.fastMovement, true, v -> { cfg.fastMovement = v; saveQolConfig(cfg); });
         qolSwitchRow(qolCard, "3D Skateboard", "Replaces Bicycle & cycling text with a Skateboard (Restart to apply)",
                 cfg.skateboardMode, true, v -> { cfg.skateboardMode = v; saveQolConfig(cfg); });
+        if (gameRunning) {
+            Button cheatBtn = new Button(activity);
+            cheatBtn.setText("Give Skateboard Now (Test Cheat)");
+            cheatBtn.setAllCaps(false);
+            cheatBtn.setTextSize(12.5f);
+            cheatBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            cheatBtn.setTextColor(0xffffffff);
+            cheatBtn.setMinimumHeight(dp(40));
+            cheatBtn.setBackground(PokeZTheme.glossButton(activity, 0xff854d0e, 0xff713f12, 0xfffacc15, 9));
+            cheatBtn.setOnClickListener(v -> {
+                PokeZFashionDialog.nativeGrantSkateboardLive();
+                Toast.makeText(activity,
+                        "Skateboard granted & registered to Y! Press Y outdoors or use it from Bag → Key Items.",
+                        Toast.LENGTH_LONG).show();
+            });
+            LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(-1, -2);
+            skLp.topMargin = dp(8);
+            qolCard.addView(cheatBtn, skLp);
+        }
 
         // 3. Trainer & Wardrobe Customization Card
         LinearLayout trainerCard = qolSectionCard(

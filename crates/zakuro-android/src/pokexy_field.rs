@@ -157,6 +157,8 @@ static PENDING_BATTLE_ITEM: AtomicU64 = AtomicU64::new(0);
 static PENDING_BATTLE_MOVE_TARGET: AtomicU32 = AtomicU32::new(0);
 static PENDING_UI_ACTION: AtomicU32 = AtomicU32::new(0);
 static PENDING_BOTTOM_TAP_XY: AtomicU32 = AtomicU32::new(0);
+static PENDING_USE_KEY_ITEM: AtomicU16 = AtomicU16::new(0);
+static CANCEL_Y_BORROW: AtomicBool = AtomicBool::new(false);
 static TOWN_MAP_FLY_MODE: AtomicBool = AtomicBool::new(false);
 
 // Eidos Single-Screen UI action codes (mirrored in PokeZHudOverlay.java):
@@ -223,6 +225,14 @@ pub fn request_ui_action_if_idle(action_code: u32) {
 pub fn request_bottom_touch_tap(x: u16, y: u16) {
     let packed = 0x8000_0000 | ((x as u32) << 16) | (y as u32);
     PENDING_BOTTOM_TAP_XY.store(packed, Ordering::Release);
+}
+
+pub fn request_use_key_item(item_id: u16) {
+    PENDING_USE_KEY_ITEM.store(item_id, Ordering::Release);
+}
+
+pub fn cancel_y_item_borrow() {
+    CANCEL_Y_BORROW.store(true, Ordering::Release);
 }
 
 pub fn active_borrow_summary() -> Option<ActiveFieldBorrowSummary> {
@@ -480,6 +490,7 @@ pub fn build_y_key_item_macro(was_x_open: bool) -> Vec<MacroStep> {
 
 struct ActiveYItemBorrow {
     select_addr: u32,
+    item_id: u16,
     orig_select: [u16; 4],
     frames_remaining: u16,
 }
@@ -517,6 +528,8 @@ impl FieldAndBattleController {
         crate::one_screen::set_profile_app_active(false);
         PENDING_UI_ACTION.store(0, Ordering::Release);
         PENDING_BOTTOM_TAP_XY.store(0, Ordering::Release);
+        PENDING_USE_KEY_ITEM.store(0, Ordering::Release);
+        CANCEL_Y_BORROW.store(false, Ordering::Release);
         TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
         publish_borrow_summary(None);
     }
@@ -542,6 +555,62 @@ impl FieldAndBattleController {
             }
             mem.write_bytes(borrow.select_addr, &raw);
         }
+    }
+
+    fn trigger_key_item_via_y(&mut self, mem: &mut Memory, item_id: u16) -> Option<String> {
+        let delta = live_ram_delta();
+        if key_items_has_item(mem, delta, item_id) == Some(false) {
+            return Some(if item_id == ITEM_TOWN_MAP {
+                "Town Map not found in Key Items".to_owned()
+            } else {
+                "Key item not found in Bag".to_owned()
+            });
+        }
+        self.restore_y_item_borrow(mem);
+        CANCEL_Y_BORROW.store(false, Ordering::Release);
+        let Some(select_addr) = find_live_item_info_select_addr(mem, delta) else {
+            log::warn!(
+                "ItemInfo6.SelectItems scan failed (delta=0x{:X}); cannot auto-press Y for item {}",
+                delta,
+                item_id
+            );
+            return Some(if item_id == ITEM_TOWN_MAP {
+                "Register Town Map to Y in Bag to open".to_owned()
+            } else {
+                "Register item to Y in Bag to use".to_owned()
+            });
+        };
+        let mut orig_raw = [0u8; 8];
+        mem.read_bytes(select_addr, &mut orig_raw);
+        let orig_select = [
+            u16::from_le_bytes([orig_raw[0], orig_raw[1]]),
+            u16::from_le_bytes([orig_raw[2], orig_raw[3]]),
+            u16::from_le_bytes([orig_raw[4], orig_raw[5]]),
+            u16::from_le_bytes([orig_raw[6], orig_raw[7]]),
+        ];
+        let mut patched = [0u8; 8];
+        patched[0..2].copy_from_slice(&item_id.to_le_bytes());
+        mem.write_bytes(select_addr, &patched);
+
+        self.active_y_borrow = Some(ActiveYItemBorrow {
+            select_addr,
+            item_id,
+            orig_select,
+            frames_remaining: 75,
+        });
+
+        let was_x_open = crate::one_screen::is_x_menu_open_live();
+        if item_id == ITEM_TOWN_MAP {
+            TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
+        }
+        crate::one_screen::request_x_menu_open(false);
+        self.macro_queue.clear();
+        self.macro_queue.extend(build_y_key_item_macro(was_x_open));
+        Some(match item_id {
+            450 | 713 => "Equipping Skateboard…".to_owned(),
+            ITEM_TOWN_MAP => "Opening Kalos Town Map…".to_owned(),
+            _ => "Using Key Item…".to_owned(),
+        })
     }
 
     /// Restores any temporarily borrowed field move back into live party RAM (and `BtlPoke` if
@@ -641,11 +710,14 @@ impl FieldAndBattleController {
             }
         }
 
+        if CANCEL_Y_BORROW.swap(false, Ordering::AcqRel) {
+            self.active_y_borrow = None;
+        }
         if let Some(yb) = self.active_y_borrow.as_mut() {
             yb.frames_remaining = yb.frames_remaining.saturating_sub(1);
             let expired = yb.frames_remaining == 0;
             let map_open = (live_cro_flags() & CRO_FLAG_TOWN_MAP) != 0;
-            if in_battle || map_open || expired {
+            if in_battle || (yb.item_id == ITEM_TOWN_MAP && map_open) || expired {
                 self.restore_y_item_borrow(mem);
             }
         }
@@ -792,6 +864,15 @@ impl FieldAndBattleController {
                         toast = Some("No eligible party Pokémon for field move".to_owned());
                     }
                 }
+            }
+        }
+
+        let req_key_item = PENDING_USE_KEY_ITEM.swap(0, Ordering::AcqRel);
+        if req_key_item != 0 {
+            if in_battle {
+                toast = Some("Key items can only be used in the overworld".to_owned());
+            } else {
+                toast = self.trigger_key_item_via_y(mem, req_key_item);
             }
         }
 
@@ -1459,44 +1540,7 @@ impl FieldAndBattleController {
                     }
                 }
                 52 if !in_battle => {
-                    let delta = live_ram_delta();
-                    if key_items_has_item(mem, delta, ITEM_TOWN_MAP) == Some(false) {
-                        toast = Some("Town Map not found in Key Items".to_owned());
-                    } else {
-                        self.restore_y_item_borrow(mem);
-                        if let Some(select_addr) = find_live_item_info_select_addr(mem, delta) {
-                            let mut orig_raw = [0u8; 8];
-                            mem.read_bytes(select_addr, &mut orig_raw);
-                            let orig_select = [
-                                u16::from_le_bytes([orig_raw[0], orig_raw[1]]),
-                                u16::from_le_bytes([orig_raw[2], orig_raw[3]]),
-                                u16::from_le_bytes([orig_raw[4], orig_raw[5]]),
-                                u16::from_le_bytes([orig_raw[6], orig_raw[7]]),
-                            ];
-                            let mut patched = [0u8; 8];
-                            patched[0..2].copy_from_slice(&ITEM_TOWN_MAP.to_le_bytes());
-                            mem.write_bytes(select_addr, &patched);
-
-                            self.active_y_borrow = Some(ActiveYItemBorrow {
-                                select_addr,
-                                orig_select,
-                                frames_remaining: 120,
-                            });
-
-                            let was_x_open = crate::one_screen::is_x_menu_open_live();
-                            TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
-                            crate::one_screen::request_x_menu_open(false);
-                            self.macro_queue.clear();
-                            self.macro_queue.extend(build_y_key_item_macro(was_x_open));
-                            toast = Some("Opening Kalos Town Map…".to_owned());
-                        } else {
-                            log::warn!(
-                                "ItemInfo6.SelectItems scan failed (delta=0x{:X}); cannot auto-press Y for Town Map",
-                                delta
-                            );
-                            toast = Some("Register Town Map to Y in Bag to open".to_owned());
-                        }
-                    }
+                    toast = self.trigger_key_item_via_y(mem, ITEM_TOWN_MAP);
                 }
                 _ => {}
             }

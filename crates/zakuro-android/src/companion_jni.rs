@@ -550,6 +550,33 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePinBag
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSetKeyItemRegistered(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    item_id: jint,
+    register: jboolean,
+) {
+    if let Ok(id) = u16::try_from(item_id) {
+        if id > 0 {
+            pokexy_live::request_set_registered_key_item(id, register != 0);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUseKeyItem(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    item_id: jint,
+) {
+    if let Ok(id) = u16::try_from(item_id) {
+        if id > 0 {
+            pokexy_field::request_use_key_item(id);
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSortBagPouch(
     _: JNIEnv<'_>,
     _: JObject<'_>,

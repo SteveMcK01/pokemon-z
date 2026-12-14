@@ -670,6 +670,7 @@ final class PokeZMenuHub {
         dexRoot = dex;
         saveSummary = sav;
         liveBagObj = bag;
+        syncRegisteredKeyItemsFromBag(bag);
         livePcBoxObj = pc;
 
         speciesById.clear();
@@ -807,11 +808,31 @@ final class PokeZMenuHub {
             }
             try {
                 liveBagObj = new JSONObject(PokeZCompanion.nativeLiveBagJson());
+                syncRegisteredKeyItemsFromBag(liveBagObj);
             } catch (Exception ignored) {
             }
             updateSubtitle();
             renderTab();
         }, delayMs);
+    }
+
+    private void syncRegisteredKeyItemsFromBag(JSONObject bag) {
+        if (bag == null || !bag.optBoolean("valid") || !bag.has("select_items")) return;
+        JSONArray keyItems = bag.optJSONArray("key_items");
+        if (keyItems != null) {
+            for (int i = 0; i < keyItems.length(); i++) {
+                JSONObject it = keyItems.optJSONObject(i);
+                if (it != null) registeredItems.remove(it.optInt("id"));
+            }
+        }
+        JSONArray sel = bag.optJSONArray("select_items");
+        if (sel != null) {
+            for (int i = 0; i < sel.length(); i++) {
+                int sid = sel.optInt(i);
+                if (sid > 0) registeredItems.add(sid);
+            }
+        }
+        saveRegisteredItems();
     }
 
     private void pollBagAsync(int attempt) {
@@ -820,6 +841,7 @@ final class PokeZMenuHub {
             try {
                 JSONObject b = new JSONObject(PokeZCompanion.nativeLiveBagJson());
                 liveBagObj = b;
+                syncRegisteredKeyItemsFromBag(b);
                 if (activeTab == 2) renderTab();
                 if (!b.optBoolean("valid") && attempt < 5) pollBagAsync(attempt + 1);
             } catch (Exception ignored) {
@@ -870,6 +892,11 @@ final class PokeZMenuHub {
 
     private static boolean isPokeballId(int id) {
         return (id >= 1 && id <= 16) || (id >= 492 && id <= 500) || id == 576;
+    }
+
+    private static boolean isUsableKeyItem(int id) {
+        return id == 431 || id == 442 || id == 445 || id == 446 || id == 447
+                || id == 450 || id == 465 || id == 471 || id == 713 || id == 714;
     }
 
     private static int fieldMoveIdForItem(int itemId) {
@@ -2263,6 +2290,10 @@ final class PokeZMenuHub {
                     if (selectedId == 442) {
                         dismissWithoutCallback();
                         callbacks.onClassic3dsAction(52);
+                    } else if (isUsableKeyItem(selectedId)) {
+                        PokeZCompanion.nativeUseKeyItem(selectedId);
+                        dismissWithoutCallback();
+                        callbacks.onClassic3dsAction(0);
                     } else {
                         Toast.makeText(activity, itemName(selectedId) + " is active in your Satchel", Toast.LENGTH_SHORT).show();
                     }
@@ -2301,7 +2332,19 @@ final class PokeZMenuHub {
                     isRegistered ? 0xffdbeafe : 0xffe2eaf4,
                     isRegistered ? 0xff3b82f6 : 0xff94a3b8, 10));
             regBtn.setOnClickListener(v -> {
-                if (isRegistered) {
+                if (bagPocket == 5) {
+                    if (isRegistered) {
+                        registeredItems.remove(selectedId);
+                        PokeZCompanion.nativeSetKeyItemRegistered(selectedId, false);
+                        Toast.makeText(activity, "Unregistered " + itemName(selectedId) + " from Y", Toast.LENGTH_SHORT).show();
+                        pollBagAsync(0);
+                    } else {
+                        registeredItems.add(selectedId);
+                        PokeZCompanion.nativeSetKeyItemRegistered(selectedId, true);
+                        Toast.makeText(activity, "Registered " + itemName(selectedId) + " to Y button", Toast.LENGTH_SHORT).show();
+                        pollBagAsync(0);
+                    }
+                } else if (isRegistered) {
                     registeredItems.remove(selectedId);
                     Toast.makeText(activity, "Unregistered " + itemName(selectedId), Toast.LENGTH_SHORT).show();
                 } else {
