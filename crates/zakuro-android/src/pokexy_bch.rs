@@ -1773,16 +1773,16 @@ fn build_skateboard_geometry(
     let span_y = (max[1] - min[1]).max(0.05);
     let span_z = (max[2] - min[2]).max(0.05);
 
-    let board_len = if along_z { span_z } else { span_x } * 0.94;
-    let board_wid = (board_len * 0.31).min(if along_z { span_x } else { span_z } * 0.90);
+    let board_len = if along_z { span_z } else { span_x } * 0.90;
+    let board_wid = (board_len * 0.24).min(if along_z { span_x } else { span_z } * 0.85);
     let half_w = board_wid * 0.5;
 
     let ground_y = min[1];
-    let wheel_r = (span_y * 0.088).clamp(0.022 * board_len, 0.068 * board_len);
+    let wheel_r = (span_y * 0.056).clamp(0.022 * board_len, 0.052 * board_len);
     let wheel_w = wheel_r * 0.78;
-    let truck_h = wheel_r * 1.15;
-    let deck_bot = ground_y + wheel_r * 2.0 + truck_h * 0.45;
-    let deck_thk = (wheel_r * 0.44).max(0.008 * board_len);
+    let truck_h = wheel_r * 1.00;
+    let deck_bot = ground_y + wheel_r * 2.0 + truck_h * 0.35;
+    let deck_thk = (wheel_r * 0.38).max(0.008 * board_len);
     let deck_top = deck_bot + deck_thk;
     let kick_lift = wheel_r * 1.25;
 
@@ -2447,57 +2447,58 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
 
     // Slot 7: Skateboard Idle / Stopped — Pose 8 / Frame 4B (24 frames)
     // Negative Waist.Rx places Left hip forward (+Z) and Right hip back (-Z) for Regular stance.
+    // Deck top is ~2.70 with 1.57 ankle offset -> 4.35 sits flush on deck; pavement is 1.60.
     let mut t7 = make_tracks();
-    set_const(&mut t7, Some(waist), 0, -0.35);
-    set_lin(&mut t7, Some(waist), 1, vec![(0, 13.75), (12, 13.55), (24, 13.75)]);
+    set_const(&mut t7, Some(waist), 0, -1.20);
+    set_lin(&mut t7, Some(waist), 1, vec![(0, 12.95), (12, 12.78), (24, 12.95)]);
     set_const(&mut t7, Some(waist), 2, -0.10);
-    set_const(&mut t7, Some(waist), 3, -0.26);
+    set_const(&mut t7, Some(waist), 3, -0.35);
     set_const(&mut t7, Some(waist), 4, -0.04);
     set_const(&mut t7, Some(waist), 5, std::f32::consts::FRAC_PI_2);
-    set_const(&mut t7, spine1, 3, 0.06);
-    set_const(&mut t7, spine2, 3, 0.08);
-    set_const(&mut t7, neck, 3, 0.06);
-    set_const(&mut t7, head, 3, 0.06);
+    set_const(&mut t7, spine1, 3, 0.05);
+    set_const(&mut t7, spine2, 3, 0.06);
+    set_const(&mut t7, neck, 3, 0.12);
+    set_const(&mut t7, head, 3, 0.12);
     set_const(&mut t7, lthigh, 3, 0.0);
-    set_const(&mut t7, lthigh, 4, -0.28);
+    set_const(&mut t7, lthigh, 4, -0.40);
     set_const(&mut t7, lthigh, 5, -0.04);
     set_const(&mut t7, rthigh, 3, 0.0);
-    set_const(&mut t7, rthigh, 4, 0.08);
+    set_const(&mut t7, rthigh, 4, 0.06);
     set_const(&mut t7, rthigh, 5, 0.06);
-    set_const(&mut t7, Some(lfoot), 0, 0.35);
-    set_const(&mut t7, Some(lfoot), 1, 3.95);
-    set_const(&mut t7, Some(lfoot), 2, 1.85);
-    set_foot_const(&mut t7, lfoot, -0.18, -0.97);
-    set_const(&mut t7, Some(rfoot), 0, -2.50);
-    set_const(&mut t7, Some(rfoot), 1, 1.62);
-    set_const(&mut t7, Some(rfoot), 2, -2.15);
-    set_foot_const(&mut t7, rfoot, -0.35, -0.97);
-    set_const(&mut t7, l_arm, 3, -0.05);
+    set_const(&mut t7, Some(lfoot), 0, 0.25);
+    set_const(&mut t7, Some(lfoot), 1, 4.35);
+    set_const(&mut t7, Some(lfoot), 2, 2.35);
+    set_foot_const(&mut t7, lfoot, -0.22, -0.97);
+    set_const(&mut t7, Some(rfoot), 0, -4.05);
+    set_const(&mut t7, Some(rfoot), 1, 1.60);
+    set_const(&mut t7, Some(rfoot), 2, -1.75);
+    set_foot_const(&mut t7, rfoot, -0.30, -0.97);
+    set_const(&mut t7, l_arm, 3, -0.04);
     set_const(&mut t7, l_arm, 4, 0.28);
-    set_lin(&mut t7, l_arm, 5, vec![(0, -0.76), (12, -0.80), (24, -0.76)]);
+    set_lin(&mut t7, l_arm, 5, vec![(0, -0.78), (12, -0.82), (24, -0.78)]);
     set_const(&mut t7, l_forearm, 4, -0.26);
-    set_const(&mut t7, r_arm, 3, 0.12);
+    set_const(&mut t7, r_arm, 3, 0.10);
     set_const(&mut t7, r_arm, 4, 0.28);
-    set_lin(&mut t7, r_arm, 5, vec![(0, 0.46), (12, 0.50), (24, 0.46)]);
-    set_const(&mut t7, r_forearm, 4, -0.34);
+    set_lin(&mut t7, r_arm, 5, vec![(0, 0.48), (12, 0.52), (24, 0.48)]);
+    set_const(&mut t7, r_forearm, 4, -0.32);
     let m7 = encode_gf1_motion(bones_count, 24, &t7);
 
-    // Slot 8: Composite Kick-Push (0..24) -> Cruise & Gentle Carve (28..94) -> Recovery (94..108)
+    // Slot 8: Composite Kick-Push (0..24) -> Sideways Cruise & Gentle Carve (28..94) -> Recovery (94..108)
     let mut t8 = make_tracks();
     set_lin(
         &mut t8,
         Some(waist),
         0,
         vec![
-            (0, 0.25),
-            (6, 0.45),
-            (14, 0.40),
+            (0, -0.55),
+            (6, -0.65),
+            (14, -0.55),
             (28, 0.0),
-            (46, 0.55),
+            (46, 0.40),
             (62, 0.0),
-            (78, -0.55),
+            (78, -0.40),
             (94, 0.0),
-            (108, 0.25),
+            (108, -0.55),
         ],
     );
     set_lin(
@@ -2505,29 +2506,29 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         Some(waist),
         1,
         vec![
-            (0, 13.70),
-            (6, 13.15),
-            (14, 13.35),
-            (22, 13.80),
-            (28, 13.55),
-            (46, 13.25),
-            (62, 13.60),
-            (78, 13.25),
-            (94, 13.55),
-            (108, 13.70),
+            (0, 13.20),
+            (6, 12.75),
+            (14, 13.05),
+            (22, 14.35),
+            (28, 14.55),
+            (46, 14.22),
+            (62, 14.58),
+            (78, 14.22),
+            (94, 14.55),
+            (108, 13.20),
         ],
     );
     set_lin(
         &mut t8,
         Some(waist),
         2,
-        vec![(0, 0.20), (10, 0.35), (28, 0.0), (94, 0.0), (108, 0.20)],
+        vec![(0, 0.15), (10, 0.30), (28, 0.0), (94, 0.0), (108, 0.15)],
     );
     set_lin(
         &mut t8,
         Some(waist),
         3,
-        vec![(0, -0.22), (18, -0.22), (28, -0.74), (94, -0.74), (108, -0.22)],
+        vec![(0, -0.30), (18, -0.30), (28, -1.26), (94, -1.26), (108, -0.30)],
     );
     set_lin(
         &mut t8,
@@ -2537,8 +2538,8 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
             (0, -0.14),
             (8, -0.22),
             (16, -0.18),
-            (28, -0.10),
-            (94, -0.10),
+            (28, -0.06),
+            (94, -0.06),
             (108, -0.14),
         ],
     );
@@ -2549,9 +2550,9 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         vec![
             (0, std::f32::consts::FRAC_PI_2),
             (28, std::f32::consts::FRAC_PI_2),
-            (46, std::f32::consts::FRAC_PI_2 - 0.12),
+            (46, std::f32::consts::FRAC_PI_2 - 0.08),
             (62, std::f32::consts::FRAC_PI_2),
-            (78, std::f32::consts::FRAC_PI_2 + 0.12),
+            (78, std::f32::consts::FRAC_PI_2 + 0.08),
             (94, std::f32::consts::FRAC_PI_2),
             (108, std::f32::consts::FRAC_PI_2),
         ],
@@ -2560,37 +2561,37 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         &mut t8,
         spine1,
         3,
-        vec![(0, 0.05), (18, 0.05), (28, 0.16), (94, 0.16), (108, 0.05)],
+        vec![(0, 0.05), (18, 0.05), (28, 0.04), (94, 0.04), (108, 0.05)],
     );
     set_lin(
         &mut t8,
         spine2,
         3,
-        vec![(0, 0.06), (18, 0.06), (28, 0.20), (94, 0.20), (108, 0.06)],
+        vec![(0, 0.06), (18, 0.06), (28, 0.06), (94, 0.06), (108, 0.06)],
     );
     set_lin(
         &mut t8,
         neck,
         3,
-        vec![(0, 0.05), (18, 0.05), (28, 0.19), (94, 0.19), (108, 0.05)],
+        vec![(0, 0.09), (18, 0.09), (28, 0.44), (94, 0.44), (108, 0.09)],
     );
     set_lin(
         &mut t8,
         head,
         3,
-        vec![(0, 0.06), (18, 0.06), (28, 0.19), (94, 0.19), (108, 0.06)],
+        vec![(0, 0.10), (18, 0.10), (28, 0.72), (94, 0.72), (108, 0.10)],
     );
     set_lin(
         &mut t8,
         lthigh,
         4,
         vec![
-            (0, -0.42),
-            (6, -0.52),
-            (18, -0.45),
-            (28, -0.38),
-            (94, -0.38),
-            (108, -0.42),
+            (0, -0.45),
+            (6, -0.55),
+            (18, -0.46),
+            (28, -0.36),
+            (94, -0.36),
+            (108, -0.45),
         ],
     );
     set_lin(
@@ -2598,37 +2599,37 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         rthigh,
         4,
         vec![
-            (0, -0.20),
-            (6, -0.12),
-            (14, 0.24),
-            (22, 0.08),
-            (28, -0.32),
-            (94, -0.32),
-            (108, -0.20),
+            (0, -0.18),
+            (6, -0.10),
+            (14, 0.26),
+            (22, 0.06),
+            (28, -0.34),
+            (94, -0.34),
+            (108, -0.18),
         ],
     );
     set_lin(
         &mut t8,
         Some(lfoot),
         0,
-        vec![(0, 0.30), (18, 0.30), (28, 0.15), (94, 0.15), (108, 0.30)],
+        vec![(0, 0.20), (18, 0.20), (28, 0.10), (94, 0.10), (108, 0.20)],
     );
-    set_const(&mut t8, Some(lfoot), 1, 3.95);
+    set_const(&mut t8, Some(lfoot), 1, 4.35);
     set_lin(
         &mut t8,
         Some(lfoot),
         2,
-        vec![(0, 2.05), (18, 2.05), (28, 2.45), (94, 2.45), (108, 2.05)],
+        vec![(0, 2.40), (18, 2.40), (28, 3.35), (94, 3.35), (108, 2.40)],
     );
     set_foot_lin(
         &mut t8,
         lfoot,
         &[
-            (0, -0.14, -0.97),
-            (18, -0.14, -0.97),
-            (28, -0.84, -0.97),
-            (94, -0.84, -0.97),
-            (108, -0.14, -0.97),
+            (0, -0.18, -0.97),
+            (18, -0.18, -0.97),
+            (28, -1.05, -0.97),
+            (94, -1.05, -0.97),
+            (108, -0.18, -0.97),
         ],
     );
     set_lin(
@@ -2636,14 +2637,14 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         Some(rfoot),
         0,
         vec![
-            (0, -2.45),
-            (6, -2.55),
-            (14, -2.65),
-            (22, -2.10),
-            (28, -0.15),
-            (94, -0.15),
-            (100, -1.85),
-            (108, -2.45),
+            (0, -3.85),
+            (6, -4.00),
+            (14, -3.95),
+            (22, -2.30),
+            (28, -0.10),
+            (94, -0.10),
+            (100, -2.40),
+            (108, -3.85),
         ],
     );
     set_lin(
@@ -2651,15 +2652,15 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         Some(rfoot),
         1,
         vec![
-            (0, 3.10),
-            (6, 1.62),
-            (10, 1.66),
-            (14, 3.35),
-            (22, 4.55),
-            (28, 3.95),
-            (94, 3.95),
-            (100, 4.35),
-            (108, 3.10),
+            (0, 3.30),
+            (6, 1.60),
+            (10, 1.68),
+            (14, 3.60),
+            (22, 5.10),
+            (28, 4.35),
+            (94, 4.35),
+            (100, 4.95),
+            (108, 3.30),
         ],
     );
     set_lin(
@@ -2667,173 +2668,173 @@ pub fn patch_player_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
         Some(rfoot),
         2,
         vec![
-            (0, 1.15),
-            (6, 0.45),
-            (10, -2.45),
-            (14, -4.30),
-            (22, -3.50),
-            (28, -2.45),
-            (94, -2.45),
-            (100, -1.60),
-            (108, 1.15),
+            (0, 0.90),
+            (6, 0.20),
+            (10, -2.50),
+            (14, -4.40),
+            (22, -3.70),
+            (28, -3.35),
+            (94, -3.35),
+            (100, -2.10),
+            (108, 0.90),
         ],
     );
     set_foot_lin(
         &mut t8,
         rfoot,
         &[
-            (0, -0.20, -0.82),
-            (6, -0.20, -0.97),
-            (10, -0.20, -0.85),
-            (14, -0.18, -0.52),
-            (22, -0.45, -0.72),
-            (28, -1.22, -0.97),
-            (94, -1.22, -0.97),
-            (100, -0.45, -0.78),
-            (108, -0.20, -0.82),
+            (0, -0.22, -0.82),
+            (6, -0.22, -0.97),
+            (10, -0.22, -0.85),
+            (14, -0.20, -0.52),
+            (22, -0.60, -0.75),
+            (28, -1.32, -0.97),
+            (94, -1.32, -0.97),
+            (100, -0.55, -0.80),
+            (108, -0.22, -0.82),
         ],
     );
     set_lin(
         &mut t8,
         l_arm,
         3,
-        vec![(0, 0.25), (14, -0.50), (28, -0.10), (94, -0.10), (108, 0.25)],
+        vec![(0, 0.22), (14, -0.48), (28, -0.05), (94, -0.05), (108, 0.22)],
     );
     set_lin(
         &mut t8,
         l_arm,
         5,
         vec![
-            (0, -0.55),
-            (14, -0.45),
-            (28, -0.32),
-            (46, -0.20),
-            (62, -0.32),
-            (78, -0.44),
-            (94, -0.32),
-            (108, -0.55),
+            (0, -0.60),
+            (14, -0.48),
+            (28, -0.52),
+            (46, -0.44),
+            (62, -0.52),
+            (78, -0.60),
+            (94, -0.52),
+            (108, -0.60),
         ],
     );
     set_lin(
         &mut t8,
         l_forearm,
         4,
-        vec![(0, -0.45), (14, -0.85), (28, -0.30), (94, -0.30), (108, -0.45)],
+        vec![(0, -0.45), (14, -0.85), (28, -0.35), (94, -0.35), (108, -0.45)],
     );
     set_lin(
         &mut t8,
         r_arm,
         3,
-        vec![(0, 0.30), (14, -0.55), (28, 0.08), (94, 0.08), (108, 0.30)],
+        vec![(0, 0.28), (14, -0.52), (28, 0.05), (94, 0.05), (108, 0.28)],
     );
     set_lin(
         &mut t8,
         r_arm,
         5,
         vec![
-            (0, 0.34),
-            (14, 0.28),
-            (28, 0.16),
-            (46, 0.28),
-            (62, 0.16),
-            (78, 0.04),
-            (94, 0.16),
-            (108, 0.34),
+            (0, 0.36),
+            (14, 0.30),
+            (28, 0.34),
+            (46, 0.42),
+            (62, 0.34),
+            (78, 0.26),
+            (94, 0.34),
+            (108, 0.36),
         ],
     );
     set_lin(
         &mut t8,
         r_forearm,
         4,
-        vec![(0, -0.55), (14, -0.65), (28, -0.35), (94, -0.35), (108, -0.55)],
+        vec![(0, -0.50), (14, -0.65), (28, -0.40), (94, -0.40), (108, -0.50)],
     );
     let m8 = encode_gf1_motion(bones_count, 108, &t8);
 
     // Slot 9: Skateboard Ledge Hop / Ollie (16 frames)
     let mut t9 = make_tracks();
     set_const(&mut t9, Some(waist), 0, 0.0);
-    set_lin(&mut t9, Some(waist), 1, vec![(0, 13.00), (8, 15.60), (16, 13.55)]);
+    set_lin(&mut t9, Some(waist), 1, vec![(0, 14.00), (8, 16.50), (16, 14.55)]);
     set_const(&mut t9, Some(waist), 2, 0.0);
-    set_const(&mut t9, Some(waist), 3, -0.74);
-    set_const(&mut t9, Some(waist), 4, -0.14);
+    set_const(&mut t9, Some(waist), 3, -1.26);
+    set_const(&mut t9, Some(waist), 4, -0.10);
     set_const(&mut t9, Some(waist), 5, std::f32::consts::FRAC_PI_2);
-    set_const(&mut t9, spine1, 3, 0.16);
-    set_const(&mut t9, spine2, 3, 0.20);
-    set_const(&mut t9, neck, 3, 0.19);
-    set_const(&mut t9, head, 3, 0.19);
-    set_lin(&mut t9, lthigh, 4, vec![(0, -0.45), (8, -0.65), (16, -0.38)]);
-    set_lin(&mut t9, rthigh, 4, vec![(0, -0.40), (8, -0.60), (16, -0.32)]);
-    set_const(&mut t9, Some(lfoot), 0, 0.15);
-    set_lin(&mut t9, Some(lfoot), 1, vec![(0, 3.95), (8, 5.40), (16, 3.95)]);
-    set_const(&mut t9, Some(lfoot), 2, 2.45);
-    set_foot_const(&mut t9, lfoot, -0.84, -0.97);
-    set_const(&mut t9, Some(rfoot), 0, -0.15);
-    set_lin(&mut t9, Some(rfoot), 1, vec![(0, 3.95), (8, 5.10), (16, 3.95)]);
-    set_const(&mut t9, Some(rfoot), 2, -2.45);
-    set_foot_const(&mut t9, rfoot, -1.22, -0.97);
-    set_const(&mut t9, l_arm, 5, -0.22);
-    set_const(&mut t9, l_forearm, 4, -0.35);
-    set_const(&mut t9, r_arm, 5, 0.10);
-    set_const(&mut t9, r_forearm, 4, -0.40);
+    set_const(&mut t9, spine1, 3, 0.04);
+    set_const(&mut t9, spine2, 3, 0.06);
+    set_const(&mut t9, neck, 3, 0.44);
+    set_const(&mut t9, head, 3, 0.72);
+    set_lin(&mut t9, lthigh, 4, vec![(0, -0.44), (8, -0.64), (16, -0.36)]);
+    set_lin(&mut t9, rthigh, 4, vec![(0, -0.42), (8, -0.62), (16, -0.34)]);
+    set_const(&mut t9, Some(lfoot), 0, 0.10);
+    set_lin(&mut t9, Some(lfoot), 1, vec![(0, 4.35), (8, 5.85), (16, 4.35)]);
+    set_const(&mut t9, Some(lfoot), 2, 3.35);
+    set_foot_const(&mut t9, lfoot, -1.05, -0.97);
+    set_const(&mut t9, Some(rfoot), 0, -0.10);
+    set_lin(&mut t9, Some(rfoot), 1, vec![(0, 4.35), (8, 5.55), (16, 4.35)]);
+    set_const(&mut t9, Some(rfoot), 2, -3.35);
+    set_foot_const(&mut t9, rfoot, -1.32, -0.97);
+    set_const(&mut t9, l_arm, 5, -0.34);
+    set_const(&mut t9, l_forearm, 4, -0.38);
+    set_const(&mut t9, r_arm, 5, 0.20);
+    set_const(&mut t9, r_forearm, 4, -0.42);
     let m9 = encode_gf1_motion(bones_count, 16, &t9);
 
     // Slot 10: Skateboard Foot Brake -> Pose 8 Stop Transition (24 frames)
     let mut t10 = make_tracks();
-    set_lin(&mut t10, Some(waist), 0, vec![(0, 0.0), (8, -0.25), (24, -0.35)]);
-    set_lin(&mut t10, Some(waist), 1, vec![(0, 13.55), (8, 13.30), (24, 13.75)]);
-    set_lin(&mut t10, Some(waist), 2, vec![(0, 0.0), (8, -0.45), (24, -0.10)]);
-    set_lin(&mut t10, Some(waist), 3, vec![(0, -0.74), (8, -0.34), (24, -0.26)]);
-    set_lin(&mut t10, Some(waist), 4, vec![(0, -0.10), (8, 0.10), (24, -0.04)]);
+    set_lin(&mut t10, Some(waist), 0, vec![(0, 0.0), (8, -0.90), (24, -1.20)]);
+    set_lin(&mut t10, Some(waist), 1, vec![(0, 14.55), (8, 12.80), (24, 12.95)]);
+    set_lin(&mut t10, Some(waist), 2, vec![(0, 0.0), (8, -0.35), (24, -0.10)]);
+    set_lin(&mut t10, Some(waist), 3, vec![(0, -1.26), (8, -0.45), (24, -0.35)]);
+    set_lin(&mut t10, Some(waist), 4, vec![(0, -0.06), (8, 0.10), (24, -0.04)]);
     set_const(&mut t10, Some(waist), 5, std::f32::consts::FRAC_PI_2);
-    set_lin(&mut t10, spine1, 3, vec![(0, 0.16), (8, 0.08), (24, 0.06)]);
-    set_lin(&mut t10, spine2, 3, vec![(0, 0.20), (8, 0.10), (24, 0.08)]);
-    set_lin(&mut t10, neck, 3, vec![(0, 0.19), (8, 0.08), (24, 0.06)]);
-    set_lin(&mut t10, head, 3, vec![(0, 0.19), (8, 0.08), (24, 0.06)]);
-    set_lin(&mut t10, lthigh, 4, vec![(0, -0.38), (8, -0.42), (24, -0.28)]);
-    set_lin(&mut t10, rthigh, 4, vec![(0, -0.32), (8, 0.18), (24, 0.08)]);
-    set_lin(&mut t10, Some(lfoot), 0, vec![(0, 0.15), (8, 0.35), (24, 0.35)]);
-    set_const(&mut t10, Some(lfoot), 1, 3.95);
-    set_lin(&mut t10, Some(lfoot), 2, vec![(0, 2.45), (8, 2.05), (24, 1.85)]);
+    set_lin(&mut t10, spine1, 3, vec![(0, 0.04), (8, 0.05), (24, 0.05)]);
+    set_lin(&mut t10, spine2, 3, vec![(0, 0.06), (8, 0.06), (24, 0.06)]);
+    set_lin(&mut t10, neck, 3, vec![(0, 0.44), (8, 0.16), (24, 0.12)]);
+    set_lin(&mut t10, head, 3, vec![(0, 0.72), (8, 0.18), (24, 0.12)]);
+    set_lin(&mut t10, lthigh, 4, vec![(0, -0.36), (8, -0.44), (24, -0.40)]);
+    set_lin(&mut t10, rthigh, 4, vec![(0, -0.34), (8, 0.16), (24, 0.06)]);
+    set_lin(&mut t10, Some(lfoot), 0, vec![(0, 0.10), (8, 0.25), (24, 0.25)]);
+    set_const(&mut t10, Some(lfoot), 1, 4.35);
+    set_lin(&mut t10, Some(lfoot), 2, vec![(0, 3.35), (8, 2.55), (24, 2.35)]);
     set_foot_lin(
         &mut t10,
         lfoot,
-        &[(0, -0.84, -0.97), (8, -0.28, -0.97), (24, -0.18, -0.97)],
+        &[(0, -1.05, -0.97), (8, -0.30, -0.97), (24, -0.22, -0.97)],
     );
     set_lin(
         &mut t10,
         Some(rfoot),
         0,
-        vec![(0, -0.15), (4, -1.95), (8, -2.55), (16, -2.55), (24, -2.50)],
+        vec![(0, -0.10), (4, -2.90), (8, -4.05), (16, -4.05), (24, -4.05)],
     );
     set_lin(
         &mut t10,
         Some(rfoot),
         1,
-        vec![(0, 3.95), (4, 3.10), (8, 1.62), (16, 1.62), (24, 1.62)],
+        vec![(0, 4.35), (4, 4.10), (8, 1.60), (16, 1.60), (24, 1.60)],
     );
     set_lin(
         &mut t10,
         Some(rfoot),
         2,
-        vec![(0, -2.45), (4, -3.10), (8, -3.55), (16, -2.75), (24, -2.15)],
+        vec![(0, -3.35), (4, -3.50), (8, -3.20), (16, -2.40), (24, -1.75)],
     );
     set_foot_lin(
         &mut t10,
         rfoot,
         &[
-            (0, -1.22, -0.97),
-            (4, -0.65, -0.90),
-            (8, -0.38, -0.88),
-            (16, -0.36, -0.94),
-            (24, -0.35, -0.97),
+            (0, -1.32, -0.97),
+            (4, -0.70, -0.90),
+            (8, -0.35, -0.88),
+            (16, -0.32, -0.94),
+            (24, -0.30, -0.97),
         ],
     );
-    set_lin(&mut t10, l_arm, 3, vec![(0, -0.10), (8, -0.18), (24, -0.05)]);
-    set_lin(&mut t10, l_arm, 5, vec![(0, -0.32), (8, -0.48), (24, -0.76)]);
-    set_lin(&mut t10, l_forearm, 4, vec![(0, -0.30), (8, -0.35), (24, -0.26)]);
-    set_lin(&mut t10, r_arm, 3, vec![(0, 0.08), (8, 0.18), (24, 0.12)]);
-    set_lin(&mut t10, r_arm, 5, vec![(0, 0.16), (8, 0.30), (24, 0.46)]);
-    set_lin(&mut t10, r_forearm, 4, vec![(0, -0.35), (8, -0.45), (24, -0.34)]);
+    set_lin(&mut t10, l_arm, 3, vec![(0, -0.05), (8, -0.14), (24, -0.04)]);
+    set_lin(&mut t10, l_arm, 5, vec![(0, -0.52), (8, -0.60), (24, -0.78)]);
+    set_lin(&mut t10, l_forearm, 4, vec![(0, -0.35), (8, -0.34), (24, -0.26)]);
+    set_lin(&mut t10, r_arm, 3, vec![(0, 0.05), (8, 0.14), (24, 0.10)]);
+    set_lin(&mut t10, r_arm, 5, vec![(0, 0.34), (8, 0.38), (24, 0.48)]);
+    set_lin(&mut t10, r_forearm, 4, vec![(0, -0.40), (8, -0.44), (24, -0.32)]);
     let m10 = encode_gf1_motion(bones_count, 24, &t10);
 
     let mut out = sub1.to_vec();
@@ -2854,14 +2855,42 @@ fn stabilize_vehicle_skateboard_motions(sub1: &[u8]) -> Option<Vec<u8>> {
     if anims_count != 173 || 4 + anims_count * 4 > sub1.len() {
         return None;
     }
-    let idle_off = read_u32_le(sub1, 4 + 7 * 4)?;
-    if idle_off == 0 || (idle_off as usize) >= sub1.len() {
-        return None;
+    let bone_names = read_gf1_bone_names(sub1)?;
+    let bones_count = bone_names.len();
+    let mut offs = Vec::with_capacity(anims_count);
+    for i in 0..anims_count {
+        offs.push(read_u32_le(sub1, 4 + i * 4)? as usize);
     }
+    // Vehicle slot[8] frame 0 is the exact upright, centered, level riding pose (slot[7] is
+    // the tilted kickstand-parked bicycle pose that yaws the board ~16 deg crooked).
+    let src_off = if offs[8] != 0 && offs[8] < sub1.len() {
+        offs[8]
+    } else if offs[7] != 0 && offs[7] < sub1.len() {
+        offs[7]
+    } else {
+        return None;
+    };
+    let src_end = offs
+        .iter()
+        .copied()
+        .filter(|&o| o > src_off && o <= sub1.len())
+        .min()
+        .unwrap_or(sub1.len());
+    let upright_const = extract_gf1_const_pose(sub1, src_off, src_end);
+    let tracks: std::collections::BTreeMap<(usize, usize), MotTrackSpec> = upright_const
+        .iter()
+        .map(|(&k, &v)| (k, MotTrackSpec::Const(v)))
+        .collect();
+    let level_blob = encode_gf1_motion(bones_count, 1, &tracks);
     let mut out = sub1.to_vec();
-    for slot in [8usize, 9, 10] {
+    while (out.len() & 3) != 0 {
+        out.push(0);
+    }
+    let new_off = out.len() as u32;
+    out.extend_from_slice(&level_blob);
+    for slot in [7usize, 8, 9, 10] {
         let p = 4 + slot * 4;
-        out[p..p + 4].copy_from_slice(&idle_off.to_le_bytes());
+        out[p..p + 4].copy_from_slice(&new_off.to_le_bytes());
     }
     Some(out)
 }
@@ -4252,60 +4281,97 @@ pub(crate) mod tests {
         // Native standing idle slot 1 preserved cleanly
         assert!((eval0(1, "Waist", 1) - 12.0).abs() < 1e-3);
 
-        // Slot 7: Pose 8 Idle — negative Waist.Rx (no crossed legs), LFoot on deck, RFoot on ground
-        assert!((eval0(7, "Waist", 3) - (-0.26)).abs() < 1e-3);
-        assert!((eval0(7, "LFoot", 1) - 3.95).abs() < 1e-3);
-        assert!((eval0(7, "RFoot", 1) - 1.62).abs() < 1e-3);
-        assert!(eval0(7, "RFoot", 0) < -2.0);
+        // Slot 7: Pose 8 Idle — negative Waist.Rx (no crossed legs), LFoot on deck (4.35), RFoot clear of board on ground (1.60, Tx <= -4.0)
+        assert!((eval0(7, "Waist", 3) - (-0.35)).abs() < 1e-3);
+        assert!((eval0(7, "LFoot", 1) - 4.35).abs() < 1e-3);
+        assert!((eval0(7, "RFoot", 1) - 1.60).abs() < 1e-3);
+        assert!(eval0(7, "RFoot", 0) <= -4.0);
 
-        // Slot 8: 108-frame Kick-Push + Cruise/Carve composite loop
+        // Slot 8: 108-frame Kick-Push + Sideways Cruise/Carve composite loop
         assert_eq!(pack.find_slot(8).unwrap().frames_count, 108);
-        assert!((eval0(8, "LFoot", 1) - 3.95).abs() < 1e-3);
+        assert!((eval0(8, "LFoot", 1) - 4.35).abs() < 1e-3);
         match get_chan(8, "RFoot", 1) {
             crate::pokexy_anim::MotCurve::Linear(keys) => {
                 assert_eq!(keys.len(), 9);
-                assert!((keys[1].0 - 6.0).abs() < 1e-3 && (keys[1].1 - 1.62).abs() < 1e-3);
-                assert!((keys[5].0 - 28.0).abs() < 1e-3 && (keys[5].1 - 3.95).abs() < 1e-3);
-                assert!((keys[6].0 - 94.0).abs() < 1e-3 && (keys[6].1 - 3.95).abs() < 1e-3);
+                assert!((keys[1].0 - 6.0).abs() < 1e-3 && (keys[1].1 - 1.60).abs() < 1e-3);
+                assert!((keys[5].0 - 28.0).abs() < 1e-3 && (keys[5].1 - 4.35).abs() < 1e-3);
+                assert!((keys[6].0 - 94.0).abs() < 1e-3 && (keys[6].1 - 4.35).abs() < 1e-3);
                 assert!((keys.first().unwrap().1 - keys.last().unwrap().1).abs() < 1e-3);
             }
             _ => panic!("expected Linear curve for composite Kick-Push+Cruise RFoot Ty"),
         }
+        match get_chan(8, "RFoot", 0) {
+            crate::pokexy_anim::MotCurve::Linear(keys) => {
+                assert!(keys[1].1 <= -3.95);
+            }
+            _ => panic!("expected Linear curve for composite RFoot Tx"),
+        }
         match get_chan(8, "Waist", 3) {
             crate::pokexy_anim::MotCurve::Linear(keys) => {
                 assert!(keys.iter().all(|&(_, v)| v < 0.0));
-                assert!((keys[2].0 - 28.0).abs() < 1e-3 && (keys[2].1 - (-0.74)).abs() < 1e-3);
+                assert!((keys[2].0 - 28.0).abs() < 1e-3 && (keys[2].1 - (-1.26)).abs() < 1e-3);
                 assert!((keys.first().unwrap().1 - keys.last().unwrap().1).abs() < 1e-3);
             }
             _ => panic!("expected Linear curve for Waist Rx"),
         }
 
-        // Slot 9: Ledge Hop / Ollie — Regular stance, lifts both feet mid-jump and lands cleanly on deck
-        assert!((eval0(9, "Waist", 3) - (-0.74)).abs() < 1e-3);
+        // Slot 9: Ledge Hop / Ollie — Sideways Regular stance, lifts both feet mid-jump and lands cleanly on deck
+        assert!((eval0(9, "Waist", 3) - (-1.26)).abs() < 1e-3);
         match get_chan(9, "LFoot", 1) {
             crate::pokexy_anim::MotCurve::Linear(keys) => {
                 assert_eq!(keys.len(), 3);
-                assert!((keys[0].1 - 3.95).abs() < 1e-3);
-                assert!(keys[1].1 > 5.0);
-                assert!((keys[2].1 - 3.95).abs() < 1e-3);
+                assert!((keys[0].1 - 4.35).abs() < 1e-3);
+                assert!(keys[1].1 > 5.5);
+                assert!((keys[2].1 - 4.35).abs() < 1e-3);
             }
             _ => panic!("expected Linear curve for Ollie LFoot Ty"),
         }
 
         // Slot 10: Foot Brake -> Pose 8 Stop transition
-        assert!((eval0(10, "Waist", 3) - (-0.74)).abs() < 1e-3);
+        assert!((eval0(10, "Waist", 3) - (-1.26)).abs() < 1e-3);
         match get_chan(10, "RFoot", 1) {
             crate::pokexy_anim::MotCurve::Linear(keys) => {
-                assert!((keys.first().unwrap().1 - 3.95).abs() < 1e-3);
-                assert!((keys.last().unwrap().1 - 1.62).abs() < 1e-3);
+                assert!((keys.first().unwrap().1 - 4.35).abs() < 1e-3);
+                assert!((keys.last().unwrap().1 - 1.60).abs() < 1e-3);
             }
             _ => panic!("expected Linear curve for Brake RFoot Ty"),
         }
         match get_chan(10, "Waist", 3) {
             crate::pokexy_anim::MotCurve::Linear(keys) => {
-                assert!((keys.last().unwrap().1 - (-0.26)).abs() < 1e-3);
+                assert!((keys.last().unwrap().1 - (-0.35)).abs() < 1e-3);
             }
             _ => panic!("expected Linear curve for Brake Waist Rx"),
+        }
+
+        // Verify stabilize_vehicle_skateboard_motions extracts upright slot[8] (Ty=4.88) into all 4 slots [7..=10]
+        // instead of the tilted kickstand slot[7] (Ty=-1.57).
+        let v_tilted = build_mot(-1.57, 0.0, 0.0, 0.0, 0.0);
+        let v_upright = build_mot(4.88, 0.0, 0.0, 0.0, 0.0);
+        let mut v_sub1 = vec![0u8; table_bytes];
+        v_sub1[0..4].copy_from_slice(&173u32.to_le_bytes());
+        let mut v_append = |blob: &[u8], slots: &[usize]| {
+            while (v_sub1.len() & 3) != 0 {
+                v_sub1.push(0);
+            }
+            let off = v_sub1.len() as u32;
+            v_sub1.extend_from_slice(blob);
+            for &s in slots {
+                v_sub1[4 + s * 4..8 + s * 4].copy_from_slice(&off.to_le_bytes());
+            }
+        };
+        v_append(&skel, &[0]);
+        v_append(&v_tilted, &[7]);
+        v_append(&v_upright, &[8, 9, 10]);
+        let v_patched = stabilize_vehicle_skateboard_motions(&v_sub1).expect("stabilize vehicle");
+        let v_pack = crate::pokexy_anim::parse_gf1_motion_pack(&v_patched).expect("valid vehicle GF1MotionPack");
+        for sl in [7u16, 8, 9, 10] {
+            let mot = v_pack.find_slot(sl).unwrap();
+            assert_eq!(mot.frames_count, 1);
+            let bt = mot.bones.iter().find(|b| b.name == "Waist").unwrap();
+            match bt.channels[1].as_ref().unwrap() {
+                crate::pokexy_anim::MotCurve::Const(v) => assert!((*v - 4.88).abs() < 1e-3),
+                _ => panic!("expected Const Waist Ty for stabilized vehicle slot {}", sl),
+            }
         }
     }
 
