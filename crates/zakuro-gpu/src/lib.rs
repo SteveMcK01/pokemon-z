@@ -480,6 +480,9 @@ impl Gpu {
         let output_paddr = output_paddr.wrapping_add(skew);
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
         self.scene3d.on_buffer_presented(input_base);
+        if !output_tiled && copy_width.min(copy_height) == 240 && copy_width.max(copy_height) == 400 {
+            self.scene3d.on_top_display_presented(input_base);
+        }
 
         log::debug!(
             "display transfer: 0x{input_paddr:08X} {input_width}x{input_height} \

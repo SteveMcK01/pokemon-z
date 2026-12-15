@@ -104,6 +104,7 @@ pub(crate) struct Scene3DState {
     pub(crate) clusters: Vec<CapturedCamera>,
     pub(crate) captured: Option<CapturedCamera>,
     pub(crate) injected_targets: Vec<u32>,
+    pub(crate) top_display_targets: Vec<u32>,
     pub(crate) draws_scanned: u32,
     pub(crate) proj_seen: u32,
     pub(crate) view_seen: u32,
@@ -121,6 +122,7 @@ impl Default for Scene3DState {
             clusters: Vec::with_capacity(8),
             captured: None,
             injected_targets: Vec::with_capacity(4),
+            top_display_targets: Vec::with_capacity(4),
             draws_scanned: 0,
             proj_seen: 0,
             view_seen: 0,
@@ -156,6 +158,31 @@ impl Scene3DState {
     pub(crate) fn on_buffer_presented(&mut self, input_addr: u32) {
         self.injected_targets
             .retain(|&t| t.abs_diff(input_addr) > 0x1000);
+    }
+
+    pub(crate) fn on_top_display_presented(&mut self, input_addr: u32) {
+        if input_addr == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .top_display_targets
+            .iter()
+            .position(|&t| t.abs_diff(input_addr) <= 0x1000)
+        {
+            self.top_display_targets.remove(pos);
+        }
+        if self.top_display_targets.len() >= 4 {
+            self.top_display_targets.remove(0);
+        }
+        self.top_display_targets.push(input_addr);
+    }
+
+    pub(crate) fn is_top_display_target(&self, target_addr: u32) -> bool {
+        self.top_display_targets.is_empty()
+            || self
+                .top_display_targets
+                .iter()
+                .any(|&t| t.abs_diff(target_addr) <= 0x1000)
     }
 
     pub(crate) fn begin_list(&mut self) {
@@ -247,6 +274,9 @@ impl Scene3DState {
         target: CapturedTarget,
     ) {
         if !self.hint.enabled || self.instances.is_empty() {
+            return;
+        }
+        if !self.is_top_display_target(target.registers_target_addr) {
             return;
         }
         let short_side = target.width.min(target.height);
@@ -374,6 +404,17 @@ pub fn is_orthonormal_view(rows: &[[f32; 4]]) -> bool {
     if dot3(a, b).abs() > 0.08 || dot3(a, c).abs() > 0.08 || dot3(b, c).abs() > 0.08 {
         return false;
     }
+    // Reject left-handed mirror reflection View matrices (det ≈ -1.0) so offscreen planar
+    // mirror passes (Boutique / indoor mirrors) never get misidentified as the main camera.
+    let cross = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let det = dot3(cross, c);
+    if !det.is_finite() || det < 0.5 {
+        return false;
+    }
     rows.iter().all(|r| r.iter().all(|v| v.is_finite() && v.abs() < 500_000.0))
 }
 
@@ -408,6 +449,9 @@ fn eval_slot_pair(
         return None;
     }
     let rot90 = classify_projection(&uniforms[ps..ps + 4])?;
+    if (target.width < target.height && !rot90) || (target.width > target.height && rot90) {
+        return None;
+    }
     if !is_orthonormal_view(&uniforms[vs..vs + 3]) {
         return None;
     }
@@ -568,7 +612,7 @@ mod tests {
         // 90-degree rotated PICA top screen projection at slots 20..24
         uniforms[20] = [0.0, 2.4, 0.0, 0.0];
         uniforms[21] = [-1.44, 0.0, 0.0, 0.0];
-        uniforms[22] = [0.0, 0.0, -1.005, -2.0];
+        uniforms[22] = [0.0, 0.0, 1.005, 2.0];
         uniforms[23] = [0.0, 0.0, -1.0, 0.0];
         // Orthonormal camera view centered looking down onto player at (180, 0, 240) -> eye z = -150
         uniforms[10] = [1.0, 0.0, 0.0, -180.0];
@@ -627,7 +671,7 @@ mod tests {
         let mut chunk_u = vec![[0.0f32; 4]; 40];
         chunk_u[20] = [0.0, 12.0, 0.0, 0.0];
         chunk_u[21] = [-7.2, 0.0, 0.0, 0.0];
-        chunk_u[22] = [0.0, 0.0, -1.005, -2.0];
+        chunk_u[22] = [0.0, 0.0, 1.005, 2.0];
         chunk_u[23] = [0.0, 0.0, -1.0, 0.0];
         // Chunk-local player at (8307 - 7920 = 387, 0, 8721 - 8640 = 81)
         chunk_u[10] = [1.0, 0.0, 0.0, -387.0];
@@ -646,7 +690,7 @@ mod tests {
         let mut world_u = vec![[0.0f32; 4]; 40];
         world_u[20] = [0.0, 2.4, 0.0, 0.0];
         world_u[21] = [-1.44, 0.0, 0.0, 0.0];
-        world_u[22] = [0.0, 0.0, -1.005, -2.0];
+        world_u[22] = [0.0, 0.0, 1.005, 2.0];
         world_u[23] = [0.0, 0.0, -1.0, 0.0];
         // Shared terrain/world View matrix (slightly off-center vertically)
         world_u[10] = [1.0, 0.0, 0.0, -180.0];
@@ -726,5 +770,133 @@ mod tests {
         st.mark_target_injected(addr);
         st.on_buffer_cleared(addr, 0x10000);
         assert!(!st.was_target_injected(addr));
+    }
+
+    #[test]
+    fn rejects_reflected_mirror_view_matrix_and_unrotated_portrait_pass() {
+        let mut uniforms = vec![[0.0f32; 4]; 40];
+        // Valid 90-deg rotated 3DS top screen projection
+        uniforms[20] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[21] = [-1.44, 0.0, 0.0, 0.0];
+        uniforms[22] = [0.0, 0.0, 1.005, 2.0];
+        uniforms[23] = [0.0, 0.0, -1.0, 0.0];
+        // Reflected View matrix across Z (row 2 negated => det = -1.0, left-handed mirror)
+        uniforms[10] = [1.0, 0.0, 0.0, -180.0];
+        uniforms[11] = [0.0, 0.8, 0.6, -144.0];
+        uniforms[12] = [0.0, 0.6, -0.8, 42.0]; // -(-0.6*0 + 0.8*240 ...) flipped sign
+        assert!(!is_orthonormal_view(&uniforms[10..13]));
+
+        let mut st = Scene3DState::default();
+        st.hint = Scene3DCameraHint {
+            player_world_pos: [180.0, 0.0, 240.0],
+            enabled: true,
+        };
+        let dummy_model = Arc::new(Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 16.0,
+            max_radius: 8.0,
+        });
+        st.instances.push(Scene3DInstance {
+            model: dummy_model,
+            world_pos: [180.0, 0.0, 224.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+        });
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: false,
+        };
+        st.observe_draw(&uniforms, target);
+        assert!(st.captured.is_none(), "mirror view matrix must be rejected");
+
+        // Now restore right-handed View matrix, but supply an UNROTATED standard projection into 240x400 portrait target
+        uniforms[20] = [1.44, 0.0, 0.0, 0.0];
+        uniforms[21] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[12] = [0.0, -0.6, 0.8, -342.0];
+        st.begin_list();
+        st.observe_draw(&uniforms, target);
+        assert!(st.captured.is_none(), "non-rotated proj on portrait buffer must be rejected");
+    }
+
+    #[test]
+    fn rejects_offscreen_rtt_target_once_top_display_known() {
+        let mut uniforms = vec![[0.0f32; 4]; 40];
+        uniforms[20] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[21] = [-1.44, 0.0, 0.0, 0.0];
+        uniforms[22] = [0.0, 0.0, 1.005, 2.0];
+        uniforms[23] = [0.0, 0.0, -1.0, 0.0];
+        uniforms[10] = [1.0, 0.0, 0.0, -180.0];
+        uniforms[11] = [0.0, 0.8, 0.6, -144.0];
+        uniforms[12] = [0.0, -0.6, 0.8, -342.0];
+
+        let mut st = Scene3DState::default();
+        st.hint = Scene3DCameraHint {
+            player_world_pos: [180.0, 0.0, 240.0],
+            enabled: true,
+        };
+        let dummy_model = Arc::new(Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 16.0,
+            max_radius: 8.0,
+        });
+        st.instances.push(Scene3DInstance {
+            model: dummy_model,
+            world_pos: [180.0, 0.0, 224.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+        });
+        st.on_top_display_presented(0x1F00_0000);
+
+        let rtt_target = CapturedTarget {
+            registers_target_addr: 0x1850_0000,
+            registers_depth_addr: 0x1860_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        st.observe_draw(&uniforms, rtt_target);
+        assert!(st.captured.is_none(), "offscreen RTT buffer must not capture camera");
+
+        let top_target = CapturedTarget {
+            registers_target_addr: 0x1F00_0000,
+            ..rtt_target
+        };
+        st.observe_draw(&uniforms, top_target);
+        assert!(st.captured.is_some(), "presented top-LCD buffer must capture camera");
     }
 }

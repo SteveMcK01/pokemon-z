@@ -7,6 +7,7 @@ import android.content.pm.ShortcutManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -1415,20 +1416,28 @@ public final class Launcher extends Activity {
         int top = fashion != null ? fashion.optInt("top_id", 1) : 1;
 
         ImageView portrait = new ImageView(this);
+        final float portraitRadius = dp(10);
+        portrait.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), portraitRadius);
+            }
+        });
+        portrait.setClipToOutline(true);
         boolean useCustom = cfg.customTrainerPortrait && PokeZTheme.hasCustomTrainerPortrait(this);
         Bitmap cached3d = !useCustom ? PokeZSprites.cachedDiskTrainerPortraitBitmap(this) : null;
         if (cached3d != null) {
-            portrait.setBackground(PokeZTheme.trainerPortraitBackdropDrawable(this));
-            portrait.setPadding(dp(1), dp(1), dp(1), 0);
+            portrait.setBackground(PokeZTheme.continueCardPortraitFrameDrawable(this));
+            portrait.setPadding(dp(3), dp(4), dp(3), dp(2));
             PokeZTheme.bindBottomFitPortraitBitmap(portrait, cached3d);
         } else {
             portrait.setScaleType(ImageView.ScaleType.CENTER_CROP);
             portrait.setImageDrawable(PokeZTheme.trainerPortraitDrawable(
                     this, cfg.customTrainerPortrait, gender, skin, hair, eye, hat, top));
-            portrait.setBackground(PokeZTheme.settingsSegmentTrackBg(this));
+            portrait.setBackground(PokeZTheme.continueCardPortraitFrameDrawable(this));
             portrait.setPadding(dp(2), dp(2), dp(2), dp(2));
         }
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(56), dp(64));
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(dp(58), dp(68));
         pLp.setMarginEnd(dp(12));
         topRow.addView(portrait, pLp);
 

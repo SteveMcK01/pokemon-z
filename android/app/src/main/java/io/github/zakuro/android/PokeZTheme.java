@@ -1126,6 +1126,29 @@ final class PokeZTheme {
         return new LayerDrawable(new Drawable[]{base, glow});
     }
 
+    static Drawable continueCardPortraitFrameDrawable(Context ctx) {
+        float r = dp(ctx, 10);
+        GradientDrawable base = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xd80d1b36, 0xe6172c56, 0xd80f1d3a});
+        base.setCornerRadius(r);
+        base.setStroke(dp(ctx, 1), 0x7060a5fa);
+
+        GradientDrawable glow = new GradientDrawable();
+        glow.setCornerRadius(r);
+        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        glow.setGradientCenter(0.50f, 0.54f);
+        glow.setGradientRadius(dp(ctx, 44));
+        glow.setColors(new int[]{0x4438bdf8, 0x186366f1, 0x00000000});
+
+        GradientDrawable vignette = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x00000000, 0x00000000, 0x55060b18});
+        vignette.setCornerRadius(r);
+
+        return new LayerDrawable(new Drawable[]{base, glow, vignette});
+    }
+
     static void bindBottomFitPortraitBitmap(final ImageView iv, final Bitmap bmp) {
         if (iv == null || bmp == null) return;
         iv.setScaleType(ImageView.ScaleType.MATRIX);

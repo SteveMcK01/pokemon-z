@@ -762,6 +762,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
     let mut follower = pokexy_follower::FollowerController::new();
     let mut wild_ctrl = pokexy_wild::WildOverworldController::new();
+    let mut scene3d_resume_cooldown: u8 = 0;
     let mut active_aspect: Option<f32> = None;
     let mut last_display_key = None;
     let mut ff_active = false;
@@ -1197,6 +1198,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     field_ctrl.reset();
                     follower.clear();
                     wild_ctrl.clear();
+                    scene3d_resume_cooldown = 0;
                     pokexy_map::clear();
                     pokexy_pc::clear();
                     pokexy_fashion::clear();
@@ -1877,8 +1879,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         let pose = pokexy_live::live_player_pose();
-        let suppress_overworld_3d =
-            in_battle || one_screen.effective_scene() != one_screen::SceneKind::Overworld;
+        let raw_suppress_3d = in_battle
+            || eff_scene != one_screen::SceneKind::Overworld
+            || !overworld_ready
+            || one_screen::is_save_dialog_active()
+            || one_screen::is_profile_app_active()
+            || subscreen_sync.is_some();
+        if raw_suppress_3d {
+            scene3d_resume_cooldown = 12;
+        } else {
+            scene3d_resume_cooldown = scene3d_resume_cooldown.saturating_sub(1);
+        }
+        let suppress_overworld_3d = raw_suppress_3d || scene3d_resume_cooldown > 0;
         let a_pressed = (configured.buttons.bits() & 1) != 0;
         let mut instances = Vec::with_capacity(7);
         if let Some(f_inst) = follower.step_frame(

@@ -550,6 +550,9 @@ final class PokeZMapView extends View {
                         : "BgBldg".equals(kind) ? 0xffa8a29e
                         : ("CafeTable".equals(kind) || "Bench".equals(kind)) ? 0xffd97706
                         : "GymStatue".equals(kind) ? 0xfffbbf24
+                        : "CutTree".equals(kind) ? 0xff22c55e
+                        : "StrengthBoulder".equals(kind) ? 0xff94a3b8
+                        : "RockSmash".equals(kind) ? 0xffb45309
                         : kind.startsWith("Furn:") ? 0xff93c5fd
                         : 0xffcbd5e1;
                 String lbl = "Fountain".equals(kind) ? "Plaza Fountain"
@@ -557,6 +560,9 @@ final class PokeZMapView extends View {
                         : "CafeTable".equals(kind) ? "Café Table"
                         : "Bench".equals(kind) ? "Park Bench"
                         : "GymStatue".equals(kind) ? "Gym Statue"
+                        : "CutTree".equals(kind) ? "Cuttable Tree (HM01)"
+                        : "StrengthBoulder".equals(kind) ? "Strength Boulder (HM04)"
+                        : "RockSmash".equals(kind) ? "Smashable Rock (TM94)"
                         : kind.startsWith("Furn:") ? kind.substring(5)
                         : (kind + " #" + npc.optInt("script"));
                 float fx = (float) npc.optDouble("fx", npc.optDouble("x"));
@@ -1329,6 +1335,9 @@ final class PokeZMapView extends View {
                     || "CafeTable".equals(poi.kind)
                     || "Bench".equals(poi.kind)
                     || "GymStatue".equals(poi.kind)
+                    || "CutTree".equals(poi.kind)
+                    || "StrengthBoulder".equals(poi.kind)
+                    || "RockSmash".equals(poi.kind)
                     || poi.kind.startsWith("Furn:");
             boolean isNpc = !isExit && !isTr && !isItem && !isProp;
             if ((isExit && !showExits) || (isTr && !showTrainers) || (isItem && !showItems)
@@ -1341,6 +1350,16 @@ final class PokeZMapView extends View {
             if (isProp) {
                 if (poi.kind.startsWith("Furn:")) {
                     drawIndoorFixture(canvas, poi.kind, px, py, zoom, poi.rot, poi.footW, poi.footH);
+                    continue;
+                }
+                if ("CutTree".equals(poi.kind) || "StrengthBoulder".equals(poi.kind) || "RockSmash".equals(poi.kind)) {
+                    if (bmpIcons != null) {
+                        int iconCol = "CutTree".equals(poi.kind) ? 0
+                                : "StrengthBoulder".equals(poi.kind) ? 1 : 2;
+                        float sz = zoom * ("CutTree".equals(poi.kind) ? 1.18f : 1.12f);
+                        drawAtlasCellTight(canvas, bmpIcons, 4, 3, iconCol, 0,
+                                px, py + zoom * 0.34f, sz, sz, true, spritePaint);
+                    }
                     continue;
                 }
                 if ("GymStatue".equals(poi.kind)) {

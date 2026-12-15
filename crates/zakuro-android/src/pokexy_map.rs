@@ -938,6 +938,12 @@ fn parse_zone_entities(
             });
         } else if (7000..=7999).contains(&script) || model == 0x001D {
             items.push(MapPoint::simple(x, y, script, model, "Item"));
+        } else if model == 0x200B || script == 10002 {
+            npcs.push(MapPoint::simple(x, y, script, model, "CutTree"));
+        } else if model == 0x2009 || script == 10004 {
+            npcs.push(MapPoint::simple(x, y, script, model, "StrengthBoulder"));
+        } else if model == 0x200C || model == 0x2034 || script == 10000 || script == 10006 {
+            npcs.push(MapPoint::simple(x, y, script, model, "RockSmash"));
         } else {
             npcs.push(MapPoint::simple(x, y, script, model, "NPC"));
         }
@@ -3996,6 +4002,49 @@ mod tests {
                 "expected Santalune Forest grass/flower coll heights in -6..=2, got valid_ys={}..{}",
                 valid_ys.iter().copied().fold(f32::INFINITY, f32::min),
                 valid_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_hm_cut_strength_rocksmash_and_route3_cut_tree() {
+        let mut zo = vec![0u8; 12];
+        zo[5] = 4; // npc_count = 4
+        let push_npc = |buf: &mut Vec<u8>, model: u16, script: u16, x: u16, y: u16| {
+            let mut rec = [0u8; 0x30];
+            rec[2..4].copy_from_slice(&model.to_le_bytes());
+            rec[0x0A..0x0C].copy_from_slice(&script.to_le_bytes());
+            rec[0x28..0x2A].copy_from_slice(&x.to_le_bytes());
+            rec[0x2A..0x2C].copy_from_slice(&y.to_le_bytes());
+            buf.extend_from_slice(&rec);
+        };
+        push_npc(&mut zo, 0x200B, 10002, 12, 34); // Cut tree
+        push_npc(&mut zo, 0x2009, 10004, 14, 34); // Strength boulder
+        push_npc(&mut zo, 0x200C, 10000, 16, 34); // Rock Smash rock
+        push_npc(&mut zo, 0x2034, 10006, 18, 34); // Rock Smash wall/rock
+
+        let mut warps = Vec::new();
+        let mut trainers = Vec::new();
+        let mut items = Vec::new();
+        let mut npcs = Vec::new();
+        parse_zone_entities(&zo, 1, "Route 3", None, &[], &[], &mut warps, &mut trainers, &mut items, &mut npcs);
+        assert!(npcs.iter().any(|p| p.kind == "CutTree" && p.x == 12 && p.y == 34));
+        assert!(npcs.iter().any(|p| p.kind == "StrengthBoulder" && p.x == 14 && p.y == 34));
+        assert!(npcs.iter().any(|p| p.kind == "RockSmash" && p.x == 16 && p.y == 34));
+        assert!(npcs.iter().any(|p| p.kind == "RockSmash" && p.x == 18 && p.y == 34));
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if std::path::Path::new(rom_path).exists() {
+            let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+            let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+            let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+            let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+            let snap = extract_zone_map_from_garcs_centered(260, enc, mm, gr, &[], Some((500.0, 600.0)))
+                .expect("extract Route 3");
+            assert!(
+                snap.npcs.iter().any(|p| p.kind == "CutTree" && p.x == 501 && p.y == 600),
+                "expected Route 3 CutTree at (501, 600), npcs={:?}",
+                snap.npcs.iter().map(|n| (n.kind, n.x, n.y)).collect::<Vec<_>>()
             );
         }
     }
