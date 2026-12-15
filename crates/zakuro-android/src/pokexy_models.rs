@@ -559,7 +559,8 @@ impl PokemonModelLibrary {
         // Measure rest-pose bounding box over ACTUALLY REFERENCED vertices only (never unreferenced buffer slots)
         let mut raw_min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        let mut max_radius = 0.0f32;
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
         let mut valid_indices = Vec::new();
         let mut ref_ys: Vec<f32> = Vec::new();
 
@@ -573,7 +574,10 @@ impl PokemonModelLibrary {
                     if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
                         raw_min_y = raw_min_y.min(p[1]);
                         max_y = max_y.max(p[1]);
-                        max_radius = max_radius.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+                        min_x = min_x.min(p[0]);
+                        max_x = max_x.max(p[0]);
+                        min_z = min_z.min(p[2]);
+                        max_z = max_z.max(p[2]);
                         ref_ys.push(p[1]);
                     }
                 }
@@ -616,6 +620,7 @@ impl PokemonModelLibrary {
         }
 
         let height = (max_y - min_y).max(1.0);
+        let half_span = 0.5 * (max_x - min_x).max(max_z - min_z).max(0.0);
         let vert_count: usize = submeshes.iter().map(|s| s.positions.len()).sum();
         log::info!(
             "3D Follower: loaded #{species:03} f{form} (entry {model_entry}) -> {} submeshes, {} verts, {} textures, h={height:.1}",
@@ -627,9 +632,31 @@ impl PokemonModelLibrary {
             submeshes,
             min_y,
             height,
-            max_radius: max_radius.max(1.0),
+            max_radius: half_span.max(1.0),
         })
     }
+}
+
+/// Computes balanced overworld `(scale, shadow_radius)` from a model's 3D envelope (`height`, XZ span)
+/// and official Pokédex height (`dex_height_cm`, `0` if unavailable), preventing flat/long Pokémon
+/// (Dunsparce, Stunfisk, Wingull, serpentine forms) from blowing up horizontally.
+pub fn overworld_pokemon_scale(model: &Scene3DModel, dex_height_cm: u16) -> (f32, f32) {
+    let h = model.height.max(1.0);
+    let diam = (model.max_radius * 2.0).max(1.0);
+    let dominant = h.max(diam);
+    let size_cm = if dex_height_cm > 0 {
+        dex_height_cm as f32
+    } else {
+        h.max(diam * 0.85)
+    };
+    let norm = ((size_cm.clamp(10.0, 600.0) - 10.0) / 590.0).sqrt();
+    let target_span = (9.5 + norm * 18.5).clamp(9.5, 28.0);
+    let scale = (target_span / dominant)
+        .min(24.0 / h)
+        .min(28.0 / diam)
+        .max(8.5 / dominant);
+    let shadow_radius = (model.max_radius * scale * 0.62).clamp(3.2, 11.0);
+    (scale, shadow_radius)
 }
 
 fn is_helper_mesh(mat_name: &str) -> bool {
@@ -897,5 +924,34 @@ mod tests {
         let p1 = moved.submeshes[0].positions[0];
         let disp = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
         assert!(disp > 1e-2, "PB GF1 motion pack must animate vertices, disp={disp}");
+    }
+
+    #[test]
+    fn overworld_scale_keeps_flat_long_and_tiny_species_balanced() {
+        let make = |h: f32, half_span: f32| Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: h,
+            max_radius: half_span,
+        };
+        // Dunsparce (150 cm, 49.1 tall x 143.6 long): <= ~1.1 tiles long, not 3 tiles
+        let (s_dun, _) = overworld_pokemon_scale(&make(49.1, 71.8), 150);
+        assert!((143.6 * s_dun) <= 21.0 && (49.1 * s_dun) <= 8.0, "dunsparce scale={s_dun}");
+
+        // Stunfisk (70 cm, 8.2 tall x 74.7 wide): < 1 tile wide, not 7.5 tiles
+        let (s_stun, _) = overworld_pokemon_scale(&make(8.2, 37.35), 70);
+        assert!((74.7 * s_stun) <= 17.0, "stunfisk scale={s_stun}");
+
+        // Fennekin (40 cm, 55.0 tall x 58.7 span): knee-high companion (~12-15 units)
+        let (s_fen, _) = overworld_pokemon_scale(&make(55.0, 29.35), 40);
+        assert!((11.0..=15.0).contains(&(55.0 * s_fen)), "fennekin h={}", 55.0 * s_fen);
+
+        // Joltik (10 cm, 10.0 tall x 14.8 span): smallest tier (~9-10 units wide)
+        let (s_jol, _) = overworld_pokemon_scale(&make(10.0, 7.4), 10);
+        assert!((8.5..=11.0).contains(&(14.8 * s_jol)), "joltik span={}", 14.8 * s_jol);
+
+        // Wailord (1450 cm, 583 tall x 1488.7 long): capped at <= 28.0 world units
+        let (s_wai, _) = overworld_pokemon_scale(&make(583.0, 744.35), 1450);
+        assert!((1488.7 * s_wai) <= 28.1 && (583.0 * s_wai) <= 24.1, "wailord scale={s_wai}");
     }
 }

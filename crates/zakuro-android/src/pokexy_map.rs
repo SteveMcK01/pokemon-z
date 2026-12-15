@@ -83,6 +83,8 @@ pub struct ZoneMapSnapshot {
     pub trainers: Vec<MapTrainer>,
     pub items: Vec<MapPoint>,
     pub npcs: Vec<MapPoint>,
+    #[serde(skip)]
+    pub tile_y: Vec<f32>,
 }
 
 impl ZoneMapSnapshot {
@@ -108,6 +110,61 @@ impl ZoneMapSnapshot {
         match (nibble(hi), nibble(lo)) {
             (Some(h), Some(l)) => (h << 4) | l,
             _ => 0,
+        }
+    }
+
+    /// Returns the sampled 3D ground elevation (`world_y`) at map tile `(tx, ty)`, if available.
+    pub fn ground_y_at(&self, tx: i32, ty: i32) -> Option<f32> {
+        let rx = tx - self.origin_x as i32;
+        let ry = ty - self.origin_y as i32;
+        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height as i32 {
+            return None;
+        }
+        let idx = (ry as usize) * (self.width as usize) + (rx as usize);
+        let y = self.tile_y.get(idx).copied()?;
+        y.is_finite().then_some(y)
+    }
+
+    /// Bilinearly interpolates 3D ground elevation at world `(wx, wz)` across valid walkable neighbors.
+    pub fn ground_y_at_world(&self, wx: f32, wz: f32) -> Option<f32> {
+        if self.tile_y.is_empty() || !wx.is_finite() || !wz.is_finite() {
+            return None;
+        }
+        let fx = (wx - 9.0) / 18.0;
+        let fz = (wz - 9.0) / 18.0;
+        let c_tx = fx.round() as i32;
+        let c_tz = fz.round() as i32;
+        let center_y = self.ground_y_at(c_tx, c_tz);
+        let tx0 = fx.floor() as i32;
+        let tz0 = fz.floor() as i32;
+        let ux = (fx - tx0 as f32).clamp(0.0, 1.0);
+        let uz = (fz - tz0 as f32).clamp(0.0, 1.0);
+        let corners = [
+            (tx0, tz0, (1.0 - ux) * (1.0 - uz)),
+            (tx0 + 1, tz0, ux * (1.0 - uz)),
+            (tx0, tz0 + 1, (1.0 - ux) * uz),
+            (tx0 + 1, tz0 + 1, ux * uz),
+        ];
+        let mut sum_y = 0.0f32;
+        let mut sum_w = 0.0f32;
+        for (tx, ty, w) in corners {
+            if w <= 1e-4 {
+                continue;
+            }
+            if let Some(y) = self.ground_y_at(tx, ty) {
+                if let Some(cy) = center_y {
+                    if (y - cy).abs() > 18.0 {
+                        continue;
+                    }
+                }
+                sum_y += y * w;
+                sum_w += w;
+            }
+        }
+        if sum_w > 1e-4 {
+            Some(sum_y / sum_w)
+        } else {
+            center_y
         }
     }
 }
@@ -206,6 +263,28 @@ pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
     }
 }
 
+#[inline]
+fn coll_f32_at(coll: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([coll[off], coll[off + 1], coll[off + 2], coll[off + 3]])
+}
+
+fn find_coll_vertex_start(coll: &[u8]) -> Option<usize> {
+    if coll.len() < 0x50 || &coll[0..4] != b"coll" {
+        return None;
+    }
+    let mut o = 0x20usize;
+    while o + 48 <= coll.len() {
+        if coll_f32_at(coll, o + 12) == 1.0
+            && coll_f32_at(coll, o + 28) == 1.0
+            && coll_f32_at(coll, o + 44) == 1.0
+        {
+            return Some(o);
+        }
+        o += 16;
+    }
+    None
+}
+
 /// Scans a Gen 6 `coll` 3D collision mesh subfile (`GR sub[2]`) for sloped stair/ramp triangles
 /// and marks matching walkable ground tiles as `17` (Stairs N-S) or `22` (Stairs E-W).
 fn mark_coll_stairs(
@@ -216,32 +295,29 @@ fn mark_coll_stairs(
     chunk_origin_x: usize,
     chunk_origin_y: usize,
 ) {
-    if coll.len() < 0x50 || &coll[0..4] != b"coll" {
-        return;
-    }
-    let f32_at = |off: usize| -> f32 {
-        f32::from_le_bytes([coll[off], coll[off + 1], coll[off + 2], coll[off + 3]])
-    };
-    let mut v_start = None;
-    let mut o = 0x20usize;
-    while o + 48 <= coll.len() {
-        if f32_at(o + 12) == 1.0 && f32_at(o + 28) == 1.0 && f32_at(o + 44) == 1.0 {
-            v_start = Some(o);
-            break;
-        }
-        o += 16;
-    }
-    let Some(mut cur) = v_start else {
+    let Some(mut cur) = find_coll_vertex_start(coll) else {
         return;
     };
     while cur + 48 <= coll.len() {
-        let w0 = f32_at(cur + 12);
-        let w1 = f32_at(cur + 28);
-        let w2 = f32_at(cur + 44);
+        let w0 = coll_f32_at(coll, cur + 12);
+        let w1 = coll_f32_at(coll, cur + 28);
+        let w2 = coll_f32_at(coll, cur + 44);
         if w0 == 1.0 && w1 == 1.0 && w2 == 1.0 {
-            let (x0, y0, z0) = (f32_at(cur), f32_at(cur + 4), f32_at(cur + 8));
-            let (x1, y1, z1) = (f32_at(cur + 16), f32_at(cur + 20), f32_at(cur + 24));
-            let (x2, y2, z2) = (f32_at(cur + 32), f32_at(cur + 36), f32_at(cur + 40));
+            let (x0, y0, z0) = (
+                coll_f32_at(coll, cur),
+                coll_f32_at(coll, cur + 4),
+                coll_f32_at(coll, cur + 8),
+            );
+            let (x1, y1, z1) = (
+                coll_f32_at(coll, cur + 16),
+                coll_f32_at(coll, cur + 20),
+                coll_f32_at(coll, cur + 24),
+            );
+            let (x2, y2, z2) = (
+                coll_f32_at(coll, cur + 32),
+                coll_f32_at(coll, cur + 36),
+                coll_f32_at(coll, cur + 40),
+            );
             let dy = y0.max(y1).max(y2) - y0.min(y1).min(y2);
             if dy >= 16.0 && dy.is_finite() {
                 let e1 = (x1 - x0, y1 - y0, z1 - z0);
@@ -291,6 +367,92 @@ fn mark_coll_stairs(
                                             grid[idx] = stair_tid;
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur += 48;
+    }
+}
+
+/// Samples walkable 3D ground elevation (`world_y`) per tile from a chunk's `coll` mesh (`GR sub[2]`).
+fn sample_coll_heights(
+    coll: &[u8],
+    height_grid: &mut [f32],
+    grid: &[u8],
+    gw: usize,
+    gh: usize,
+    chunk_origin_x: usize,
+    chunk_origin_y: usize,
+) {
+    let Some(mut cur) = find_coll_vertex_start(coll) else {
+        return;
+    };
+    while cur + 48 <= coll.len() {
+        if coll_f32_at(coll, cur + 12) == 1.0
+            && coll_f32_at(coll, cur + 28) == 1.0
+            && coll_f32_at(coll, cur + 44) == 1.0
+        {
+            let (x0, y0, z0) = (
+                coll_f32_at(coll, cur),
+                coll_f32_at(coll, cur + 4),
+                coll_f32_at(coll, cur + 8),
+            );
+            let (x1, y1, z1) = (
+                coll_f32_at(coll, cur + 16),
+                coll_f32_at(coll, cur + 20),
+                coll_f32_at(coll, cur + 24),
+            );
+            let (x2, y2, z2) = (
+                coll_f32_at(coll, cur + 32),
+                coll_f32_at(coll, cur + 36),
+                coll_f32_at(coll, cur + 40),
+            );
+            let finite_ok = [x0, y0, z0, x1, y1, z1, x2, y2, z2]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() < 5000.0);
+            if finite_ok {
+                let e1 = (x1 - x0, y1 - y0, z1 - z0);
+                let e2 = (x2 - x0, y2 - y0, z2 - z0);
+                let nx = e1.1 * e2.2 - e1.2 * e2.1;
+                let ny = e1.2 * e2.0 - e1.0 * e2.2;
+                let nz = e1.0 * e2.1 - e1.1 * e2.0;
+                let ln = (nx * nx + ny * ny + nz * nz).sqrt();
+                let area = (x1 - x0) * (z2 - z0) - (z1 - z0) * (x2 - x0);
+                if ln > 1e-3 && (ny / ln).abs() > 0.35 && area.abs() > 1e-3 {
+                    let tx0 = (((x0.min(x1).min(x2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let tx1 = (((x0.max(x1).max(x2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let tz0 = (((z0.min(z1).min(z2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let tz1 = (((z0.max(z1).max(z2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    for tz in tz0..=tz1 {
+                        let cz = (tz as f32 + 0.5) * 18.0 - 360.0;
+                        for tx in tx0..=tx1 {
+                            let cx = (tx as f32 + 0.5) * 18.0 - 360.0;
+                            let w0 = ((x1 - cx) * (z2 - cz) - (z1 - cz) * (x2 - cx)) / area;
+                            let w1 = ((x2 - cx) * (z0 - cz) - (z2 - cz) * (x0 - cz)) / area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
+                                let w0c = w0.clamp(0.0, 1.0);
+                                let w1c = w1.clamp(0.0, 1.0);
+                                let w2c = w2.clamp(0.0, 1.0);
+                                let wsum = (w0c + w1c + w2c).max(1e-5);
+                                let y = (w0c * y0 + w1c * y1 + w2c * y2) / wsum;
+                                let gx = chunk_origin_x + tx as usize;
+                                let gy = chunk_origin_y + tz as usize;
+                                if gx < gw && gy < gh {
+                                    let idx = gy * gw + gx;
+                                    let cur_h = height_grid[idx];
+                                    height_grid[idx] = if cur_h.is_nan() {
+                                        y
+                                    } else if matches!(grid[idx], 3..=8 | 14 | 15) {
+                                        // Keep lower surface so bridges over grass/water never lift wilds up
+                                        cur_h.min(y)
+                                    } else {
+                                        cur_h.max(y)
+                                    };
                                 }
                             }
                         }
@@ -1809,6 +1971,7 @@ pub fn extract_zone_map_from_garcs_full(
     let base_tile_x = cx0 * 40;
     let base_tile_y = cy0 * 40;
     let mut grid = vec![0u8; gw * gh];
+    let mut height_grid = vec![f32::NAN; gw * gh];
 
     let mut bm_placements: Vec<BmPlacement> = Vec::new();
     let mut bch_chunks: Vec<(usize, usize, u16)> = Vec::new();
@@ -1861,6 +2024,15 @@ pub fn extract_zone_map_from_garcs_full(
                 mark_coll_stairs(
                     coll,
                     &mut grid,
+                    gw,
+                    gh,
+                    (cx - cx0) * 40,
+                    (cy - cy0) * 40,
+                );
+                sample_coll_heights(
+                    coll,
+                    &mut height_grid,
+                    &grid,
                     gw,
                     gh,
                     (cx - cx0) * 40,
@@ -2866,12 +3038,14 @@ pub fn extract_zone_map_from_garcs_full(
     let crop_w = max_x - min_x + 1;
     let crop_h = max_y - min_y + 1;
     let mut tiles_hex = String::with_capacity(crop_w * crop_h * 2);
+    let mut tile_y = Vec::with_capacity(crop_w * crop_h);
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let v = grid[y * gw + x];
             tiles_hex.push(HEX[(v >> 4) as usize] as char);
             tiles_hex.push(HEX[(v & 0x0F) as usize] as char);
+            tile_y.push(height_grid[y * gw + x]);
         }
     }
 
@@ -2889,6 +3063,7 @@ pub fn extract_zone_map_from_garcs_full(
         trainers,
         items,
         npcs,
+        tile_y,
     })
 }
 
@@ -3767,5 +3942,61 @@ mod tests {
         assert_eq!(snap.tile_at(23, 15), 19);
         // Warp y advanced flush with street
         assert!((snap.warps[0].y - 15.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn samples_coll_ground_heightmap_and_real_santalune_forest() {
+        let mut coll = Vec::new();
+        coll.extend_from_slice(b"coll");
+        coll.extend_from_slice(&vec![0u8; 0x20 - 4]);
+        let push_tri = |buf: &mut Vec<u8>, v: [[f32; 3]; 3]| {
+            for p in v {
+                for &c in &p {
+                    buf.extend_from_slice(&c.to_le_bytes());
+                }
+                buf.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+        };
+        // Grass floor spanning tiles x=10..12, z=10..12 at y = -2.0 (centered around [-180..-126])
+        push_tri(&mut coll, [[-180.0, -2.0, -180.0], [-126.0, -2.0, -180.0], [-126.0, -2.0, -126.0]]);
+        push_tri(&mut coll, [[-180.0, -2.0, -180.0], [-126.0, -2.0, -126.0], [-180.0, -2.0, -126.0]]);
+        // Overpass bridge at y = +36.0 overlapping the same grass tiles: must NOT lift grass tile_y!
+        push_tri(&mut coll, [[-180.0, 36.0, -180.0], [-126.0, 36.0, -180.0], [-126.0, 36.0, -126.0]]);
+
+        let mut grid = vec![1u8; 40 * 40];
+        grid[11 * 40 + 11] = 3; // tall grass
+        let mut heights = vec![f32::NAN; 40 * 40];
+        sample_coll_heights(&coll, &mut heights, &grid, 40, 40, 0, 0);
+        assert!((heights[11 * 40 + 11] - (-2.0)).abs() < 0.05, "grass kept lower surface: {}", heights[11 * 40 + 11]);
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if std::path::Path::new(rom_path).exists() {
+            let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+            let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+            let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+            let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+            let snap = extract_zone_map_from_garcs_centered(285, enc, mm, gr, &[], None)
+                .expect("extract Santalune Forest");
+            let valid_ys: Vec<f32> = snap.tile_y.iter().copied().filter(|y| y.is_finite()).collect();
+            assert!(!valid_ys.is_empty(), "Santalune Forest should have sampled coll tile_y");
+            let mut santalune_grass_ys = Vec::new();
+            for ty in snap.origin_y as i32..(snap.origin_y + snap.height) as i32 {
+                for tx in snap.origin_x as i32..(snap.origin_x + snap.width) as i32 {
+                    if matches!(snap.tile_at(tx, ty), 3..=7) {
+                        if let Some(y) = snap.ground_y_at(tx, ty) {
+                            if (-6.0..=2.0).contains(&y) {
+                                santalune_grass_ys.push(y);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                !santalune_grass_ys.is_empty(),
+                "expected Santalune Forest grass/flower coll heights in -6..=2, got valid_ys={}..{}",
+                valid_ys.iter().copied().fold(f32::INFINITY, f32::min),
+                valid_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            );
+        }
     }
 }

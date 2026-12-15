@@ -1417,7 +1417,8 @@ impl PokemonAnimator {
 fn compute_bounds(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32) {
     let mut raw_min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    let mut max_r = 0.0f32;
+    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut min_z, mut max_z) = (f32::INFINITY, f32::NEG_INFINITY);
     let mut ref_ys: Vec<f32> = Vec::new();
     for sm in submeshes {
         for &vi in &sm.indices {
@@ -1425,7 +1426,10 @@ fn compute_bounds(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32) {
                 if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
                     raw_min_y = raw_min_y.min(p[1]);
                     max_y = max_y.max(p[1]);
-                    max_r = max_r.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+                    min_x = min_x.min(p[0]);
+                    max_x = max_x.max(p[0]);
+                    min_z = min_z.min(p[2]);
+                    max_z = max_z.max(p[2]);
                     ref_ys.push(p[1]);
                 }
             }
@@ -1445,7 +1449,8 @@ fn compute_bounds(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32) {
     } else {
         raw_min_y
     };
-    (min_y, max_y, max_r.max(0.01))
+    let half_span = 0.5 * (max_x - min_x).max(max_z - min_z).max(0.0);
+    (min_y, max_y, half_span.max(0.01))
 }
 
 #[cfg(test)]

@@ -307,6 +307,7 @@ fn lerp_angle(cur: f32, target: f32, t: f32) -> f32 {
 struct ActiveWild {
     id: u32,
     species: u16,
+    dex_height_cm: u16,
     form: u8,
     level: u8,
     is_shiny: bool,
@@ -335,8 +336,14 @@ pub(crate) enum LoadedWildVisual {
 pub(crate) trait WildDataProvider {
     fn zone_encounters(&mut self, zone_id: u16) -> Vec<DexZoneSlot>;
     fn tile_at(&mut self, tx: i32, ty: i32) -> u8;
+    fn ground_y_at_world(&mut self, _wx: f32, _wz: f32) -> Option<f32> {
+        None
+    }
     fn has_map_data(&self) -> bool;
     fn species_is_flying(&self, species: u16) -> bool;
+    fn species_height_cm(&self, _species: u16) -> u16 {
+        0
+    }
     fn species_name(&self, species: u16) -> String;
     fn load_visual(&mut self, species: u16, form: u8, shiny: bool) -> Option<LoadedWildVisual>;
 }
@@ -354,12 +361,20 @@ impl WildDataProvider for LiveWildProvider<'_> {
         pokexy_map::with_live_zone_map(|m| m.tile_at(tx, ty)).unwrap_or(0)
     }
 
+    fn ground_y_at_world(&mut self, wx: f32, wz: f32) -> Option<f32> {
+        pokexy_map::with_live_zone_map(|m| m.ground_y_at_world(wx, wz)).flatten()
+    }
+
     fn has_map_data(&self) -> bool {
         pokexy_map::with_live_zone_map(|_| ()).is_some()
     }
 
     fn species_is_flying(&self, species: u16) -> bool {
         pokexy_dex::species_is_flying(species)
+    }
+
+    fn species_height_cm(&self, species: u16) -> u16 {
+        pokexy_dex::species_height_cm(species)
     }
 
     fn species_name(&self, species: u16) -> String {
@@ -381,6 +396,9 @@ pub struct WildOverworldController {
     active_zone: i32,
     ground_ref_y: f32,
     has_ground_ref: bool,
+    prev_raw_y: Option<f32>,
+    stable_y_frames: u8,
+    warp_settle_frames: u8,
     spawn_cooldown: u32,
     post_battle_cooldown: u32,
     was_in_battle: bool,
@@ -413,6 +431,9 @@ impl WildOverworldController {
             active_zone: -1,
             ground_ref_y: 0.0,
             has_ground_ref: false,
+            prev_raw_y: None,
+            stable_y_frames: 0,
+            warp_settle_frames: 0,
             spawn_cooldown: 0,
             post_battle_cooldown: 0,
             was_in_battle: false,
@@ -439,6 +460,9 @@ impl WildOverworldController {
         self.active_zone = -1;
         self.ground_ref_y = 0.0;
         self.has_ground_ref = false;
+        self.prev_raw_y = None;
+        self.stable_y_frames = 0;
+        self.warp_settle_frames = 0;
         self.spawn_cooldown = 0;
         self.post_battle_cooldown = 0;
         self.was_in_battle = false;
@@ -527,7 +551,11 @@ impl WildOverworldController {
             return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         };
 
-        if pose.zone_id as i32 != self.active_zone {
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        let teleported = self
+            .prev_player_pos
+            .is_some_and(|prev| dist_xz(prev, p_pos) > HARD_DESPAWN_DIST);
+        if pose.zone_id as i32 != self.active_zone || teleported {
             self.wilds.clear();
             self.rustles.clear();
             self.pending_trigger = None;
@@ -536,24 +564,38 @@ impl WildOverworldController {
             self.contact_frames = 0;
             self.prev_player_pos = None;
             self.has_ground_ref = false;
+            self.prev_raw_y = None;
+            self.stable_y_frames = 0;
+            self.warp_settle_frames = 18;
             self.last_scan_tile = None;
             self.cached_nearby_tiles = 0;
             self.cached_has_explicit = false;
             self.active_zone = pose.zone_id as i32;
-            self.spawn_cooldown = 15;
+            self.spawn_cooldown = 18;
         }
 
-        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
         let (ptx, pty) = world_to_tile(pose.world_x, pose.world_z);
         let has_map = provider.has_map_data();
         let ptile = if has_map { provider.tile_at(ptx, pty) } else { 1 };
-        if !self.has_ground_ref {
-            self.ground_ref_y = pose.world_y;
-            self.has_ground_ref = true;
-        } else if matches!(ptile, 1 | 3..=8 | 14 | 15)
-            && (pose.world_y - self.ground_ref_y).abs() < 14.0
+        self.warp_settle_frames = self.warp_settle_frames.saturating_sub(1);
+        if pose.world_y.is_finite()
+            && self
+                .prev_raw_y
+                .is_some_and(|py| (pose.world_y - py).abs() < 0.75)
         {
-            self.ground_ref_y += (pose.world_y - self.ground_ref_y) * 0.25;
+            self.stable_y_frames = self.stable_y_frames.saturating_add(1).min(10);
+        } else {
+            self.stable_y_frames = 0;
+        }
+        self.prev_raw_y = Some(pose.world_y);
+
+        if pose.world_y.is_finite() && self.warp_settle_frames == 0 && self.stable_y_frames >= 3 {
+            if !self.has_ground_ref || (pose.world_y - self.ground_ref_y).abs() > 14.0 {
+                self.ground_ref_y = pose.world_y;
+                self.has_ground_ref = true;
+            } else if matches!(ptile, 0 | 1 | 3..=8 | 14 | 15 | 17 | 22 | 23) {
+                self.ground_ref_y += (pose.world_y - self.ground_ref_y) * 0.25;
+            }
         }
 
         let slots = provider.zone_encounters(pose.zone_id);
@@ -622,7 +664,13 @@ impl WildOverworldController {
         let effective_cap = space_scaled_spawn_limit(nearby_habitat_tiles, density);
 
         // 1. Spawn up to `effective_cap` wilds (max 1 model load per SPAWN_COOLDOWN_FRAMES)
-        if has_map && self.wilds.len() < effective_cap && self.spawn_cooldown == 0 {
+        if has_map
+            && self.has_ground_ref
+            && self.warp_settle_frames == 0
+            && self.stable_y_frames >= 2
+            && self.wilds.len() < effective_cap
+            && self.spawn_cooldown == 0
+        {
             self.spawn_cooldown = SPAWN_COOLDOWN_FRAMES;
             if let Some((w, spawn_toast)) = self.try_spawn_wild(
                 provider,
@@ -757,6 +805,26 @@ impl WildOverworldController {
                     }
                 }
             }
+
+            let w_wx = self.wilds[i].world_pos[0];
+            let w_wz = self.wilds[i].world_pos[2];
+            let target_base_y = resolve_ground_y(provider, w_wx, w_wz, p_pos, self.ground_ref_y)
+                + wild_water_offset(self.wilds[i].is_water, self.wilds[i].is_flying);
+            if (target_base_y - p_pos[1]).abs() > 72.0 {
+                if self.engaged_id == Some(self.wilds[i].id) {
+                    self.engaged_id = None;
+                    self.pending_trigger = None;
+                    self.trigger_is_prearm = false;
+                }
+                self.wilds.swap_remove(i);
+                continue;
+            }
+            if (target_base_y - self.wilds[i].base_y).abs() > 14.0 {
+                self.wilds[i].base_y = target_base_y;
+            } else {
+                self.wilds[i].base_y += (target_base_y - self.wilds[i].base_y) * 0.35;
+            }
+            self.wilds[i].world_pos[1] = self.wilds[i].base_y;
 
             if self.wilds[i].is_shiny {
                 self.wilds[i].hop_phase = (self.wilds[i].hop_phase + 0.11) % std::f32::consts::TAU;
@@ -952,10 +1020,8 @@ impl WildOverworldController {
         let mut instances = Vec::with_capacity(self.wilds.len() + self.rustles.len());
         for w in &self.wilds {
             let model = Arc::clone(&w.model);
-            let target_height =
-                (13.0 + (model.height / 95.0).clamp(0.0, 1.0) * 11.0).clamp(13.0, 24.0);
-            let scale = target_height / model.height.max(1.0);
-            let base_shadow = (model.max_radius * scale * 0.65).clamp(4.5, 11.5);
+            let (scale, base_shadow) =
+                crate::pokexy_models::overworld_pokemon_scale(&model, w.dex_height_cm);
             let shadow_radius = if w.is_water {
                 if w.is_flying {
                     base_shadow * 0.55
@@ -1054,7 +1120,7 @@ impl WildOverworldController {
         shiny_odds_mode: u8,
         has_explicit_habitat_nearby: bool,
     ) -> Option<(ActiveWild, Option<String>)> {
-        let mut chosen: Option<(i32, i32, u8, Vec<&DexZoneSlot>)> = None;
+        let mut chosen: Option<(i32, i32, u8, Vec<&DexZoneSlot>, f32)> = None;
 
         for _ in 0..36 {
             let dx = (next_u32(&mut self.rng_state) % 19) as i32 - 9;
@@ -1083,7 +1149,11 @@ impl WildOverworldController {
             }
 
             let (wx, wz) = tile_to_world_xz(tx, ty);
-            let cand_pos = [wx, self.ground_ref_y, wz];
+            let ground_y = resolve_ground_y(provider, wx, wz, p_pos, self.ground_ref_y);
+            if (ground_y - p_pos[1]).abs() > 42.0 {
+                continue;
+            }
+            let cand_pos = [wx, ground_y, wz];
             if dist_xz(cand_pos, p_pos) < MIN_PLAYER_SPAWN_DIST {
                 continue;
             }
@@ -1099,11 +1169,11 @@ impl WildOverworldController {
             if wilds_in_patch >= space_scaled_spawn_limit(patch_tiles, max_density) {
                 continue;
             }
-            chosen = Some((tx, ty, tile, matching));
+            chosen = Some((tx, ty, tile, matching, ground_y));
             break;
         }
 
-        let (tx, ty, tile, matching) = chosen?;
+        let (tx, ty, tile, matching, ground_y) = chosen?;
         let slot = matching[(next_u32(&mut self.rng_state) as usize) % matching.len()];
         let min_lv = slot.min.max(1);
         let max_lv = slot.max.max(min_lv);
@@ -1121,15 +1191,8 @@ impl WildOverworldController {
 
         let is_water = tile == 8;
         let is_flying = provider.species_is_flying(slot.sp);
-        let base_y = if is_water {
-            if is_flying {
-                self.ground_ref_y + 2.5
-            } else {
-                self.ground_ref_y - 2.5
-            }
-        } else {
-            self.ground_ref_y
-        };
+        let dex_height_cm = provider.species_height_cm(slot.sp);
+        let base_y = ground_y + wild_water_offset(is_water, is_flying);
         let (wx, wz) = tile_to_world_xz(tx, ty);
         let yaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
         let id = self.next_id;
@@ -1155,6 +1218,7 @@ impl WildOverworldController {
             ActiveWild {
                 id,
                 species: slot.sp,
+                dex_height_cm,
                 form: 0,
                 level,
                 is_shiny,
@@ -1179,6 +1243,41 @@ impl WildOverworldController {
     }
 }
 
+#[inline]
+fn wild_water_offset(is_water: bool, is_flying: bool) -> f32 {
+    if is_water {
+        if is_flying {
+            2.5
+        } else {
+            -2.5
+        }
+    } else {
+        0.0
+    }
+}
+
+fn resolve_ground_y<P: WildDataProvider>(
+    provider: &mut P,
+    wx: f32,
+    wz: f32,
+    p_pos: [f32; 3],
+    ground_ref_y: f32,
+) -> f32 {
+    if let Some(wy) = provider.ground_y_at_world(wx, wz) {
+        if let Some(py) = provider.ground_y_at_world(p_pos[0], p_pos[2]) {
+            if (py - ground_ref_y).abs() <= 16.0 {
+                return wy + (ground_ref_y - py).clamp(-4.0, 4.0);
+            }
+            if (wy - py).abs() <= 42.0 {
+                return ground_ref_y + (wy - py);
+            }
+        } else if (wy - ground_ref_y).abs() <= 42.0 {
+            return wy;
+        }
+    }
+    ground_ref_y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1190,6 +1289,9 @@ mod tests {
         water_rect: Option<(i32, i32, i32, i32)>,
         flying_species: Vec<u16>,
         has_map: bool,
+        ground_y_fn: Option<fn(f32, f32) -> Option<f32>>,
+        species_heights: Vec<(u16, u16)>,
+        model_dims: (f32, f32),
     }
 
     impl Default for FakeWildProvider {
@@ -1216,6 +1318,9 @@ mod tests {
                 water_rect: None,
                 flying_species: vec![16],
                 has_map: true,
+                ground_y_fn: None,
+                species_heights: Vec::new(),
+                model_dims: (16.0, 8.0),
             }
         }
     }
@@ -1256,6 +1361,7 @@ mod tests {
         }
 
         fn load_visual(&mut self, _species: u16, _form: u8, _shiny: bool) -> Option<LoadedWildVisual> {
+            let (height, max_radius) = self.model_dims;
             Some(LoadedWildVisual::Static(Arc::new(Scene3DModel {
                 submeshes: vec![Scene3DSubMesh {
                     positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
@@ -1268,9 +1374,21 @@ mod tests {
                     wrap_t: 2,
                 }],
                 min_y: 0.0,
-                height: 16.0,
-                max_radius: 8.0,
+                height,
+                max_radius,
             })))
+        }
+
+        fn ground_y_at_world(&mut self, wx: f32, wz: f32) -> Option<f32> {
+            self.ground_y_fn.and_then(|f| f(wx, wz))
+        }
+
+        fn species_height_cm(&self, species: u16) -> u16 {
+            self.species_heights
+                .iter()
+                .find(|(sp, _)| *sp == species)
+                .map(|(_, h)| *h)
+                .unwrap_or(0)
         }
     }
 
@@ -1389,6 +1507,7 @@ mod tests {
             water_rect: Some((0, 0, 35, 35)),
             flying_species: vec![16],
             has_map: true,
+            ..FakeWildProvider::default()
         };
         let mut cfg = PokeZConfig::default();
         cfg.overworld_wild_density = 1;
@@ -1832,5 +1951,191 @@ mod tests {
             ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert!(ctrl.rustles.is_empty());
+    }
+
+    #[test]
+    fn santalune_stale_prewarp_y_recovers_and_never_floats() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            encounters: vec![
+                (
+                    260,
+                    vec![DexZoneSlot {
+                        method: "Grass".to_owned(),
+                        sp: 653,
+                        min: 4,
+                        max: 4,
+                    }],
+                ),
+                (
+                    285,
+                    vec![DexZoneSlot {
+                        method: "Grass".to_owned(),
+                        sp: 511,
+                        min: 4,
+                        max: 4,
+                    }],
+                ),
+            ],
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        // Route 2 ground at +54.0.
+        let r2_pose = pose_at_tile(260, 18.0, 18.0, 54.0);
+        for _ in 0..40 {
+            ctrl.step_with_provider(&mut prov, Some(r2_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert!((ctrl.wilds[0].base_y - 54.0).abs() < 0.5);
+
+        // Warp into Santalune Forest while player RAM world_y still reports stale pre-warp +54.0 for 10 frames!
+        let stale_forest_pose = pose_at_tile(285, 18.0, 18.0, 54.0);
+        for _ in 0..10 {
+            ctrl.step_with_provider(&mut prov, Some(stale_forest_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            ctrl.wilds.is_empty(),
+            "wilds must not spawn during post-warp Y settle frames"
+        );
+
+        // Player settles onto Santalune Forest ground at Y = -2.0.
+        let settled_forest_pose = pose_at_tile(285, 18.0, 18.0, -2.0);
+        for _ in 0..50 {
+            ctrl.step_with_provider(&mut prov, Some(settled_forest_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert!(
+            (ctrl.wilds[0].base_y - (-2.0)).abs() < 0.5,
+            "Santalune wild base_y={} should be grounded near -2.0, never sky-floating at +54",
+            ctrl.wilds[0].base_y
+        );
+    }
+
+    #[test]
+    fn coll_heightmap_grounds_wild_on_sloped_valley_and_handles_global_offset() {
+        fn aligned_valley_y(wx: f32, _wz: f32) -> Option<f32> {
+            // Player tile (18) is at y=54.0; surrounding valley grass tiles are at y=24.0.
+            let tx = (wx / TILE_SIZE).floor() as i32;
+            Some(if tx == 18 { 54.0 } else { 24.0 })
+        }
+
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            grass_rects: vec![(0, 0, 16, 35), (20, 0, 35, 35)],
+            ground_y_fn: Some(aligned_valley_y),
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+
+        let ridge_pose = pose_at_tile(260, 18.0, 18.0, 54.0);
+        for _ in 0..60 {
+            ctrl.step_with_provider(&mut prov, Some(ridge_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        assert!(
+            (ctrl.wilds[0].base_y - 24.0).abs() < 0.5,
+            "valley wild should rest at coll floor 24.0, got {}",
+            ctrl.wilds[0].base_y
+        );
+
+        // Now verify constant global Y offset (coll py=0, grass wy=-12 while pose.world_y=50 -> 50 - 12 = 38).
+        fn offset_slope_y(wx: f32, _wz: f32) -> Option<f32> {
+            let tx = (wx / TILE_SIZE).floor() as i32;
+            Some(if tx == 18 { 0.0 } else { -12.0 })
+        }
+        let mut ctrl_off = WildOverworldController::new();
+        let mut prov_off = FakeWildProvider {
+            grass_rects: vec![(0, 0, 16, 35), (20, 0, 35, 35)],
+            ground_y_fn: Some(offset_slope_y),
+            ..FakeWildProvider::default()
+        };
+        let off_pose = pose_at_tile(261, 18.0, 18.0, 50.0);
+        prov_off.encounters = vec![(
+            261,
+            vec![DexZoneSlot {
+                method: "Grass".to_owned(),
+                sp: 653,
+                min: 4,
+                max: 4,
+            }],
+        )];
+        for _ in 0..60 {
+            ctrl_off.step_with_provider(&mut prov_off, Some(off_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert_eq!(ctrl_off.wilds.len(), 1);
+        assert!(
+            (ctrl_off.wilds[0].base_y - 38.0).abs() < 0.5,
+            "offset slope wild should be at 38.0, got {}",
+            ctrl_off.wilds[0].base_y
+        );
+
+        // Cliffs steeper than 42 units must reject spawn completely.
+        fn extreme_cliff_y(wx: f32, _wz: f32) -> Option<f32> {
+            let tx = (wx / TILE_SIZE).floor() as i32;
+            Some(if tx == 18 { 60.0 } else { 0.0 })
+        }
+        let mut ctrl_cliff = WildOverworldController::new();
+        let mut prov_cliff = FakeWildProvider {
+            grass_rects: vec![(0, 0, 16, 35), (20, 0, 35, 35)],
+            ground_y_fn: Some(extreme_cliff_y),
+            ..FakeWildProvider::default()
+        };
+        let cliff_pose = pose_at_tile(260, 18.0, 18.0, 60.0);
+        for _ in 0..80 {
+            ctrl_cliff.step_with_provider(&mut prov_cliff, Some(cliff_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            ctrl_cliff.wilds.is_empty(),
+            "extreme >42 unit vertical cliff must reject spawns, got {:?}",
+            ctrl_cliff.wilds.len()
+        );
+    }
+
+    #[test]
+    fn dunsparce_and_stunfisk_scale_bounded_horizontally() {
+        for (species, height, max_radius, dex_cm) in [
+            (206u16, 49.1f32, 71.8f32, 150u16), // Dunsparce: length 143.6 cm
+            (618u16, 8.2f32, 37.35f32, 70u16),  // Stunfisk: pancake width 74.7 cm
+        ] {
+            let mut ctrl = WildOverworldController::new();
+            let mut prov = FakeWildProvider {
+                encounters: vec![(
+                    260,
+                    vec![DexZoneSlot {
+                        method: "Grass".to_owned(),
+                        sp: species,
+                        min: 5,
+                        max: 5,
+                    }],
+                )],
+                species_heights: vec![(species, dex_cm)],
+                model_dims: (height, max_radius),
+                ..FakeWildProvider::default()
+            };
+            let mut cfg = PokeZConfig::default();
+            cfg.overworld_wild_density = 1;
+
+            let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+            let mut insts = Vec::new();
+            for _ in 0..60 {
+                let (frame_insts, _, _, _) =
+                    ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+                insts = frame_insts;
+            }
+            assert_eq!(ctrl.wilds.len(), 1);
+            let diam = max_radius * 2.0;
+            let body_inst = insts
+                .iter()
+                .find(|i| i.shadow_radius > 0.0)
+                .expect("expected active wild body instance");
+            let rendered_xz = body_inst.scale * diam;
+            assert!(
+                rendered_xz <= 21.0,
+                "species #{species} rendered XZ span {rendered_xz:.2} exceeded 21.0 world units"
+            );
+        }
     }
 }

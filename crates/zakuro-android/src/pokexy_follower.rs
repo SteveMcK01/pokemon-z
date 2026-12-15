@@ -262,9 +262,10 @@ impl FollowerController {
         }
 
         // Compute natural world scale so any Gen 1-6 Pokémon stands at balanced Kalos overworld size
-        let target_height = (13.0 + (model.height / 95.0).clamp(0.0, 1.0) * 11.0).clamp(13.0, 24.0);
-        let scale = target_height / model.height.max(1.0);
-        let shadow_radius = (model.max_radius * scale * 0.65).clamp(4.5, 11.5);
+        let (scale, shadow_radius) = crate::pokexy_models::overworld_pokemon_scale(
+            &model,
+            crate::pokexy_dex::species_height_cm(species),
+        );
 
         let target_bob = if self.is_walking { 1.0 } else { 0.0 };
         self.walk_bob_blend += (target_bob - self.walk_bob_blend) * 0.18;

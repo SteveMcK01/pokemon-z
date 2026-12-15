@@ -87,6 +87,7 @@ static SPECIES_BASE_STATS: RwLock<[[u8; 6]; MAX_XY_SPECIES + 1]> =
     RwLock::new([[50; 6]; MAX_XY_SPECIES + 1]);
 static SPECIES_FIELD_MASK: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static SPECIES_TYPES: RwLock<[[u8; 2]; MAX_XY_SPECIES + 1]> = RwLock::new([[0; 2]; MAX_XY_SPECIES + 1]);
+static SPECIES_HEIGHTS_CM: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static SPECIES_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ZONE_ENCOUNTERS: RwLock<BTreeMap<u16, Vec<DexZoneSlot>>> = RwLock::new(BTreeMap::new());
 static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -104,6 +105,15 @@ pub fn species_is_flying(species: u16) -> bool {
     let guard = SPECIES_TYPES.read().unwrap_or_else(|e| e.into_inner());
     let [t1, t2] = guard[idx];
     t1 == 2 || t2 == 2
+}
+
+pub fn species_height_cm(species: u16) -> u16 {
+    let idx = species as usize;
+    if !(1..=MAX_XY_SPECIES).contains(&idx) {
+        return 0;
+    }
+    let guard = SPECIES_HEIGHTS_CM.read().unwrap_or_else(|e| e.into_inner());
+    guard[idx]
 }
 
 pub fn species_name(species: u16) -> String {
@@ -301,6 +311,14 @@ fn populate_species_cache(
             let idx = s.id as usize;
             if (1..=MAX_XY_SPECIES).contains(&idx) {
                 guard[idx] = [s.t1, s.t2];
+            }
+        }
+    }
+    if let Ok(mut guard) = SPECIES_HEIGHTS_CM.write() {
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) {
+                guard[idx] = s.height_cm;
             }
         }
     }
@@ -523,6 +541,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         #[serde(default)]
         field_hm_mask: u16,
         #[serde(default)]
+        height_cm: u16,
+        #[serde(default)]
         stats: [u8; 6],
     }
     #[derive(Deserialize)]
@@ -577,6 +597,14 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
                 let idx = s.id as usize;
                 if (1..=MAX_XY_SPECIES).contains(&idx) {
                     guard[idx] = [s.t1, s.t2];
+                }
+            }
+        }
+        if let Ok(mut guard) = SPECIES_HEIGHTS_CM.write() {
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) {
+                    guard[idx] = s.height_cm;
                 }
             }
         }
