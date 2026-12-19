@@ -1358,7 +1358,8 @@ final class PokeZMapView extends View {
     }
 
     private static boolean isAStarWalkable(int tid) {
-        return tid != 0 && tid != 2 && tid != 28 && tid != 29 && tid != 30;
+        return tid != 0 && tid != 2 && tid != 19 && tid != 24 && tid != 25
+                && tid != 28 && tid != 29 && tid != 30 && tid != 45;
     }
 
     private static boolean isDecorativePropKind(String kind) {

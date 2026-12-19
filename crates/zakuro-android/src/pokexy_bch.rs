@@ -1568,6 +1568,7 @@ struct SubMeshRef {
 
 #[derive(Debug, Clone)]
 struct MeshRef {
+    model_index: u16,
     material_index: u16,
     node_index: u16,
     visible: bool,
@@ -1977,6 +1978,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 continue;
             }
             out.push(MeshRef {
+                model_index: mi as u16,
                 material_index,
                 node_index: node_index as u16,
                 visible,
@@ -4477,17 +4479,22 @@ pub fn extract_bch_map_meshes(bch: &[u8]) -> Vec<ExtractedMapBchMesh> {
     let Some(reloc) = hdr.build_reloc_map(bch) else {
         return Vec::new();
     };
-    let model0_ptr = {
-        let dict_base = hdr.contents_addr as usize;
-        hdr.ptr(bch, &reloc, dict_base)
-            .and_then(|models_ptr| hdr.ptr(bch, &reloc, models_ptr as usize))
-    };
-    let mats = model0_ptr
-        .map(|m_struct| parse_model_materials(bch, &hdr, &reloc, m_struct as usize))
-        .unwrap_or_default();
-    let rest_bones = model0_ptr
-        .map(|m_struct| parse_model_rest_bones(bch, &hdr, &reloc, m_struct as usize))
-        .unwrap_or_default();
+    let dict_base = hdr.contents_addr as usize;
+    let models_ptr = hdr.ptr(bch, &reloc, dict_base);
+    let model_count = read_u32_le(bch, dict_base + 4).unwrap_or(0) as usize;
+    let mut mats_per_model = Vec::new();
+    let mut bones_per_model = Vec::new();
+    if let Some(mp) = models_ptr {
+        for mi in 0..model_count.min(32) {
+            if let Some(m_struct) = hdr.ptr(bch, &reloc, mp as usize + mi * 4) {
+                mats_per_model.push(parse_model_materials(bch, &hdr, &reloc, m_struct as usize));
+                bones_per_model.push(parse_model_rest_bones(bch, &hdr, &reloc, m_struct as usize));
+            } else {
+                mats_per_model.push(Vec::new());
+                bones_per_model.push(Vec::new());
+            }
+        }
+    }
 
     let meshes = parse_meshes(bch, &hdr, &reloc);
     let any_visible = meshes.iter().any(|m| m.visible);
@@ -4502,7 +4509,14 @@ pub fn extract_bch_map_meshes(bch: &[u8]) -> Vec<ExtractedMapBchMesh> {
         let nrm_attr = mesh.attrs.iter().find(|a| a.name == 1);
         let col_attr = mesh.attrs.iter().find(|a| a.name == 3);
         let bone_idx_attr = mesh.attrs.iter().find(|a| a.name == 7);
-        let mat_info = mats.get(mesh.material_index as usize);
+        let model_idx = mesh.model_index as usize;
+        let mat_info = mats_per_model
+            .get(model_idx)
+            .and_then(|ms| ms.get(mesh.material_index as usize));
+        let rest_bones = bones_per_model
+            .get(model_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let want_uv_attr = mat_info.map_or(4u8, |m| 4 + m.src_coord);
         let uv_attr = mesh
             .attrs

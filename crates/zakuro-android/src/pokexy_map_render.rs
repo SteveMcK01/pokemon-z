@@ -166,39 +166,119 @@ fn should_skip_fx_mesh(mesh: &ExtractedMapBchMesh) -> bool {
     if mesh.is_additive || mesh.is_subtractive {
         return true;
     }
-    let check = |s: &str| -> bool {
+    let tex_l = mesh.material_tex_name.to_ascii_lowercase();
+    let mat_l = mesh.material_name.to_ascii_lowercase();
+
+    // Unambiguous FX / shadow / helper textures.
+    let tex_is_fx = [
+        "ray",
+        "beam",
+        "hikari",
+        "gaitoh_lg",
+        "lamp_lg",
+        "_light",
+        "light0",
+        "light.",
+        "kemuri",
+        "smoke",
+        "fog",
+        "mist",
+        "kage",
+        "kokage",
+        "shadow",
+        "_sdw",
+        "dummy",
+        "enc_pointer",
+        "flare",
+        "halo",
+        "aura",
+        "sky",
+        "cloud",
+        "sora",
+        "lens",
+        "mask",
+        "alpha",
+        "_nrm",
+        "normal",
+    ]
+    .iter()
+    .any(|kw| tex_l.contains(kw));
+    if tex_is_fx {
+        return true;
+    }
+
+    // Unambiguous FX / shadow material names (note: "light" and "shadow" alone on depth-writing or tall
+    // architectural meshes like `com_bcgate01` are sunlit/shaded building faces, NOT volumetric FX!).
+    let mat_is_strict_fx = [
+        "ray",
+        "beam",
+        "hikari",
+        "gaitoh_lg",
+        "lamp_lg",
+        "kemuri",
+        "smoke",
+        "fog",
+        "mist",
+        "kage",
+        "kokage",
+        "_sdw",
+        "dummy",
+        "flare",
+        "halo",
+        "aura",
+        "sora",
+        "cloud",
+        "lens",
+    ]
+    .iter()
+    .any(|kw| mat_l.contains(kw));
+    if mat_is_strict_fx {
+        return true;
+    }
+
+    if !mesh.depth_write && (mat_l.contains("shadow") || mat_l.contains("light")) {
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in &mesh.positions {
+            if p[1].is_finite() {
+                min_y = min_y.min(p[1]);
+                max_y = max_y.max(p[1]);
+            }
+        }
+        if !min_y.is_finite() || (max_y - min_y) < 4.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_foliage_canopy_mesh(mesh: &ExtractedMapBchMesh) -> bool {
+    let check = |s: &str| {
         let l = s.to_ascii_lowercase();
         [
-            "ray",
-            "beam",
-            "hikari",
-            "gaitoh_lg",
-            "lamp_lg",
-            "light",
-            "kemuri",
-            "smoke",
-            "fog",
-            "mist",
-            "kage",
-            "kokage",
-            "shadow",
-            "dummy",
-            "flare",
-            "halo",
-            "aura",
-            "sky",
-            "cloud",
-            "sora",
-            "lens",
-            "mask",
-            "alpha",
-            "_nrm",
-            "normal",
+            "nutree",
+            "tree",
+            "ork",
+            "kinoha",
+            "platan",
+            "itosugi",
+            "kazariki",
+            "mori",
+            "leaf",
+            "kusa",
+            "sigemi",
+            "forest",
+            "eda",
         ]
         .iter()
         .any(|kw| l.contains(kw))
     };
     check(&mesh.material_tex_name) || check(&mesh.material_name)
+}
+
+#[inline]
+fn is_blocked_or_structure_tid(tid: u8) -> bool {
+    matches!(tid, 0 | 2 | 19 | 24 | 25 | 28 | 29 | 30 | 45)
 }
 
 #[inline]
@@ -308,6 +388,7 @@ struct PreparedMesh<'a> {
     mesh: &'a ExtractedMapBchMesh,
     xform: [f32; 12],
     tex: Option<&'a Scene3DTexture>,
+    is_foliage_canopy: bool,
 }
 
 fn detect_chunk_coord_offset(meshes: &[ExtractedMapBchMesh]) -> f32 {
@@ -609,6 +690,7 @@ pub fn render_zone_map_orthographic(
                 mesh: m,
                 xform: ch.xform,
                 tex,
+                is_foliage_canopy: is_foliage_canopy_mesh(m),
             });
         }
     }
@@ -627,6 +709,7 @@ pub fn render_zone_map_orthographic(
                 mesh: m,
                 xform: bm.xform,
                 tex,
+                is_foliage_canopy: is_foliage_canopy_mesh(m),
             });
         }
     }
@@ -754,10 +837,14 @@ pub fn render_zone_map_orthographic(
                         let tile_x = snap.origin_x as i32 + (px as u32 / ppt) as i32;
                         let tid = snap.tile_at(tile_x, tile_y);
 
-                        // Outdoor / forest / cavern canopy & ceiling cutaway directly over walkable non-bridge tiles:
-                        // keeps Santalune Forest trails, grass patches, caves, and town alleys 100% unobstructed!
+                        // Outdoor / forest / cavern canopy cutaway ONLY slices overhanging tree/foliage meshes
+                        // directly above walkable non-bridge tiles (`!is_blocked_or_structure_tid`), so 100% of
+                        // building roofs, eaves, bridges, roads, stairs, and multi-elevation cliffs stay intact!
                         if is_natural_zone {
-                            if tid != 0 && tid != 2 && tid != 20 {
+                            if pm.is_foliage_canopy
+                                && !is_blocked_or_structure_tid(tid)
+                                && tid != 20
+                            {
                                 if let Some(gy) = snap.ground_y_at(tile_x, tile_y) {
                                     if wy > gy + 28.0 {
                                         continue;
@@ -854,7 +941,7 @@ pub fn render_zone_map_orthographic(
     let w_usize = px_w as usize;
     let h_usize = px_h as usize;
     let ppt_i = ppt as i32;
-    let is_walkable_tid = |t: u8| t != 0 && t != 2;
+    let is_walkable_tid = |t: u8| !is_blocked_or_structure_tid(t);
     let mut argb = Vec::with_capacity(n_px);
 
     for y in 0..h_usize {
@@ -1115,7 +1202,11 @@ mod tests {
             ("santalune_boutique", 57u16, None),
             ("santalune_gym", 55u16, None),
             ("santalune_gym_arena", 56u16, None),
+            ("vaniville_town", 0u16, None),
+            ("aquacorde_town", 8u16, None),
             ("santalune_city", 53u16, Some((485.0f32, 575.0f32))),
+            ("camphrier_town", 12u16, None),
+            ("cyllage_city", 45u16, None),
             ("route3", 260u16, Some((500.0f32, 600.0f32))),
             ("santalune_forest", 286u16, None),
         ] {
@@ -1135,7 +1226,7 @@ mod tests {
             for ty in 0..snap.height as i32 {
                 for tx in 0..snap.width as i32 {
                     let t = snap.tile_at(snap.origin_x as i32 + tx, snap.origin_y as i32 + ty);
-                    if t != 0 && t != 2 {
+                    if !is_blocked_or_structure_tid(t) {
                         walkable_tiles += 1;
                     }
                 }
