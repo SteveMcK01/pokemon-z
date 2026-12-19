@@ -186,6 +186,38 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeReques
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeZoneMapImageArgb(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    expected_zone: jint,
+    expected_ox: jint,
+    expected_oy: jint,
+) -> jintArray {
+    let Some(img) = crate::pokexy_map_render::get_live_map_image() else {
+        return std::ptr::null_mut();
+    };
+    if img.zone_id as jint != expected_zone
+        || img.origin_x as jint != expected_ox
+        || img.origin_y as jint != expected_oy
+    {
+        return std::ptr::null_mut();
+    }
+    let mut packed = Vec::with_capacity(2 + img.argb.len());
+    packed.push(img.px_w as jint);
+    packed.push(img.px_h as jint);
+    for &px in img.argb.iter() {
+        packed.push(px as jint);
+    }
+    let Ok(arr) = env.new_int_array(packed.len() as jint) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_int_array_region(&arr, 0, &packed).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLivePcBoxJson(
     env: JNIEnv<'_>,
     _: JObject<'_>,

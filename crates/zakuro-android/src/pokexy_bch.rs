@@ -1576,6 +1576,7 @@ struct MeshRef {
     vertex_count: usize,
     attrs: Vec<MeshAttr>,
     pos_offset: [f32; 3],
+    fixed_color: Option<[f32; 4]>,
     fixed_bone_indices: [u8; 4],
     fixed_bone_weights: [f32; 4],
     submeshes: Vec<SubMeshRef>,
@@ -1653,7 +1654,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
         } else {
             None
         };
-        for idx in 0..(mesh_count as usize).min(128) {
+        for idx in 0..(mesh_count as usize).min(512) {
             let mh = meshes_ptr as usize + idx * 0x38; // Inline H3DMesh stride = 0x38
             if mh + 0x38 > bch.len() {
                 break;
@@ -1822,12 +1823,26 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 cur_off += attr_size(format, elements);
             }
 
+            let mut fixed_color: Option<[f32; 4]> = None;
             let mut fixed_bone_indices = [0u8, 1, 2, 3];
             let mut fixed_bone_weights = [1.0f32, 0.0, 0.0, 0.0];
             for slot in 0..12 {
                 if (fixed_known & (1u16 << slot)) != 0 {
                     let name = ((buf_perm >> (slot * 4)) & 0xF) as u8;
-                    if name == 7 {
+                    if name == 3 {
+                        let mut fc = fixed_vecs[slot];
+                        if fc[0] > 1.5 || fc[1] > 1.5 || fc[2] > 1.5 || fc[3] > 1.5 {
+                            for c in &mut fc {
+                                *c /= 255.0;
+                            }
+                        }
+                        fixed_color = Some([
+                            fc[0].clamp(0.0, 1.0),
+                            fc[1].clamp(0.0, 1.0),
+                            fc[2].clamp(0.0, 1.0),
+                            fc[3].clamp(0.0, 1.0),
+                        ]);
+                    } else if name == 7 {
                         for k in 0..4 {
                             fixed_bone_indices[k] =
                                 fixed_vecs[slot][k].round().clamp(0.0, 255.0) as u8;
@@ -1970,6 +1985,7 @@ fn parse_meshes(bch: &[u8], hdr: &BchHeader, reloc: &HashMap<u32, u32>) -> Vec<M
                 vertex_count,
                 attrs,
                 pos_offset: [uniforms[6][0], uniforms[6][1], uniforms[6][2]],
+                fixed_color,
                 fixed_bone_indices,
                 fixed_bone_weights,
                 submeshes,
@@ -3843,12 +3859,32 @@ pub struct ExtractedBchSkinnedParts {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExtractedMapBchMesh {
+    pub material_name: String,
+    pub material_tex_name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+    pub wrap_s: u8,
+    pub wrap_t: u8,
+    pub is_additive: bool,
+    pub is_subtractive: bool,
+    pub depth_write: bool,
+}
+
+#[derive(Debug, Clone)]
 struct ExtractedMaterialInfo {
+    mat_name: String,
     tex_name: String,
     src_coord: u8,
     uv_mat: [f32; 6],
     wrap_s: u8,
     wrap_t: u8,
+    is_additive: bool,
+    is_subtractive: bool,
+    depth_write: bool,
 }
 
 fn read_f32_le(data: &[u8], off: usize) -> Option<f32> {
@@ -3910,12 +3946,17 @@ fn parse_model_materials(
     let Some(count) = read_u32_le(bch, model_struct + 0x38) else {
         return mats;
     };
-    let (stride, tex0_off) = if hdr.bc >= 0x21 { (0x2Cusize, 0x1Cusize) } else { (0x58usize, 0x48usize) };
-    for i in 0..(count as usize).min(128) {
+    let (stride, tex0_off, name_off) = if hdr.bc >= 0x21 {
+        (0x2Cusize, 0x1Cusize, 0x28usize)
+    } else {
+        (0x58usize, 0x48usize, 0x54usize)
+    };
+    for i in 0..(count as usize).min(256) {
         let entry = mats_ptr as usize + i * stride;
         if entry + stride > bch.len() {
             break;
         }
+        let mat_name = hdr.read_cstr(bch, reloc, entry + name_off);
         let tex_names = [
             hdr.read_cstr(bch, reloc, entry + tex0_off),
             hdr.read_cstr(bch, reloc, entry + tex0_off + 4),
@@ -3927,6 +3968,9 @@ fn parse_model_materials(
         let mut coords: [[f32; 5]; 3] = [[1.0, 1.0, 0.0, 0.0, 0.0]; 3];
         let mut coord_packed: [u32; 3] = [0; 3];
         let mut tev0_unit: Option<usize> = None;
+        let mut blend_enabled = false;
+        let mut blend_func: u32 = 0;
+        let mut depth_write = true;
 
         let mappers_base: Option<usize> = if hdr.bc < 0x21 {
             Some(entry + 0x18)
@@ -3995,14 +4039,30 @@ fn parse_model_materials(
                     read_u32_le(bch, p + 0xCC),
                 ) {
                     for cmd in parse_pica_commands(bch, fc_ptr as usize, fc_len as usize) {
-                        if cmd.reg == 0x00C0 {
-                            let rgb0 = cmd.param & 0xF;
-                            let rgb1 = (cmd.param >> 4) & 0xF;
-                            if (3..=5).contains(&rgb0) {
-                                tev0_unit = Some((rgb0 - 3) as usize);
-                            } else if (3..=5).contains(&rgb1) {
-                                tev0_unit = Some((rgb1 - 3) as usize);
+                        match cmd.reg {
+                            0x00C0 => {
+                                let rgb0 = cmd.param & 0xF;
+                                let rgb1 = (cmd.param >> 4) & 0xF;
+                                if (3..=5).contains(&rgb0) {
+                                    tev0_unit = Some((rgb0 - 3) as usize);
+                                } else if (3..=5).contains(&rgb1) {
+                                    tev0_unit = Some((rgb1 - 3) as usize);
+                                }
                             }
+                            0x0100 => {
+                                if (cmd.mask & 0x0000_FF00) != 0 {
+                                    blend_enabled = ((cmd.param >> 8) & 1) != 0;
+                                }
+                            }
+                            0x0101 => {
+                                blend_func = (blend_func & !cmd.mask) | (cmd.param & cmd.mask);
+                            }
+                            0x0107 => {
+                                if (cmd.mask & 0x0000_F000) != 0 {
+                                    depth_write = (cmd.param & (1 << 12)) != 0;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -4028,12 +4088,20 @@ fn parse_model_materials(
         );
         let (wrap_s, wrap_t) = unit_wraps[picked_unit];
         let src_coord = (coord_packed[picked_unit] & 0xFF).min(2) as u8;
+        let rgb_eq = blend_func & 7;
+        let rgb_dst = (blend_func >> 20) & 0xF;
+        let is_additive = blend_enabled && rgb_eq == 0 && rgb_dst == 1;
+        let is_subtractive = blend_enabled && (rgb_eq == 1 || rgb_eq == 2);
         mats.push(ExtractedMaterialInfo {
+            mat_name,
             tex_name: tex_names[picked_unit].clone(),
             src_coord,
             uv_mat,
             wrap_s,
             wrap_t,
+            is_additive,
+            is_subtractive,
+            depth_write,
         });
     }
     mats
@@ -4395,6 +4463,190 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             indices,
             wrap_s,
             wrap_t,
+        });
+    }
+    out
+}
+
+/// Extracts all visible meshes from a map/building `BCH\0` with per-vertex RGBA colors and PICA
+/// hardware blend/depth flags for top-down orthographic cartography rendering.
+pub fn extract_bch_map_meshes(bch: &[u8]) -> Vec<ExtractedMapBchMesh> {
+    let Some(hdr) = BchHeader::parse(bch) else {
+        return Vec::new();
+    };
+    let Some(reloc) = hdr.build_reloc_map(bch) else {
+        return Vec::new();
+    };
+    let model0_ptr = {
+        let dict_base = hdr.contents_addr as usize;
+        hdr.ptr(bch, &reloc, dict_base)
+            .and_then(|models_ptr| hdr.ptr(bch, &reloc, models_ptr as usize))
+    };
+    let mats = model0_ptr
+        .map(|m_struct| parse_model_materials(bch, &hdr, &reloc, m_struct as usize))
+        .unwrap_or_default();
+    let rest_bones = model0_ptr
+        .map(|m_struct| parse_model_rest_bones(bch, &hdr, &reloc, m_struct as usize))
+        .unwrap_or_default();
+
+    let meshes = parse_meshes(bch, &hdr, &reloc);
+    let any_visible = meshes.iter().any(|m| m.visible);
+    let mut out = Vec::with_capacity(meshes.len());
+    for mesh in meshes {
+        if any_visible && !mesh.visible {
+            continue;
+        }
+        let Some(pos_attr) = mesh.attrs.iter().find(|a| a.name == 0) else {
+            continue;
+        };
+        let nrm_attr = mesh.attrs.iter().find(|a| a.name == 1);
+        let col_attr = mesh.attrs.iter().find(|a| a.name == 3);
+        let bone_idx_attr = mesh.attrs.iter().find(|a| a.name == 7);
+        let mat_info = mats.get(mesh.material_index as usize);
+        let want_uv_attr = mat_info.map_or(4u8, |m| 4 + m.src_coord);
+        let uv_attr = mesh
+            .attrs
+            .iter()
+            .find(|a| a.name == want_uv_attr)
+            .or_else(|| mesh.attrs.iter().find(|a| a.name == 4));
+        let uv_mat = mat_info.map_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], |m| m.uv_mat);
+        let default_col = mesh.fixed_color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+
+        let mut base_positions = Vec::with_capacity(mesh.vertex_count);
+        let mut base_normals = Vec::with_capacity(mesh.vertex_count);
+        let mut base_uvs = Vec::with_capacity(mesh.vertex_count);
+        let mut base_colors = Vec::with_capacity(mesh.vertex_count);
+        let mut base_bone_slots = Vec::with_capacity(mesh.vertex_count);
+
+        for vi in 0..mesh.vertex_count {
+            let v_off = mesh.vertex_offset + vi * mesh.vertex_stride;
+            let v_slice = &bch[v_off..v_off + mesh.vertex_stride];
+            let p = read_attr_floats(v_slice, pos_attr);
+            base_positions.push([
+                p[0] + mesh.pos_offset[0],
+                p[1] + mesh.pos_offset[1],
+                p[2] + mesh.pos_offset[2],
+            ]);
+            if let Some(na) = nrm_attr {
+                let n = read_attr_floats(v_slice, na);
+                base_normals.push([n[0], n[1], n[2]]);
+            } else {
+                base_normals.push([0.0, 1.0, 0.0]);
+            }
+            if let Some(ua) = uv_attr {
+                let uv = read_attr_floats(v_slice, ua);
+                let tu = uv_mat[0] * uv[0] + uv_mat[1] * uv[1] + uv_mat[2];
+                let tv = uv_mat[3] * uv[0] + uv_mat[4] * uv[1] + uv_mat[5];
+                base_uvs.push([tu, tv]);
+            } else {
+                base_uvs.push([0.5, 0.5]);
+            }
+            if let Some(ca) = col_attr {
+                let mut c = read_attr_floats(v_slice, ca);
+                let denom = if ca.format == 1 && (ca.scale - 1.0).abs() < 1e-4 {
+                    255.0
+                } else if c[0] > 1.5 || c[1] > 1.5 || c[2] > 1.5 || c[3] > 1.5 {
+                    255.0
+                } else {
+                    1.0
+                };
+                for e in 0..4 {
+                    c[e] = if e < ca.elements as usize {
+                        (c[e] / denom).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                }
+                base_colors.push(c);
+            } else {
+                base_colors.push(default_col);
+            }
+            let bslot = bone_idx_attr
+                .map(|ba| read_attr_floats(v_slice, ba)[0].round().clamp(0.0, 255.0) as u8)
+                .unwrap_or(mesh.fixed_bone_indices[0]);
+            base_bone_slots.push(bslot);
+        }
+
+        let needs_rigid = !rest_bones.is_empty()
+            && mesh
+                .submeshes
+                .iter()
+                .any(|sm| sm.skinning == 2 && !sm.bone_palette.is_empty());
+
+        let (positions, normals, uvs, colors, indices) = if needs_rigid {
+            let mut pos = Vec::new();
+            let mut nrm = Vec::new();
+            let mut uv = Vec::new();
+            let mut col = Vec::new();
+            let mut idxs = Vec::new();
+            for sm in &mesh.submeshes {
+                let sm_tris = decode_submesh_triangles(bch, sm);
+                let base_v = pos.len() as u32;
+                let bone_m = if sm.skinning == 2 && !sm.bone_palette.is_empty() {
+                    Some(&sm.bone_palette)
+                } else {
+                    None
+                };
+                for (vi, &p0) in base_positions.iter().enumerate() {
+                    let n0 = base_normals[vi];
+                    if let Some(pal) = bone_m {
+                        let slot = (base_bone_slots[vi] as usize).min(pal.len() - 1);
+                        if let Some(m) = rest_bones.get(pal[slot] as usize) {
+                            pos.push([
+                                m[0] * p0[0] + m[1] * p0[1] + m[2] * p0[2] + m[3],
+                                m[4] * p0[0] + m[5] * p0[1] + m[6] * p0[2] + m[7],
+                                m[8] * p0[0] + m[9] * p0[1] + m[10] * p0[2] + m[11],
+                            ]);
+                            let nx = m[0] * n0[0] + m[1] * n0[1] + m[2] * n0[2];
+                            let ny = m[4] * n0[0] + m[5] * n0[1] + m[6] * n0[2];
+                            let nz = m[8] * n0[0] + m[9] * n0[1] + m[10] * n0[2];
+                            let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+                            nrm.push([nx / l, ny / l, nz / l]);
+                        } else {
+                            pos.push(p0);
+                            nrm.push(n0);
+                        }
+                    } else {
+                        pos.push(p0);
+                        nrm.push(n0);
+                    }
+                    uv.push(base_uvs[vi]);
+                    col.push(base_colors[vi]);
+                }
+                for i in sm_tris {
+                    idxs.push(base_v + i);
+                }
+            }
+            (pos, nrm, uv, col, idxs)
+        } else {
+            let mut indices = Vec::new();
+            for sm in &mesh.submeshes {
+                indices.extend_from_slice(&decode_submesh_triangles(bch, sm));
+            }
+            (base_positions, base_normals, base_uvs, base_colors, indices)
+        };
+        if indices.len() < 3 {
+            continue;
+        }
+        let material_name = mat_info.map(|m| m.mat_name.clone()).unwrap_or_default();
+        let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
+        let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
+        let is_additive = mat_info.is_some_and(|m| m.is_additive);
+        let is_subtractive = mat_info.is_some_and(|m| m.is_subtractive);
+        let depth_write = mat_info.map_or(true, |m| m.depth_write);
+        out.push(ExtractedMapBchMesh {
+            material_name,
+            material_tex_name,
+            positions,
+            normals,
+            uvs,
+            colors,
+            indices,
+            wrap_s,
+            wrap_t,
+            is_additive,
+            is_subtractive,
+            depth_write,
         });
     }
     out

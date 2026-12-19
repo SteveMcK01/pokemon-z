@@ -1881,12 +1881,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let pose = pokexy_live::live_player_pose();
         let raw_suppress_3d = in_battle
             || eff_scene != one_screen::SceneKind::Overworld
-            || !overworld_ready
             || one_screen::is_save_dialog_active()
-            || one_screen::is_profile_app_active()
-            || subscreen_sync.is_some();
+            || one_screen::is_profile_app_active();
         if raw_suppress_3d {
-            scene3d_resume_cooldown = 12;
+            scene3d_resume_cooldown = 6;
         } else {
             scene3d_resume_cooldown = scene3d_resume_cooldown.saturating_sub(1);
         }

@@ -104,7 +104,6 @@ pub(crate) struct Scene3DState {
     pub(crate) clusters: Vec<CapturedCamera>,
     pub(crate) captured: Option<CapturedCamera>,
     pub(crate) injected_targets: Vec<u32>,
-    pub(crate) top_display_targets: Vec<u32>,
     pub(crate) draws_scanned: u32,
     pub(crate) proj_seen: u32,
     pub(crate) view_seen: u32,
@@ -122,7 +121,6 @@ impl Default for Scene3DState {
             clusters: Vec::with_capacity(8),
             captured: None,
             injected_targets: Vec::with_capacity(4),
-            top_display_targets: Vec::with_capacity(4),
             draws_scanned: 0,
             proj_seen: 0,
             view_seen: 0,
@@ -158,31 +156,6 @@ impl Scene3DState {
     pub(crate) fn on_buffer_presented(&mut self, input_addr: u32) {
         self.injected_targets
             .retain(|&t| t.abs_diff(input_addr) > 0x1000);
-    }
-
-    pub(crate) fn on_top_display_presented(&mut self, input_addr: u32) {
-        if input_addr == 0 {
-            return;
-        }
-        if let Some(pos) = self
-            .top_display_targets
-            .iter()
-            .position(|&t| t.abs_diff(input_addr) <= 0x1000)
-        {
-            self.top_display_targets.remove(pos);
-        }
-        if self.top_display_targets.len() >= 4 {
-            self.top_display_targets.remove(0);
-        }
-        self.top_display_targets.push(input_addr);
-    }
-
-    pub(crate) fn is_top_display_target(&self, target_addr: u32) -> bool {
-        self.top_display_targets.is_empty()
-            || self
-                .top_display_targets
-                .iter()
-                .any(|&t| t.abs_diff(target_addr) <= 0x1000)
     }
 
     pub(crate) fn begin_list(&mut self) {
@@ -276,12 +249,11 @@ impl Scene3DState {
         if !self.hint.enabled || self.instances.is_empty() {
             return;
         }
-        if !self.is_top_display_target(target.registers_target_addr) {
-            return;
-        }
         let short_side = target.width.min(target.height);
         let long_side = target.width.max(target.height);
-        if short_side < 200 || long_side < 360 || target.viewport.2.max(target.viewport.3) < 300.0 {
+        let vp_short = target.viewport.2.min(target.viewport.3);
+        let vp_long = target.viewport.2.max(target.viewport.3);
+        if short_side < 200 || long_side < 360 || vp_short < 220.0 || vp_long < 380.0 {
             return;
         }
         self.draws_scanned += 1;
@@ -340,8 +312,8 @@ impl Scene3DState {
         }
         self.view_seen = self.view_seen.max(views_found);
 
-        // Fallback: scan for combined 4x4 ViewProj matrices when separate Proj + View weren't matched
-        if self.captured.is_none() {
+        // Fallback: scan for combined 4x4 ViewProj matrices when separate Proj + View weren't present
+        if self.captured.is_none() && proj_len == 0 {
             for ps in 0..=max_slot {
                 if let Some(cap) = eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target) {
                     self.record_capture(cap);
@@ -449,7 +421,8 @@ fn eval_slot_pair(
         return None;
     }
     let rot90 = classify_projection(&uniforms[ps..ps + 4])?;
-    if (target.width < target.height && !rot90) || (target.width > target.height && rot90) {
+    let (vw, vh) = (target.viewport.2, target.viewport.3);
+    if (vw < vh && !rot90) || (vw > vh && rot90) {
         return None;
     }
     if !is_orthonormal_view(&uniforms[vs..vs + 3]) {
@@ -838,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_offscreen_rtt_target_once_top_display_known() {
+    fn rejects_smaller_mirror_rtt_viewport_even_inside_large_pot_buffer() {
         let mut uniforms = vec![[0.0f32; 4]; 40];
         uniforms[20] = [0.0, 2.4, 0.0, 0.0];
         uniforms[21] = [-1.44, 0.0, 0.0, 0.0];
@@ -868,9 +841,9 @@ mod tests {
             tilt_rad: 0.0,
             shadow_radius: 7.0,
         });
-        st.on_top_display_presented(0x1F00_0000);
 
-        let rtt_target = CapturedTarget {
+        // 256x256 mirror RTT viewport inside a 256x512 POT texture buffer -> rejected!
+        let mirror_rtt = CapturedTarget {
             registers_target_addr: 0x1850_0000,
             registers_depth_addr: 0x1860_0000,
             color_format_reg: 0x0000_0004,
@@ -883,20 +856,23 @@ mod tests {
             viewport_w_reg: 0,
             viewport_h_reg: 0,
             fb_dims_reg: 0,
-            width: 240,
-            height: 400,
-            viewport: (0.0, 0.0, 240.0, 400.0),
+            width: 256,
+            height: 512,
+            viewport: (0.0, 0.0, 256.0, 256.0),
             upside_down: true,
             rotated_90: true,
         };
-        st.observe_draw(&uniforms, rtt_target);
-        assert!(st.captured.is_none(), "offscreen RTT buffer must not capture camera");
+        st.observe_draw(&uniforms, mirror_rtt);
+        assert!(st.captured.is_none(), "256x256 mirror RTT viewport must not capture camera");
 
-        let top_target = CapturedTarget {
-            registers_target_addr: 0x1F00_0000,
-            ..rtt_target
+        // Offscreen 3D post-process target (512x512 POT buffer with 240x400 top-screen viewport) -> accepted!
+        let postproc_3d_target = CapturedTarget {
+            width: 512,
+            height: 512,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            ..mirror_rtt
         };
-        st.observe_draw(&uniforms, top_target);
-        assert!(st.captured.is_some(), "presented top-LCD buffer must capture camera");
+        st.observe_draw(&uniforms, postproc_3d_target);
+        assert!(st.captured.is_some(), "offscreen 3D buffer with 240x400 viewport must capture camera");
     }
 }

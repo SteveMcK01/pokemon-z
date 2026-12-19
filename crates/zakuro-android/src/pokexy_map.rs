@@ -5,7 +5,7 @@ use crate::garc::GarcIndex;
 use crate::pokexy_dex::{cached_loc_names, cached_zone_names, try_decompress_lz11};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 static LIVE_ZONE_MAP: RwLock<Option<ZoneMapSnapshot>> = RwLock::new(None);
@@ -13,6 +13,7 @@ static LIVE_ZONE_MAP_JSON: RwLock<String> = RwLock::new(String::new());
 static CACHED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_CHUNK_KEY: AtomicI32 = AtomicI32::new(-1);
 static REQUESTED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
+static RENDER_SEQ_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MapWarp {
@@ -79,6 +80,7 @@ pub struct ZoneMapSnapshot {
     pub width: u16,
     pub height: u16,
     pub tiles_hex: String,
+    pub render_seq: u32,
     pub warps: Vec<MapWarp>,
     pub trainers: Vec<MapTrainer>,
     pub items: Vec<MapPoint>,
@@ -194,6 +196,7 @@ pub fn clear() {
     REQUESTED_ZONE_ID.store(-1, Ordering::Release);
     *LIVE_ZONE_MAP.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_ZONE_MAP_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::pokexy_map_render::clear_cached_map_image();
 }
 
 /// Unpacks a Gen 6 Mini container (`ZO`, `MM`, `GR`) into borrowed subfile slices.
@@ -3065,6 +3068,7 @@ pub fn extract_zone_map_from_garcs_full(
         width: crop_w as u16,
         height: crop_h as u16,
         tiles_hex,
+        render_seq: 0,
         warps,
         trainers,
         items,
@@ -3103,9 +3107,10 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Op
     let Some(map_gr) = title.romfs_file_slice("a/0/4/1") else {
         return;
     };
+    let area_garc = title.romfs_file_slice("a/0/1/3");
     let bm_garc = title.romfs_file_slice("a/0/2/4");
     let zone_names = cached_zone_names();
-    if let Some(snap) = extract_zone_map_from_garcs_full(
+    if let Some(mut snap) = extract_zone_map_from_garcs_full(
         target as u16,
         encdata,
         map_matrix,
@@ -3114,6 +3119,22 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Op
         &zone_names,
         player_tile,
     ) {
+        let rendered = crate::pokexy_map_render::render_zone_map_orthographic(
+            &snap,
+            encdata,
+            map_matrix,
+            map_gr,
+            area_garc,
+            bm_garc,
+        );
+        if rendered.is_some() {
+            let seq = RENDER_SEQ_COUNTER
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1)
+                .max(1);
+            snap.render_seq = seq;
+        }
+        crate::pokexy_map_render::publish_live_map_image(rendered);
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
         CACHED_ZONE_ID.store(target, Ordering::Release);
         CACHED_CHUNK_KEY.store(chunk_key, Ordering::Release);

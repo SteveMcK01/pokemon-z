@@ -11,6 +11,7 @@ import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -88,7 +89,20 @@ final class PokeZMapView extends View {
     private static final int BIOME_SNOW = 5;
     private static final int BIOME_LAB = 6;
 
+    private static Bitmap sCachedOrthoBmp;
+    private static int sCachedOrthoZone = -1;
+    private static int sCachedOrthoOx = -1;
+    private static int sCachedOrthoOy = -1;
+    private static int sCachedOrthoSeq = 0;
+
+    private static int sSharedWpZone = -1;
+    private static float sSharedWpX = -1f;
+    private static float sSharedWpY = -1f;
+    private static String sSharedWpLabel = "";
+
+    private int mapZoneId = -1;
     private int originX, originY, mapW, mapH;
+    private Bitmap orthoMapBitmap;
     private byte[] tiles = new byte[0];
     private String zoneName = "";
     private int zoneBiome = BIOME_OUTDOOR;
@@ -119,6 +133,16 @@ final class PokeZMapView extends View {
     private boolean hasWaypoint;
     private float wpX, wpY;
     private String wpLabel = "";
+    private boolean pathDirty = true;
+    private int lastPathStartX = Integer.MIN_VALUE;
+    private int lastPathStartY = Integer.MIN_VALUE;
+    private int lastPathGoalX = Integer.MIN_VALUE;
+    private int lastPathGoalY = Integer.MIN_VALUE;
+    private float[] routeTileX = new float[0];
+    private float[] routeTileY = new float[0];
+    private int routeNodeCount = 0;
+    private int routeSteps = 0;
+    private boolean routeDirectFallback = false;
 
     private float downX, downY, lastX, lastY;
     private boolean dragging;
@@ -128,8 +152,11 @@ final class PokeZMapView extends View {
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pathPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint routeCasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint routeCorePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint tilePaint = new Paint();
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint orthoPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Path tmpPath = new Path();
     private final Path tmpClipPath = new Path();
     private final Rect tmpSrc = new Rect();
@@ -155,6 +182,7 @@ final class PokeZMapView extends View {
 
     private static final class Poi {
         final float x, y;
+        final float doorX, doorY;
         final String kind, label;
         final int color;
         final int span;
@@ -163,22 +191,29 @@ final class PokeZMapView extends View {
         final float footW, footH;
 
         Poi(float x, float y, String kind, String label, int color) {
-            this(x, y, kind, label, color, 1, 0, 0, 0f, 0f);
+            this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model) {
-            this(x, y, kind, label, color, span, model, 0, 0f, 0f);
+            this(x, y, x, y, kind, label, color, span, model, 0, 0f, 0f);
         }
 
-        Poi(float x, float y, String kind, String label, int color, int span, int model,
-                float footW, float footH) {
-            this(x, y, kind, label, color, span, model, 0, footW, footH);
+        Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
+                int span, int model, float footW, float footH) {
+            this(x, y, doorX, doorY, kind, label, color, span, model, 0, footW, footH);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model,
                 int rot, float footW, float footH) {
+            this(x, y, x, y, kind, label, color, span, model, rot, footW, footH);
+        }
+
+        Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
+                int span, int model, int rot, float footW, float footH) {
             this.x = x;
             this.y = y;
+            this.doorX = doorX;
+            this.doorY = doorY;
             this.kind = kind;
             this.label = label;
             this.color = color;
@@ -187,6 +222,14 @@ final class PokeZMapView extends View {
             this.rot = ((rot % 360) + 360) % 360;
             this.footW = footW;
             this.footH = footH;
+        }
+
+        float activeX(boolean orthoMode) {
+            return (orthoMode && kind.startsWith("Exit:")) ? doorX : x;
+        }
+
+        float activeY(boolean orthoMode) {
+            return (orthoMode && kind.startsWith("Exit:")) ? doorY : y;
         }
     }
 
@@ -212,6 +255,12 @@ final class PokeZMapView extends View {
         pathPaint.setColor(0xfffacc15);
         pathPaint.setStrokeWidth(dp(2));
         pathPaint.setPathEffect(new DashPathEffect(new float[]{dp(6), dp(4)}, 0));
+        routeCasePaint.setStyle(Paint.Style.STROKE);
+        routeCasePaint.setStrokeCap(Paint.Cap.ROUND);
+        routeCasePaint.setStrokeJoin(Paint.Join.ROUND);
+        routeCorePaint.setStyle(Paint.Style.STROKE);
+        routeCorePaint.setStrokeCap(Paint.Cap.ROUND);
+        routeCorePaint.setStrokeJoin(Paint.Join.ROUND);
         tilePaint.setFilterBitmap(true);
         tilePaint.setAntiAlias(false);
         tilePaint.setDither(true);
@@ -384,13 +433,71 @@ final class PokeZMapView extends View {
         this.wpY = y;
         this.wpLabel = label == null ? "" : label;
         this.hasWaypoint = true;
+        this.pathDirty = true;
+        if (mapZoneId >= 0) {
+            sSharedWpZone = mapZoneId;
+            sSharedWpX = x;
+            sSharedWpY = y;
+            sSharedWpLabel = this.wpLabel;
+        }
         invalidate();
     }
 
     void clearWaypoint() {
         this.hasWaypoint = false;
         this.wpLabel = "";
+        this.routeNodeCount = 0;
+        this.routeSteps = 0;
+        this.pathDirty = true;
+        sSharedWpZone = -1;
+        sSharedWpLabel = "";
         invalidate();
+    }
+
+    boolean hasActiveWaypoint() {
+        return hasWaypoint;
+    }
+
+    float activeWaypointX() {
+        return wpX;
+    }
+
+    float activeWaypointY() {
+        return wpY;
+    }
+
+    String activeWaypointLabel() {
+        return wpLabel;
+    }
+
+    int activeRouteSteps() {
+        ensureRoutePathComputed();
+        return routeSteps;
+    }
+
+    private boolean syncSharedWaypoint() {
+        if (mapZoneId < 0) return false;
+        if (sSharedWpZone == mapZoneId) {
+            if (!hasWaypoint
+                    || Math.abs(wpX - sSharedWpX) > 0.05f
+                    || Math.abs(wpY - sSharedWpY) > 0.05f
+                    || !wpLabel.equals(sSharedWpLabel)) {
+                wpX = sSharedWpX;
+                wpY = sSharedWpY;
+                wpLabel = sSharedWpLabel;
+                hasWaypoint = true;
+                pathDirty = true;
+                return true;
+            }
+        } else if (hasWaypoint) {
+            hasWaypoint = false;
+            wpLabel = "";
+            routeNodeCount = 0;
+            routeSteps = 0;
+            pathDirty = true;
+            return true;
+        }
+        return false;
     }
 
     void updatePlayer(float tx, float ty, int rot, boolean valid) {
@@ -399,15 +506,25 @@ final class PokeZMapView extends View {
 
     void updatePlayer(float tx, float ty, int rot, boolean valid, String src) {
         String cleanSrc = src == null ? "" : src;
-        if (valid == hasPlayer && rot == playerRot && cleanSrc.equals(posSrc)
+        boolean wpSynced = syncSharedWaypoint();
+        if (hasWaypoint && valid && Math.hypot(tx - wpX, ty - wpY) <= 1.20f) {
+            clearWaypoint();
+            wpSynced = true;
+        }
+        if (!wpSynced && valid == hasPlayer && rot == playerRot && cleanSrc.equals(posSrc)
                 && Math.abs(tx - playerX) < 0.02f && Math.abs(ty - playerY) < 0.02f) {
             return;
         }
+        int prevTileX = Math.round(this.playerX);
+        int prevTileY = Math.round(this.playerY);
         this.playerX = tx;
         this.playerY = ty;
         this.playerRot = rot;
         this.hasPlayer = valid;
         this.posSrc = cleanSrc;
+        if (Math.round(tx) != prevTileX || Math.round(ty) != prevTileY) {
+            this.pathDirty = true;
+        }
         invalidate();
     }
 
@@ -457,8 +574,10 @@ final class PokeZMapView extends View {
 
     void setMapData(JSONObject map) {
         if (map == null || map.optInt("zone_id", -1) < 0) {
+            mapZoneId = -1;
             mapW = 0;
             mapH = 0;
+            orthoMapBitmap = null;
             tiles = new byte[0];
             zoneName = "";
             zoneBiome = BIOME_OUTDOOR;
@@ -474,15 +593,53 @@ final class PokeZMapView extends View {
             hasBchBrickTiles = false;
             pois.clear();
             trainers.clear();
+            routeNodeCount = 0;
+            pathDirty = true;
             invalidate();
             return;
         }
+        int newZoneId = map.optInt("zone_id", -1);
+        int renderSeq = map.optInt("render_seq", 0);
+        mapZoneId = newZoneId;
         classifyZoneBiome(map.optString("name", ""), map.optBoolean("is_indoor", false));
         hasBchBrickTiles = false;
         originX = map.optInt("origin_x");
         originY = map.optInt("origin_y");
         mapW = Math.max(0, map.optInt("width"));
         mapH = Math.max(0, map.optInt("height"));
+
+        if (renderSeq > 0) {
+            if (sCachedOrthoBmp != null
+                    && sCachedOrthoZone == newZoneId
+                    && sCachedOrthoOx == originX
+                    && sCachedOrthoOy == originY
+                    && sCachedOrthoSeq == renderSeq) {
+                orthoMapBitmap = sCachedOrthoBmp;
+            } else {
+                Bitmap decoded = null;
+                try {
+                    int[] argb = PokeZCompanion.nativeZoneMapImageArgb(newZoneId, originX, originY);
+                    if (argb != null && argb.length >= 2) {
+                        int bw = argb[0];
+                        int bh = argb[1];
+                        if (bw > 0 && bh > 0 && argb.length >= 2 + bw * bh) {
+                            decoded = Bitmap.createBitmap(argb, 2, bw, bw, bh, Bitmap.Config.ARGB_8888);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                orthoMapBitmap = decoded;
+                if (decoded != null) {
+                    sCachedOrthoBmp = decoded;
+                    sCachedOrthoZone = newZoneId;
+                    sCachedOrthoOx = originX;
+                    sCachedOrthoOy = originY;
+                    sCachedOrthoSeq = renderSeq;
+                }
+            }
+        } else {
+            orthoMapBitmap = null;
+        }
         String hex = map.optString("tiles_hex", "");
         int n = Math.min(mapW * mapH, hex.length() / 2);
         tiles = new byte[mapW * mapH];
@@ -504,11 +661,13 @@ final class PokeZMapView extends View {
                 if (w == null) continue;
                 String kind = w.optString("kind", "Door");
                 int c = colorForWarpKind(kind);
+                float doorX = (float) w.optDouble("x");
+                float doorY = (float) w.optDouble("y");
                 float bldgCx = (float) w.optDouble("bldg_cx", 0.0);
-                float wx = bldgCx > 0.5f ? bldgCx : (float) w.optDouble("x");
+                float wx = bldgCx > 0.5f ? bldgCx : doorX;
                 float bw = (float) w.optDouble("bldg_w", 0.0);
                 float bh = (float) w.optDouble("bldg_h", 0.0);
-                pois.add(new Poi(wx, (float) w.optDouble("y"),
+                pois.add(new Poi(wx, doorY, doorX, doorY,
                         "Exit:" + kind, w.optString("dest_name", "Exit"), c, 1, 0, bw, bh));
             }
         }
@@ -574,6 +733,8 @@ final class PokeZMapView extends View {
             }
         }
         Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
+        syncSharedWaypoint();
+        pathDirty = true;
         if (!initializedCenter) {
             zoom = dp(miniMode ? 15 : 24);
             panX = 0f;
@@ -1196,6 +1357,323 @@ final class PokeZMapView extends View {
         return deg;
     }
 
+    private static boolean isAStarWalkable(int tid) {
+        return tid != 0 && tid != 2 && tid != 28 && tid != 29 && tid != 30;
+    }
+
+    private static boolean isDecorativePropKind(String kind) {
+        return "BgBldg".equals(kind)
+                || "Fountain".equals(kind)
+                || "CafeTable".equals(kind)
+                || "Bench".equals(kind)
+                || "GymStatue".equals(kind)
+                || "Billboard".equals(kind)
+                || "Sign".equals(kind)
+                || kind.startsWith("Furn:");
+    }
+
+    private static void heapPush(long[] heap, int[] sizeRef, long val) {
+        int i = sizeRef[0]++;
+        heap[i] = val;
+        while (i > 0) {
+            int p = (i - 1) >>> 1;
+            if (heap[p] <= val) break;
+            heap[i] = heap[p];
+            heap[p] = val;
+            i = p;
+        }
+    }
+
+    private static long heapPop(long[] heap, int[] sizeRef) {
+        long top = heap[0];
+        int lastIdx = --sizeRef[0];
+        if (lastIdx > 0) {
+            long last = heap[lastIdx];
+            int i = 0;
+            int half = lastIdx >>> 1;
+            while (i < half) {
+                int c = (i << 1) + 1;
+                int r = c + 1;
+                if (r < lastIdx && heap[r] < heap[c]) {
+                    c = r;
+                }
+                if (last <= heap[c]) break;
+                heap[i] = heap[c];
+                i = c;
+            }
+            heap[i] = last;
+        }
+        return top;
+    }
+
+    private void ensureRoutePathComputed() {
+        if (!hasWaypoint || !hasPlayer || mapW <= 0 || mapH <= 0 || tiles.length < mapW * mapH
+                || !playerInExtractedBounds()) {
+            routeNodeCount = 0;
+            routeSteps = 0;
+            routeDirectFallback = true;
+            return;
+        }
+        int sx = Math.max(0, Math.min(mapW - 1, Math.round(playerX) - originX));
+        int sy = Math.max(0, Math.min(mapH - 1, Math.round(playerY) - originY));
+        int gx = Math.max(0, Math.min(mapW - 1, Math.round(wpX) - originX));
+        int gy = Math.max(0, Math.min(mapH - 1, Math.round(wpY) - originY));
+        if (!pathDirty
+                && sx == lastPathStartX
+                && sy == lastPathStartY
+                && gx == lastPathGoalX
+                && gy == lastPathGoalY) {
+            return;
+        }
+        pathDirty = false;
+        lastPathStartX = sx;
+        lastPathStartY = sy;
+        lastPathGoalX = gx;
+        lastPathGoalY = gy;
+
+        // If player is mid-step on a doorway/edge tile, snap start to nearest walkable neighbor.
+        if (!isAStarWalkable(tileAtGrid(sx, sy))) {
+            int[][] snapDirs = {{0, 1}, {0, -1}, {-1, 0}, {1, 0}};
+            for (int[] d : snapDirs) {
+                int nx = sx + d[0];
+                int ny = sy + d[1];
+                if (nx >= 0 && nx < mapW && ny >= 0 && ny < mapH && isAStarWalkable(tileAtGrid(nx, ny))) {
+                    sx = nx;
+                    sy = ny;
+                    break;
+                }
+            }
+        }
+
+        int n = mapW * mapH;
+        int startIdx = sy * mapW + sx;
+        int goalIdx = gy * mapW + gx;
+        if (startIdx == goalIdx) {
+            if (routeTileX.length < 1) {
+                routeTileX = new float[2];
+                routeTileY = new float[2];
+            }
+            routeTileX[0] = wpX;
+            routeTileY[0] = wpY;
+            routeNodeCount = 1;
+            routeSteps = 0;
+            routeDirectFallback = false;
+            return;
+        }
+
+        boolean[] hmBlocked = new boolean[n];
+        for (Poi p : pois) {
+            if ("CutTree".equals(p.kind) || "StrengthBoulder".equals(p.kind) || "RockSmash".equals(p.kind)) {
+                int ox = Math.round(p.x) - originX;
+                int oy = Math.round(p.y) - originY;
+                if (ox >= 0 && ox < mapW && oy >= 0 && oy < mapH && (ox != gx || oy != gy)) {
+                    hmBlocked[oy * mapW + ox] = true;
+                }
+            }
+        }
+
+        int[] gScore = new int[n];
+        int[] parent = new int[n];
+        Arrays.fill(gScore, Integer.MAX_VALUE);
+        Arrays.fill(parent, -1);
+
+        long[] heap = new long[Math.max(64, Math.min(n * 4, 131072))];
+        int[] heapSize = {0};
+        gScore[startIdx] = 0;
+        int h0 = (Math.abs(sx - gx) + Math.abs(sy - gy)) * 10;
+        heapPush(heap, heapSize, (((long) h0) << 32) | (startIdx & 0xFFFFFFFFL));
+
+        final int[] dxs = {0, 0, -1, 1};
+        final int[] dys = {-1, 1, 0, 0};
+        boolean reached = false;
+
+        while (heapSize[0] > 0) {
+            long top = heapPop(heap, heapSize);
+            int cur = (int) top;
+            if (cur == goalIdx) {
+                reached = true;
+                break;
+            }
+            int curF = (int) (top >>> 32);
+            int curG = gScore[cur];
+            if (curG == Integer.MAX_VALUE) continue;
+            int cx = cur % mapW;
+            int cy = cur / mapW;
+            if (curF > curG + (Math.abs(cx - gx) + Math.abs(cy - gy)) * 10) {
+                continue;
+            }
+            int ct = tiles[cur] & 0xFF;
+
+            for (int dir = 0; dir < 4; dir++) {
+                int dx = dxs[dir];
+                int dy = dys[dir];
+                // Leaving a one-way jumpable ledge tile must continue in its jump direction.
+                if (ct == 10 && !(dx == 0 && dy == 1)) continue;
+                if (ct == 11 && !(dx == 0 && dy == -1)) continue;
+                if (ct == 12 && !(dx == -1 && dy == 0)) continue;
+                if (ct == 13 && !(dx == 1 && dy == 0)) continue;
+
+                int nx = cx + dx;
+                int ny = cy + dy;
+                if (nx < 0 || nx >= mapW || ny < 0 || ny >= mapH) continue;
+                int nextIdx = ny * mapW + nx;
+                int nt = tiles[nextIdx] & 0xFF;
+
+                // One-way jumpable ledge entry constraints (`10`=S, `11`=N, `12`=W, `13`=E).
+                if (nt == 10 && !(dx == 0 && dy == 1)) continue;
+                if (nt == 11 && !(dx == 0 && dy == -1)) continue;
+                if (nt == 12 && !(dx == -1 && dy == 0)) continue;
+                if (nt == 13 && !(dx == 1 && dy == 0)) continue;
+
+                if (nextIdx != goalIdx) {
+                    if (!isAStarWalkable(nt) || hmBlocked[nextIdx]) continue;
+                }
+
+                int stepCost = (nt == 8 || nt == 9) ? 55
+                        : (nt >= 10 && nt <= 13) ? 18
+                        : (nt >= 3 && nt <= 7) ? 14
+                        : 10;
+                int tentativeG = curG + stepCost;
+                if (tentativeG < gScore[nextIdx] && heapSize[0] + 1 < heap.length) {
+                    gScore[nextIdx] = tentativeG;
+                    parent[nextIdx] = cur;
+                    int f = tentativeG + (Math.abs(nx - gx) + Math.abs(ny - gy)) * 10;
+                    heapPush(heap, heapSize, (((long) f) << 32) | (nextIdx & 0xFFFFFFFFL));
+                }
+            }
+        }
+
+        if (!reached) {
+            routeNodeCount = 0;
+            routeSteps = Math.abs(gx - sx) + Math.abs(gy - sy);
+            routeDirectFallback = true;
+            return;
+        }
+
+        int count = 0;
+        for (int at = goalIdx; at != -1 && count <= n; at = parent[at]) {
+            count++;
+            if (at == startIdx) break;
+        }
+        if (routeTileX.length < count) {
+            routeTileX = new float[count];
+            routeTileY = new float[count];
+        }
+        int write = count - 1;
+        for (int at = goalIdx; at != -1 && write >= 0; at = parent[at]) {
+            int tx = originX + (at % mapW);
+            int ty = originY + (at / mapW);
+            routeTileX[write] = tx;
+            routeTileY[write] = ty;
+            write--;
+            if (at == startIdx) break;
+        }
+        // Anchor final node to exact fractional doorway / POI coordinate.
+        if (count > 0) {
+            routeTileX[count - 1] = wpX;
+            routeTileY[count - 1] = wpY;
+        }
+        routeNodeCount = count;
+        routeSteps = Math.max(1, count - 1);
+        routeDirectFallback = false;
+    }
+
+    private static String shortFacilityTag(String exitKind, String fullLabel) {
+        if ("Center".equals(exitKind)) return "Center";
+        if ("Mart".equals(exitKind)) return "Mart";
+        if (exitKind.startsWith("Gym")) return "Gym";
+        if ("Store:Cafe".equals(exitKind)) return "Café";
+        if ("Store:Hotel".equals(exitKind)) return "Hotel";
+        if ("Store:Station".equals(exitKind)) return "Station";
+        if ("Store:CoiffureClips".equals(exitKind)) return "Salon";
+        if ("Store:PRVideo".equals(exitKind)) return "PR Studio";
+        if ("Store:JuiceShoppe".equals(exitKind)) return "Juice";
+        if ("Store:BattleInstitute".equals(exitKind)) return "Institute";
+        if ("Store:FriendSafari".equals(exitKind)) return "Safari";
+        if ("Unique:TrainersSchool".equals(exitKind)) return "School";
+        if (fullLabel == null || fullLabel.isEmpty()) return "";
+        String lower = fullLabel.toLowerCase(Locale.ROOT);
+        if (lower.contains("boutique")) return "Boutique";
+        if (lower.contains("pokémon center") || lower.contains("pokemon center")) return "Center";
+        if (lower.contains("school")) return "School";
+        if (lower.contains("lab")) return "Lab";
+        if ("Door".equals(exitKind)) return "";
+        int dot = fullLabel.lastIndexOf('·');
+        String trimmed = dot >= 0 && dot + 1 < fullLabel.length()
+                ? fullLabel.substring(dot + 1).trim()
+                : fullLabel.trim();
+        return trimmed.length() > 16 ? trimmed.substring(0, 15) + "…" : trimmed;
+    }
+
+    private void drawOrthoFacilityPin(Canvas canvas, String exitKind, String fullLabel, int badgeColor,
+            float px, float py) {
+        boolean majorFacility = !"Door".equals(exitKind);
+        float rPin = Math.max(dp(miniMode ? (majorFacility ? 6.2f : 4.6f) : (majorFacility ? 8.2f : 6.0f)),
+                zoom * (majorFacility ? 0.36f : 0.27f));
+
+        // Dark contrast halo
+        fillPaint.setColor(0xdc081224);
+        canvas.drawCircle(px, py, rPin + dp(1.8f), fillPaint);
+
+        // Colored badge body + crisp white rim
+        fillPaint.setColor(badgeColor);
+        canvas.drawCircle(px, py, rPin, fillPaint);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setColor(0xf2ffffff);
+        strokePaint.setStrokeWidth(dp(1.25f));
+        canvas.drawCircle(px, py, rPin, strokePaint);
+
+        // Crisp inner white emblem
+        fillPaint.setColor(0xffffffff);
+        if ("Center".equals(exitKind)) {
+            float arm = rPin * 0.54f;
+            float th = Math.max(dp(1.2f), rPin * 0.22f);
+            canvas.drawRect(px - arm, py - th, px + arm, py + th, fillPaint);
+            canvas.drawRect(px - th, py - arm, px + th, py + arm, fillPaint);
+        } else if (exitKind.startsWith("Gym") || exitKind.startsWith("Landmark:")) {
+            float d = rPin * 0.56f;
+            tmpPath.reset();
+            tmpPath.moveTo(px, py - d);
+            tmpPath.lineTo(px + d, py);
+            tmpPath.lineTo(px, py + d);
+            tmpPath.lineTo(px - d, py);
+            tmpPath.close();
+            canvas.drawPath(tmpPath, fillPaint);
+        } else if ("Cave".equals(exitKind)) {
+            fillPaint.setColor(0xff0b1324);
+            tmpRect.set(px - rPin * 0.46f, py - rPin * 0.44f, px + rPin * 0.46f, py + rPin * 0.52f);
+            canvas.drawRoundRect(tmpRect, rPin * 0.46f, rPin * 0.46f, fillPaint);
+        } else {
+            strokePaint.setColor(0xffffffff);
+            strokePaint.setStrokeWidth(Math.max(dp(1.3f), rPin * 0.22f));
+            tmpPath.reset();
+            tmpPath.moveTo(px - rPin * 0.42f, py + rPin * 0.18f);
+            tmpPath.lineTo(px, py - rPin * 0.28f);
+            tmpPath.lineTo(px + rPin * 0.42f, py + rPin * 0.18f);
+            canvas.drawPath(tmpPath, strokePaint);
+        }
+
+        // Compact floating dark-glass facility tag on zoomed Companion Map
+        if (!miniMode && majorFacility && zoom >= dp(17)) {
+            String tag = shortFacilityTag(exitKind, fullLabel);
+            if (!tag.isEmpty()) {
+                textPaint.setTextSize(dp(8.8f));
+                float tw = textPaint.measureText(tag);
+                float padX = dp(4.5f);
+                float pillH = dp(13.5f);
+                float bot = py - rPin - dp(3.0f);
+                tmpRect.set(px - tw * 0.5f - padX, bot - pillH, px + tw * 0.5f + padX, bot);
+                fillPaint.setColor(0xd80b1324);
+                canvas.drawRoundRect(tmpRect, dp(4), dp(4), fillPaint);
+                strokePaint.setColor(badgeColor);
+                strokePaint.setStrokeWidth(dp(1.0f));
+                canvas.drawRoundRect(tmpRect, dp(4), dp(4), strokePaint);
+                textPaint.setColor(0xfff8fafc);
+                canvas.drawText(tag, px - tw * 0.5f, bot - dp(3.4f), textPaint);
+            }
+        }
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -1203,12 +1681,15 @@ final class PokeZMapView extends View {
         if (mapW <= 0 || mapH <= 0 || tiles.length < mapW * mapH) {
             fillPaint.setColor(0xff94a3b8);
             textPaint.setColor(0xff94a3b8);
+            textPaint.setTextSize(dp(10));
             canvas.drawText(miniMode ? "Loading Kalos map..." : "Enter overworld zone to render Kalos map.",
                     dp(10), getHeight() * 0.5f, textPaint);
             return;
         }
         ensureAtlases();
+        syncSharedWaypoint();
 
+        boolean orthoMode = orthoMapBitmap != null && !orthoMapBitmap.isRecycled();
         boolean inBounds = playerInExtractedBounds();
         float focusX = inBounds ? (playerX - originX + 0.5f) : (mapW * 0.5f);
         float focusY = inBounds ? (playerY - originY + 0.5f) : (mapH * 0.5f);
@@ -1222,23 +1703,29 @@ final class PokeZMapView extends View {
         int x1 = Math.min(mapW - 1, (int) Math.ceil((getWidth() - baseLeft) / zoom) + 1);
         int y1 = Math.min(mapH - 1, (int) Math.ceil((getHeight() - baseTop) / zoom) + 1);
 
-        // Pass 1: Pixel-art terrain tiles (incl. Fog of War 0) + wall shadows + shoreline accents
-        for (int y = y0; y <= y1; y++) {
-            for (int x = x0; x <= x1; x++) {
-                int tid = tiles[y * mapW + x] & 0xFF;
-                float l = baseLeft + x * zoom;
-                float t = baseTop + y * zoom;
-                float r = l + zoom + 0.6f;
-                float b = t + zoom + 0.6f;
-                drawTerrainTile(canvas, x, y, tid, l, t, r, b);
+        // Pass 1: True-3D Orthographic ROM Map Bitmap (or 2D pixel-art tile fallback for synthetic tests)
+        if (orthoMode) {
+            tmpSrc.set(0, 0, orthoMapBitmap.getWidth(), orthoMapBitmap.getHeight());
+            tmpRect.set(baseLeft, baseTop, baseLeft + mapW * zoom, baseTop + mapH * zoom);
+            canvas.drawBitmap(orthoMapBitmap, tmpSrc, tmpRect, orthoPaint);
+        } else {
+            for (int y = y0; y <= y1; y++) {
+                for (int x = x0; x <= x1; x++) {
+                    int tid = tiles[y * mapW + x] & 0xFF;
+                    float l = baseLeft + x * zoom;
+                    float t = baseTop + y * zoom;
+                    float r = l + zoom + 0.6f;
+                    float b = t + zoom + 0.6f;
+                    drawTerrainTile(canvas, x, y, tid, l, t, r, b);
 
-                int sTid = y + 1 < mapH ? (tiles[(y + 1) * mapW + x] & 0xFF) : 0;
-                if (tid == 2 && sTid != 2 && sTid != 28 && sTid != 30) {
-                    fillPaint.setColor(0x48000000);
-                    canvas.drawRect(l, b - 0.5f, r, b + Math.max(2f, zoom * 0.16f), fillPaint);
-                } else if (tid == 8 && y > 0 && (tiles[(y - 1) * mapW + x] & 0xFF) != 8) {
-                    fillPaint.setColor(0x66bae6fd);
-                    canvas.drawRect(l, t, r, t + Math.max(1.5f, zoom * 0.12f), fillPaint);
+                    int sTid = y + 1 < mapH ? (tiles[(y + 1) * mapW + x] & 0xFF) : 0;
+                    if (tid == 2 && sTid != 2 && sTid != 28 && sTid != 30) {
+                        fillPaint.setColor(0x48000000);
+                        canvas.drawRect(l, b - 0.5f, r, b + Math.max(2f, zoom * 0.16f), fillPaint);
+                    } else if (tid == 8 && y > 0 && (tiles[(y - 1) * mapW + x] & 0xFF) != 8) {
+                        fillPaint.setColor(0x66bae6fd);
+                        canvas.drawRect(l, t, r, t + Math.max(1.5f, zoom * 0.12f), fillPaint);
+                    }
                 }
             }
         }
@@ -1261,63 +1748,65 @@ final class PokeZMapView extends View {
             }
         }
 
-        // Pass 2.5: Terrain-anchored Wooden Park Benches (21) & Twin-Lantern Lamp Posts (24)
-        int px0 = Math.max(0, x0 - 4);
-        int py0 = Math.max(0, y0 - 4);
-        for (int y = py0; y <= y1; y++) {
-            for (int x = px0; x <= x1; x++) {
-                int tid = tiles[y * mapW + x] & 0xFF;
-                if (tid == 24) {
-                    float cx = baseLeft + (x + 0.5f) * zoom;
-                    float cy = baseTop + (y + 0.5f) * zoom;
-                    if (bmpProps != null) {
-                        float lw = zoom * 1.10f;
-                        float lh = zoom * 1.85f;
-                        float bot = cy + zoom * 0.25f;
-                        drawAtlasCellTight(canvas, bmpProps, 4, 3, 0, 0,
-                                cx, bot, lw, lh, true, spritePaint);
-                    } else {
-                        fillPaint.setColor(0xfffacc15);
-                        canvas.drawCircle(cx, cy, Math.max(dp(2.5f), zoom * 0.28f), fillPaint);
-                    }
-                } else if (tid == 21) {
-                    boolean prevX = x > 0 && (tiles[y * mapW + x - 1] & 0xFF) == 21;
-                    boolean prevY = y > 0 && (tiles[(y - 1) * mapW + x] & 0xFF) == 21;
-                    if (prevX || prevY) continue;
-                    int lenX = 1;
-                    while (x + lenX < mapW && (tiles[y * mapW + x + lenX] & 0xFF) == 21) lenX++;
-                    int lenY = 1;
-                    while (y + lenY < mapH && (tiles[(y + lenY) * mapW + x] & 0xFF) == 21) lenY++;
-                    boolean vertical = lenY > lenX;
-                    float bCx = baseLeft + (x + lenX * 0.5f) * zoom;
-                    float bCy = baseTop + (y + lenY * 0.5f) * zoom;
-                    float spanLen = Math.max(1.3f, (vertical ? lenY : lenX)) * zoom;
-                    float thick = zoom * 1.15f;
-                    if (bmpProps != null) {
-                        if (vertical) {
-                            canvas.save();
-                            canvas.rotate(90f, bCx, bCy);
-                            drawAtlasCell(canvas, bmpProps, 4, 3, 3, 0,
-                                    bCx - spanLen * 0.5f, bCy - thick * 0.5f,
-                                    bCx + spanLen * 0.5f, bCy + thick * 0.5f, 0, spritePaint);
-                            canvas.restore();
+        // Pass 2.5: 2D fallback terrain-anchored benches (21) & lamp posts (24) — skipped in True-3D orthoMode
+        if (!orthoMode) {
+            int px0 = Math.max(0, x0 - 4);
+            int py0 = Math.max(0, y0 - 4);
+            for (int y = py0; y <= y1; y++) {
+                for (int x = px0; x <= x1; x++) {
+                    int tid = tiles[y * mapW + x] & 0xFF;
+                    if (tid == 24) {
+                        float cx = baseLeft + (x + 0.5f) * zoom;
+                        float cy = baseTop + (y + 0.5f) * zoom;
+                        if (bmpProps != null) {
+                            float lw = zoom * 1.10f;
+                            float lh = zoom * 1.85f;
+                            float bot = cy + zoom * 0.25f;
+                            drawAtlasCellTight(canvas, bmpProps, 4, 3, 0, 0,
+                                    cx, bot, lw, lh, true, spritePaint);
                         } else {
-                            drawAtlasCell(canvas, bmpProps, 4, 3, 3, 0,
-                                    bCx - spanLen * 0.5f, bCy - thick * 0.5f,
-                                    bCx + spanLen * 0.5f, bCy + thick * 0.5f, 0, spritePaint);
+                            fillPaint.setColor(0xfffacc15);
+                            canvas.drawCircle(cx, cy, Math.max(dp(2.5f), zoom * 0.28f), fillPaint);
                         }
-                    } else {
-                        fillPaint.setColor(0xff92400e);
-                        float hw = (vertical ? thick : spanLen) * 0.45f;
-                        float hh = (vertical ? spanLen : thick) * 0.45f;
-                        tmpRect.set(bCx - hw, bCy - hh, bCx + hw, bCy + hh);
-                        canvas.drawRoundRect(tmpRect, dp(2), dp(2), fillPaint);
+                    } else if (tid == 21) {
+                        boolean prevX = x > 0 && (tiles[y * mapW + x - 1] & 0xFF) == 21;
+                        boolean prevY = y > 0 && (tiles[(y - 1) * mapW + x] & 0xFF) == 21;
+                        if (prevX || prevY) continue;
+                        int lenX = 1;
+                        while (x + lenX < mapW && (tiles[y * mapW + x + lenX] & 0xFF) == 21) lenX++;
+                        int lenY = 1;
+                        while (y + lenY < mapH && (tiles[(y + lenY) * mapW + x] & 0xFF) == 21) lenY++;
+                        boolean vertical = lenY > lenX;
+                        float bCx = baseLeft + (x + lenX * 0.5f) * zoom;
+                        float bCy = baseTop + (y + lenY * 0.5f) * zoom;
+                        float spanLen = Math.max(1.3f, (vertical ? lenY : lenX)) * zoom;
+                        float thick = zoom * 1.15f;
+                        if (bmpProps != null) {
+                            if (vertical) {
+                                canvas.save();
+                                canvas.rotate(90f, bCx, bCy);
+                                drawAtlasCell(canvas, bmpProps, 4, 3, 3, 0,
+                                        bCx - spanLen * 0.5f, bCy - thick * 0.5f,
+                                        bCx + spanLen * 0.5f, bCy + thick * 0.5f, 0, spritePaint);
+                                canvas.restore();
+                            } else {
+                                drawAtlasCell(canvas, bmpProps, 4, 3, 3, 0,
+                                        bCx - spanLen * 0.5f, bCy - thick * 0.5f,
+                                        bCx + spanLen * 0.5f, bCy + thick * 0.5f, 0, spritePaint);
+                            }
+                        } else {
+                            fillPaint.setColor(0xff92400e);
+                            float hw = (vertical ? thick : spanLen) * 0.45f;
+                            float hh = (vertical ? spanLen : thick) * 0.45f;
+                            tmpRect.set(bCx - hw, bCy - hh, bCx + hw, bCy + hh);
+                            canvas.drawRoundRect(tmpRect, dp(2), dp(2), fillPaint);
+                        }
                     }
                 }
             }
         }
 
-        // Pass 3: Buildings, Plaza Fountains, Billboards, Signs, Exits, Trainers, Items & NPCs
+        // Pass 3: Interactive Gameplay Markers (HM obstacles, Exits/Facilities, Trainers, Items & NPCs)
         float rad = Math.max(dp(3), zoom * 0.34f);
         float pinSize = Math.max(dp(miniMode ? 15 : 20), zoom * 1.05f);
         float itemSize = Math.max(dp(miniMode ? 13 : 16), zoom * 0.85f);
@@ -1328,38 +1817,44 @@ final class PokeZMapView extends View {
             boolean isExit = poi.kind.startsWith("Exit:");
             boolean isTr = "Trainer".equals(poi.kind);
             boolean isItem = "Item".equals(poi.kind) || "Hidden".equals(poi.kind);
-            boolean isProp = "Fountain".equals(poi.kind)
-                    || "Billboard".equals(poi.kind)
-                    || "Sign".equals(poi.kind)
-                    || "BgBldg".equals(poi.kind)
-                    || "CafeTable".equals(poi.kind)
-                    || "Bench".equals(poi.kind)
-                    || "GymStatue".equals(poi.kind)
-                    || "CutTree".equals(poi.kind)
+            boolean isHm = "CutTree".equals(poi.kind)
                     || "StrengthBoulder".equals(poi.kind)
-                    || "RockSmash".equals(poi.kind)
-                    || poi.kind.startsWith("Furn:");
+                    || "RockSmash".equals(poi.kind);
+            boolean isDecorProp = isDecorativePropKind(poi.kind);
+            if (orthoMode && isDecorProp) {
+                // Real 3D buildings, fountains, furniture, tables & benches are already in orthoMapBitmap!
+                continue;
+            }
+            boolean isProp = isHm || isDecorProp;
             boolean isNpc = !isExit && !isTr && !isItem && !isProp;
             if ((isExit && !showExits) || (isTr && !showTrainers) || (isItem && !showItems)
                     || (isNpc && (!showNpcs || miniMode))) {
                 continue;
             }
-            float px = baseLeft + (poi.x - originX + 0.5f) * zoom;
-            float py = baseTop + (poi.y - originY + 0.5f) * zoom;
+            float px = baseLeft + (poi.activeX(orthoMode) - originX + 0.5f) * zoom;
+            float py = baseTop + (poi.activeY(orthoMode) - originY + 0.5f) * zoom;
 
-            if (isProp) {
+            if (isHm) {
+                float hmRad = Math.max(dp(miniMode ? 7.5f : 9.5f), zoom * 0.52f);
+                fillPaint.setColor(0xc8081224);
+                canvas.drawCircle(px, py, hmRad, fillPaint);
+                strokePaint.setStyle(Paint.Style.STROKE);
+                strokePaint.setColor(poi.color);
+                strokePaint.setStrokeWidth(dp(1.3f));
+                canvas.drawCircle(px, py, hmRad, strokePaint);
+                if (bmpIcons != null) {
+                    int iconCol = "CutTree".equals(poi.kind) ? 0
+                            : "StrengthBoulder".equals(poi.kind) ? 1 : 2;
+                    float sz = Math.max(dp(miniMode ? 14 : 18), zoom * ("CutTree".equals(poi.kind) ? 1.18f : 1.12f));
+                    drawAtlasCellTight(canvas, bmpIcons, 4, 3, iconCol, 0,
+                            px, py + sz * 0.44f, sz, sz, true, spritePaint);
+                }
+                continue;
+            }
+
+            if (isDecorProp) {
                 if (poi.kind.startsWith("Furn:")) {
                     drawIndoorFixture(canvas, poi.kind, px, py, zoom, poi.rot, poi.footW, poi.footH);
-                    continue;
-                }
-                if ("CutTree".equals(poi.kind) || "StrengthBoulder".equals(poi.kind) || "RockSmash".equals(poi.kind)) {
-                    if (bmpIcons != null) {
-                        int iconCol = "CutTree".equals(poi.kind) ? 0
-                                : "StrengthBoulder".equals(poi.kind) ? 1 : 2;
-                        float sz = zoom * ("CutTree".equals(poi.kind) ? 1.18f : 1.12f);
-                        drawAtlasCellTight(canvas, bmpIcons, 4, 3, iconCol, 0,
-                                px, py + zoom * 0.34f, sz, sz, true, spritePaint);
-                    }
                     continue;
                 }
                 if ("GymStatue".equals(poi.kind)) {
@@ -1449,6 +1944,26 @@ final class PokeZMapView extends View {
                         drawAtlasCellTight(canvas, bmpProps, 4, 3, 1, 1,
                                 px, bot, sw, sh, true, spritePaint);
                     }
+                }
+                continue;
+            }
+
+            if (isExit && orthoMode) {
+                String exitKind = poi.kind.substring(5);
+                if ("Route".equals(exitKind) && bmpIcons != null) {
+                    float deg = routeChevronDegrees(poi.doorX, poi.doorY);
+                    canvas.save();
+                    canvas.rotate(deg, px, py);
+                    drawAtlasCell(canvas, bmpIcons, 4, 3, 0, 2,
+                            px - exitSize * 0.5f, py - exitSize * 0.5f,
+                            px + exitSize * 0.5f, py + exitSize * 0.5f, 0, spritePaint);
+                    canvas.restore();
+                } else if (indoorMap && !"Cave".equals(exitKind) && bmpIcons != null) {
+                    drawAtlasCell(canvas, bmpIcons, 4, 3, 1, 2,
+                            px - exitSize * 0.55f, py - exitSize * 0.55f,
+                            px + exitSize * 0.55f, py + exitSize * 0.55f, 0, spritePaint);
+                } else {
+                    drawOrthoFacilityPin(canvas, exitKind, poi.label, poi.color, px, py);
                 }
                 continue;
             }
@@ -1641,6 +2156,10 @@ final class PokeZMapView extends View {
                 continue;
             }
             if (isItem && bmpIcons != null) {
+                if (orthoMode) {
+                    fillPaint.setColor(0xc8081224);
+                    canvas.drawCircle(px, py, itemSize * 0.56f, fillPaint);
+                }
                 int iCol = "Hidden".equals(poi.kind) ? 3 : 2;
                 drawAtlasCell(canvas, bmpIcons, 4, 3, iCol, 1,
                         px - itemSize * 0.5f, py - itemSize * 0.5f,
@@ -1657,23 +2176,50 @@ final class PokeZMapView extends View {
             } else {
                 canvas.drawCircle(px, py, drawRad, fillPaint);
             }
+            strokePaint.setStyle(Paint.Style.STROKE);
             strokePaint.setColor(0xff0f172a);
             strokePaint.setStrokeWidth(dp(1.1f));
             canvas.drawCircle(px, py, drawRad, strokePaint);
         }
 
-        // Pass 4: Waypoint dashed line & marker
+        // Pass 4: Collision-Aware Traceable A* Route Path & Waypoint Reticle
         if (hasWaypoint) {
+            ensureRoutePathComputed();
             float wx = baseLeft + (wpX - originX + 0.5f) * zoom;
             float wy = baseTop + (wpY - originY + 0.5f) * zoom;
             if (hasPlayer) {
                 float px = baseLeft + (playerX - originX + 0.5f) * zoom;
                 float py = baseTop + (playerY - originY + 0.5f) * zoom;
-                canvas.drawLine(px, py, wx, wy, pathPaint);
+                if (!routeDirectFallback && routeNodeCount >= 1) {
+                    tmpPath.reset();
+                    tmpPath.moveTo(px, py);
+                    int startNode = routeNodeCount > 1 ? 1 : 0;
+                    for (int i = startNode; i < routeNodeCount; i++) {
+                        float nx = baseLeft + (routeTileX[i] - originX + 0.5f) * zoom;
+                        float ny = baseTop + (routeTileY[i] - originY + 0.5f) * zoom;
+                        tmpPath.lineTo(nx, ny);
+                    }
+                    routeCasePaint.setColor(0xde081224);
+                    routeCasePaint.setStrokeWidth(dp(miniMode ? 4.4f : 5.4f));
+                    canvas.drawPath(tmpPath, routeCasePaint);
+
+                    routeCorePaint.setColor(0xff38bdf8);
+                    routeCorePaint.setStrokeWidth(dp(miniMode ? 2.2f : 2.8f));
+                    canvas.drawPath(tmpPath, routeCorePaint);
+                } else {
+                    canvas.drawLine(px, py, wx, wy, pathPaint);
+                }
             }
-            strokePaint.setColor(0xfffacc15);
-            strokePaint.setStrokeWidth(dp(2));
-            canvas.drawCircle(wx, wy, rad * 1.45f, strokePaint);
+            float retRad = Math.max(dp(miniMode ? 6.5f : 8.5f), rad * 1.45f);
+            fillPaint.setColor(0x3838bdf8);
+            canvas.drawCircle(wx, wy, retRad * 1.25f, fillPaint);
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setColor(0xdc081224);
+            strokePaint.setStrokeWidth(dp(3.4f));
+            canvas.drawCircle(wx, wy, retRad, strokePaint);
+            strokePaint.setColor(routeDirectFallback ? 0xfffacc15 : 0xff38bdf8);
+            strokePaint.setStrokeWidth(dp(1.9f));
+            canvas.drawCircle(wx, wy, retRad, strokePaint);
         }
 
         // Pass 5: Live Directional Blue Player Arrow (with soft halo)
@@ -1694,6 +2240,7 @@ final class PokeZMapView extends View {
             } else {
                 fillPaint.setColor(0xff2563eb);
                 canvas.drawCircle(px, py, rad * 1.15f, fillPaint);
+                strokePaint.setStyle(Paint.Style.STROKE);
                 strokePaint.setColor(0xffffffff);
                 strokePaint.setStrokeWidth(dp(1.8f));
                 canvas.drawCircle(px, py, rad * 1.15f, strokePaint);
@@ -1709,11 +2256,18 @@ final class PokeZMapView extends View {
             if (hasPlayer) {
                 fillPaint.setColor(0xaa0f172a);
                 canvas.drawRect(0, 0, getWidth(), dp(15), fillPaint);
-                textPaint.setColor(0xffcbd5e1);
+                textPaint.setColor(hasWaypoint ? 0xff7dd3fc : 0xffcbd5e1);
                 textPaint.setTextSize(dp(8.5f));
-                String label = posSrc.isEmpty()
-                        ? String.format(Locale.ROOT, "(%.0f, %.0f)", playerX, playerY)
-                        : String.format(Locale.ROOT, "(%.0f, %.0f) · %s", playerX, playerY, posSrc);
+                String label;
+                if (hasWaypoint && routeSteps > 0) {
+                    String shortWp = wpLabel.length() > 16 ? wpLabel.substring(0, 15) + "…" : wpLabel;
+                    label = String.format(Locale.ROOT, "(%.0f, %.0f) → %s (%dst)",
+                            playerX, playerY, shortWp, routeSteps);
+                } else {
+                    label = posSrc.isEmpty()
+                            ? String.format(Locale.ROOT, "(%.0f, %.0f)", playerX, playerY)
+                            : String.format(Locale.ROOT, "(%.0f, %.0f) · %s", playerX, playerY, posSrc);
+                }
                 canvas.drawText(label, dp(6), dp(11), textPaint);
             }
             return;
@@ -1722,9 +2276,14 @@ final class PokeZMapView extends View {
         canvas.drawRect(0, 0, getWidth(), dp(20), fillPaint);
         textPaint.setColor(0xffe2e8f0);
         textPaint.setTextSize(dp(10));
+        String wpText = hasWaypoint
+                ? (routeSteps > 0
+                        ? String.format(Locale.ROOT, "→ %s (%d steps)", wpLabel, routeSteps)
+                        : ("→ " + wpLabel))
+                : "Tap marker to trace route";
         String hud = String.format(Locale.ROOT,
                 "Player: (%.0f, %.0f)  ·  %dx%d tiles  ·  %s",
-                playerX, playerY, mapW, mapH, hasWaypoint ? ("→ " + wpLabel) : "Tap marker to track");
+                playerX, playerY, mapW, mapH, wpText);
         canvas.drawText(hud, dp(8), dp(14), textPaint);
     }
 
@@ -1766,6 +2325,7 @@ final class PokeZMapView extends View {
     }
 
     private void pickNearestPoi(float sx, float sy) {
+        boolean orthoMode = orthoMapBitmap != null && !orthoMapBitmap.isRecycled();
         boolean inBounds = playerInExtractedBounds();
         float focusX = inBounds ? (playerX - originX + 0.5f) : (mapW * 0.5f);
         float focusY = inBounds ? (playerY - originY + 0.5f) : (mapH * 0.5f);
@@ -1775,8 +2335,22 @@ final class PokeZMapView extends View {
         Poi best = null;
         double bestDist = dp(28);
         for (Poi poi : pois) {
-            float px = baseLeft + (poi.x - originX + 0.5f) * zoom;
-            float py = baseTop + (poi.y - originY + 0.5f) * zoom;
+            if (orthoMode && isDecorativePropKind(poi.kind)) continue;
+            boolean isExit = poi.kind.startsWith("Exit:");
+            boolean isTr = "Trainer".equals(poi.kind);
+            boolean isItem = "Item".equals(poi.kind) || "Hidden".equals(poi.kind);
+            boolean isHm = "CutTree".equals(poi.kind)
+                    || "StrengthBoulder".equals(poi.kind)
+                    || "RockSmash".equals(poi.kind);
+            boolean isNpc = !isExit && !isTr && !isItem && !isHm && !isDecorativePropKind(poi.kind);
+            if ((isExit && !showExits) || (isTr && !showTrainers) || (isItem && !showItems)
+                    || (isNpc && !showNpcs)) {
+                continue;
+            }
+            float ax = poi.activeX(orthoMode);
+            float ay = poi.activeY(orthoMode);
+            float px = baseLeft + (ax - originX + 0.5f) * zoom;
+            float py = baseTop + (ay - originY + 0.5f) * zoom;
             double d = Math.hypot(px - sx, py - sy);
             if (d < bestDist) {
                 bestDist = d;
@@ -1784,8 +2358,10 @@ final class PokeZMapView extends View {
             }
         }
         if (best != null) {
-            setWaypoint(best.x, best.y, best.label);
-            if (listener != null) listener.onPoiSelected(best.kind, best.label, best.x, best.y);
+            float ax = best.activeX(orthoMode);
+            float ay = best.activeY(orthoMode);
+            setWaypoint(ax, ay, best.label);
+            if (listener != null) listener.onPoiSelected(best.kind, best.label, ax, ay);
         }
     }
 }

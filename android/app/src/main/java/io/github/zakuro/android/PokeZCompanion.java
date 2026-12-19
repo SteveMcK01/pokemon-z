@@ -68,6 +68,7 @@ final class PokeZCompanion {
     static native void nativeDismissRepelPrompt();
     static native String nativeZoneMapJson();
     static native void nativeRequestZoneMap(int zoneId);
+    static native int[] nativeZoneMapImageArgb(int zoneId, int originX, int originY);
     static native String nativeLivePcBoxJson();
     static native void nativeRequestPcBox(int boxIndex);
     static native void nativePcSwapParty(int partySlot, int boxIndex, int boxSlot);
@@ -719,17 +720,34 @@ final class PokeZCompanion {
         }
         if (mapWpX >= 0f && mapWpY >= 0f) {
             mapView.setWaypoint(mapWpX, mapWpY, mapWpLabel);
+        } else if (mapView.hasActiveWaypoint()) {
+            mapWpX = mapView.activeWaypointX();
+            mapWpY = mapView.activeWaypointY();
+            mapWpLabel = mapView.activeWaypointLabel();
         }
         TextView wpStatus = label(mapWpX >= 0f
-                ? ("Tracking: " + mapWpLabel + String.format(Locale.ROOT, " @ (%.0f, %.0f)", mapWpX, mapWpY))
-                : "Tap an exit, trainer, or item on the map (or list below) to track",
+                ? ("Tracking: " + mapWpLabel
+                        + String.format(Locale.ROOT, " @ (%.0f, %.0f) · %d steps  [Tap to clear]",
+                                mapWpX, mapWpY, mapView.activeRouteSteps()))
+                : "Tap an exit, HM obstacle, trainer, or item on the map (or list below) to trace route",
                 11.5f, KALOS_GOLD, false);
         wpStatus.setPadding(0, dp(6), 0, dp(4));
+        wpStatus.setOnClickListener(v -> {
+            if (mapWpX >= 0f || mapView.hasActiveWaypoint()) {
+                mapWpX = -1f;
+                mapWpY = -1f;
+                mapWpLabel = "";
+                mapView.clearWaypoint();
+                wpStatus.setText("Tap an exit, HM obstacle, trainer, or item on the map (or list below) to trace route");
+            }
+        });
         mapView.setOnPoiSelectedListener((kind, lbl, tx, ty) -> {
             mapWpX = tx;
             mapWpY = ty;
             mapWpLabel = lbl;
-            wpStatus.setText("Tracking: " + lbl + String.format(Locale.ROOT, " @ (%.0f, %.0f)", tx, ty));
+            wpStatus.setText("Tracking: " + lbl
+                    + String.format(Locale.ROOT, " @ (%.0f, %.0f) · %d steps  [Tap to clear]",
+                            tx, ty, mapView.activeRouteSteps()));
         });
         cardBox.addView(mapView, new LinearLayout.LayoutParams(-1, isWideFold() ? dp(285) : dp(235)));
         cardBox.addView(wpStatus);
@@ -797,7 +815,9 @@ final class PokeZCompanion {
                 mapWpY = ty;
                 mapWpLabel = lbl;
                 mapView.setWaypoint(tx, ty, lbl);
-                wpStatus.setText("Tracking: " + lbl + String.format(Locale.ROOT, " @ (%.0f, %.0f)", tx, ty));
+                wpStatus.setText("Tracking: " + lbl
+                        + String.format(Locale.ROOT, " @ (%.0f, %.0f) · %d steps  [Tap to clear]",
+                                tx, ty, mapView.activeRouteSteps()));
             });
             c.addView(row);
         }

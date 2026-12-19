@@ -3518,11 +3518,6 @@ pub(crate) fn extract_scene3d_target<M: GpuMemory>(
     if registers[REG_COLOR_BUFFER_WRITE] == 0 {
         return None;
     }
-    // Skip stencil-masked sub-passes (mirrors, planar reflections, portal cutouts).
-    let stencil_test = registers[REG_STENCIL_TEST];
-    if (stencil_test & 1) != 0 && ((stencil_test >> 4) & 7) != 1 {
-        return None;
-    }
     let depth = DepthStencil::read(registers, memory)?;
     depth.test?;
     let color_addr = memory.translate(loc_register(registers, REG_COLOR_BUFFER_ADDRESS));
