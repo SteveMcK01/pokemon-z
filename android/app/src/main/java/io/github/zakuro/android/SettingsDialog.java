@@ -463,8 +463,12 @@ final class SettingsDialog {
 
         Dialog dialog = PokeZTheme.createFullscreenDialog(activity, scrim, 0x99040a14);
         rootDialog = dialog;
+        activeRoot = this;
         dialog.setCanceledOnTouchOutside(false);
-        dialog.setOnDismissListener(d -> { if (!saving && closed != null) closed.run(); });
+        dialog.setOnDismissListener(d -> {
+            if (activeRoot == this) activeRoot = null;
+            if (!saving && closed != null) closed.run();
+        });
 
         saveNextBtn.setOnClickListener(v -> {
             settings.name = draftName.trim();
@@ -896,6 +900,15 @@ final class SettingsDialog {
             enhancementsGlass(rows, settings);
         }
 
+        rows.addView(glassSectionHeading("SAVE LOCATION & PKFORGE"));
+        boolean hasExtFolder = !PokeZConfig.load(activity).externalSaveUri.isEmpty();
+        String extSub = hasExtFolder
+                ? "Public folder: " + SaveManager.describeSyncedPath(activity, defaults ? null : settings.id)
+                : "Internal storage (private) · Pick a public folder for easy PKForge access";
+        addGlassActionCard(rows, "Save location folder…", extSub,
+                () -> SaveManager.showSaveLocationDialog(
+                        activity, p, defaults ? null : settings.id, inGame, SettingsDialog::refreshSaveFolder));
+
         rows.addView(glassSectionHeading("FILES, CHEATS & ADVANCED"));
         if (!inGame && !defaults) {
             addGlassActionCard(rows, "Game files…",
@@ -1190,12 +1203,27 @@ final class SettingsDialog {
         }
     }
 
+    private static SettingsDialog activeRoot;
+
+    static void refreshSaveFolder() {
+        SettingsDialog d = activeRoot;
+        if (d != null && d.rootDialog != null && d.rootDialog.isShowing() && !d.activity.isFinishing()) {
+            d.activity.runOnUiThread(() -> {
+                if (activeRoot == d && d.rootDialog != null && d.rootDialog.isShowing()) {
+                    d.refreshRoot();
+                }
+            });
+        }
+    }
+
     /** Rebuilds the active tab after a sub-dialog changed the draft, keeping scroll where it was. */
     private void refreshRoot() {
         if (rootRows == null) return;
         int scrollY = rootScroll != null ? rootScroll.getScrollY() : 0;
         rootRows.removeAllViews();
         fillRoot(rootRows);
+        PokeZTheme.applyTreeFont(activity, rootRows);
+        PokeZTheme.makeClickablesInteractive(rootRows);
         if (rootScroll != null) rootScroll.post(() -> rootScroll.scrollTo(0, scrollY));
     }
 

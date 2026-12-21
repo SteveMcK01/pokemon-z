@@ -204,10 +204,23 @@ final class PokeZCompanion {
     }
 
     private static volatile Runnable sStandaloneRefresh;
+    private static volatile java.lang.ref.WeakReference<PokeZCompanion> sActiveCompanion;
 
     static void refreshStandaloneQol() {
+        refreshSaveFolderUi();
+    }
+
+    static void refreshSaveFolderUi() {
         Runnable r = sStandaloneRefresh;
         if (r != null) r.run();
+        PokeZCompanion active = sActiveCompanion != null ? sActiveCompanion.get() : null;
+        if (active != null && !active.activity.isFinishing()) {
+            active.activity.runOnUiThread(() -> {
+                if (active.activeTab == TAB_GAMEPLAY && active.bodyHost != null) {
+                    active.renderTab();
+                }
+            });
+        }
     }
 
     static void show(Activity activity, Palette p, String titleId, boolean gameRunning, Runnable onDismiss) {
@@ -368,10 +381,13 @@ final class PokeZCompanion {
 
         android.app.Dialog dialog = PokeZTheme.createFullscreenDialog(activity, root, 0xff181c24);
         dlgHolder[0] = dialog;
+        sActiveCompanion = new java.lang.ref.WeakReference<>(this);
         PokeZFashionDialog.setOnSmImportCompleted(() -> {
             if (activeTab == TAB_GAMEPLAY && bodyHost != null) renderTab();
         });
         dialog.setOnDismissListener(d -> {
+            PokeZCompanion cur = sActiveCompanion != null ? sActiveCompanion.get() : null;
+            if (cur == this) sActiveCompanion = null;
             dexPanel.stopAnimations();
             PokeZFashionDialog.setOnSmImportCompleted(null);
             if (onDismiss != null) onDismiss.run();
@@ -1429,7 +1445,10 @@ final class PokeZCompanion {
                 "Touch controls, movement, progression, and Sun/Moon 3D enhancements. Changes save immediately.",
                 0);
         bodyHost.addView(topBanner);
-        populateGameplayOptions(bodyHost, null, null);
+        populateGameplayOptions(
+                bodyHost,
+                () -> SaveManager.launchFolderPicker(activity, titleId, gameRunning, null),
+                () -> Toast.makeText(activity, "External save folder reset to default", Toast.LENGTH_SHORT).show());
     }
 
     private void populateGameplayOptions(
@@ -1663,22 +1682,23 @@ final class PokeZCompanion {
 
         LinearLayout extSaveCard = null;
         if (onPickSaveFolder != null) {
+            boolean hasFolder = cfg.externalSaveUri != null && !cfg.externalSaveUri.isEmpty();
             extSaveCard = qolSectionCard(
-                    "PKForge External Save Folder",
-                    "Sync raw 415 KB Gen 6 main save files automatically between launches.",
+                    "Save Location Folder (PKForge)",
+                    "Sync raw 415 KB Gen 6 main saves automatically with a public folder.",
                     8);
-            String curLabel = cfg.externalSaveLabel == null || cfg.externalSaveLabel.isEmpty()
-                    ? "Not set — using internal storage"
-                    : "Active folder: " + cfg.externalSaveLabel;
+            String curLabel = hasFolder
+                    ? "Active: " + SaveManager.describeSyncedPath(activity, titleId)
+                    : "Not set — using private internal storage";
             TextView curTv = label(curLabel, 12f,
-                    cfg.externalSaveLabel.isEmpty() ? 0xffcbd5e1 : 0xff86efac, false);
+                    hasFolder ? 0xff86efac : 0xffcbd5e1, false);
             curTv.setPadding(0, dp(4), 0, dp(8));
             extSaveCard.addView(curTv);
 
             LinearLayout btnRow = new LinearLayout(activity);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
             Button pickBtn = new Button(activity);
-            pickBtn.setText("Choose Folder…");
+            pickBtn.setText(hasFolder ? "Change Folder…" : "Choose Folder…");
             pickBtn.setAllCaps(false);
             pickBtn.setTextSize(13f);
             pickBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1688,20 +1708,33 @@ final class PokeZCompanion {
             pickBtn.setOnClickListener(v -> onPickSaveFolder.run());
             btnRow.addView(pickBtn, new LinearLayout.LayoutParams(0, -2, 1f));
 
-            if (onResetSaveFolder != null) {
+            if (hasFolder) {
+                Button manageBtn = new Button(activity);
+                manageBtn.setText("Sync / Options");
+                manageBtn.setAllCaps(false);
+                manageBtn.setTextSize(12.5f);
+                manageBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                manageBtn.setTextColor(0xffffffff);
+                manageBtn.setMinimumHeight(dp(42));
+                manageBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a5f, 0xff11233b, 0xff4b7cb0, 9));
+                manageBtn.setOnClickListener(v -> SaveManager.showSaveLocationDialog(
+                        activity, p, titleId, gameRunning, PokeZCompanion::refreshSaveFolderUi));
+                LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-2, -2);
+                mlp.setMarginStart(dp(8));
+                btnRow.addView(manageBtn, mlp);
+            }
+
+            if (onResetSaveFolder != null && hasFolder) {
                 Button resetBtn = new Button(activity);
                 resetBtn.setText("Reset");
                 resetBtn.setAllCaps(false);
-                resetBtn.setTextSize(13f);
+                resetBtn.setTextSize(12.5f);
                 resetBtn.setTextColor(0xffe2e8f0);
                 resetBtn.setMinimumHeight(dp(42));
                 resetBtn.setBackground(PokeZTheme.glassPanel(activity, 0xff182c4e, 0xff0f1e36, 0xff3b5b92, 1, 9));
                 resetBtn.setOnClickListener(v -> {
-                    cfg.externalSaveUri = "";
-                    cfg.externalSaveLabel = "";
-                    saveQolConfig(cfg);
-                    onResetSaveFolder.run();
-                    curTv.setText("Not set — using internal storage");
+                    SaveManager.resetExternalFolder(activity, titleId, onResetSaveFolder);
+                    curTv.setText("Not set — using private internal storage");
                     curTv.setTextColor(0xffcbd5e1);
                 });
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
@@ -1767,6 +1800,7 @@ final class PokeZCompanion {
                 if (!res.optBoolean("ok", false)) {
                     throw new IllegalStateException(res.optString("error", "Unlock failed"));
                 }
+                SaveManager.syncToExternal(activity, titleId);
                 msg = res.optString("message", "All Boutique clothes unlocked!");
             } catch (Exception e) {
                 msg = "Unlock skipped: " + e.getMessage();
@@ -1813,6 +1847,7 @@ final class PokeZCompanion {
                 if (!res.optBoolean("ok", false)) {
                     throw new IllegalStateException(res.optString("error", "Mega Stone claim failed"));
                 }
+                SaveManager.syncToExternal(activity, titleId);
                 msg = res.optString("message", "Mega Stones updated!");
             } catch (Exception e) {
                 msg = "Claim skipped: " + e.getMessage();
@@ -1844,6 +1879,7 @@ final class PokeZCompanion {
                 if (!res.optBoolean("ok", false)) {
                     throw new IllegalStateException(res.optString("error", "Friend Safari unlock failed"));
                 }
+                SaveManager.syncToExternal(activity, titleId);
                 msg = res.optString("message", "Offline Friend Safari unlocked!");
             } catch (Exception e) {
                 msg = "Friend Safari unlock skipped: " + e.getMessage();

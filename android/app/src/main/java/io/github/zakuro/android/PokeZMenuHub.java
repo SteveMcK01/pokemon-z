@@ -116,6 +116,7 @@ final class PokeZMenuHub {
         void onOpenWardrobe();
         void onOpenSettings();
         void onOpenEmulatorSettings();
+        void onOpenSaveFolder();
         void onPokeZConfigChanged();
         void onRestartGame();
         void onQuitToLibrary();
@@ -183,6 +184,18 @@ final class PokeZMenuHub {
     private boolean hasGameConfig = false;
     private int currentGameConfigRaw = 2; // 32-bit Gen 6 ConfigSave6 bitfield (default talkSpeed=Fast)
     private int selectedBadgeIdx = -1;
+    private TextView saveFolderValTv;
+    private static volatile java.lang.ref.WeakReference<PokeZMenuHub> sActiveHub;
+
+    static void refreshSaveFolder() {
+        PokeZMenuHub hub = sActiveHub != null ? sActiveHub.get() : null;
+        if (hub == null || hub.destroyed || hub.activity.isFinishing()) return;
+        hub.activity.runOnUiThread(() -> {
+            if (!hub.destroyed && hub.saveFolderValTv != null) {
+                hub.saveFolderValTv.setText(SaveManager.describeShortFolder(hub.activity));
+            }
+        });
+    }
 
     private interface InlineOptionHandler {
         void onTap(TextView valTv);
@@ -440,7 +453,11 @@ final class PokeZMenuHub {
         root.addView(mainScroll, new LinearLayout.LayoutParams(-1, 0, 1f));
 
         dialog = PokeZTheme.createFullscreenDialog(activity, root, PokeZTheme.BG_CANVAS);
+        sActiveHub = new java.lang.ref.WeakReference<>(this);
         dialog.setOnDismissListener(d -> {
+            PokeZMenuHub cur = sActiveHub != null ? sActiveHub.get() : null;
+            if (cur == this) sActiveHub = null;
+            saveFolderValTv = null;
             destroyed = true;
             stopInspectorAnim();
             callbacks.onDismiss();
@@ -3896,8 +3913,16 @@ final class PokeZMenuHub {
         optCol.setOrientation(LinearLayout.VERTICAL);
         optCol.setPadding(0, dp(4), 0, dp(8));
 
+        TextView sfHdr = txt("SAVE LOCATION (PKFORGE)", 10.5f, 0xff475569, true);
+        sfHdr.setPadding(dp(18), dp(8), dp(18), dp(4));
+        optCol.addView(sfHdr);
+
+        saveFolderValTv = addInlineOptionRow(
+                optCol, "Save Folder", SaveManager.describeShortFolder(activity),
+                valTv -> callbacks.onOpenSaveFolder());
+
         TextView inGameHdr = txt("IN-GAME OPTIONS", 10.5f, 0xff475569, true);
-        inGameHdr.setPadding(dp(18), dp(8), dp(18), dp(4));
+        inGameHdr.setPadding(dp(18), dp(10), dp(18), dp(4));
         optCol.addView(inGameHdr);
 
         // 1. Text Speed (bits 0..1: 0=Slow, 1=Normal, 2=Fast)
@@ -4083,7 +4108,7 @@ final class PokeZMenuHub {
         return "Tap any badge slot for Gym info · " + badgeCount + "/8 Badges Earned";
     }
 
-    private void addInlineOptionRow(LinearLayout parent, String label, String initialValue, InlineOptionHandler onClick) {
+    private TextView addInlineOptionRow(LinearLayout parent, String label, String initialValue, InlineOptionHandler onClick) {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -4107,6 +4132,7 @@ final class PokeZMenuHub {
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
         dlp.setMargins(dp(18), 0, dp(18), 0);
         parent.addView(div, dlp);
+        return valTv;
     }
 
     /** Aspect-locked Mahogany & Crimson Velvet Kalos Badge Case with 8 cutout-aligned badge slots. */

@@ -171,6 +171,10 @@ public final class Game extends NativeActivity {
     private android.widget.TextView stats;
     private PokeZHudOverlay pokezHud;
     private final android.os.Handler hud = new android.os.Handler(android.os.Looper.getMainLooper());
+    private volatile long lastSyncedMainMtime = 0L;
+    private int saveSyncWatchTicks = 0;
+    private final java.util.concurrent.ExecutorService saveWatchExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "pokez-save-watch"));
     private String nativeStats = "";
     private GameSettings settings;
     private final Runnable clock = new Runnable() {
@@ -185,9 +189,29 @@ public final class Game extends NativeActivity {
             if (pokezHud != null && !menuOpen && !isFinishing()) {
                 pokezHud.tick();
             }
+            if (++saveSyncWatchTicks >= 3 && !isFinishing()) {
+                saveSyncWatchTicks = 0;
+                final String gid = getIntent().getStringExtra("game_id");
+                if (gid != null && !saveWatchExec.isShutdown()) {
+                    try {
+                        saveWatchExec.execute(() -> checkAndSyncModifiedSave(gid));
+                    } catch (java.util.concurrent.RejectedExecutionException ignored) {}
+                }
+            }
             hud.postDelayed(this, 1000);
         }
     };
+
+    private void checkAndSyncModifiedSave(String id) {
+        if (PokeZConfig.load(this).externalSaveUri.isEmpty()) return;
+        java.io.File main = SaveManager.findMainSaveFile(this, id);
+        if (!main.isFile() || main.length() == 0) return;
+        long m = main.lastModified();
+        if (m != lastSyncedMainMtime && (System.currentTimeMillis() - m) >= 2000L) {
+            lastSyncedMainMtime = m;
+            SaveManager.syncToExternal(getApplicationContext(), id, false);
+        }
+    }
     private final Runnable mapTick = new Runnable() {
         public void run() {
             if (pokezHud != null && !menuOpen && !isFinishing()) {
@@ -388,6 +412,10 @@ public final class Game extends NativeActivity {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
                         openSettingsAfterPause();
                     }
+                    @Override public void onOpenSaveFolder() {
+                        SaveManager.showSaveLocationDialog(
+                                Game.this, palette, getIntent().getStringExtra("game_id"), true, null);
+                    }
                     @Override public void onPokeZConfigChanged() {
                         reloadConfigAndHud();
                     }
@@ -507,6 +535,8 @@ public final class Game extends NativeActivity {
             SaveArchive.recover(getFilesDir(), id);
             String syncMsg = SaveManager.syncFromExternalLocked(this, id);
             if (syncMsg != null) android.util.Log.i("Zakuro", syncMsg);
+            java.io.File initMain = SaveManager.findMainSaveFile(this, id);
+            lastSyncedMainMtime = initMain.isFile() ? initMain.lastModified() : 0L;
             if (PokeZConfig.load(this).unlockAllClothes) {
                 java.io.File main = SaveManager.findMainSaveFile(this, id);
                 if (main.isFile()) {
@@ -613,6 +643,7 @@ public final class Game extends NativeActivity {
         }
         panels.clear();
         if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
+        saveWatchExec.shutdownNow();
         // NativeActivity unload joins android_main; only then may a new native session start.
         super.onDestroy();
         if (saveGuard != null) {
@@ -631,7 +662,8 @@ public final class Game extends NativeActivity {
     }
     @Override protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        PokeZFashionDialog.handleActivityResult(this, requestCode, resultCode, data);
+        if (PokeZFashionDialog.handleActivityResult(this, requestCode, resultCode, data)) return;
+        SaveManager.handleActivityResult(this, requestCode, resultCode, data);
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);

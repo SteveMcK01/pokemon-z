@@ -31,7 +31,7 @@ import org.json.JSONObject;
  * - ROM imported: automatically opens Screen 09 (Pokémon Z Splash + Glass Continue Card + New Game / Options / Settings).
  */
 public final class Launcher extends Activity {
-    private static final int IMPORT = 1, REPLACE_CODE = 2, REPLACE_TEXTURES = 3, IMPORT_DRIVER = 4, EXPORT_SAVE = 5, RESTORE_SAVE = 6, EXPORT_FRONTEND = 7, READ_IISU = 8, WRITE_IISU = 9, REPLACE_MODS = 10, IMPORT_LOSSLESS = 11, EXPORT_DIAGNOSTICS = 12, EXPORT_SETTINGS = 13, IMPORT_SETTINGS = 14, IMPORT_CHEATS = 15, IMPORT_ADDON = 16, IMPORT_CAMERA = 17, BUILD_ROM = 18, PICK_SAVE_FOLDER = 19, EXPORT_CODE = 20;
+    private static final int IMPORT = 1, REPLACE_CODE = 2, REPLACE_TEXTURES = 3, IMPORT_DRIVER = 4, EXPORT_SAVE = 5, RESTORE_SAVE = 6, EXPORT_FRONTEND = 7, READ_IISU = 8, WRITE_IISU = 9, REPLACE_MODS = 10, IMPORT_LOSSLESS = 11, EXPORT_DIAGNOSTICS = 12, EXPORT_SETTINGS = 13, IMPORT_SETTINGS = 14, IMPORT_CHEATS = 15, IMPORT_ADDON = 16, IMPORT_CAMERA = 17, BUILD_ROM = 18, EXPORT_CODE = 20;
     private String pendingSaveId;
     private Uri pendingIisu;
     private String pendingCodeId, pendingTextureId, pendingModId, pendingDriverId, pendingCheatId, pendingAddonId, pendingCameraId, pendingExportCodeId;
@@ -235,6 +235,7 @@ public final class Launcher extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent intent) {
         super.onActivityResult(request, result, intent);
         if (PokeZFashionDialog.handleActivityResult(this, request, result, intent)) return;
+        if (SaveManager.handleActivityResult(this, request, result, intent)) return;
         if (request == READ_IISU && result == RESULT_OK && intent != null && intent.getData() != null) {
             pendingIisu = intent.getData();
             try {
@@ -307,23 +308,6 @@ public final class Launcher extends Activity {
             String id = pendingCameraId; pendingCameraId = null;
             if (result == RESULT_OK && id != null && intent != null && intent.getData() != null)
                 task.importCamera(getApplicationContext(), id, intent.getData());
-        }
-        if (request == PICK_SAVE_FOLDER && result == RESULT_OK && intent != null && intent.getData() != null) {
-            Uri treeUri = intent.getData();
-            try {
-                getContentResolver().takePersistableUriPermission(
-                        treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            } catch (SecurityException ignored) {}
-            try {
-                PokeZConfig cfg = PokeZConfig.load(this);
-                cfg.externalSaveUri = treeUri.toString();
-                cfg.externalSaveLabel = SaveManager.describeTreeUri(this, treeUri);
-                cfg.save(this);
-                Toast.makeText(this, "PKForge save folder set: " + cfg.externalSaveLabel, Toast.LENGTH_LONG).show();
-                PokeZCompanion.refreshStandaloneQol();
-            } catch (Exception e) {
-                Toast.makeText(this, "Cannot save folder: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
         }
         if (request == EXPORT_CODE) {
             String id = pendingExportCodeId; pendingExportCodeId = null;
@@ -487,7 +471,12 @@ public final class Launcher extends Activity {
 
     void saves(String id) {
         if (busyNotice()) return;
+        boolean hasExt = !PokeZConfig.load(this).externalSaveUri.isEmpty();
+        String folderSub = hasExt
+                ? "Active: " + SaveManager.describeSyncedPath(this, id) + " · Change folder, sync, or reset."
+                : "Currently internal storage. Pick a public folder (e.g. Documents/PokemonZ) for easy PKForge access.";
         String[][] items = {
+            {"Save Location Folder (PKForge)…", folderSub},
             {"Kalos Companion…", "Pokédex lookup, Gen 6 Type Checker, Route Radar, Egg/Day Care tracker & Box/Bag Auto-Sorter."},
             {"Wardrobe Studio…", "Customize Calem/Serena outfits, unlock all Kalos boutique clothes & toggle HD No Outlines / Fast Skates."},
             {"Backup / Restore Slots (1–3)…", "Save or restore raw PKForge-compatible main save snapshots in 3 local atomic slots."},
@@ -496,6 +485,9 @@ public final class Launcher extends Activity {
             {"Restore Save ZIP…", "Restore in-game saves from a previously exported ZIP archive."}};
         chooser("Saves · " + name(id), items,
             new Runnable[]{
+                () -> SaveManager.showSaveLocationDialog(this, p, id, false, () -> {
+                    if (saveSummaryHost != null) loadMainMenuSaveAsync(id);
+                }),
                 () -> PokeZCompanion.show(this, p, id, false, null),
                 () -> PokeZFashionDialog.show(this, p, id, false, null, null),
                 () -> openSaveSlots(id),
@@ -510,16 +502,11 @@ public final class Launcher extends Activity {
     }
 
     private void pickSaveFolder() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
-        try {
-            startActivityForResult(intent, PICK_SAVE_FOLDER);
-        } catch (ActivityNotFoundException e) {
-            Toast.makeText(this, "No folder picker is available on this device.", Toast.LENGTH_LONG).show();
-        }
+        String activeId = resolveActiveRomId();
+        SaveManager.launchFolderPicker(this, activeId != null ? activeId : "", false, () -> {
+            String current = resolveActiveRomId();
+            if (current != null && saveSummaryHost != null) loadMainMenuSaveAsync(current);
+        });
     }
 
     private void openSaveSlots(String id) {
@@ -1348,7 +1335,14 @@ public final class Launcher extends Activity {
             JSONObject fashion = null;
             String zoneName = "Kalos Region";
             boolean hasMain = false;
+            String importedNotice = null;
             try {
+                if (!StorageDialog.gameRunning(this) && !PokeZConfig.load(this).externalSaveUri.isEmpty()) {
+                    String pulled = SaveManager.syncFromExternal(getApplicationContext(), id);
+                    if (pulled != null && pulled.startsWith("Imported")) {
+                        importedNotice = pulled;
+                    }
+                }
                 File main = SaveManager.findMainSaveFile(this, id);
                 if (main.isFile() && main.length() > 0) {
                     hasMain = true;
@@ -1375,8 +1369,12 @@ public final class Launcher extends Activity {
             final JSONObject fFashion = fashion;
             final String fZone = zoneName;
             final boolean fHasMain = hasMain;
+            final String fImportedNotice = importedNotice;
             runOnUiThread(() -> {
                 if (saveSummaryHost != target || isFinishing()) return;
+                if (fImportedNotice != null) {
+                    Toast.makeText(Launcher.this, fImportedNotice, Toast.LENGTH_SHORT).show();
+                }
                 bindMainMenuSaveSummary(target, id, fHasMain, fSum, fFashion, fZone);
             });
         }, "pokez-menu-save").start();
