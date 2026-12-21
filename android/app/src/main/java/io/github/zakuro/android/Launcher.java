@@ -1172,7 +1172,10 @@ public final class Launcher extends Activity {
         continuePlayBtn.setStateListAnimator(null);
         continuePlayBtn.setMinimumHeight(dp(44));
         continuePlayBtn.setBackground(PokeZTheme.battleGlossCmd(this, 0xff38bdf8, 0xff2563eb, 0xff1d4ed8, 0xffbae6fd, 10));
-        continuePlayBtn.setOnClickListener(v -> play(activeId, SaveManager.findMainSaveFile(this, activeId).isFile()));
+        continuePlayBtn.setOnClickListener(v -> play(
+                activeId,
+                SaveManager.findMainSaveFile(this, activeId).isFile()
+                        ? GameLaunch.BOOT_CONTINUE : GameLaunch.BOOT_NEW_GAME));
         continuePlayBtn.setFocusedByDefault(true);
         PokeZTheme.applyTextShadow(this, continuePlayBtn);
         android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator.ofFloat(
@@ -1302,25 +1305,30 @@ public final class Launcher extends Activity {
     private void confirmNewGame(String id) {
         File main = SaveManager.findMainSaveFile(this, id);
         if (!main.isFile() || main.length() == 0) {
+            SaveManager.markFreshNewGame(getApplicationContext(), id);
             play(id, GameLaunch.BOOT_NEW_GAME);
             return;
         }
         controllerDialog(new AlertDialog.Builder(this, p.dialogTheme())
                 .setTitle("Start a New Game?")
-                .setMessage("Your current Kalos save can be backed up locally before starting fresh so you never lose progress.")
+                .setMessage("Your current Kalos save will be backed up locally before starting fresh so you never lose progress.")
                 .setPositiveButton("Backup & Start Fresh", (d, w) -> {
                     new Thread(() -> {
+                        String failure = null;
                         try (SaveArchive.Guard ignored = SaveArchive.lock(getFilesDir(), id)) {
-                            SaveArchive.recover(getFilesDir(), id);
-                            File src = SaveManager.findMainSaveFile(this, id);
-                            if (src.isFile()) {
-                                byte[] data = SaveManager.readFileBytes(src);
-                                File dst = new File(getFilesDir(), "savedata/" + id + "/backups/pre_new_game_main");
-                                SaveManager.writeFileAtomic(dst, data, System.currentTimeMillis());
-                                src.delete();
+                            SaveManager.prepareNewGameLocked(getApplicationContext(), id);
+                        } catch (Exception e) {
+                            failure = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                        }
+                        final String err = failure;
+                        runOnUiThread(() -> {
+                            if (err != null) {
+                                Toast.makeText(Launcher.this,
+                                        "Cannot start New Game: " + err, Toast.LENGTH_LONG).show();
+                            } else {
+                                play(id, GameLaunch.BOOT_NEW_GAME);
                             }
-                        } catch (Exception ignored) {}
-                        runOnUiThread(() -> play(id, GameLaunch.BOOT_NEW_GAME));
+                        });
                     }, "pokez-new-game").start();
                 })
                 .setNeutralButton("Launch Title Screen", (d, w) -> play(id, GameLaunch.BOOT_NORMAL))
@@ -1561,7 +1569,7 @@ public final class Launcher extends Activity {
         TextView summary = text(c, (interpreted.contains(id) ? "No native code: runs more slowly in the interpreter.\n" : "") + summaries.get(id), 16, 0xffcbd5e1); summary.setPadding(0, s.dp(16), 0, 0); page.addView(summary);
         page.addView(new View(c), new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout buttons = new LinearLayout(c); String[] labels = {"Continue", "Options", "Settings"};
-        Runnable[] actions = {() -> play(id, SaveManager.findMainSaveFile(this, id).isFile()), () -> openStandaloneOptions(id), () -> options(id)};
+        Runnable[] actions = {() -> play(id, SaveManager.findMainSaveFile(this, id).isFile() ? GameLaunch.BOOT_CONTINUE : GameLaunch.BOOT_NEW_GAME), () -> openStandaloneOptions(id), () -> options(id)};
         for (int i = 0; i < labels.length; i++) {
             Button b = new Button(c); b.setText(labels[i]); b.setAllCaps(false); b.setTextSize(20); b.setTextColor(0xffffffff);
             b.setBackground(s.button(i == 0 ? Palette.PRIMARY : Palette.SECONDARY)); b.setMinHeight(s.dp(96)); Runnable action = actions[i]; b.setOnClickListener(v -> action.run()); b.setFocusable(false);

@@ -43,6 +43,7 @@ final class SaveManager {
     private static final int COPY_BUF = 65536;
     static final int REQ_PICK_SAVE_FOLDER = 0x5A53;
     private static final String SYNC_META_FILE = "ext_sync_meta.json";
+    private static final String FRESH_NEW_GAME_FLAG = "fresh_new_game.flag";
 
     private static volatile String sPendingTitleId;
     private static volatile boolean sPendingInGame;
@@ -151,9 +152,78 @@ final class SaveManager {
             byte[] data = readFileBytes(src);
             File dst = findMainSaveFile(context, titleId);
             writeFileAtomic(dst, data, System.currentTimeMillis());
+            clearFreshNewGame(context, titleId);
         }
         String synced = syncToExternal(context, titleId, true);
         return synced != null ? "Restored Slot " + slot + " · " + synced : "Restored Slot " + slot;
+    }
+
+    private static File freshNewGameFlagFile(Context context, String titleId) {
+        return new File(context.getFilesDir(), "savedata/" + titleId + "/" + FRESH_NEW_GAME_FLAG);
+    }
+
+    static boolean isFreshNewGamePending(Context context, String titleId) {
+        return titleId != null && !titleId.isEmpty() && freshNewGameFlagFile(context, titleId).isFile();
+    }
+
+    static void markFreshNewGame(Context context, String titleId) {
+        if (titleId == null || titleId.isEmpty()) return;
+        deleteSyncMeta(context, titleId);
+        try {
+            writeFileAtomic(freshNewGameFlagFile(context, titleId),
+                    "1".getBytes(StandardCharsets.UTF_8), System.currentTimeMillis());
+        } catch (IOException e) {
+            Log.w(TAG, "markFreshNewGame failed", e);
+        }
+    }
+
+    static void clearFreshNewGame(Context context, String titleId) {
+        if (titleId == null || titleId.isEmpty()) return;
+        File flag = freshNewGameFlagFile(context, titleId);
+        if (flag.isFile()) {
+            //noinspection ResultOfMethodCallIgnored
+            flag.delete();
+        }
+    }
+
+    /**
+     * Backs up and removes any local `main` save while `SaveArchive.Guard` is held,
+     * and marks `fresh_new_game.flag` so external folder sync will not resurrect an old save
+     * before the player creates & saves a brand-new game.
+     */
+    static void prepareNewGameLocked(Context context, String titleId) throws IOException {
+        if (titleId == null || titleId.isEmpty()) return;
+        SaveArchive.recover(context.getFilesDir(), titleId);
+        File userDir = new File(context.getFilesDir(), "savedata/" + titleId + "/user");
+        boolean backedUp = false;
+        java.util.List<File> mains = new java.util.ArrayList<>();
+        collectMainFiles(userDir, 0, mains);
+        for (File main : mains) {
+            if (!backedUp && main.length() > 0) {
+                byte[] data = readFileBytes(main);
+                File dst = new File(context.getFilesDir(),
+                        "savedata/" + titleId + "/backups/pre_new_game_main");
+                writeFileAtomic(dst, data, System.currentTimeMillis());
+                backedUp = true;
+            }
+            if (!main.delete() && main.exists()) {
+                throw new IOException("Could not remove existing save file: " + main.getAbsolutePath());
+            }
+        }
+        markFreshNewGame(context, titleId);
+    }
+
+    private static void collectMainFiles(File dir, int depth, java.util.List<File> out) {
+        if (depth > 8 || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isFile() && "main".equals(child.getName())) {
+                out.add(child);
+            } else if (child.isDirectory()) {
+                collectMainFiles(child, depth + 1, out);
+            }
+        }
     }
 
     // =========================================================================
@@ -324,14 +394,19 @@ final class SaveManager {
 
             if (localSha != null && localSha.equals(extSha)) {
                 writeSyncMeta(context, titleId, cfg.externalSaveUri, extSha, target.useRootMain);
+                if (force) clearFreshNewGame(context, titleId);
                 return null;
             }
 
-            if (!force) {
+            boolean freshPending = isFreshNewGamePending(context, titleId);
+            if (force) {
+                clearFreshNewGame(context, titleId);
+                freshPending = false;
+            } else {
                 SyncMeta meta = readSyncMeta(context, titleId, cfg.externalSaveUri);
                 String lastSha = meta != null ? meta.lastSyncedSha : null;
                 SaveSyncLogic.Action decision = SaveSyncLogic.resolveAutomaticPull(
-                        localSha, localMtime, extSha, target.extMain.lastModified, lastSha);
+                        localSha, localMtime, extSha, target.extMain.lastModified, lastSha, freshPending);
                 if (decision != SaveSyncLogic.Action.PULL_EXTERNAL) {
                     return null;
                 }
@@ -388,22 +463,26 @@ final class SaveManager {
                 } catch (Exception ignored) {}
             }
             String extSha = (extBytes != null && extBytes.length > 0) ? SaveSyncLogic.sha256Hex(extBytes) : null;
+            boolean freshPending = isFreshNewGamePending(context, titleId);
 
             if (extSha != null && extSha.equals(localSha)) {
                 writeSyncMeta(context, titleId, cfg.externalSaveUri, localSha, target.useRootMain);
+                if (freshPending) clearFreshNewGame(context, titleId);
                 return null;
             }
 
             SyncMeta meta = readSyncMeta(context, titleId, cfg.externalSaveUri);
             String lastSha = meta != null ? meta.lastSyncedSha : null;
             SaveSyncLogic.Action decision = SaveSyncLogic.resolveAutomaticPush(
-                    localSha, localMain.lastModified(), extSha, target.extMain.lastModified, lastSha, force);
+                    localSha, localMain.lastModified(), extSha, target.extMain.lastModified,
+                    lastSha, force || freshPending);
             if (decision != SaveSyncLogic.Action.PUSH_LOCAL) {
                 return null;
             }
 
             writeStreamTruncate(cr, target.extMain.uri, localBytes);
             writeSyncMeta(context, titleId, cfg.externalSaveUri, localSha, target.useRootMain);
+            if (freshPending) clearFreshNewGame(context, titleId);
             String label = cfg.externalSaveLabel.isEmpty() ? "external folder" : cfg.externalSaveLabel;
             return "Synced save to " + SaveSyncLogic.displaySavePath(label, titleId, target.useRootMain)
                     + " (" + (localBytes.length / 1024) + " KB)";

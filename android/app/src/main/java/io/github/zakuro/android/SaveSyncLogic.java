@@ -96,6 +96,13 @@ final class SaveSyncLogic {
      */
     static Action resolveAutomaticPull(
             String localSha, long localMtime, String extSha, long extMtime, String lastSyncedSha) {
+        return resolveAutomaticPull(localSha, localMtime, extSha, extMtime, lastSyncedSha, false);
+    }
+
+    static Action resolveAutomaticPull(
+            String localSha, long localMtime, String extSha, long extMtime,
+            String lastSyncedSha, boolean freshNewGamePending) {
+        if (freshNewGamePending) return Action.NONE;
         Action base = decideSync(localSha, localMtime, extSha, extMtime, lastSyncedSha);
         if (base == Action.PULL_EXTERNAL) return Action.PULL_EXTERNAL;
         if (base == Action.CONFLICT && extMtime > localMtime + MTIME_SLOP_MS) {

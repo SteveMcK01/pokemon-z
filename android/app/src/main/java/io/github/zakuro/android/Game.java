@@ -531,10 +531,20 @@ public final class Game extends NativeActivity {
             for (android.content.pm.PackageInstaller.SessionInfo s : installer.getMySessions()) installer.abandonSession(s.getSessionId()); } catch (Exception ignored) { }
         try {
             String id = getIntent().getStringExtra("game_id");
+            int bootMode = getIntent().getIntExtra("boot_mode", GameLaunch.BOOT_NORMAL);
             saveGuard = SaveArchive.lock(getFilesDir(), id);
             SaveArchive.recover(getFilesDir(), id);
-            String syncMsg = SaveManager.syncFromExternalLocked(this, id);
-            if (syncMsg != null) android.util.Log.i("Zakuro", syncMsg);
+            if (bootMode == GameLaunch.BOOT_NEW_GAME) {
+                SaveManager.prepareNewGameLocked(this, id);
+            } else {
+                String syncMsg = SaveManager.syncFromExternalLocked(this, id);
+                if (syncMsg != null) android.util.Log.i("Zakuro", syncMsg);
+                if (PokeZConfig.load(this).externalSaveUri.isEmpty()
+                        && SaveManager.isFreshNewGamePending(this, id)
+                        && SaveManager.findMainSaveFile(this, id).isFile()) {
+                    SaveManager.clearFreshNewGame(this, id);
+                }
+            }
             java.io.File initMain = SaveManager.findMainSaveFile(this, id);
             lastSyncedMainMtime = initMain.isFile() ? initMain.lastModified() : 0L;
             if (PokeZConfig.load(this).unlockAllClothes) {

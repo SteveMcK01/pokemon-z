@@ -60,6 +60,10 @@ public final class SaveSyncLogicCheck {
                 "Conflict with strictly newer external mtime -> PULL_EXTERNAL");
         check(SaveSyncLogic.resolveAutomaticPull(shaB, 5000, shaC, 5500, null) == SaveSyncLogic.Action.NONE,
                 "First-link conflict within slop -> NONE (require user choice)");
+        check(SaveSyncLogic.resolveAutomaticPull(null, 0, shaA, 9000, null, true) == SaveSyncLogic.Action.NONE,
+                "Pending fresh New Game must NEVER resurrect external save when local is absent");
+        check(SaveSyncLogic.resolveAutomaticPull(shaB, 1000, shaA, 9000, null, true) == SaveSyncLogic.Action.NONE,
+                "Pending fresh New Game must NEVER overwrite brand-new local save with old external save");
 
         // 5. resolveAutomaticPush
         check(SaveSyncLogic.resolveAutomaticPush(shaA, 5000, shaA, 1000, shaB, true) == SaveSyncLogic.Action.NONE,
@@ -70,6 +74,8 @@ public final class SaveSyncLogicCheck {
                 "Auto push must NEVER clobber unimported PKForge-only edit");
         check(SaveSyncLogic.resolveAutomaticPush(shaA, 1000, shaB, 9000, shaA, true) == SaveSyncLogic.Action.PUSH_LOCAL,
                 "Forced push must overwrite differing external save");
+        check(SaveSyncLogic.resolveAutomaticPush(shaB, 1000, shaA, 9000, null, true) == SaveSyncLogic.Action.PUSH_LOCAL,
+                "Fresh New Game forced push must export newly saved game over old external save");
 
         // 6. displaySavePath
         check("Documents/PokemonZ/0004000000055D00/main".equals(
