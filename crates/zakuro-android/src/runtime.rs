@@ -2000,9 +2000,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             patcher.wild_hook_status(),
         );
         if !in_battle && overworld_ready && wild_ctrl.has_pending_kusa_op() {
-            if let Some(kusa_mgr) = crate::pokexy_field_hook::read_kusa_mgr(
+            let fm_ptr = patcher.hooks_mut().1.last_field_menu_ptr();
+            if let Some(kusa_mgr) = crate::pokexy_field_hook::read_kusa_mgr_with_menu(
                 &mut system.memory,
                 pokexy_live::live_ram_delta(),
+                fm_ptr,
             ) {
                 if let Some((hide, pos)) = wild_ctrl.pop_kusa_op() {
                     let (_, field_hook) = patcher.hooks_mut();

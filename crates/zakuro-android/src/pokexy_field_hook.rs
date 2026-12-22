@@ -998,6 +998,10 @@ impl FieldHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_field_menu_ptr)
     }
 
+    pub fn last_field_menu_ptr(&self) -> u32 {
+        self.last_field_menu_ptr
+    }
+
     fn clear_module(&mut self) {
         self.dllfield_base = None;
         self.sites = None;
@@ -1593,8 +1597,12 @@ impl FieldHook {
 }
 
 /// Resolves the active `FieldMapKusaManager*` in Pokémon X/Y RAM via `DllField.cro`'s verified
-/// pointer chain (`[0x08C54044] -> [+0xD8] -> [+0x21C] -> [+0x14] -> [+0x48] -> [+0xFC]`).
-pub fn read_kusa_mgr(mem: &mut Memory, delta: i32) -> Option<u32> {
+/// pointer chain (`FieldSys* -> [+0x8AC] FieldMap* -> [+0x14] FieldEnv* -> [+0xFC]`).
+pub fn read_kusa_mgr_with_menu(
+    mem: &mut Memory,
+    delta: i32,
+    field_menu_ptr: u32,
+) -> Option<u32> {
     let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
         if !(0x0800_0000..0x1000_0000).contains(&addr) || !m.is_readable(addr, 4) {
             return None;
@@ -1611,43 +1619,98 @@ pub fn read_kusa_mgr(mem: &mut Memory, delta: i32) -> Option<u32> {
         m.read_bytes(addr, &mut b);
         Some(u16::from_le_bytes(b))
     };
-    let field_root = rd32(mem, 0x08C5_4044)
-        .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))
-        .or_else(|| {
-            rd32(mem, 0x08C5_4044u32.wrapping_add_signed(delta))
-                .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))
-        })?;
-    let fsys = rd32(mem, field_root.wrapping_add(0xD8))
-        .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
-    let check_env = |m: &mut Memory, holder: u32| -> Option<u32> {
-        let sub = rd32(m, holder.wrapping_add(0x14))
-            .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
-        let env = rd32(m, sub.wrapping_add(0x48))
-            .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
-        let km = rd32(m, env.wrapping_add(0xFC))
-            .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
-        if !m.is_readable(km, 0x80) {
+    let is_ram_ptr = |p: u32| (0x0800_0000..0x1000_0000).contains(&p);
+    let validate_km = |m: &mut Memory, km: u32| -> Option<u32> {
+        if !is_ram_ptr(km) || !m.is_readable(km, 0x80) {
             return None;
         }
         let count = rd16(m, km.wrapping_add(0x30))?;
         let chunks = rd32(m, km.wrapping_add(0x78))?;
+        let extra = rd32(m, km.wrapping_add(0x7C))?;
         if (1..=64).contains(&count)
-            && (0x0800_0000..0x1000_0000).contains(&chunks)
+            && is_ram_ptr(chunks)
             && m.is_readable(chunks, 12)
+            && is_ram_ptr(extra)
+            && m.is_readable(extra, 4)
         {
             Some(km)
         } else {
             None
         }
     };
-    if let Some(csys) = rd32(mem, fsys.wrapping_add(0x21C))
-        .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))
-    {
-        if let Some(km) = check_env(mem, csys) {
+    let check_fsys = |m: &mut Memory, fsys: u32| -> Option<u32> {
+        if !is_ram_ptr(fsys) {
+            return None;
+        }
+        let field_map = rd32(m, fsys.wrapping_add(0x8AC)).filter(|&p| is_ram_ptr(p))?;
+        let env = rd32(m, field_map.wrapping_add(0x14)).filter(|&p| is_ram_ptr(p))?;
+        let km = rd32(m, env.wrapping_add(0xFC)).filter(|&p| is_ram_ptr(p))?;
+        validate_km(m, km)
+    };
+    let check_legacy_holder = |m: &mut Memory, holder: u32| -> Option<u32> {
+        if !is_ram_ptr(holder) {
+            return None;
+        }
+        let sub = rd32(m, holder.wrapping_add(0x14)).filter(|&p| is_ram_ptr(p))?;
+        let env = rd32(m, sub.wrapping_add(0x48)).filter(|&p| is_ram_ptr(p))?;
+        let km = rd32(m, env.wrapping_add(0xFC)).filter(|&p| is_ram_ptr(p))?;
+        validate_km(m, km)
+    };
+
+    let field_root = rd32(mem, 0x08C5_4044)
+        .filter(|&p| is_ram_ptr(p))
+        .or_else(|| {
+            rd32(mem, 0x08C5_4044u32.wrapping_add_signed(delta)).filter(|&p| is_ram_ptr(p))
+        });
+
+    let mut fsys_opt = None;
+    if let Some(root) = field_root {
+        if let Some(fsys) = rd32(mem, root.wrapping_add(0xD8)).filter(|&p| is_ram_ptr(p)) {
+            if let Some(km) = check_fsys(mem, fsys) {
+                return Some(km);
+            }
+            fsys_opt = Some(fsys);
+        }
+        if let Some(km) = check_fsys(mem, root) {
             return Some(km);
         }
     }
-    check_env(mem, fsys)
+
+    if is_ram_ptr(field_menu_ptr) && mem.is_readable(field_menu_ptr, 0x84) {
+        for &off in &[0x3Cu32, 0x44, 0x70] {
+            if let Some(ptr) = rd32(mem, field_menu_ptr.wrapping_add(off)) {
+                if let Some(km) = check_fsys(mem, ptr) {
+                    return Some(km);
+                }
+            }
+        }
+        for off in (0..=0x80u32).step_by(4) {
+            if matches!(off, 0x3C | 0x44 | 0x70) {
+                continue;
+            }
+            if let Some(ptr) = rd32(mem, field_menu_ptr.wrapping_add(off)) {
+                if let Some(km) = check_fsys(mem, ptr) {
+                    return Some(km);
+                }
+            }
+        }
+    }
+
+    if let Some(fsys) = fsys_opt {
+        if let Some(csys) = rd32(mem, fsys.wrapping_add(0x21C)).filter(|&p| is_ram_ptr(p)) {
+            if let Some(km) = check_legacy_holder(mem, csys) {
+                return Some(km);
+            }
+        }
+        if let Some(km) = check_legacy_holder(mem, fsys) {
+            return Some(km);
+        }
+    }
+    None
+}
+
+pub fn read_kusa_mgr(mem: &mut Memory, delta: i32) -> Option<u32> {
+    read_kusa_mgr_with_menu(mem, delta, 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2360,21 +2423,27 @@ mod tests {
         );
         let root = 0x08C5_6000u32;
         let fsys = 0x08C5_7000u32;
-        let csys = 0x08C5_8000u32;
-        let sub = 0x08C5_9000u32;
+        let field_map = 0x08C5_8000u32;
         let env = 0x08C5_A000u32;
         let kusa_mgr = 0x08C5_B000u32;
         let chunks = 0x08C5_C000u32;
+        let extra = 0x08C5_C400u32;
         mem.write32_privileged(0x08C5_4044, root);
         mem.write32_privileged(root + 0xD8, fsys);
-        mem.write32_privileged(fsys + 0x21C, csys);
-        mem.write32_privileged(csys + 0x14, sub);
-        mem.write32_privileged(sub + 0x48, env);
+        mem.write32_privileged(fsys + 0x8AC, field_map);
+        mem.write32_privileged(field_map + 0x14, env);
         mem.write32_privileged(env + 0xFC, kusa_mgr);
         mem.write32_privileged(kusa_mgr + 0x30, 4); // 4 chunks
         mem.write32_privileged(kusa_mgr + 0x78, chunks);
+        mem.write32_privileged(kusa_mgr + 0x7C, extra);
 
         assert_eq!(read_kusa_mgr(&mut mem, 0), Some(kusa_mgr));
+
+        // Also verify FieldMenu* + 0x3C fallback works when FIELD_ROOT_ADDR is zeroed
+        let fm_ptr = 0x08C5_E000u32;
+        mem.write32_privileged(0x08C5_4044, 0);
+        mem.write32_privileged(fm_ptr + 0x3C, fsys);
+        assert_eq!(read_kusa_mgr_with_menu(&mut mem, 0, fm_ptr), Some(kusa_mgr));
 
         let mb = 0x08C5_D000u32;
         let mut hook = FieldHook::default();

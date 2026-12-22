@@ -1194,8 +1194,9 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
         return None;
     }
     let species = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
-    let hp = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
-    let hp_max = u16::from_le_bytes([buf[0x10], buf[0x11]]);
+    // Verified in DllBattle.cro (0x7670, 0x1DFD0, 0x1F6F0): +0x0E = max_hp, +0x10 = current hp.
+    let hp_max = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
+    let hp = u16::from_le_bytes([buf[0x10], buf[0x11]]);
     if species == 0 || species > 721 || hp_max == 0 || hp_max > 999 || hp > hp_max {
         return None;
     }
@@ -1280,19 +1281,21 @@ pub fn select_best_player_battler(
         }
     }
     if !party.is_empty() {
-        let lead_slot = party
+        let Some(lead_slot) = party
             .iter()
             .position(|m| !m.is_egg && m.hp > 0)
-            .or_else(|| party.iter().position(|m| !m.is_egg));
+            .or_else(|| party.iter().position(|m| !m.is_egg))
+        else {
+            return synthesize_player_battler_from_party(party);
+        };
+        let mon = &party[lead_slot];
         let mut best: Option<(u32, &LivePlayerBattler)> = None;
         for (pb, orig_slot, is_primary_ptr) in candidates {
             if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(*orig_slot) != Some(0)
+                || (*orig_slot as usize) != lead_slot
             {
                 continue;
             }
-            let Some(mon) = party.get(*orig_slot as usize) else {
-                continue;
-            };
             if mon.is_egg
                 || mon.species != pb.species
                 || (mon.hp_max > 0
@@ -1308,10 +1311,7 @@ pub fn select_best_player_battler(
             if matching_moves == 0 {
                 continue;
             }
-            let mut score = (matching_moves as u32) * 50;
-            if Some(*orig_slot as usize) == lead_slot {
-                score += 1000;
-            }
+            let mut score = 1000 + (matching_moves as u32) * 50;
             if matching_moves == pb.moves.len() {
                 score += 200;
             }
@@ -3422,8 +3422,9 @@ mod tests {
     fn parses_valid_btlpoke_moves_and_hp() {
         let mut btl = [0u8; BTL_POKE_SIZE];
         btl[0x0C..0x0E].copy_from_slice(&653u16.to_le_bytes()); // Fennekin
-        btl[0x0E..0x10].copy_from_slice(&19u16.to_le_bytes());
-        btl[0x10..0x12].copy_from_slice(&19u16.to_le_bytes());
+        // +0x0E = max_hp (28), +0x10 = current hp (16) per DllBattle.cro
+        btl[0x0E..0x10].copy_from_slice(&28u16.to_le_bytes());
+        btl[0x10..0x12].copy_from_slice(&16u16.to_le_bytes());
         // Move 1: Scratch (#10) PP 34/35; Move 2: Ember (#52) PP 25/25
         btl[0x11C..0x11E].copy_from_slice(&10u16.to_le_bytes());
         btl[0x11E] = 34;
@@ -3434,10 +3435,83 @@ mod tests {
 
         let parsed = parse_btlpoke_slice(&btl).expect("valid btlpoke");
         assert_eq!(parsed.species, 653);
-        assert_eq!((parsed.hp, parsed.hp_max), (19, 19));
+        assert_eq!((parsed.hp, parsed.hp_max), (16, 28));
         assert_eq!(parsed.moves.len(), 2);
         assert_eq!(parsed.moves[0], LiveBattleMove { id: 10, pp: 34, pp_max: 35 });
         assert_eq!(parsed.moves[1], LiveBattleMove { id: 52, pp: 25, pp_max: 25 });
+
+        // Regression test: damaged lead Froakie (16/28) is parsed accurately while bench/wild Zigzagoon (20/20) is ignored
+        let mut damaged_froakie = [0u8; BTL_POKE_SIZE];
+        damaged_froakie[0x0C..0x0E].copy_from_slice(&656u16.to_le_bytes());
+        damaged_froakie[0x0E..0x10].copy_from_slice(&28u16.to_le_bytes());
+        damaged_froakie[0x10..0x12].copy_from_slice(&16u16.to_le_bytes());
+        damaged_froakie[0x19] = 0;
+        damaged_froakie[0x152] = 4;
+        for (slot, &(id, pp, max)) in [(1u16, 35u8, 35u8), (45, 40, 40), (145, 30, 30), (98, 30, 30)]
+            .iter()
+            .enumerate()
+        {
+            let off = 0x11C + slot * 0x0E;
+            damaged_froakie[off..off + 2].copy_from_slice(&id.to_le_bytes());
+            damaged_froakie[off + 2] = pp;
+            damaged_froakie[off + 3] = max;
+        }
+        let parsed_froakie = parse_btlpoke_slice(&damaged_froakie).expect("damaged Froakie must parse");
+        assert_eq!((parsed_froakie.hp, parsed_froakie.hp_max), (16, 28));
+
+        let full_zig = LivePlayerBattler {
+            species: 263,
+            hp: 20,
+            hp_max: 20,
+            moves: vec![
+                LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
+                LiveBattleMove { id: 45, pp: 40, pp_max: 40 },
+            ],
+        };
+        let mk_p = |slot: usize, species: u16, hp: u16, hp_max: u16, moves: [u16; 4]| PartyMonSummary {
+            slot,
+            species,
+            form: 0,
+            gender: 0,
+            friendship: 70,
+            affection: 0,
+            fullness: 0,
+            enjoyment: 0,
+            tid: 12345,
+            ot_name: "Steve".to_owned(),
+            ribbon_count: 0,
+            nickname: format!("P{slot}"),
+            level: 9,
+            exp: 400,
+            hp,
+            hp_max,
+            held_item: 0,
+            ability: 67,
+            nature: 0,
+            moves,
+            ivs: [15; 6],
+            evs: [0; 6],
+            is_shiny: false,
+            is_egg: false,
+            egg_cycles: 0,
+            egg_steps: 0,
+            egg_steps_flame: 0,
+        };
+        let party = vec![
+            mk_p(1, 656, 16, 28, [1, 45, 145, 98]),
+            mk_p(2, 263, 20, 20, [33, 45, 0, 0]),
+        ];
+        // Both direct hook AND RAM fallback (when only bench Zigzagoon appears in fallback candidates) select Froakie's moves!
+        assert_eq!(
+            select_best_player_battler(Some((parsed_froakie.clone(), 0)), &[(full_zig.clone(), 1, false)], &party),
+            Some(parsed_froakie.clone())
+        );
+        let fallback_only_zig = select_best_player_battler(None, &[(full_zig, 1, true)], &party).unwrap();
+        assert_eq!(fallback_only_zig.species, 656);
+        assert_eq!(
+            fallback_only_zig.moves.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 45, 145, 98]
+        );
     }
 
     #[test]

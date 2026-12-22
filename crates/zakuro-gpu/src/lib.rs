@@ -479,6 +479,11 @@ impl Gpu {
         };
         let output_paddr = output_paddr.wrapping_add(skew);
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
+        #[cfg(feature = "vulkan")]
+        if self.scene3d.pending_matches_target(input_base) {
+            let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
+            self.scene3d.record_injected(injected);
+        }
         self.scene3d.on_buffer_presented(input_base);
 
         log::debug!(
@@ -623,6 +628,11 @@ impl Gpu {
         // every line and the gaps between them
         let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
+        #[cfg(feature = "vulkan")]
+        if self.scene3d.pending_matches_target(input) {
+            let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
+            self.scene3d.record_injected(injected);
+        }
         self.scene3d.on_buffer_presented(input);
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
@@ -695,7 +705,14 @@ impl Gpu {
             self.scout(memory, paddr, size);
         }
         self.run_command_list(memory, renderer, paddr, size);
-        let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
+        // Only flush immediately at end-of-list if no pending_camera defer is active; otherwise
+        // defer across multi-list 3D passes (terrain -> road decals -> grass) and flush right before
+        // any 2D UI draw onto the same buffer or before `display_transfer`/`texture_copy` presents it.
+        let injected = if self.scene3d.pending_camera.is_none() {
+            raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d)
+        } else {
+            0
+        };
         self.scene3d.end_list(injected);
         // work the real walk did not take is left undone, or finishes on
         // its own where a thread started on it
@@ -1228,9 +1245,33 @@ impl Gpu {
         // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
         #[cfg(feature = "vulkan")]
-        if !self.scouting && self.scene3d.hint.enabled && !self.scene3d.instances.is_empty() {
-            if let Some(target) = raster::extract_scene3d_target(&self.internal, memory) {
+        if !self.scouting && !self.scene3d.instances.is_empty() {
+            if let Some(target) = self
+                .scene3d
+                .hint
+                .enabled
+                .then(|| raster::extract_scene3d_target(&self.internal, memory))
+                .flatten()
+            {
+                let short_side = target.width.min(target.height);
+                let long_side = target.width.max(target.height);
+                let vp_short = target.viewport.2.min(target.viewport.3);
+                let vp_long = target.viewport.2.max(target.viewport.3);
+                if short_side >= 200 && long_side >= 360 && vp_short >= 220.0 && vp_long >= 380.0 {
+                    if let Some(pending) = &self.scene3d.pending_camera {
+                        if pending.target.registers_target_addr.abs_diff(target.registers_target_addr) > 0x1000 {
+                            let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
+                            self.scene3d.record_injected(injected);
+                        }
+                    }
+                }
                 self.scene3d.observe_draw(&self.vertex_shader.float_uniforms[..], target);
+            } else if self.internal[REG_COLOR_BUFFER_WRITE] != 0 && self.scene3d.pending_camera.is_some() {
+                let color_addr = raster::current_color_target(&self.internal, memory);
+                if self.scene3d.pending_matches_target(color_addr) {
+                    let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
+                    self.scene3d.record_injected(injected);
+                }
             }
         }
         let twins = self.resources.twins();
@@ -2547,5 +2588,107 @@ mod tests {
         assert_eq!(pixel(start), [0, 255, 0, 255], "the flipped output begins with the input's last line");
         assert_eq!(pixel(start + 2 * 3), [255, 0, 0, 255]);
         assert_eq!(&memory.0[0x200..start], &[0; 6], "nothing before where it starts");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn deferred_scene3d_flushes_after_multiple_3d_lists_before_ui_or_transfer() {
+        let Ok(hardware) = raster::hardware::Hardware::new() else { return };
+        let mut gpu = Gpu::new();
+        gpu.resources.hardware = Some(hardware);
+
+        let mut uniforms = [[0.0f32; 4]; 96];
+        // Valid 240x400 rotated 3DS top-screen projection at slots 0..4 and view at slots 4..7
+        uniforms[0] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[1] = [-1.44, 0.0, 0.0, 0.0];
+        uniforms[2] = [0.0, 0.0, 1.005, 2.0];
+        uniforms[3] = [0.0, 0.0, -1.0, 0.0];
+        uniforms[4] = [1.0, 0.0, 0.0, 0.0];
+        uniforms[5] = [0.0, 1.0, 0.0, 0.0];
+        uniforms[6] = [0.0, 0.0, 1.0, -10.0];
+
+        let target_a = scene3d::CapturedTarget {
+            registers_target_addr: 0x0010_0000,
+            registers_depth_addr: 0x0020_0000,
+            color_format_reg: 0,
+            depth_format_reg: 3,
+            depth_color_mask_reg: (0xF << 8) | 1 | (5 << 4) | (1 << 12),
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0xBF80_0000,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0x4370_0000,
+            viewport_h_reg: 0x43C8_0000,
+            fb_dims_reg: 240 | (399 << 12),
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+
+        let mut memory = FlatMemory(vec![0u8; 0x40_0000]);
+        let mut renderer = SoftwareRenderer::default();
+        let mut list = Vec::new();
+        push_command(&mut list, REG_COLOR_BUFFER_WRITE, 0xF, false, &[1]);
+        for (i, word) in list.iter().enumerate() {
+            memory.0[i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        // Enable scene3d with one instance so observe_draw arms pending_camera
+        let inst = scene3d::Scene3DInstance {
+            model: std::sync::Arc::new(scene3d::Scene3DModel {
+                submeshes: vec![scene3d::Scene3DSubMesh {
+                    positions: vec![[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 2.0, 1.0]],
+                    normals: Vec::new(),
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                    colors: Vec::new(),
+                    indices: vec![0, 1, 2],
+                    texture: None,
+                    alpha_blend: false,
+                    wrap_s: 0,
+                    wrap_t: 0,
+                    alpha_mask_texture: None,
+                    alpha_mask_uvs: Vec::new(),
+                    alpha_mask_wrap_s: 0,
+                    alpha_mask_wrap_t: 0,
+                }],
+                min_y: 0.0,
+                height: 2.0,
+                max_radius: 1.5,
+            }),
+            world_pos: [0.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 2.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        gpu.set_scene3d(
+            scene3d::Scene3DCameraHint {
+                player_world_pos: [0.0, 0.0, 0.0],
+                enabled: true,
+            },
+            vec![inst],
+        );
+
+        // List 1 (terrain): captures camera into pending_camera, does not inject prematurely
+        gpu.scene3d.begin_list();
+        gpu.scene3d.observe_draw(&uniforms, target_a);
+        assert!(gpu.scene3d.pending_matches_target(0x0010_0000));
+        assert!(!gpu.scene3d.was_target_injected(0x0010_0000));
+        gpu.process_command_list(&mut memory, &mut renderer, 0x0, (list.len() * 4) as u32);
+        // Simulate second list (ground decals) to same target: pending_camera stays armed until transfer!
+        gpu.scene3d.begin_list();
+        gpu.scene3d.observe_draw(&uniforms, target_a);
+        assert!(gpu.scene3d.pending_matches_target(0x0010_0000));
+        assert!(!gpu.scene3d.was_target_injected(0x0010_0000));
+
+        // Presenting 0x0010_0000 via display_transfer flushes pending_camera BEFORE transfer & clears pending state
+        gpu.display_transfer(&mut memory, 0x0010_0000, 0x0030_0000, 240 | (400 << 16), 240 | (400 << 16), 0);
+        assert!(!gpu.scene3d.pending_matches_target(0x0010_0000));
+        assert!(gpu.scene3d.instances_drawn_for_test() == 1);
     }
 }

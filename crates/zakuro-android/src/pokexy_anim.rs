@@ -941,6 +941,16 @@ pub(crate) fn axis_angle_half_to_quat(rx: f32, ry: f32, rz: f32) -> [f32; 4] {
 }
 
 #[inline]
+pub(crate) fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
 fn nlerp_quat(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
     if dot < 0.0 {
@@ -1514,6 +1524,15 @@ impl PokemonAnimator {
         } else {
             self.idle_clip.as_ref()
         };
+        let is_world_flags = active_motion.map(|m| m.world_space_flags.clone());
+        self.skin_from_blend_poses(is_world_flags.as_deref());
+    }
+
+    /// Runs forward kinematics and linear-blend skinning directly from `self.blend_poses`.
+    pub(crate) fn skin_from_blend_poses(&mut self, world_space_flags: Option<&[bool]>) {
+        if self.bones.is_empty() {
+            return;
+        }
         for (bi, meta) in self.bones.iter().enumerate() {
             let p = &self.blend_poses[bi];
             let has_parent = meta.parent >= 0 && (meta.parent as usize) < bi;
@@ -1539,8 +1558,8 @@ impl PokemonAnimator {
             } else {
                 local
             };
-            let is_world = active_motion
-                .and_then(|m| m.world_space_flags.get(bi).copied())
+            let is_world = world_space_flags
+                .and_then(|f| f.get(bi).copied())
                 .unwrap_or(false);
             if is_world {
                 wm[3] = p.trans[0];
@@ -1551,7 +1570,7 @@ impl PokemonAnimator {
             self.skin_mats[bi] = mul_3x4(&wm, &meta.inv_bind);
         }
 
-        // 5. Linear blend skinning across all submeshes (zero allocations)
+        // 6. Linear blend skinning across all submeshes (zero allocations)
         for (mi, prep) in self.prepared_meshes.iter().enumerate() {
             let dst_sub = &mut self.working_model.submeshes[mi];
             for vi in 0..prep.bind_pos.len() {
@@ -1617,11 +1636,15 @@ impl PokemonAnimator {
     }
 }
 
-/// Native 3D encounter-grass disturbance animator (`a/2/3/0` `grassXX_swing` BCH + animation).
+/// Native 3D encounter-grass disturbance animator (`a/2/3/0` `grassXX_sswing` BCH + 4-quadrant parting).
 #[derive(Debug, Clone)]
 pub struct NativeGrassAnimator {
     anim: PokemonAnimator,
     frames_count: f32,
+    quad_bones: [Option<usize>; 4],
+    quad_dirs: [[f32; 2]; 4],
+    quad_centers_world: [[f32; 2]; 4],
+    quad_parent_inv_rot: [[[f32; 3]; 3]; 4],
 }
 
 impl NativeGrassAnimator {
@@ -1670,9 +1693,7 @@ impl NativeGrassAnimator {
             0,
         )?;
 
-        // Bake authentic FieldH3dKusaModel concave-bowl green AO vertex colors and clamp atlas UVs
-        // (`wrap_s = 0, wrap_t = 0`) so out-of-cell UVs (e.g. `1.023` on `sm[5]`) never wrap across
-        // the `enhana` 4x4 atlas edge into flower stem texels.
+        // Lighten root grass AO to match bright static Route grass cleanly.
         let max_y = anim
             .working_model
             .submeshes
@@ -1681,7 +1702,7 @@ impl NativeGrassAnimator {
             .map(|p| p[1])
             .fold(14.0f32, f32::max);
         let tip_y = (max_y * 0.68).max(12.0);
-        const ROOT_RGB: [f32; 3] = [0.34, 0.62, 0.28];
+        const ROOT_RGB: [f32; 3] = [0.72, 0.86, 0.66];
         for sm in &mut anim.working_model.submeshes {
             sm.wrap_s = 0;
             sm.wrap_t = 0;
@@ -1714,11 +1735,189 @@ impl NativeGrassAnimator {
                 .collect();
         }
 
-        Some(Self { anim, frames_count })
+        // Resolve `enkusa_a0..enkusa_a3` quadrant bones, rest outward XZ directions, scaled
+        // world quadrant centers, and parent-space inverse rotation matrices from bind pose.
+        const QUAD_NAMES: [&str; 4] = ["enkusa_a0", "enkusa_a1", "enkusa_a2", "enkusa_a3"];
+        const FALLBACK_DIRS: [[f32; 2]; 4] = [
+            [-0.70710677, -0.70710677],
+            [0.70710677, -0.70710677],
+            [-0.70710677, 0.70710677],
+            [0.70710677, 0.70710677],
+        ];
+        const IDENT3: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        anim.blend_poses.copy_from_slice(&anim.rest_poses);
+        anim.skin_from_blend_poses(None);
+
+        let mut quad_bones = [None; 4];
+        let mut sum_x = [0.0f32; 4];
+        let mut sum_z = [0.0f32; 4];
+        let mut sum_w = [0.0f32; 4];
+        for (q, name) in QUAD_NAMES.iter().enumerate() {
+            quad_bones[q] = skinned
+                .bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(name));
+        }
+
+        let mut bone_quad = vec![None; anim.bones.len()];
+        for bi in 0..anim.bones.len() {
+            let mut cur = bi as i16;
+            let mut hops = 0;
+            while cur >= 0 && (cur as usize) < anim.bones.len() && hops < 32 {
+                if let Some(q) = quad_bones.iter().position(|&qb| qb == Some(cur as usize)) {
+                    bone_quad[bi] = Some(q);
+                    break;
+                }
+                cur = anim.bones[cur as usize].parent;
+                hops += 1;
+            }
+        }
+
+        for (mi, prep) in anim.prepared_meshes.iter().enumerate() {
+            let skinned_pos = &anim.working_model.submeshes[mi].positions;
+            for vi in 0..prep.bind_pos.len() {
+                let mode = prep.skin_mode[vi];
+                if mode == 0 {
+                    continue;
+                }
+                let p = skinned_pos[vi];
+                for c in 0..4 {
+                    let wt = if mode == 2 {
+                        if c == 0 { 1.0 } else { 0.0 }
+                    } else {
+                        prep.bone_wt[vi][c]
+                    };
+                    if wt <= 0.05 {
+                        continue;
+                    }
+                    let b_idx = prep.bone_idx[vi][c] as usize;
+                    if let Some(q) = bone_quad.get(b_idx).and_then(|&v| v) {
+                        sum_x[q] += p[0] * wt;
+                        sum_z[q] += p[2] * wt;
+                        sum_w[q] += wt;
+                    }
+                }
+            }
+        }
+
+        let mut quad_dirs = FALLBACK_DIRS;
+        let mut quad_centers_world = FALLBACK_DIRS.map(|d| [d[0] * 4.5, d[1] * 4.5]);
+        let mut quad_parent_inv_rot = [IDENT3; 4];
+
+        for q in 0..4 {
+            let Some(bi) = quad_bones[q] else {
+                continue;
+            };
+            let wm = anim.world_mats[bi];
+            let (cx, cz) = if sum_w[q] > 0.1 {
+                (sum_x[q] / sum_w[q], sum_z[q] / sum_w[q])
+            } else {
+                (wm[3], wm[11])
+            };
+            let len = (cx * cx + cz * cz).sqrt();
+            if len > 0.25 {
+                let dir = [cx / len, cz / len];
+                quad_dirs[q] = dir;
+                quad_centers_world[q] = [(cx * 0.5).clamp(-6.0, 6.0), (cz * 0.5).clamp(-6.0, 6.0)];
+            }
+            let parent = anim.bones[bi].parent;
+            if parent >= 0 && (parent as usize) < anim.world_mats.len() {
+                let pm = anim.world_mats[parent as usize];
+                let c0 = [pm[0], pm[4], pm[8]];
+                let c1 = [pm[1], pm[5], pm[9]];
+                let c2 = [pm[2], pm[6], pm[10]];
+                let n0 = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt().max(1e-5);
+                let n1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt().max(1e-5);
+                let n2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt().max(1e-5);
+                // World -> parent rotation matrix = R^T
+                quad_parent_inv_rot[q] = [
+                    [c0[0] / n0, c0[1] / n0, c0[2] / n0],
+                    [c1[0] / n1, c1[1] / n1, c1[2] / n1],
+                    [c2[0] / n2, c2[1] / n2, c2[2] / n2],
+                ];
+            }
+        }
+
+        Some(Self {
+            anim,
+            frames_count,
+            quad_bones,
+            quad_dirs,
+            quad_centers_world,
+            quad_parent_inv_rot,
+        })
     }
 
     pub fn frames_count(&self) -> f32 {
         self.frames_count
+    }
+
+    pub fn quad_centers_world(&self) -> [[f32; 2]; 4] {
+        self.quad_centers_world
+    }
+
+    pub fn eval_at_quadrant_parting(
+        &mut self,
+        frame: f32,
+        quad_push: [f32; 4],
+        sway_amp: f32,
+    ) -> Arc<Scene3DModel> {
+        self.anim.blend_poses.copy_from_slice(&self.anim.rest_poses);
+        let sway = sway_amp.clamp(0.0, 1.0);
+        if sway > 0.005 {
+            if let Some(idle) = &self.anim.idle_clip {
+                let f = frame.clamp(0.0, idle.frames_count.max(1.0));
+                if sway >= 0.995 {
+                    idle.apply_at(
+                        f,
+                        &self.anim.rest_eulers,
+                        &self.anim.rest_poses,
+                        &mut self.anim.blend_poses,
+                    );
+                } else {
+                    self.anim.tmp_poses.copy_from_slice(&self.anim.rest_poses);
+                    idle.apply_at(
+                        f,
+                        &self.anim.rest_eulers,
+                        &self.anim.rest_poses,
+                        &mut self.anim.tmp_poses,
+                    );
+                    blend_poses(&mut self.anim.blend_poses, &self.anim.tmp_poses, sway);
+                }
+            }
+        }
+
+        for q in 0..4 {
+            let Some(bi) = self.quad_bones[q] else {
+                continue;
+            };
+            let p = quad_push[q].clamp(0.0, 1.0);
+            if p <= 0.005 {
+                continue;
+            }
+            let theta = p * 0.72;
+            let [dir_x, dir_z] = self.quad_dirs[q];
+            // World axis `(dir_z, 0, -dir_x)` satisfies `w_ax x (0, 1, 0) = (dir_x, 0, dir_z)`
+            let w_ax = [dir_z, 0.0, -dir_x];
+            let m = &self.quad_parent_inv_rot[q];
+            let lx = m[0][0] * w_ax[0] + m[0][1] * w_ax[1] + m[0][2] * w_ax[2];
+            let ly = m[1][0] * w_ax[0] + m[1][1] * w_ax[1] + m[1][2] * w_ax[2];
+            let lz = m[2][0] * w_ax[0] + m[2][1] * w_ax[1] + m[2][2] * w_ax[2];
+            let len = (lx * lx + ly * ly + lz * lz).sqrt().max(1e-5);
+            let (s, c) = (theta * 0.5).sin_cos();
+            let q_bend = [(lx / len) * s, (ly / len) * s, (lz / len) * s, c];
+            self.anim.blend_poses[bi].rot = quat_mul(q_bend, self.anim.blend_poses[bi].rot);
+        }
+
+        let is_world = self.anim.idle_clip.as_ref().map(|m| m.world_space_flags.clone());
+        self.anim.skin_from_blend_poses(is_world.as_deref());
+        let mut model = self.anim.working_model.clone();
+        // Clear normals on the snapshot so `flush_scene3d` uses pure baked AO without artificial darkening.
+        for sm in &mut model.submeshes {
+            sm.normals.clear();
+        }
+        Arc::new(model)
     }
 
     pub fn eval_at_frame(
@@ -1726,13 +1925,7 @@ impl NativeGrassAnimator {
         frame: f32,
         _seasonal_enhana: Option<&Scene3DTexture>,
     ) -> Arc<Scene3DModel> {
-        let mut model = self.anim.eval_idle_frame_snapshot(frame).clone();
-        // Clear normals on the snapshot so `flush_scene3d` uses pure baked concave-bowl AO +
-        // live Kalos time-of-day tint without artificial directional normal darkening.
-        for sm in &mut model.submeshes {
-            sm.normals.clear();
-        }
-        Arc::new(model)
+        self.eval_at_quadrant_parting(frame, [0.0; 4], 1.0)
     }
 }
 

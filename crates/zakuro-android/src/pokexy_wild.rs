@@ -27,7 +27,7 @@ const NATIVE_GRASS_MODEL_SCALE: f32 = 0.50;
 /// Advances the 30-frame `grassXX_swing` clip in ~26 frames (~0.43s at 60 FPS), matching the
 /// player's crisp walk-step grass rustle duration.
 const GRASS_FRAME_STEP: f32 = 1.15;
-const MAX_DISTURBED_GRASS_TILES: usize = 12;
+const MAX_DISTURBED_GRASS_TILES: usize = 24;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
 const CONTACT_TRIGGER_DIST: f32 = 19.0;
@@ -297,7 +297,14 @@ impl WildDataProvider for LiveWildProvider<'_> {
     }
 }
 
-/// Native encounter-grass disturbance models and 30-frame skeletal animations loaded from `a/2/3/0`.
+const FALLBACK_QUAD_CENTERS: [[f32; 2]; 4] = [
+    [-4.5, -4.5],
+    [4.5, -4.5],
+    [-4.5, 4.5],
+    [4.5, 4.5],
+];
+
+/// Native encounter-grass disturbance models and gentle `sswing` clips loaded from `a/2/3/0`.
 pub struct NativeGrassLibrary {
     variants: [Option<NativeGrassAnimator>; 5],
 }
@@ -313,10 +320,10 @@ impl NativeGrassLibrary {
             entry0.to_vec()
         };
         let subs = pokexy_map::unpack_mini(&dec, *b"TM")?;
-        // Variant pairs `(model_sub, anim_sub)` for tile classes 3..=7:
-        // 3: Tall Grass (sub 7/8), 4: Very Tall Grass (sub 23/24),
-        // 5: Yellow Flowers (sub 11/12), 6: Purple Flowers (sub 15/16), 7: Red Flowers (sub 19/20).
-        const PAIRS: [(usize, usize); 5] = [(7, 8), (23, 24), (11, 12), (15, 16), (19, 20)];
+        // Variant pairs `(model_sub, sswing_anim_sub)` for tile classes 3..=7:
+        // 3: Tall Grass (sub 7/6), 4: Very Tall Grass (sub 23/22),
+        // 5: Yellow Flowers (sub 11/10), 6: Purple Flowers (sub 15/14), 7: Red Flowers (sub 19/18).
+        const PAIRS: [(usize, usize); 5] = [(7, 6), (23, 22), (11, 10), (15, 14), (19, 18)];
         let variants = PAIRS.map(|(m_idx, a_idx)| {
             let mb = subs.get(m_idx)?;
             let ab = subs.get(a_idx)?;
@@ -335,16 +342,34 @@ impl NativeGrassLibrary {
         }
     }
 
+    pub fn quad_centers_for_tile(&self, tile_class: u8) -> [[f32; 2]; 4] {
+        let idx = Self::variant_index_for_tile(tile_class);
+        self.variants
+            .get(idx)
+            .and_then(|v| v.as_ref())
+            .map(|v| v.quad_centers_world())
+            .unwrap_or(FALLBACK_QUAD_CENTERS)
+    }
+
+    pub fn eval_parted_for_tile(
+        &mut self,
+        tile_class: u8,
+        frame: f32,
+        quad_push: [f32; 4],
+        sway_amp: f32,
+    ) -> Option<Arc<Scene3DModel>> {
+        let idx = Self::variant_index_for_tile(tile_class);
+        let var = self.variants.get_mut(idx)?.as_mut()?;
+        Some(var.eval_at_quadrant_parting(frame, quad_push, sway_amp))
+    }
+
     pub fn eval_for_tile(
         &mut self,
         tile_class: u8,
         frame: f32,
-        seasonal_enhana: Option<&Scene3DTexture>,
+        _seasonal_enhana: Option<&Scene3DTexture>,
     ) -> Option<Arc<Scene3DModel>> {
-        let idx = Self::variant_index_for_tile(tile_class);
-        let var = self.variants.get_mut(idx)?.as_mut()?;
-        let swap = if idx == 1 { None } else { seasonal_enhana };
-        Some(var.eval_at_frame(frame, swap))
+        self.eval_parted_for_tile(tile_class, frame, [0.0; 4], 1.0)
     }
 
     pub fn max_frames_for_tile(&self, tile_class: u8) -> Option<f32> {
@@ -362,6 +387,9 @@ struct ActiveGrassDisturbance {
     tile_class: u8,
     anim_frame: f32,
     max_frames: f32,
+    quad_push: [f32; 4],
+    target_push: [f32; 4],
+    sway_amp: f32,
 }
 
 /// Computes the Kalos outdoor foliage ambient tint for `(hour, minute)` (`0..=23, 0..=59`),
@@ -478,12 +506,13 @@ fn build_fallback_disturbed_grass_instance(
     let mut indices = Vec::with_capacity(4 * 2 * 24);
 
     let t = (d.anim_frame / d.max_frames.max(1.0)).clamp(0.0, 1.0);
-    let damp = (1.0 - t) * (t * std::f32::consts::PI * 3.0).sin();
 
     for (tuft_i, [ox, oz]) in offsets.iter().enumerate() {
         let a = (tuft_i as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
         let (dir_x, dir_z) = (a.cos(), a.sin());
-        let bend = (0.55 * damp).clamp(-0.78, 0.85);
+        let q_bend = d.quad_push[tuft_i] * 0.72;
+        let sway = 0.22 * d.sway_amp * (1.0 - t) * (t * std::f32::consts::PI * 2.5).sin();
+        let bend = (q_bend + sway).clamp(-0.78, 0.85);
         let sin_b = bend.sin();
         let drop_1mcos = 1.0 - bend.cos();
 
@@ -536,9 +565,9 @@ fn build_fallback_disturbed_grass_instance(
         .map(|p| {
             let k = (p[1] / blade_h.max(1.0)).clamp(0.0, 1.0);
             [
-                0.34 + 0.66 * k,
-                0.62 + 0.38 * k,
-                0.28 + 0.72 * k,
+                0.72 + 0.28 * k,
+                0.86 + 0.14 * k,
+                0.66 + 0.34 * k,
                 1.0,
             ]
         })
@@ -905,8 +934,12 @@ impl WildOverworldController {
             }
         }
 
+        for d in &mut self.disturbed_grass {
+            d.target_push = [0.0; 4];
+        }
+
         // 2. Update roaming kinematics, Grayscale despawn rules, staggered 20 Hz skinning,
-        // and native tall-grass disturbance events
+        // and native EffectEncKusa 4-quadrant tall-grass parting events
         let tick = self.frame_tick;
         let mut i = 0usize;
         while i < self.wilds.len() {
@@ -1043,68 +1076,122 @@ impl WildOverworldController {
             }
 
             let step_dist = dist_xz(prev_wpos, self.wilds[i].world_pos);
-            if !self.wilds[i].is_water && step_dist > 0.03 {
-                let w_wx_now = self.wilds[i].world_pos[0];
-                let w_wz_now = self.wilds[i].world_pos[2];
-                let (wtx, wtz) = world_to_tile(w_wx_now, w_wz_now);
+            let w_wx_now = self.wilds[i].world_pos[0];
+            let w_wz_now = self.wilds[i].world_pos[2];
+            let (wtx, wtz) = world_to_tile(w_wx_now, w_wz_now);
+            if !self.wilds[i].is_water {
                 let live_tile = provider.tile_at(wtx, wtz);
-                if matches!(live_tile, 3..=7) {
-                    let entered_new_tile = self.wilds[i].last_grass_tile != Some((wtx, wtz));
-                    if entered_new_tile {
-                        let (tile_wx, tile_wz) = tile_to_world_xz(wtx, wtz);
-                        let tile_wy =
-                            resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
-                        let max_frames = self
+                let entered_new_tile =
+                    matches!(live_tile, 3..=7) && self.wilds[i].last_grass_tile != Some((wtx, wtz));
+                for dz_t in -1..=1 {
+                    for dx_t in -1..=1 {
+                        let tx = wtx + dx_t;
+                        let tz = wtz + dz_t;
+                        let t_cls = provider.tile_at(tx, tz);
+                        if !matches!(t_cls, 3..=7) {
+                            continue;
+                        }
+                        let (tile_wx, tile_wz) = tile_to_world_xz(tx, tz);
+                        let centers = self
                             .grass_lib
                             .as_ref()
-                            .and_then(|lib| lib.max_frames_for_tile(live_tile))
-                            .unwrap_or(30.0);
-                        if let Some(existing) = self
-                            .disturbed_grass
-                            .iter_mut()
-                            .find(|d| d.tx == wtx && d.tz == wtz)
-                        {
-                            existing.tile_wy = tile_wy;
-                            existing.tile_class = live_tile;
-                            existing.anim_frame = 0.0;
-                            existing.max_frames = max_frames;
-                        } else {
-                            if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
-                                if let Some((evict_idx, _)) = self
-                                    .disturbed_grass
-                                    .iter()
-                                    .enumerate()
-                                    .max_by(|(_, a), (_, b)| a.anim_frame.total_cmp(&b.anim_frame))
-                                {
-                                    self.disturbed_grass.swap_remove(evict_idx);
-                                }
+                            .map(|lib| lib.quad_centers_for_tile(t_cls))
+                            .unwrap_or(FALLBACK_QUAD_CENTERS);
+                        let mut q_push = [0.0f32; 4];
+                        let mut any_push = false;
+                        for q in 0..4 {
+                            let qx = tile_wx + centers[q][0];
+                            let qz = tile_wz + centers[q][1];
+                            let dq = ((w_wx_now - qx).powi(2) + (w_wz_now - qz).powi(2)).sqrt();
+                            let push = ((10.0 - dq) / 4.0).clamp(0.0, 1.0);
+                            if push > 0.02 {
+                                any_push = true;
                             }
-                            self.disturbed_grass.push(ActiveGrassDisturbance {
-                                tx: wtx,
-                                tz: wtz,
+                            q_push[q] = push;
+                        }
+                        if any_push || (tx == wtx && tz == wtz && step_dist > 0.03) {
+                            let tile_wy = resolve_ground_y(
+                                provider,
                                 tile_wx,
-                                tile_wy,
                                 tile_wz,
-                                tile_class: live_tile,
-                                anim_frame: 0.0,
-                                max_frames,
-                            });
+                                p_pos,
+                                self.ground_ref_y,
+                            );
+                            let max_frames = self
+                                .grass_lib
+                                .as_ref()
+                                .and_then(|lib| lib.max_frames_for_tile(t_cls))
+                                .unwrap_or(30.0);
+                            let reset_sway =
+                                entered_new_tile && tx == wtx && tz == wtz;
+                            if let Some(existing) = self
+                                .disturbed_grass
+                                .iter_mut()
+                                .find(|d| d.tx == tx && d.tz == tz)
+                            {
+                                existing.tile_wy = tile_wy;
+                                existing.tile_class = t_cls;
+                                existing.max_frames = max_frames;
+                                for q in 0..4 {
+                                    existing.target_push[q] = existing.target_push[q].max(q_push[q]);
+                                }
+                                if reset_sway {
+                                    existing.anim_frame = 0.0;
+                                    existing.sway_amp = 1.0;
+                                }
+                            } else {
+                                if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
+                                    if let Some((evict_idx, _)) = self
+                                        .disturbed_grass
+                                        .iter()
+                                        .enumerate()
+                                        .max_by(|(_, a), (_, b)| a.anim_frame.total_cmp(&b.anim_frame))
+                                    {
+                                        self.disturbed_grass.swap_remove(evict_idx);
+                                    }
+                                }
+                                self.disturbed_grass.push(ActiveGrassDisturbance {
+                                    tx,
+                                    tz,
+                                    tile_wx,
+                                    tile_wy,
+                                    tile_wz,
+                                    tile_class: t_cls,
+                                    anim_frame: 0.0,
+                                    max_frames,
+                                    quad_push: [0.0; 4],
+                                    target_push: q_push,
+                                    sway_amp: if reset_sway { 1.0 } else { 0.45 },
+                                });
+                            }
                         }
                     }
-                    self.wilds[i].last_grass_tile = Some((wtx, wtz));
-                } else {
-                    self.wilds[i].last_grass_tile = None;
                 }
+                self.wilds[i].last_grass_tile = if matches!(live_tile, 3..=7) {
+                    Some((wtx, wtz))
+                } else {
+                    None
+                };
             }
 
             i += 1;
         }
 
         for d in &mut self.disturbed_grass {
+            for q in 0..4 {
+                let tgt = d.target_push[q];
+                if tgt > 0.005 {
+                    d.quad_push[q] += (tgt - d.quad_push[q]) * 0.35;
+                } else {
+                    d.quad_push[q] *= 0.84;
+                }
+            }
             d.anim_frame += GRASS_FRAME_STEP;
+            d.sway_amp = (1.0 - d.anim_frame / d.max_frames.max(1.0)).clamp(0.0, 1.0) * 0.65;
         }
-        self.disturbed_grass
-            .retain(|d| d.anim_frame < d.max_frames);
+        self.disturbed_grass.retain(|d| {
+            d.anim_frame < d.max_frames || d.quad_push.iter().any(|&p| p > 0.02)
+        });
 
         // 3. Evaluate physical-contact & predictive-approach wild battle initiation
         // Invisible random encounters are suppressed; 3D overworld wild Pokémon still engage on contact
@@ -1276,13 +1363,15 @@ impl WildOverworldController {
 
         self.prev_player_pos = Some(p_pos);
 
-        // 4. Emit Scene3DInstance descriptors (hidden static tile + native grassXX_swing replacement + wilds)
+        // 4. Emit Scene3DInstance descriptors (hidden static tile + parted 4-quadrant native grass + wilds)
         let (clock_h, clock_m) = crate::pokexy_live::live_kalos_clock_hm();
-        let grass_tint = kalos_outdoor_time_tint(clock_h, clock_m);
+        let time_tint = kalos_outdoor_time_tint(clock_h, clock_m);
+        // Keep grass matched to static Route foliage brightness rather than darkening at night.
+        let grass_tint = [1.0, 1.0, 1.0];
         let wild_actor_tint = [
-            0.55 + 0.45 * grass_tint[0],
-            0.55 + 0.45 * grass_tint[1],
-            0.55 + 0.45 * grass_tint[2],
+            0.55 + 0.45 * time_tint[0],
+            0.55 + 0.45 * time_tint[1],
+            0.55 + 0.45 * time_tint[2],
         ];
         let in_player_kusa_zone =
             |tx: i32, tz: i32| (tx - ptx).abs() <= 1 && (tz - pty).abs() <= 1;
@@ -1300,11 +1389,9 @@ impl WildOverworldController {
                     self.hidden_grass_tiles.insert((d.tx, d.tz), wpos);
                     self.kusa_ops.push_back((true, wpos));
                 }
-                if let Some(model) = self
-                    .grass_lib
-                    .as_mut()
-                    .and_then(|lib| lib.eval_for_tile(d.tile_class, d.anim_frame, None))
-                {
+                if let Some(model) = self.grass_lib.as_mut().and_then(|lib| {
+                    lib.eval_parted_for_tile(d.tile_class, d.anim_frame, d.quad_push, d.sway_amp)
+                }) {
                     instances.push(Scene3DInstance {
                         model,
                         world_pos: [d.tile_wx, d.tile_wy, d.tile_wz],
@@ -2226,7 +2313,10 @@ mod tests {
     #[test]
     fn walking_wilds_in_tall_grass_emit_grounded_disturbed_grass_and_water_never_does() {
         let mut ctrl = WildOverworldController::new();
-        let mut prov = FakeWildProvider::default();
+        let mut prov = FakeWildProvider {
+            grass_rects: vec![(0, 0, 24, 35)],
+            ..FakeWildProvider::default()
+        };
         let mut cfg = PokeZConfig::default();
         cfg.overworld_wild_density = 1;
 
@@ -2246,6 +2336,7 @@ mod tests {
         ctrl.wilds[0].state_timer = 120;
 
         let mut saw_grass = false;
+        let mut saw_quad_push = false;
         let mut queued_hide = false;
         for _ in 0..10 {
             let (insts, _, _, _) =
@@ -2254,6 +2345,13 @@ mod tests {
                 if hide {
                     queued_hide = true;
                 }
+            }
+            if ctrl
+                .disturbed_grass
+                .iter()
+                .any(|d| d.quad_push.iter().any(|&p| p > 0.05))
+            {
+                saw_quad_push = true;
             }
             let grass_insts: Vec<_> = insts.iter().filter(|i| i.shadow_radius == 0.0).collect();
             if !grass_insts.is_empty() {
@@ -2269,11 +2367,15 @@ mod tests {
             }
         }
         assert!(saw_grass, "moving wild in tall grass must emit grounded grass animation");
+        assert!(saw_quad_push, "moving wild in tall grass must push nearby grass quadrants outward");
         assert!(queued_hide, "moving wild outside player's 3x3 zone must queue HideStaticGrass");
 
-        // Standing still for ~0.70s causes the grass disturbance to settle & queue ShowStaticGrass
+        // Moving the wild onto a non-grass path tile outside the patch causes the grass to settle & queue ShowStaticGrass
         ctrl.wilds[0].is_walking = false;
         ctrl.wilds[0].state_timer = 200;
+        let (off_wx, off_wz) = tile_to_world_xz(27, 18);
+        ctrl.wilds[0].world_pos[0] = off_wx;
+        ctrl.wilds[0].world_pos[2] = off_wz;
         let mut queued_show = false;
         for _ in 0..45 {
             ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
@@ -2547,15 +2649,18 @@ mod tests {
                 .max_frames_for_tile(tile_class)
                 .unwrap_or_else(|| panic!("missing max_frames for tile {tile_class}"));
             assert!(
-                (max_f - 30.0).abs() < 1.0,
-                "tile {tile_class} expected 30-frame clip, got {max_f}"
+                (8.0..=60.0).contains(&max_f),
+                "tile {tile_class} expected gentle sswing clip in 8..=60f, got {max_f}"
             );
             let m0 = lib
-                .eval_for_tile(tile_class, 0.0, None)
+                .eval_parted_for_tile(tile_class, 0.0, [0.0; 4], 1.0)
                 .unwrap_or_else(|| panic!("missing frame 0 for tile {tile_class}"));
             let m3 = lib
-                .eval_for_tile(tile_class, 3.0, None)
-                .unwrap_or_else(|| panic!("missing frame 3 for tile {tile_class}"));
+                .eval_parted_for_tile(tile_class, (max_f * 0.25).max(2.0), [0.0; 4], 1.0)
+                .unwrap_or_else(|| panic!("missing mid-frame for tile {tile_class}"));
+            let m_parted = lib
+                .eval_parted_for_tile(tile_class, 0.0, [1.0; 4], 0.0)
+                .unwrap_or_else(|| panic!("missing parted pose for tile {tile_class}"));
             assert!(!m0.submeshes.is_empty());
             let (max_h, max_r) = if tile_class == 4 {
                 (65.0f32, 25.0f32)
@@ -2610,8 +2715,30 @@ mod tests {
                 }
             }
             assert!(
-                max_delta > 0.25,
-                "tile {tile_class} vertices barely moved between frame 0 and 3 (delta={max_delta})"
+                max_delta > 0.05,
+                "tile {tile_class} sswing vertices did not move cleanly (delta={max_delta})"
+            );
+
+            // Verify 4-quadrant parting (`quad_push = [1.0; 4]`) strictly pushes the same upper-tip vertices outward!
+            let tip_thresh = m0.height * 0.4;
+            let mut r_rest_sum = 0.0f32;
+            let mut r_parted_sum = 0.0f32;
+            let mut cnt = 0u32;
+            for (s0, sp) in m0.submeshes.iter().zip(m_parted.submeshes.iter()) {
+                for (p0, pp) in s0.positions.iter().zip(sp.positions.iter()) {
+                    if p0[1] > tip_thresh {
+                        r_rest_sum += (p0[0] * p0[0] + p0[2] * p0[2]).sqrt();
+                        r_parted_sum += (pp[0] * pp[0] + pp[2] * pp[2]).sqrt();
+                        cnt += 1;
+                    }
+                }
+            }
+            assert!(cnt > 0, "tile {tile_class} had no upper-tip vertices");
+            let r_rest = r_rest_sum / (cnt as f32);
+            let r_parted = r_parted_sum / (cnt as f32);
+            assert!(
+                r_parted > r_rest + 0.3,
+                "tile {tile_class} quad_push=[1;4] must bend tips outward (rest={r_rest:.2}, parted={r_parted:.2})"
             );
         }
     }

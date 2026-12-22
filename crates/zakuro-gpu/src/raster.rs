@@ -3506,6 +3506,18 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
 }
 
 #[cfg(feature = "vulkan")]
+pub(crate) fn current_color_target<M: GpuMemory>(registers: &[u32], memory: &M) -> u32 {
+    memory.translate(loc_register(registers, REG_COLOR_BUFFER_ADDRESS))
+}
+
+#[cfg(feature = "vulkan")]
+#[inline]
+fn mapped_depth(ndc_z: f32, w: f32, depth_map: DepthMap) -> f32 {
+    let d = ndc_z * depth_map.scale + depth_map.offset;
+    if depth_map.w_buffer { d * w } else { d }
+}
+
+#[cfg(feature = "vulkan")]
 pub(crate) fn extract_scene3d_target<M: GpuMemory>(
     registers: &[u32],
     memory: &M,
@@ -3640,27 +3652,45 @@ fn project_and_draw_placed<M: GpuMemory>(
         let ndc_x = clip[0] * inv_w_screen;
         let ndc_y = clip[1] * inv_w_screen;
 
-        // Optional view-ray depth bias shifts depth closer to the camera in all 3 camera modes
-        // (including Mode 3 combined ViewProj and W-buffering) with zero screen-space (sx, sy) parallax!
+        // View-ray depth bias shifts depth strictly closer to the camera (smaller `mapped_depth` for
+        // LESS_OR_EQUAL) across all projection & DepthMap conventions (negative/positive scale and W-buffer)
+        // with zero screen-space (sx, sy) parallax.
+        let base_nz = (clip[2] * inv_w_screen).clamp(-1.0, 0.0);
         let (inv_w, ndc_z) = if depth_bias_world > 0.0 {
+            let d0 = mapped_depth(base_nz, w, depth_map);
             let w_axis = [cap.proj[3][0], cap.proj[3][1], cap.proj[3][2]];
             let max_shift = (w - 0.6).max(0.0);
             let shift = depth_bias_world.min(max_shift);
-            let eye_b = [
-                eye[0] - w_axis[0] * shift,
-                eye[1] - w_axis[1] * shift,
-                eye[2] - w_axis[2] * shift,
-                1.0,
-            ];
-            let clip_b = crate::scene3d::mul_mat4_vec4(&cap.proj, eye_b);
-            if clip_b[3].is_finite() && clip_b[3] > 0.5 {
-                let iw = 1.0 / clip_b[3];
-                (iw, (clip_b[2] * iw).clamp(-1.0, 0.0))
+            let mut chosen: Option<(f32, f32, f32)> = None;
+            for sign in [-1.0f32, 1.0f32] {
+                let eye_b = [
+                    eye[0] + w_axis[0] * (shift * sign),
+                    eye[1] + w_axis[1] * (shift * sign),
+                    eye[2] + w_axis[2] * (shift * sign),
+                    1.0,
+                ];
+                let clip_b = crate::scene3d::mul_mat4_vec4(&cap.proj, eye_b);
+                if clip_b[3].is_finite() && clip_b[3] > 0.5 {
+                    let iw = 1.0 / clip_b[3];
+                    let nz = (clip_b[2] * iw).clamp(-1.0, 0.0);
+                    let d = mapped_depth(nz, clip_b[3], depth_map);
+                    if d < d0 && d >= 0.0 {
+                        if chosen.is_none_or(|(_, _, best_d)| d < best_d) {
+                            chosen = Some((iw, nz, d));
+                        }
+                    }
+                }
+            }
+            if let Some((iw, nz, _)) = chosen {
+                (iw, nz)
+            } else if !depth_map.w_buffer && depth_map.scale.abs() > 1e-6 {
+                let nudged = (base_nz - depth_map.scale.signum() * 0.0015).clamp(-1.0, 0.0);
+                (inv_w_screen, nudged)
             } else {
-                (inv_w_screen, (clip[2] * inv_w_screen).clamp(-1.0, 0.0))
+                (inv_w_screen, base_nz)
             }
         } else {
-            (inv_w_screen, (clip[2] * inv_w_screen).clamp(-1.0, 0.0))
+            (inv_w_screen, base_nz)
         };
 
         let sx = vx + (ndc_x * 0.5 + 0.5) * vw;
@@ -3806,7 +3836,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
         let light_tables = &resources.light_tables;
         let proctex_tables = &resources.proctex_tables;
         let fog_table = &resources.fog_table;
-        let Some(cap) = scene.captured else {
+        let Some(cap) = scene.pending_camera.or(scene.captured) else {
             return 0;
         };
         if scene.instances.is_empty() || scene.was_target_injected(cap.target.registers_target_addr) {
@@ -3844,7 +3874,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
         };
 
         // 1. Pass 1: Ground contact shadows for all instances using the 64x64 radial shadow decal
-        // (`depth_write = false`, `alpha_blend = true`, 8.5 world-unit camera bias) so sloped ground,
+        // (`depth_write = false`, `alpha_blend = true`, 6.0 world-unit camera bias) so sloped ground,
         // raised road decals, carpets, and grass bases never clip the shadow, while Pass 2 opaque
         // Pokémon & foliage geometry still paints cleanly on top.
         const SH_POS: [[f32; 3]; 4] = [
@@ -3863,7 +3893,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
             let sr = inst.shadow_radius;
             let sh_mat = [
                 [sr, 0.0, 0.0, inst.world_pos[0]],
-                [0.0, 1.0, 0.0, inst.world_pos[1] + 0.55],
+                [0.0, 1.0, 0.0, inst.world_pos[1] + 0.35],
                 [0.0, 0.0, sr, inst.world_pos[2]],
                 [0.0, 0.0, 0.0, 1.0],
             ];
@@ -3889,7 +3919,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                 0,
                 0,
                 [1.0, 1.0, 1.0],
-                8.5,
+                6.0,
             );
         }
 
@@ -7645,12 +7675,27 @@ mod tests {
         registers[REG_DEPTHMAP_ENABLE] = 1;
         registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
         registers[REG_VIEWPORT_DEPTH_NEAR] = 0;
+        // Enable depth test (ALWAYS) + depth write so ground populates both color and depth buffers.
+        registers[REG_DEPTH_COLOR_MASK] = (0xF << 8) | 1 | (1 << 4) | (1 << 12);
 
         let mut memory = ConsoleMemory::default();
-        // Green ground background (16x16), filled so depth = 0.5 and color = [40, 200, 60, 255]
+        // Green ground background (16x16), at eye z=-2.0 (w=2.0, ndc_z=-0.5) and color = [40, 200, 60, 255]
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
         let ground = [40.0 / 255.0, 200.0 / 255.0, 60.0 / 255.0, 1.0];
-        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, ground));
+        let ground_at_w = |w: f32| -> Vec<Vertex> {
+            [[-w, -w], [3.0 * w, -w], [-w, 3.0 * w]]
+                .into_iter()
+                .map(|[x, y]| Vertex {
+                    clip: [x, y, -0.5 * w, w],
+                    color: ground,
+                    texcoords: [[0.0; 2]; 3],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                    view: [0.0; 3],
+                    texcoord0_w: 1.0,
+                })
+                .collect()
+        };
+        rasterize_shaded(&registers, &mut memory, &mut resources, &ground_at_w(2.0));
 
         // Now draw Scene3DState::shadow_tex over a 16x16 Placed quad matching flush_scene3d Pass 1
         let scene = crate::scene3d::Scene3DState::default();
@@ -7658,8 +7703,8 @@ mod tests {
             proj: [
                 [2.0, 0.0, 0.0, 0.0],
                 [0.0, 2.0, 0.0, 0.0],
-                [0.0, 0.0, 0.25, 0.0],
-                [0.0, 0.0, 0.0, -1.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
             ],
             view: [
                 [1.0, 0.0, 0.0, 0.0],
@@ -7730,7 +7775,7 @@ mod tests {
             0.0,
         ));
         resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
-        let read_px = |x: u32, y: u32| -> [u8; 4] {
+        let mut read_px = |x: u32, y: u32| -> [u8; 4] {
             let mut raw = [0u8; 4];
             memory.read(COLOR + crate::format::morton_offset(x, 15 - y, SIZE, 4), &mut raw);
             crate::format::ColorFormat::Rgba8.decode(&raw)
@@ -7739,5 +7784,74 @@ mod tests {
         let corner = read_px(0, 0);
         assert!(center[1] < 100, "center green channel should darken significantly, got {center:?}");
         assert!((corner[1] as i32 - 200).abs() <= 2, "corner should stay green ~200, got {corner:?}");
+
+        // Verify depth_bias_world = 6.0 works across all 4 PICA200 DepthMap conventions
+        // (even coplanar ground mesh at z=-2.0 and positive-scale reversed DepthMap).
+        let f24 = |v: f32| -> u32 {
+            if v == 0.0 {
+                return 0;
+            }
+            let bits = v.to_bits();
+            let exp = ((bits >> 23) & 0xFF) + 63 - 127;
+            ((bits >> 31) << 23) | (exp << 16) | ((bits >> 7) & 0xFFFF)
+        };
+        let modes = [
+            (1u32, float24(-1.0), 0u32, false),
+            (1u32, float24(1.0), float24(1.0), false),
+            (0u32, 0u32, f24(1.0 / 20.0), true),
+            (0u32, f24(-1.0 / 20.0), 0u32, true),
+        ];
+        // Both ground and shadow quad start coplanar at eye z = -10.0 (w = 10.0, ndc_z = -0.5);
+        // depth_bias_world = 6.0 must pull the shadow in front of ground in every DepthMap mode.
+        let pos_deep = [[-5.0, -5.0, -10.0], [5.0, -5.0, -10.0], [5.0, 5.0, -10.0], [-5.0, 5.0, -10.0]];
+        for (en, scale_reg, near_reg, w_buf) in modes {
+            registers[REG_DEPTHMAP_ENABLE] = en;
+            registers[REG_VIEWPORT_DEPTH_RANGE] = scale_reg;
+            registers[REG_VIEWPORT_DEPTH_NEAR] = near_reg;
+            rasterize_shaded(&registers, &mut memory, &mut resources, &ground_at_w(10.0));
+            let mut mregs = sregs;
+            mregs[REG_DEPTHMAP_ENABLE] = en;
+            mregs[REG_VIEWPORT_DEPTH_RANGE] = scale_reg;
+            mregs[REG_VIEWPORT_DEPTH_NEAR] = near_reg;
+            let mut mcap = cap;
+            mcap.target = extract_scene3d_target(&registers, &memory).expect("mode target");
+            let m_dm = DepthMap {
+                scale: read_float24(&mregs, REG_VIEWPORT_DEPTH_RANGE),
+                offset: read_float24(&mregs, REG_VIEWPORT_DEPTH_NEAR),
+                w_buffer: w_buf,
+            };
+            assert!(project_and_draw_placed(
+                resources.hardware.as_mut().unwrap(),
+                &mut memory,
+                &mcap,
+                &mut mregs,
+                m_dm,
+                &resources.light_tables,
+                &resources.proctex_tables,
+                &resources.fog_table,
+                &pos_deep,
+                &[],
+                &uvs,
+                &[],
+                &idx,
+                &id,
+                &scene.shadow_tex,
+                None,
+                true,
+                false,
+                0,
+                0,
+                [1.0, 1.0, 1.0],
+                6.0,
+            ));
+            resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+            let mut m_px = |x: u32, y: u32| -> [u8; 4] {
+                let mut raw = [0u8; 4];
+                memory.read(COLOR + crate::format::morton_offset(x, 15 - y, SIZE, 4), &mut raw);
+                crate::format::ColorFormat::Rgba8.decode(&raw)
+            };
+            let mc = m_px(8, 8);
+            assert!(mc[1] < 100, "mode en={en} w={w_buf} failed to darken center: {mc:?}");
+        }
     }
 }

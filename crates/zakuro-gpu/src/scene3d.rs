@@ -110,6 +110,7 @@ pub(crate) struct Scene3DState {
     pub(crate) last_slots: Option<(usize, usize, u8)>,
     pub(crate) clusters: Vec<CapturedCamera>,
     pub(crate) captured: Option<CapturedCamera>,
+    pub(crate) pending_camera: Option<CapturedCamera>,
     pub(crate) injected_targets: Vec<u32>,
     pub(crate) draws_scanned: u32,
     pub(crate) proj_seen: u32,
@@ -128,15 +129,15 @@ fn build_contact_shadow_texture() -> Scene3DTexture {
         for x in 0..SIZE {
             let dx = ((x as f32) + 0.5) / half - 1.0;
             let r = (dx * dx + dy * dy).sqrt();
-            let alpha = if r <= 0.72 {
-                158u8
+            let alpha = if r <= 0.65 {
+                152u8
             } else if r < 1.0 {
-                let t = (r - 0.72) / 0.28;
-                (158.0 * (1.0 - t) * (1.0 - t)).round().clamp(0.0, 158.0) as u8
+                let t = (r - 0.65) / 0.35;
+                (152.0 * (1.0 - t) * (1.0 - t)).round().clamp(0.0, 152.0) as u8
             } else {
                 0u8
             };
-            texels.push([8u8, 12, 20, alpha]);
+            texels.push([10u8, 14, 22, alpha]);
         }
     }
     Scene3DTexture {
@@ -155,6 +156,7 @@ impl Default for Scene3DState {
             last_slots: None,
             clusters: Vec::with_capacity(8),
             captured: None,
+            pending_camera: None,
             injected_targets: Vec::with_capacity(4),
             draws_scanned: 0,
             proj_seen: 0,
@@ -182,16 +184,57 @@ impl Scene3DState {
             }
             self.injected_targets.push(target_addr);
         }
+        if self
+            .pending_camera
+            .as_ref()
+            .is_some_and(|p| p.target.registers_target_addr.abs_diff(target_addr) <= 0x1000)
+        {
+            self.pending_camera = None;
+        }
+    }
+
+    pub(crate) fn pending_matches_target(&self, addr: u32) -> bool {
+        !self.instances.is_empty()
+            && self
+                .pending_camera
+                .as_ref()
+                .is_some_and(|p| p.target.registers_target_addr.abs_diff(addr) <= 0x1000)
+    }
+
+    pub(crate) fn record_injected(&mut self, drawn: u32) {
+        if drawn > 0 {
+            self.stats.instances_drawn = drawn;
+            self.pending_camera = None;
+        }
     }
 
     pub(crate) fn on_buffer_cleared(&mut self, addr: u32, len: u32) {
         let end = addr.saturating_add(len);
         self.injected_targets.retain(|&t| t < addr || t >= end);
+        if self
+            .pending_camera
+            .as_ref()
+            .is_some_and(|p| p.target.registers_target_addr >= addr && p.target.registers_target_addr < end)
+        {
+            self.pending_camera = None;
+        }
     }
 
     pub(crate) fn on_buffer_presented(&mut self, input_addr: u32) {
         self.injected_targets
             .retain(|&t| t.abs_diff(input_addr) > 0x1000);
+        if self
+            .pending_camera
+            .as_ref()
+            .is_some_and(|p| p.target.registers_target_addr.abs_diff(input_addr) <= 0x1000)
+        {
+            self.pending_camera = None;
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn instances_drawn_for_test(&self) -> u32 {
+        self.stats.instances_drawn
     }
 
     pub(crate) fn begin_list(&mut self) {
@@ -237,6 +280,11 @@ impl Scene3DState {
             .iter()
             .max_by(|a, b| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
             .copied();
+        if let Some(c) = self.captured {
+            if !self.was_target_injected(c.target.registers_target_addr) {
+                self.pending_camera = Some(c);
+            }
+        }
     }
 
     pub(crate) fn end_list(&mut self, drawn: u32) {
@@ -245,7 +293,10 @@ impl Scene3DState {
             return;
         }
         if let Some(cap) = &self.captured {
-            let instances_drawn = if drawn == 0 && self.was_target_injected(cap.target.registers_target_addr) {
+            let instances_drawn = if drawn == 0
+                && (self.was_target_injected(cap.target.registers_target_addr)
+                    || self.pending_camera.is_some())
+            {
                 self.stats.instances_drawn.max(1)
             } else {
                 drawn

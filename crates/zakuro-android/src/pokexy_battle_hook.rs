@@ -1148,7 +1148,7 @@ impl BattleHook {
             if first_owned.is_none() {
                 first_owned = Some(bpp_i);
             }
-            let hp = Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0);
+            let hp = Self::read_u16(mem, bpp_i.wrapping_add(0x10)).unwrap_or(0);
             if hp > 0 {
                 return Some(bpp_i);
             }
@@ -1306,7 +1306,7 @@ impl BattleHook {
             let Some(ebpp) = Self::read_u32(mem, enemy_party.wrapping_add((i as u32) * 4)) else {
                 continue;
             };
-            if Self::read_u16(mem, ebpp.wrapping_add(0x0E)).unwrap_or(0) > 0 {
+            if Self::read_u16(mem, ebpp.wrapping_add(0x10)).unwrap_or(0) > 0 {
                 alive = alive.saturating_add(1);
             }
         }
@@ -1773,7 +1773,7 @@ impl BattleHook {
                 continue;
             };
             if Self::read_u8(mem, bpp_i.wrapping_add(0x19)) == Some(target_orig_slot) {
-                if Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0) == 0 {
+                if Self::read_u16(mem, bpp_i.wrapping_add(0x10)).unwrap_or(0) == 0 {
                     return DirectResult::Handled(Some("That Pokémon can't battle!"));
                 }
                 mapped_btl_idx = Some(btl_idx);
@@ -2298,7 +2298,8 @@ mod tests {
         mem.write32_privileged(client + 0xBC, 1); // active count = 1
         mem.write32_privileged(party_mgr + 32, enemy0);
         mem.write32_privileged(party_mgr + 32 + 0x18, 1); // 1 wild enemy
-        mem.write32_privileged(enemy0 + 0x0E, 15u32 | (20u32 << 16));
+        // +0x0E = max_hp, +0x10 = current hp per DllBattle.cro
+        mem.write32_privileged(enemy0 + 0x0E, 20u32 | (15u32 << 16));
         mem.write32_privileged(bpp0 + 0x19 - 3, 0);
         mem.write32_privileged(bpp0 + 0x0E, 30u32 | (30u32 << 16));
         mem.write_bytes(bpp0 + 0x19, &[0]);
@@ -2401,6 +2402,15 @@ mod tests {
         );
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
 
+        // Verify fainted switch guard checks +0x10 current HP (max_hp=30, hp=0 rejects switch)
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
+        mem.write32_privileged(bpp0 + 0x0E, 30u32 | (0u32 << 16));
+        assert_eq!(
+            hook.try_battle_switch(&mut mem, 0),
+            DirectResult::Handled(Some("That Pokémon can't battle!"))
+        );
+        mem.write32_privileged(bpp0 + 0x0E, 30u32 | (30u32 << 16));
+
         // Switch LR to Shift PokeList -> supports cancel!
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_HB, 4);
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_LR, info.shift_pokelist_ret);
@@ -2450,9 +2460,16 @@ mod tests {
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_active));
 
         // Enemy BtlPoke (+0x19 = 12 => client 1) is rejected even if [client + 0x0C] points to it!
+        // Also ensure a fainted slot with max_hp=30 (+0x0E), hp=0 (+0x10) is skipped in favor of alive party slot 1!
+        let bpp_party1 = 0x08E0_3400u32;
+        mem.write32_privileged(party_mgr + 4, bpp_party1);
         mem.write_bytes(bpp_active + 0x19, &[12]);
         mem.write_bytes(bpp_party0 + 0x19, &[0]);
-        mem.write_bytes(bpp_party0 + 0x0E, &[10, 0]);
+        mem.write32_privileged(bpp_party0 + 0x0E, 30u32 | (0u32 << 16)); // fainted: max=30, cur=0
+        mem.write_bytes(bpp_party1 + 0x19, &[1]);
+        mem.write32_privileged(bpp_party1 + 0x0E, 25u32 | (10u32 << 16)); // alive: max=25, cur=10
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party1));
+        mem.write32_privileged(bpp_party0 + 0x0E, 30u32 | (10u32 << 16)); // alive: max=30, cur=10
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
         mem.write_bytes(bpp_active + 0x19, &[0]);
 
