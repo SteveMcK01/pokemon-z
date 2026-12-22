@@ -123,6 +123,7 @@ const POKE3_ON_SELECT_SIG: [(u32, u32); 8] = [
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct IntroSnapshot {
+    pub lang_cro_loaded: bool,
     pub lang_active: bool,
     pub lang_session_id: u32,
     pub lang_state: u32,
@@ -448,18 +449,22 @@ pub fn build_lang_trampoline(sites: &LangHookSites) -> Option<Vec<u32>> {
     emit(&mut w, 0xE353_0000); // cmp r3, #0
     let beq_norm4 = emit(&mut w, 0x0A00_0000); // beq normal
 
-    // param->selected_lang = lang_id; work->cur_state = 11; clear cmd; ack++; return 1 (FINISH)
+    // param->selected_lang = lang_id;
+    // work->after_cleanup_state ([r4, #0x10]) = 11 (PROC_RES_FINISH after state[1]);
+    // work->cur_state ([r4, #0x0c]) = 1 (state[1] = full 2D/heap teardown);
+    // overwrite saved r1 on stack ([sp, #4]) = 1 so pop at normal_idx dispatches state[1]!
     emit(&mut w, 0xE5C0_3003); // strb r3, [r0, #3]
     emit(&mut w, 0xE3A0_300B); // mov r3, #11
+    emit(&mut w, 0xE584_3010); // str r3, [r4, #0x10]
+    emit(&mut w, 0xE3A0_3001); // mov r3, #1
     emit(&mut w, 0xE584_300C); // str r3, [r4, #0x0c]
+    emit(&mut w, 0xE58D_3004); // str r3, [sp, #4]
     emit(&mut w, 0xE3A0_3000); // mov r3, #0
     emit(&mut w, 0xE582_3004); // str r3, [r2, #0x04]
     emit(&mut w, 0xE592_300C); // ldr r3, [r2, #0x0c]
     emit(&mut w, 0xE283_3001); // add r3, r3, #1
     emit(&mut w, 0xE582_300C); // str r3, [r2, #0x0c]
-    emit(&mut w, 0xE28D_D010); // add sp, sp, #16
-    emit(&mut w, 0xE3A0_0001); // mov r0, #1 (PROC_RES_FINISH)
-    emit(&mut w, 0xE8BD_8070); // pop {r4, r5, r6, pc}
+    // Fall through to normal_idx: pop {r0..r3} (r1 == 1), ldr r5, [r4, #0x18], b resume_addr
 
     let normal_idx = w.len();
     emit(&mut w, 0xE8BD_000F); // pop {r0, r1, r2, r3}
@@ -1169,6 +1174,7 @@ impl IntroHookSuite {
             && self.starter.last_state == 6;
 
         publish_snapshot(IntroSnapshot {
+            lang_cro_loaded: self.lang.cro_base.is_some(),
             lang_active,
             lang_session_id: self.lang.session_id,
             lang_state: self.lang.last_state,
@@ -1234,6 +1240,13 @@ mod tests {
         let words = build_lang_trampoline(&sites).expect("trampoline builds");
         assert!(words.len() * 4 <= LANG_CAVE_CODE_SIZE);
         assert_eq!(words[words.len() - 1], sites.mailbox_addr);
+        assert!(
+            !words.contains(&0xE8BD_8070),
+            "must transition through state[1] teardown instead of early-returning PROC_RES_FINISH"
+        );
+        assert!(words.contains(&0xE584_3010), "must set after_cleanup_state = 11");
+        assert!(words.contains(&0xE584_300C), "must set cur_state = 1");
+        assert!(words.contains(&0xE58D_3004), "must overwrite saved r1 on stack = 1");
         assert_eq!(
             decode_arm_branch_target(
                 sites.cave_addr + ((words.len() - 2) as u32) * 4,

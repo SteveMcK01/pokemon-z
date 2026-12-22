@@ -165,6 +165,7 @@ final class PokeZHudOverlay {
     private int lastStrInputSessionId = 0;
     private Dialog introOverlayDialog = null;
     private String lastIntroOverlayKey = "";
+    private int confirmedLangSession = -1;
     private int introSelectedStarterIdx = -1;
     private int introSelectedLangId = 2;
     private int introSelectedSkin = 0;
@@ -5773,6 +5774,7 @@ final class PokeZHudOverlay {
         if (raw == null || raw.isEmpty()) return;
         try {
             JSONObject obj = new JSONObject(raw);
+            boolean langCroLoaded = obj.optBoolean("lang_cro_loaded", false);
             boolean langActive = obj.optBoolean("lang_active", false);
             int langSess = obj.optInt("lang_session_id", 0);
             boolean introActive = obj.optBoolean("intro_active", false);
@@ -5784,11 +5786,18 @@ final class PokeZHudOverlay {
             int starterSess = obj.optInt("starter_session_id", 0);
             int starterTrio = obj.optInt("starter_trio", 0);
 
+            if (!langCroLoaded) {
+                confirmedLangSession = -1;
+            } else if (confirmedLangSession >= 0) {
+                // Keep our fullscreen overlay up while DllLangSelect finishes state[1] teardown and unloads.
+                return;
+            }
+
             if (langActive) {
                 String key = "lang:" + langSess + ":" + introSelectedLangId;
                 if (!key.equals(lastIntroOverlayKey) || introOverlayDialog == null) {
                     lastIntroOverlayKey = key;
-                    showLanguageSelectOverlay();
+                    showLanguageSelectOverlay(langSess);
                 }
             } else if (introActive && (introState == 13 || introState == 16)) {
                 introSelectedSkin = Math.max(0, Math.min(2, skin));
@@ -5815,6 +5824,7 @@ final class PokeZHudOverlay {
 
     void dismissIntroOverlay() {
         lastIntroOverlayKey = "";
+        confirmedLangSession = -1;
         introSelectedStarterIdx = -1;
         Dialog d = introOverlayDialog;
         introOverlayDialog = null;
@@ -5889,7 +5899,7 @@ final class PokeZHudOverlay {
     }
 
     /** Screen 29: Full-Screen Archetype C 60/40 Language Select Grid + Confirmation Panel. */
-    private void showLanguageSelectOverlay() {
+    private void showLanguageSelectOverlay(int langSess) {
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(PokeZTheme.glassPanel(activity, 0xff0d1b33, 0xff060d1b, 0xff38bdf8, 1, 0));
@@ -5943,9 +5953,10 @@ final class PokeZHudOverlay {
                         tile.addView(txt("✓", 15f, 0xff7dd3fc, true));
                     }
                     tile.setOnClickListener(v -> {
+                        if (confirmedLangSession == langSess) return;
                         introSelectedLangId = fLangId;
                         lastIntroOverlayKey = "";
-                        showLanguageSelectOverlay();
+                        showLanguageSelectOverlay(langSess);
                     });
                     LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -1, 1f);
                     if (c > 0) tlp.setMarginStart(dp(8));
@@ -5990,8 +6001,11 @@ final class PokeZHudOverlay {
         confirmBtn.setPadding(dp(14), dp(13), dp(14), dp(13));
         confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 11));
         confirmBtn.setOnClickListener(v -> {
+            if (confirmedLangSession == langSess) return;
+            confirmedLangSession = langSess;
+            confirmBtn.setEnabled(false);
+            confirmBtn.setText("Starting Kalos Adventure…");
             PokeZCompanion.nativeLangSelectConfirm(confirmLangId);
-            dismissIntroOverlay();
         });
         right.addView(confirmBtn, new LinearLayout.LayoutParams(-1, -2));
 
