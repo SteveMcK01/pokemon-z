@@ -1226,22 +1226,31 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
     })
 }
 
-/// Verifies that an authoritative `BtlPoke` `(battler, orig_slot)` genuinely belongs to the
-/// player's party at `orig_slot` (preserving Mega Evolution, Ditto/Mew `Transform`, `Mimic`,
-/// `Sketch`, and `Metronome` while rejecting wild/enemy `BtlPoke` structs such as `orig_slot=0`
-/// Wild Scatterbug or Wild Zigzagoon).
+/// Verifies that an authoritative `BtlPoke` `(battler, btl_poke_id)` genuinely belongs to
+/// Player 1 (`btl_poke_id <= 5` -> `client_id = 0` per `DllBattle.cro:0x740DC`) and matches the
+/// player's party at `btl_poke_id` (preserving mid-battle level-up HP growth, Mega Evolution,
+/// Ditto/Mew `Transform`, `Mimic`, `Sketch`, and `Metronome` while unconditionally rejecting any
+/// enemy/wild `BtlPoke` such as `btl_poke_id = 12..=17` Wild Scatterbug / Wild Zigzagoon).
 pub fn is_valid_direct_player_battler(
     pb: &LivePlayerBattler,
     orig_slot: u8,
     party: &[PartyMonSummary],
 ) -> bool {
+    if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(orig_slot) != Some(0) {
+        return false;
+    }
     if party.is_empty() {
         return true;
     }
     let Some(mon) = party.get(orig_slot as usize) else {
         return false;
     };
-    if mon.is_egg || mon.hp_max != pb.hp_max {
+    if mon.is_egg {
+        return false;
+    }
+    if mon.hp_max > 0
+        && (pb.hp_max < mon.hp_max || pb.hp_max > mon.hp_max.saturating_add(12))
+    {
         return false;
     }
     let can_replace_moves = mon.species == 132
@@ -1256,10 +1265,10 @@ pub fn is_valid_direct_player_battler(
     }
 }
 
-/// Selects the active player battler from an authoritative `BtlClient` hook pointer `(battler, orig_slot)`
+/// Selects the active player battler from an authoritative `BtlClient` hook pointer `(battler, btl_poke_id)`
 /// when validated against `party`, otherwise scoring fallback RAM `BtlPoke` candidates
-/// `(battler, orig_slot, is_primary_ptr)` strictly against the player's own party (species + max HP +
-/// move overlap) so wild/enemy `BtlPoke` structs can never masquerade as the player's Pokémon.
+/// `(battler, btl_poke_id, is_primary_ptr)` strictly against `btl_poke_id <= 5` and the player's
+/// own party so wild/enemy `BtlPoke` structs can never masquerade as the player's Pokémon.
 pub fn select_best_player_battler(
     direct_hook_btl: Option<(LivePlayerBattler, u8)>,
     candidates: &[(LivePlayerBattler, u8, bool)],
@@ -1277,10 +1286,18 @@ pub fn select_best_player_battler(
             .or_else(|| party.iter().position(|m| !m.is_egg));
         let mut best: Option<(u32, &LivePlayerBattler)> = None;
         for (pb, orig_slot, is_primary_ptr) in candidates {
+            if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(*orig_slot) != Some(0)
+            {
+                continue;
+            }
             let Some(mon) = party.get(*orig_slot as usize) else {
                 continue;
             };
-            if mon.is_egg || mon.species != pb.species || mon.hp_max != pb.hp_max {
+            if mon.is_egg
+                || mon.species != pb.species
+                || (mon.hp_max > 0
+                    && (pb.hp_max < mon.hp_max || pb.hp_max > mon.hp_max.saturating_add(12)))
+            {
                 continue;
             }
             let matching_moves = pb
@@ -2002,6 +2019,7 @@ pub struct LiveZoneTracker {
     last_logged_zone: i32,
     last_logged_delta: i32,
     last_pose: Option<SituationPose>,
+    last_valid_party: Vec<PartyMonSummary>,
     prev_repel_steps: u8,
     last_repel_item: u16,
     repel_prompt: bool,
@@ -2452,6 +2470,14 @@ impl LiveZoneTracker {
         LIVE_IN_BATTLE.store(in_battle, Ordering::Release);
 
         let party = read_live_overworld_party(mem, delta);
+        if !party.is_empty() {
+            self.last_valid_party = party.clone();
+        }
+        let battle_party: &[PartyMonSummary] = if party.is_empty() && in_battle {
+            &self.last_valid_party
+        } else {
+            &party
+        };
         if !in_battle {
             if PENDING_PC_ZUKAN_REFRESH.swap(false, Ordering::AcqRel) || self.pc_scan_cooldown == 0
             {
@@ -2485,7 +2511,7 @@ impl LiveZoneTracker {
                     mem.read_bytes(bpp, &mut buf);
                     let orig_slot = buf[0x19];
                     parse_btlpoke_slice(&buf)
-                        .filter(|pb| is_valid_direct_player_battler(pb, orig_slot, &party))
+                        .filter(|pb| is_valid_direct_player_battler(pb, orig_slot, battle_party))
                         .map(|pb| (pb, orig_slot))
                 } else {
                     None
@@ -2506,8 +2532,10 @@ impl LiveZoneTracker {
                             seen_ptrs.push(ptr);
                             let mut buf = [0u8; BTL_POKE_SIZE];
                             mem.read_bytes(ptr, &mut buf);
-                            if let Some(pb) = parse_btlpoke_slice(&buf) {
-                                candidates.push((pb, buf[0x19], true));
+                            if buf[0x19] <= 5 {
+                                if let Some(pb) = parse_btlpoke_slice(&buf) {
+                                    candidates.push((pb, buf[0x19], true));
+                                }
                             }
                         }
                     }
@@ -2522,15 +2550,18 @@ impl LiveZoneTracker {
                             seen_ptrs.push(ptr);
                             let mut buf = [0u8; BTL_POKE_SIZE];
                             mem.read_bytes(ptr, &mut buf);
-                            if let Some(pb) = parse_btlpoke_slice(&buf) {
-                                candidates.push((pb, buf[0x19], false));
+                            if buf[0x19] <= 5 {
+                                if let Some(pb) = parse_btlpoke_slice(&buf) {
+                                    candidates.push((pb, buf[0x19], false));
+                                }
                             }
                         }
                     }
                     scan_addr = scan_addr.wrapping_add(4);
                 }
             }
-            player_battler = select_best_player_battler(direct_hook_btl, &candidates, &party);
+            player_battler =
+                select_best_player_battler(direct_hook_btl, &candidates, battle_party);
 
             for enemy_addr in [
                 BATTLE_ENEMY_BASE_ADDR,
@@ -3927,6 +3958,22 @@ mod tests {
             select_best_player_battler(Some((wild_zigzagoon.clone(), 0)), &candidates, &party)
                 .unwrap();
         assert_eq!(rejected_zig, lead_froakie);
+
+        // Enemy BtlPoke ids (12..=17 = Client 1, 18..=23 = Client 3) & Allies (6..=11) MUST
+        // be rejected unconditionally even if party is empty!
+        assert!(!is_valid_direct_player_battler(&wild_zigzagoon, 12, &[]));
+        assert!(!is_valid_direct_player_battler(&wild_zigzagoon, 6, &[]));
+        assert!(is_valid_direct_player_battler(&lead_froakie, 0, &[]));
+
+        // Mid-battle level-up (+2 HP) must still accept the player's own Froakie
+        let mut leveled_froakie = lead_froakie.clone();
+        leveled_froakie.hp_max = 26;
+        leveled_froakie.hp = 10;
+        assert!(is_valid_direct_player_battler(&leveled_froakie, 0, &party));
+        assert_eq!(
+            select_best_player_battler(Some((wild_zigzagoon.clone(), 12)), &candidates, &[]),
+            None
+        );
 
         // Ditto (#132) Transformed into Wild Zigzagoon keeps Ditto's orig_slot & hp_max -> accepted!
         let mut ditto_party = party.clone();

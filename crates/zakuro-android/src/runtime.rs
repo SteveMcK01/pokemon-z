@@ -1999,6 +1999,24 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             player_input_xz,
             patcher.wild_hook_status(),
         );
+        if !in_battle && overworld_ready && wild_ctrl.has_pending_kusa_op() {
+            if let Some(kusa_mgr) = crate::pokexy_field_hook::read_kusa_mgr(
+                &mut system.memory,
+                pokexy_live::live_ram_delta(),
+            ) {
+                if let Some((hide, pos)) = wild_ctrl.pop_kusa_op() {
+                    let (_, field_hook) = patcher.hooks_mut();
+                    if !field_hook.try_dispatch_kusa_tile(
+                        &mut system.memory,
+                        kusa_mgr,
+                        hide,
+                        pos,
+                    ) {
+                        wild_ctrl.push_front_kusa_op((hide, pos));
+                    }
+                }
+            }
+        }
         if menu_soft_paused {
             system.set_input(zakuro_core::services::hid::InputState::default());
         } else {

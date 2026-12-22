@@ -12,11 +12,11 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x460;
-const MAILBOX_SIZE: usize = 0x40;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x4A0
-const CAM3D_TRAMP_OFFSET: u32 = 0x3C0;
-const SHOOT_TRAMP_OFFSET: u32 = 0x400;
+const CAVE_SIZE: usize = 0x4E0;
+const MAILBOX_SIZE: usize = 0x50;
+const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x530
+const CAM3D_TRAMP_OFFSET: u32 = 0x440;
+const SHOOT_TRAMP_OFFSET: u32 = 0x480;
 
 static CAMERA3D_STATE: AtomicU8 = AtomicU8::new(0);
 
@@ -43,6 +43,16 @@ const MB_CAM3D_HB: u32 = 0x20;
 const MB_CAM3D_PTR: u32 = 0x24;
 const MB_SHOOT_HB: u32 = 0x28;
 const MB_SHOOT_STATE: u32 = 0x2C;
+const MB_KUSA_CMD: u32 = 0x30;
+const MB_KUSA_MGR: u32 = 0x34;
+const MB_KUSA_POS_X: u32 = 0x38;
+const MB_KUSA_POS_Y: u32 = 0x3C;
+const MB_KUSA_POS_Z: u32 = 0x40;
+const MB_KUSA_ACK: u32 = 0x44;
+
+const KUSA_CMD_NONE: u32 = 0;
+const KUSA_CMD_HIDE: u32 = 1;
+const KUSA_CMD_SHOW: u32 = 2;
 
 const CMD_NONE: u32 = 0;
 const CMD_SET_TAB: u32 = 1;
@@ -148,6 +158,19 @@ const CAM3D_SHOOT_SIG: [(u32, u32); 8] = [
     (0xE350_0007, 0xFFFF_FFFF), // cmp r0, #7
     (0x379F_F100, 0xFFFF_FFFF), // ldrlo pc, [pc, r0, lsl #2]
     (0xEA00_0000, 0xFF00_0000), // b <any>
+];
+
+/// Shared 8-word prologue of `DllField.cro`'s `HideStaticGrass` (`0x8486C`, `+0xB0 == 0xE3A03000`)
+/// and `ShowStaticGrass` (`0x8498C`, `+0xB0 == 0xE3A03001`), both `(kusa_mgr, &Vec3f)`.
+const KUSA_TILE_VIS_PROLOGUE_SIG: [(u32, u32); 8] = [
+    (0xE92D_4070, 0xFFFF_FFFF), // push {r4, r5, r6, lr}
+    (0xED2D_8B02, 0xFFFF_FFFF), // vpush {d8}
+    (0xEDD1_1A00, 0xFFFF_FFFF), // vldr s3, [r1]
+    (0xED90_0A03, 0xFFFF_FFFF), // vldr s0, [r0, #0xc]
+    (0xED91_1A02, 0xFFFF_FFFF), // vldr s2, [r1, #8]
+    (0xE590_C038, 0xFFFF_FFFF), // ldr r12, [r0, #0x38]
+    (0xEEC1_0A80, 0xFFFF_FFFF), // vsub.f32 s1, s3, s0
+    (0xEEFD_0AE0, 0xFFFF_FFFF), // ...
 ];
 
 fn decode_arm_bl_target(bl_addr: u32, insn: u32) -> Option<u32> {
@@ -331,6 +354,8 @@ pub struct FieldHookSites {
     pub pss_config_menu_addr: Option<u32>,
     pub cam3d_hook_addr: Option<u32>,
     pub shoot_hook_addr: Option<u32>,
+    pub kusa_hide_addr: Option<u32>,
+    pub kusa_show_addr: Option<u32>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
 }
@@ -421,6 +446,24 @@ pub fn scan_dllfield_hook_diag(
             Some(ha)
         });
 
+    let mut kusa_hide_addr = None;
+    let mut kusa_show_addr = None;
+    let mut kusa_pos = code_rel;
+    while let Some(rel) = find_masked_sig(cro_buf, kusa_pos, text_limit, &KUSA_TILE_VIS_PROLOGUE_SIG)
+    {
+        if rel + 0xB8 <= text_limit && read_u32_le(cro_buf, rel + 0xB4) == Some(0xE284_0F83) {
+            let addr = cro_base.wrapping_add(rel as u32);
+            if encode_arm_branch(cave_addr, addr, true).is_some() {
+                match read_u32_le(cro_buf, rel + 0xB0) {
+                    Some(0xE3A0_3000) => kusa_hide_addr = Some(addr),
+                    Some(0xE3A0_3001) => kusa_show_addr = Some(addr),
+                    _ => {}
+                }
+            }
+        }
+        kusa_pos = rel + 4;
+    }
+
     Ok(FieldHookSites {
         hook_addr,
         resume_addr,
@@ -431,6 +474,8 @@ pub fn scan_dllfield_hook_diag(
         pss_config_menu_addr,
         cam3d_hook_addr,
         shoot_hook_addr,
+        kusa_hide_addr,
+        kusa_show_addr,
         cave_addr,
         mailbox_addr,
     })
@@ -467,10 +512,13 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     const L_TRIG_CHK_SAVE: usize = 10;
     const L_TRIG_ORIG: usize = 11;
     const L_LIT_MAILBOX: usize = 12;
+    const L_KUSA_HIDE: usize = 13;
+    const L_KUSA_AFTER: usize = 14;
+    const L_KUSA_DONE: usize = 15;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(200);
-    let mut labels = [0usize; 13];
-    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(32);
+    let mut insns: Vec<u32> = Vec::with_capacity(240);
+    let mut labels = [0usize; 16];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(40);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
         fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
@@ -496,6 +544,40 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     insns.push(0xE180_0402); // orr r0, r0, r2, lsl #8
     insns.push(0xE180_0803); // orr r0, r0, r3, lsl #16
     insns.push(0xE581_0008); // str r0, [r1, #8]
+
+    if let (Some(kusa_hide_addr), Some(kusa_show_addr)) =
+        (sites.kusa_hide_addr, sites.kusa_show_addr)
+    {
+        // Hide/show static chunked FieldH3dKusaModel tile when roaming wilds enter/exit tall grass
+        insns.push(0xE591_0000 | MB_KUSA_CMD); // ldr r0, [r1, #0x30]
+        insns.push(0xE350_0000); // cmp r0, #0
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_KUSA_DONE); // beq L_KUSA_DONE
+        insns.push(0xE3A0_3000); // mov r3, #0
+        insns.push(0xE581_3000 | MB_KUSA_CMD); // str r3, [r1, #0x30] (consume kusa_cmd)
+        insns.push(0xE591_3000 | MB_KUSA_MGR); // ldr r3, [r1, #0x34] (kusa_mgr)
+        insns.push(0xE353_0000); // cmp r3, #0
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_KUSA_DONE); // beq L_KUSA_DONE
+        insns.push(0xE92D_000F); // push {r0, r1, r2, r3} (preserves mailbox r1 & cur_state r2)
+        insns.push(0xE1A0_C000); // mov r12, r0
+        insns.push(0xE1A0_0003); // mov r0, r3 (kusa_mgr)
+        insns.push(0xE281_1000 | MB_KUSA_POS_X); // add r1, r1, #0x38 (&Vec3f world_pos)
+        insns.push(0xE35C_0000 | KUSA_CMD_HIDE); // cmp r12, #1
+        emit_b_lbl(&mut insns, &mut fixups, 0x0, L_KUSA_HIDE);
+        insns.push(0xE35C_0000 | KUSA_CMD_SHOW); // cmp r12, #2
+        emit_b_lbl(&mut insns, &mut fixups, 0x1, L_KUSA_AFTER);
+        fixups.push((insns.len(), FixupKind::AbsBranch(kusa_show_addr, true)));
+        insns.push(0);
+        emit_b_lbl(&mut insns, &mut fixups, 0xE, L_KUSA_AFTER);
+        labels[L_KUSA_HIDE] = insns.len();
+        fixups.push((insns.len(), FixupKind::AbsBranch(kusa_hide_addr, true)));
+        insns.push(0);
+        labels[L_KUSA_AFTER] = insns.len();
+        insns.push(0xE8BD_000F); // pop {r0, r1, r2, r3}
+        insns.push(0xE591_3000 | MB_KUSA_ACK); // ldr r3, [r1, #0x44]
+        insns.push(0xE283_3001); // add r3, r3, #1
+        insns.push(0xE581_3000 | MB_KUSA_ACK); // str r3, [r1, #0x44]
+        labels[L_KUSA_DONE] = insns.len();
+    }
 
     // r3 = mailbox.cmd; if == 0 -> L_DONE
     insns.push(0xE591_300C); // ldr r3, [r1, #0x0c]
@@ -1473,6 +1555,99 @@ impl FieldHook {
             "[HOOK] Direct Super Training Party",
         )
     }
+
+    /// Queues a `HideStaticGrass` (`hide=true`) or `ShowStaticGrass` (`hide=false`) tile visibility
+    /// call for the next overworld `FieldMenu::UpdateFunc` frame without disturbing `MB_CMD`.
+    pub fn try_dispatch_kusa_tile(
+        &mut self,
+        mem: &mut Memory,
+        kusa_mgr: u32,
+        hide: bool,
+        world_pos: [f32; 3],
+    ) -> bool {
+        let Some(sites) = self.sites else {
+            return false;
+        };
+        if !self.installed
+            || sites.kusa_hide_addr.is_none()
+            || sites.kusa_show_addr.is_none()
+            || !self.is_field_menu_live()
+            || !(0x0800_0000..0x1000_0000).contains(&kusa_mgr)
+        {
+            return false;
+        }
+        let mb = sites.mailbox_addr;
+        if !mem.is_writable(mb, MAILBOX_SIZE as u32) {
+            return false;
+        }
+        if Self::read_u32(mem, mb + MB_KUSA_CMD).unwrap_or(KUSA_CMD_NONE) != KUSA_CMD_NONE {
+            return false;
+        }
+        let cmd = if hide { KUSA_CMD_HIDE } else { KUSA_CMD_SHOW };
+        mem.write32_privileged(mb + MB_KUSA_MGR, kusa_mgr)
+            && mem.write32_privileged(mb + MB_KUSA_POS_X, world_pos[0].to_bits())
+            && mem.write32_privileged(mb + MB_KUSA_POS_Y, world_pos[1].to_bits())
+            && mem.write32_privileged(mb + MB_KUSA_POS_Z, world_pos[2].to_bits())
+            && mem.write32_privileged(mb + MB_KUSA_CMD, cmd)
+    }
+}
+
+/// Resolves the active `FieldMapKusaManager*` in Pokémon X/Y RAM via `DllField.cro`'s verified
+/// pointer chain (`[0x08C54044] -> [+0xD8] -> [+0x21C] -> [+0x14] -> [+0x48] -> [+0xFC]`).
+pub fn read_kusa_mgr(mem: &mut Memory, delta: i32) -> Option<u32> {
+    let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
+        if !(0x0800_0000..0x1000_0000).contains(&addr) || !m.is_readable(addr, 4) {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        m.read_bytes(addr, &mut b);
+        Some(u32::from_le_bytes(b))
+    };
+    let rd16 = |m: &mut Memory, addr: u32| -> Option<u16> {
+        if !(0x0800_0000..0x1000_0000).contains(&addr) || !m.is_readable(addr, 2) {
+            return None;
+        }
+        let mut b = [0u8; 2];
+        m.read_bytes(addr, &mut b);
+        Some(u16::from_le_bytes(b))
+    };
+    let field_root = rd32(mem, 0x08C5_4044)
+        .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))
+        .or_else(|| {
+            rd32(mem, 0x08C5_4044u32.wrapping_add_signed(delta))
+                .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))
+        })?;
+    let fsys = rd32(mem, field_root.wrapping_add(0xD8))
+        .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
+    let check_env = |m: &mut Memory, holder: u32| -> Option<u32> {
+        let sub = rd32(m, holder.wrapping_add(0x14))
+            .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
+        let env = rd32(m, sub.wrapping_add(0x48))
+            .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
+        let km = rd32(m, env.wrapping_add(0xFC))
+            .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))?;
+        if !m.is_readable(km, 0x80) {
+            return None;
+        }
+        let count = rd16(m, km.wrapping_add(0x30))?;
+        let chunks = rd32(m, km.wrapping_add(0x78))?;
+        if (1..=64).contains(&count)
+            && (0x0800_0000..0x1000_0000).contains(&chunks)
+            && m.is_readable(chunks, 12)
+        {
+            Some(km)
+        } else {
+            None
+        }
+    };
+    if let Some(csys) = rd32(mem, fsys.wrapping_add(0x21C))
+        .filter(|&p| (0x0800_0000..0x1000_0000).contains(&p))
+    {
+        if let Some(km) = check_env(mem, csys) {
+            return Some(km);
+        }
+    }
+    check_env(mem, fsys)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1823,9 +1998,11 @@ mod tests {
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D4C0);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D540);
         assert!(sites.cam3d_hook_addr.is_some());
         assert!(sites.shoot_hook_addr.is_some());
+        assert_eq!(sites.kusa_hide_addr, None);
+        assert_eq!(sites.kusa_show_addr, None);
 
         let (words, trig_entry) =
             build_field_trampoline(&sites).expect("trampoline builds cleanly");
@@ -2009,8 +2186,10 @@ mod tests {
             pss_config_menu_addr: Some(0x0800_0020),
             cam3d_hook_addr: None,
             shoot_hook_addr: None,
+            kusa_hide_addr: None,
+            kusa_show_addr: None,
             cave_addr: 0x0800_0100,
-            mailbox_addr: 0x0800_0560,
+            mailbox_addr: 0x0800_05E0,
         });
 
         // Strict direct call falls back when heartbeat is stale
@@ -2032,30 +2211,30 @@ mod tests {
         );
         let mut cmd = [0u8; 4];
         let mut arg0 = [0u8; 4];
-        mem.read_bytes(0x0800_0560 + MB_CMD, &mut cmd);
-        mem.read_bytes(0x0800_0560 + MB_ARG0, &mut arg0);
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_05E0 + MB_ARG0, &mut arg0);
         assert_eq!(u32::from_le_bytes(cmd), CMD_SET_TAB);
         assert_eq!(u32::from_le_bytes(arg0), 3);
 
         // Clear mailbox & test try_open_save with pending resume
-        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_save(&mut mem, true),
             DirectResult::Handled(Some("[HOOK] Direct Save"))
         );
-        mem.read_bytes(0x0800_0560 + MB_CMD, &mut cmd);
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut cmd);
         assert_eq!(u32::from_le_bytes(cmd), CMD_FIELD_EVENT);
 
         // Test generalized CMD_FIELD_EVENT entry points (X-Menu slots, Y key-item, ST Regimens, ST Party)
         hook.frames_since_heartbeat = 0;
         hook.last_field_menu_ptr = 0x0810_0000;
-        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_xmenu_submenu(&mut mem, 0, true),
             DirectResult::Handled(Some("[HOOK] Direct Pokédex"))
         );
         let mut b = [0u8; 16];
-        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), CMD_FIELD_EVENT);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x020);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0);
@@ -2064,12 +2243,12 @@ mod tests {
             pack_field_event_arg2(0, 52, 0xFF)
         );
 
-        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_x_menu(&mut mem, false, "[HOOK] Direct X-Menu"),
             DirectResult::Handled(Some("[HOOK] Direct X-Menu"))
         );
-        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x1);
         assert_eq!(
             u32::from_le_bytes(b[12..16].try_into().unwrap()),
@@ -2077,26 +2256,26 @@ mod tests {
         );
 
         // Super Training Regimens & Party require cur_state == 41
-        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(hook.try_open_super_training_regimens(&mut mem), DirectResult::Fallback);
         hook.last_cur_state = 41;
         assert_eq!(
             hook.try_open_super_training_regimens(&mut mem),
             DirectResult::Handled(Some("[HOOK] Direct Super Training Regimens"))
         );
-        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x4000);
         assert_eq!(
             u32::from_le_bytes(b[12..16].try_into().unwrap()),
             pack_field_event_arg2(0xFF, 0xFF, 0)
         );
 
-        mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
+        mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_super_training_party(&mut mem),
             DirectResult::Handled(Some("[HOOK] Direct Super Training Party"))
         );
-        mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0x1000);
 
         // Live heartbeat tests PSS subproc dispatch (60..=64)
@@ -2109,17 +2288,126 @@ mod tests {
             (64, CMD_PSS_VIA_MENU, 1, 0, 3),
         ];
         for (act, ec, ea0, ea1, ea2) in expected {
-            mem.write32_privileged(0x0800_0560 + MB_CMD, CMD_NONE);
+            mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
             assert!(matches!(
                 hook.try_pss_subproc(&mut mem, act),
                 DirectResult::Handled(Some(_))
             ));
-            mem.read_bytes(0x0800_0560 + MB_CMD, &mut b);
+            mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
             assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), ec);
             assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), ea0);
             assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), ea1);
             assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), ea2);
         }
+    }
+
+    #[test]
+    fn real_rom_dllfield_cro_scans_and_builds_kusa_hooks() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let cro = title
+            .romfs_file_slice("DllField.cro")
+            .or_else(|| title.romfs_file_slice("cro/DllField.cro"))
+            .expect("DllField.cro in RomFS");
+        let base = 0x0070_0000u32;
+        let mut mapped = cro.to_vec();
+        let seg_tbl = u32::from_le_bytes(mapped[0xC8..0xCC].try_into().unwrap()) as usize;
+        let s0_off = u32::from_le_bytes(mapped[seg_tbl..seg_tbl + 4].try_into().unwrap());
+        let s0_sz = u32::from_le_bytes(mapped[seg_tbl + 4..seg_tbl + 8].try_into().unwrap());
+        let s1_off = u32::from_le_bytes(mapped[seg_tbl + 12..seg_tbl + 16].try_into().unwrap());
+        write_u32_le(&mut mapped, 0xB0, base.wrapping_add(s0_off));
+        write_u32_le(&mut mapped, 0xB4, s0_sz);
+
+        let sites = scan_dllfield_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
+            .expect("real DllField.cro must scan cleanly with Kusa hooks");
+        let hide = sites.kusa_hide_addr.expect("kusa_hide_addr");
+        let show = sites.kusa_show_addr.expect("kusa_show_addr");
+        assert_ne!(hide, show);
+        let (words, _trig_entry) =
+            build_field_trampoline(&sites).expect("real DllField trampoline must fit");
+        assert!(
+            words.len() * 4 <= CAM3D_TRAMP_OFFSET as usize,
+            "trampoline ({}) exceeded CAM3D_TRAMP_OFFSET ({})",
+            words.len() * 4,
+            CAM3D_TRAMP_OFFSET
+        );
+        let bl_targets: Vec<u32> = words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(sites.cave_addr + (i as u32) * 4, w))
+            .collect();
+        assert!(bl_targets.contains(&hide), "missing HideStaticGrass BL");
+        assert!(bl_targets.contains(&show), "missing ShowStaticGrass BL");
+    }
+
+    #[test]
+    fn read_kusa_mgr_follows_verified_field_chain_and_dispatches_mailbox() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x20_000)
+            .unwrap();
+        mem.map(
+            0x08C5_0000,
+            heap.addr,
+            0x20_000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+        let root = 0x08C5_6000u32;
+        let fsys = 0x08C5_7000u32;
+        let csys = 0x08C5_8000u32;
+        let sub = 0x08C5_9000u32;
+        let env = 0x08C5_A000u32;
+        let kusa_mgr = 0x08C5_B000u32;
+        let chunks = 0x08C5_C000u32;
+        mem.write32_privileged(0x08C5_4044, root);
+        mem.write32_privileged(root + 0xD8, fsys);
+        mem.write32_privileged(fsys + 0x21C, csys);
+        mem.write32_privileged(csys + 0x14, sub);
+        mem.write32_privileged(sub + 0x48, env);
+        mem.write32_privileged(env + 0xFC, kusa_mgr);
+        mem.write32_privileged(kusa_mgr + 0x30, 4); // 4 chunks
+        mem.write32_privileged(kusa_mgr + 0x78, chunks);
+
+        assert_eq!(read_kusa_mgr(&mut mem, 0), Some(kusa_mgr));
+
+        let mb = 0x08C5_D000u32;
+        let mut hook = FieldHook::default();
+        hook.installed = true;
+        hook.last_field_menu_ptr = 0x08C5_E000;
+        hook.sites = Some(FieldHookSites {
+            hook_addr: 0x08C5_E010,
+            resume_addr: 0x08C5_E014,
+            trigger_hook_addr: 0x08C5_E020,
+            trigger_resume_addr: 0x08C5_E024,
+            trigger_ret1_addr: 0x08C5_E040,
+            req_change_tab_addr: 0x08C5_E050,
+            pss_config_menu_addr: None,
+            cam3d_hook_addr: None,
+            shoot_hook_addr: None,
+            kusa_hide_addr: Some(0x08C5_E100),
+            kusa_show_addr: Some(0x08C5_E200),
+            cave_addr: 0x08C5_E500,
+            mailbox_addr: mb,
+        });
+        assert!(hook.try_dispatch_kusa_tile(&mut mem, kusa_mgr, true, [297.0, 12.0, 315.0]));
+        assert_eq!(FieldHook::read_u32(&mut mem, mb + MB_KUSA_CMD), Some(KUSA_CMD_HIDE));
+        assert_eq!(FieldHook::read_u32(&mut mem, mb + MB_KUSA_MGR), Some(kusa_mgr));
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, mb + MB_KUSA_POS_X),
+            Some(297.0f32.to_bits())
+        );
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, mb + MB_KUSA_POS_Z),
+            Some(315.0f32.to_bits())
+        );
+        // Busy while previous cmd unconsumed
+        assert!(!hook.try_dispatch_kusa_tile(&mut mem, kusa_mgr, false, [297.0, 12.0, 315.0]));
     }
 
     #[test]

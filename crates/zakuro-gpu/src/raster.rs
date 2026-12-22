@@ -3843,81 +3843,60 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
             w_buffer: regs[REG_DEPTHMAP_ENABLE] & 1 == 0,
         };
 
-        // Precompute reusable 2-ring, 16-segment contact shadow disc matching native X/Y actor
-        // contact shadows (uniform dark translucent core across 0..78% radius + soft outer feather).
-        const SH_SEGS: usize = 16;
-        const SH_CORE_R: f32 = 0.78;
-        let mut sh_pos = Vec::with_capacity(1 + SH_SEGS * 2);
-        let mut sh_col = Vec::with_capacity(1 + SH_SEGS * 2);
-        let mut sh_uv = Vec::with_capacity(1 + SH_SEGS * 2);
-        let mut sh_idx = Vec::with_capacity(SH_SEGS * 9);
-        sh_pos.push([0.0f32, 0.0, 0.0]);
-        sh_col.push([0.02, 0.03, 0.05, 0.48]);
-        sh_uv.push([0.5, 0.5]);
-        for s in 0..SH_SEGS {
-            let ang = (s as f32) * std::f32::consts::TAU / (SH_SEGS as f32);
-            let (sn, cs) = ang.sin_cos();
-            sh_pos.push([cs * SH_CORE_R, 0.0, sn * SH_CORE_R]);
-            sh_col.push([0.02, 0.03, 0.05, 0.44]);
-            sh_uv.push([0.5, 0.5]);
-        }
-        for s in 0..SH_SEGS {
-            let ang = (s as f32) * std::f32::consts::TAU / (SH_SEGS as f32);
-            let (sn, cs) = ang.sin_cos();
-            sh_pos.push([cs, 0.0, sn]);
-            sh_col.push([0.02, 0.03, 0.05, 0.0]);
-            sh_uv.push([0.5, 0.5]);
-        }
-        for s in 0..(SH_SEGS as u32) {
-            let next = (s + 1) % (SH_SEGS as u32);
-            let c0 = 1 + s;
-            let c1 = 1 + next;
-            let o0 = 1 + (SH_SEGS as u32) + s;
-            let o1 = 1 + (SH_SEGS as u32) + next;
-            sh_idx.extend_from_slice(&[0, c0, c1, c0, o0, o1, c0, o1, c1]);
+        // 1. Pass 1: Ground contact shadows for all instances using the 64x64 radial shadow decal
+        // (`depth_write = false`, `alpha_blend = true`, 8.5 world-unit camera bias) so sloped ground,
+        // raised road decals, carpets, and grass bases never clip the shadow, while Pass 2 opaque
+        // Pokémon & foliage geometry still paints cleanly on top.
+        const SH_POS: [[f32; 3]; 4] = [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+        ];
+        const SH_UV: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        const SH_IDX: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let shadow_tex = scene.shadow_tex.clone();
+        for inst in &scene.instances {
+            if inst.shadow_radius <= 0.1 {
+                continue;
+            }
+            let sr = inst.shadow_radius;
+            let sh_mat = [
+                [sr, 0.0, 0.0, inst.world_pos[0]],
+                [0.0, 1.0, 0.0, inst.world_pos[1] + 0.55],
+                [0.0, 0.0, sr, inst.world_pos[2]],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            project_and_draw_placed(
+                hardware,
+                memory,
+                &cap,
+                &mut regs,
+                depth_map,
+                light_tables,
+                proctex_tables,
+                fog_table,
+                &SH_POS,
+                &[],
+                &SH_UV,
+                &[],
+                &SH_IDX,
+                &sh_mat,
+                &shadow_tex,
+                None,
+                true,
+                false,
+                0,
+                0,
+                [1.0, 1.0, 1.0],
+                8.5,
+            );
         }
 
+        // 2. Pass 2: 3D Pokémon & foliage submeshes (opaque first, then alpha decals)
         let mut drawn_instances = 0u32;
         let white_tex = scene.white_tex.clone();
         for inst in &scene.instances {
-            // 1. Ground contact shadow disc (depth-biased 2.4 world units toward camera so raised
-            // dirt-road / path decal meshes and sloped ground triangles never swallow the shadow,
-            // while opaque Pokémon geometry drawn immediately after still paints cleanly on top).
-            if inst.shadow_radius > 0.1 {
-                let sr = inst.shadow_radius;
-                let sh_mat = [
-                    [sr, 0.0, 0.0, inst.world_pos[0]],
-                    [0.0, 1.0, 0.0, inst.world_pos[1] + 0.18],
-                    [0.0, 0.0, sr, inst.world_pos[2]],
-                    [0.0, 0.0, 0.0, 1.0],
-                ];
-                project_and_draw_placed(
-                    hardware,
-                    memory,
-                    &cap,
-                    &mut regs,
-                    depth_map,
-                    light_tables,
-                    proctex_tables,
-                    fog_table,
-                    &sh_pos,
-                    &[],
-                    &sh_uv,
-                    &sh_col,
-                    &sh_idx,
-                    &sh_mat,
-                    &white_tex,
-                    None,
-                    true,
-                    false,
-                    2,
-                    2,
-                    [1.0, 1.0, 1.0],
-                    2.4,
-                );
-            }
-
-            // 2. 3D Pokémon / foliage submeshes (opaque first so depth buffer is populated before alpha decals)
             let model_mat = crate::scene3d::instance_model_matrix(inst);
             let mut any_submesh = false;
             for pass_alpha in [false, true] {
@@ -7654,5 +7633,111 @@ mod tests {
         assert!(own == plain, "the title's own picture");
         assert!(between == halfway, "the picture in between");
         assert!(own != between);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn contact_shadow_texture_darkens_center_and_leaves_corners_clear() {
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        const SIZE: u32 = 16;
+        let mut registers = target_registers();
+        sized(&mut registers, SIZE, SIZE);
+        registers[REG_DEPTHMAP_ENABLE] = 1;
+        registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
+        registers[REG_VIEWPORT_DEPTH_NEAR] = 0;
+
+        let mut memory = ConsoleMemory::default();
+        // Green ground background (16x16), filled so depth = 0.5 and color = [40, 200, 60, 255]
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let ground = [40.0 / 255.0, 200.0 / 255.0, 60.0 / 255.0, 1.0];
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, ground));
+
+        // Now draw Scene3DState::shadow_tex over a 16x16 Placed quad matching flush_scene3d Pass 1
+        let scene = crate::scene3d::Scene3DState::default();
+        let cap = crate::scene3d::CapturedCamera {
+            proj: [
+                [2.0, 0.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 0.0, 0.25, 0.0],
+                [0.0, 0.0, 0.0, -1.0],
+            ],
+            view: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            world_offset: [0.0, 0.0, 0.0],
+            target: extract_scene3d_target(&registers, &memory).expect("target"),
+            score: 0.0,
+            hits: 1,
+            mode: 1,
+            proj_slot: 0,
+            view_slot: 0,
+        };
+        let mut sregs = [0u32; 0x300];
+        sregs[REG_COLOR_BUFFER_FORMAT] = cap.target.color_format_reg;
+        sregs[REG_DEPTH_BUFFER_FORMAT] = cap.target.depth_format_reg;
+        sregs[REG_DEPTHMAP_ENABLE] = cap.target.depthmap_enable_reg;
+        sregs[REG_VIEWPORT_DEPTH_RANGE] = cap.target.depth_range_reg;
+        sregs[REG_VIEWPORT_DEPTH_NEAR] = cap.target.depth_near_reg;
+        sregs[REG_VIEWPORT_XY] = cap.target.viewport_xy_reg;
+        sregs[REG_VIEWPORT_WIDTH] = cap.target.viewport_w_reg;
+        sregs[REG_VIEWPORT_HEIGHT] = cap.target.viewport_h_reg;
+        sregs[REG_FRAMEBUFFER_DIMENSIONS] = cap.target.fb_dims_reg;
+        sregs[REG_COLOR_BUFFER_WRITE] = 1;
+        sregs[REG_DEPTH_STENCIL_WRITE] = 1;
+        sregs[REG_FACE_CULLING] = 0;
+        sregs[REG_COLOR_OPERATION] = 0x0000_0100;
+        sregs[REG_BLEND_FUNC] = 0x7176_0000;
+        sregs[REG_TEXTURE_CONFIG] = 1;
+        sregs[0x0C0] = 0x0F03_0F03;
+        sregs[0x0C2] = 0x0001_0001;
+        for &base in &[0x0C8usize, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+            sregs[base] = 0x0FFF_0FFF;
+        }
+        let depth_map = DepthMap {
+            scale: read_float24(&sregs, REG_VIEWPORT_DEPTH_RANGE),
+            offset: read_float24(&sregs, REG_VIEWPORT_DEPTH_NEAR),
+            w_buffer: false,
+        };
+        let pos = [[-1.0, -1.0, -2.0], [1.0, -1.0, -2.0], [1.0, 1.0, -2.0], [-1.0, 1.0, -2.0]];
+        let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let idx = [0u32, 1, 2, 0, 2, 3];
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        assert!(project_and_draw_placed(
+            resources.hardware.as_mut().unwrap(),
+            &mut memory,
+            &cap,
+            &mut sregs,
+            depth_map,
+            &resources.light_tables,
+            &resources.proctex_tables,
+            &resources.fog_table,
+            &pos,
+            &[],
+            &uvs,
+            &[],
+            &idx,
+            &id,
+            &scene.shadow_tex,
+            None,
+            true,
+            false,
+            0,
+            0,
+            [1.0, 1.0, 1.0],
+            0.0,
+        ));
+        resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+        let read_px = |x: u32, y: u32| -> [u8; 4] {
+            let mut raw = [0u8; 4];
+            memory.read(COLOR + crate::format::morton_offset(x, 15 - y, SIZE, 4), &mut raw);
+            crate::format::ColorFormat::Rgba8.decode(&raw)
+        };
+        let center = read_px(8, 8);
+        let corner = read_px(0, 0);
+        assert!(center[1] < 100, "center green channel should darken significantly, got {center:?}");
+        assert!((corner[1] as i32 - 200).abs() <= 2, "corner should stay green ~200, got {corner:?}");
     }
 }

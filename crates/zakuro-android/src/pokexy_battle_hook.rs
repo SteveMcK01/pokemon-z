@@ -1061,6 +1061,29 @@ impl BattleHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_client_ptr)
     }
 
+    /// Resets per-battle transient state so stale `BtlClient*` pointers never leak across battles.
+    pub fn clear_battle_session(&mut self) {
+        self.mega_used_in_battle = false;
+        self.last_client_ptr = 0;
+        self.last_pokelist_out_ptr = 0;
+        self.frames_since_heartbeat = 255;
+        self.frames_since_yesno_hb = 255;
+        self.frames_since_pokelist_hb = 255;
+    }
+
+    /// Maps `BtlPoke + 0x19` (`btl_poke_id`) to its owning `client_id`, matching `DllBattle.cro` (`0x740DC`):
+    /// `0..=5 => 0` (Local Player 1), `12..=17 => 1` (Enemy 1 / Wild), `6..=11 => 2` (Multi Ally),
+    /// `18..=23 => 3` (Multi Enemy 2).
+    pub fn btl_poke_id_to_client(btl_poke_id: u8) -> Option<u8> {
+        match btl_poke_id {
+            0..=5 => Some(0),
+            12..=17 => Some(1),
+            6..=11 => Some(2),
+            18..=23 => Some(3),
+            _ => None,
+        }
+    }
+
     /// Verifies that `client` is the local human player's `BtlClient` (`btlv != NULL`,
     /// `is_remote == 0`, and `my_client_id == btl_main->primary_player_client_id`).
     pub(crate) fn is_player_btl_client(mem: &mut Memory, client: u32) -> bool {
@@ -1087,23 +1110,50 @@ impl BattleHook {
         my_id.is_some() && my_id == primary_id
     }
 
-    /// Returns the live active player `BtlPoke*` captured from `BtlClient` during battle.
+    /// Returns the live active player `BtlPoke*` captured from `BtlClient` during battle,
+    /// enforcing `[bpp + 0x19]` client ownership via `DllBattle.cro`'s `0x740DC` mapping.
     pub fn active_player_btlpoke_ptr(&self, mem: &mut Memory) -> Option<u32> {
-        if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
+        if !self.installed
+            || self.frames_since_heartbeat > 60
+            || !Self::is_player_btl_client(mem, self.last_client_ptr)
+        {
             return None;
         }
+        let my_id = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0x90))?;
+        let is_owned_btlpoke = |mem: &mut Memory, bpp: u32| -> bool {
+            (0x0010_0000..0x4000_0000).contains(&bpp)
+                && mem.is_readable(bpp, 0x160)
+                && Self::read_u8(mem, bpp.wrapping_add(0x19))
+                    .and_then(Self::btl_poke_id_to_client)
+                    == Some(my_id)
+        };
         if let Some(bpp) = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0x0C)) {
-            if (0x0010_0000..0x4000_0000).contains(&bpp) && mem.is_readable(bpp, 0x160) {
+            if is_owned_btlpoke(mem, bpp) {
                 return Some(bpp);
             }
         }
         let party_ptr = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8))?;
-        let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))?;
-        if !(1..=6).contains(&count) {
+        let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))?.min(6);
+        if count == 0 {
             return None;
         }
-        let bpp0 = Self::read_u32(mem, party_ptr)?;
-        ((0x0010_0000..0x4000_0000).contains(&bpp0) && mem.is_readable(bpp0, 0x160)).then_some(bpp0)
+        let mut first_owned: Option<u32> = None;
+        for i in 0..(count as u32) {
+            let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
+                continue;
+            };
+            if !is_owned_btlpoke(mem, bpp_i) {
+                continue;
+            }
+            if first_owned.is_none() {
+                first_owned = Some(bpp_i);
+            }
+            let hp = Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0);
+            if hp > 0 {
+                return Some(bpp_i);
+            }
+        }
+        first_owned
     }
 
     pub fn is_yesno_live(&self) -> bool {
@@ -1291,9 +1341,7 @@ impl BattleHook {
     /// Returns `Some(("DllBattle", cro_base))` when code memory changed and AOT needs re-checking.
     pub fn sync_before_frame(&mut self, system: &mut System, in_battle: bool) -> Option<(String, u32)> {
         if !in_battle {
-            self.mega_used_in_battle = false;
-            self.last_client_ptr = 0;
-            self.last_pokelist_out_ptr = 0;
+            self.clear_battle_session();
         }
         let dllbattle = system
             .cro
@@ -2395,14 +2443,41 @@ mod tests {
 
         let mut hook = BattleHook {
             installed: true,
+            frames_since_heartbeat: 0,
             last_client_ptr: client,
             ..BattleHook::default()
         };
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_active));
 
+        // Enemy BtlPoke (+0x19 = 12 => client 1) is rejected even if [client + 0x0C] points to it!
+        mem.write_bytes(bpp_active + 0x19, &[12]);
+        mem.write_bytes(bpp_party0 + 0x19, &[0]);
+        mem.write_bytes(bpp_party0 + 0x0E, &[10, 0]);
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
+        mem.write_bytes(bpp_active + 0x19, &[0]);
+
         // Clearing [client + 0x0C] falls back to player BtlParty[0]
         mem.write32_privileged(client + 0x0C, 0);
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
+
+        // clear_battle_session drops stale client pointer across battles
+        let mut stale_hook = BattleHook {
+            installed: true,
+            frames_since_heartbeat: 0,
+            last_client_ptr: client,
+            ..BattleHook::default()
+        };
+        stale_hook.clear_battle_session();
+        assert_eq!(stale_hook.active_player_btlpoke_ptr(&mut mem), None);
+
+        // btl_poke_id_to_client matches DllBattle.cro 0x740DC
+        assert_eq!(BattleHook::btl_poke_id_to_client(0), Some(0));
+        assert_eq!(BattleHook::btl_poke_id_to_client(5), Some(0));
+        assert_eq!(BattleHook::btl_poke_id_to_client(6), Some(2));
+        assert_eq!(BattleHook::btl_poke_id_to_client(12), Some(1));
+        assert_eq!(BattleHook::btl_poke_id_to_client(17), Some(1));
+        assert_eq!(BattleHook::btl_poke_id_to_client(18), Some(3));
+        assert_eq!(BattleHook::btl_poke_id_to_client(24), None);
 
         // AI / wild enemy BtlClient (my_client_id = 1 != primary_player_client_id = 0) -> rejected!
         mem.write32_privileged(client + 0x0C, bpp_active);

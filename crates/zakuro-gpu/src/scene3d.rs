@@ -116,6 +116,34 @@ pub(crate) struct Scene3DState {
     pub(crate) view_seen: u32,
     pub(crate) stats: Scene3DCameraStats,
     pub(crate) white_tex: Scene3DTexture,
+    pub(crate) shadow_tex: Scene3DTexture,
+}
+
+fn build_contact_shadow_texture() -> Scene3DTexture {
+    const SIZE: usize = 64;
+    let half = (SIZE as f32) * 0.5;
+    let mut texels = Vec::with_capacity(SIZE * SIZE);
+    for y in 0..SIZE {
+        let dy = ((y as f32) + 0.5) / half - 1.0;
+        for x in 0..SIZE {
+            let dx = ((x as f32) + 0.5) / half - 1.0;
+            let r = (dx * dx + dy * dy).sqrt();
+            let alpha = if r <= 0.72 {
+                158u8
+            } else if r < 1.0 {
+                let t = (r - 0.72) / 0.28;
+                (158.0 * (1.0 - t) * (1.0 - t)).round().clamp(0.0, 158.0) as u8
+            } else {
+                0u8
+            };
+            texels.push([8u8, 12, 20, alpha]);
+        }
+    }
+    Scene3DTexture {
+        width: SIZE as u32,
+        height: SIZE as u32,
+        texels: Arc::from(texels),
+    }
 }
 
 impl Default for Scene3DState {
@@ -137,6 +165,7 @@ impl Default for Scene3DState {
                 height: 8,
                 texels: white,
             },
+            shadow_tex: build_contact_shadow_texture(),
         }
     }
 }
@@ -889,5 +918,18 @@ mod tests {
         };
         st.observe_draw(&uniforms, postproc_3d_target);
         assert!(st.captured.is_some(), "offscreen 3D buffer with 240x400 viewport must capture camera");
+    }
+
+    #[test]
+    fn shadow_texture_has_soft_circular_falloff() {
+        let st = Scene3DState::default();
+        assert_eq!(st.shadow_tex.width, 64);
+        assert_eq!(st.shadow_tex.height, 64);
+        let center = st.shadow_tex.texels[32 * 64 + 32];
+        let mid_ring = st.shadow_tex.texels[32 * 64 + 52]; // r ~ 0.64 <= 0.72
+        let corner = st.shadow_tex.texels[0]; // r ~ 1.41 >= 1.0
+        assert!(center[3] >= 150, "center alpha={}", center[3]);
+        assert!(mid_ring[3] > 100, "mid_ring alpha={}", mid_ring[3]);
+        assert_eq!(corner[3], 0, "corner must be transparent");
     }
 }

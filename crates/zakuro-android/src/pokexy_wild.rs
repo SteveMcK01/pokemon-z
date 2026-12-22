@@ -14,7 +14,7 @@ use crate::pokexy_dex::{self, DexZoneSlot};
 use crate::pokexy_live::SituationPose;
 use crate::pokexy_map;
 use crate::pokexy_models::PokemonModelLibrary;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
 use zakuro_fs::Title;
 use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel, Scene3DSubMesh, Scene3DTexture};
@@ -27,7 +27,6 @@ const NATIVE_GRASS_MODEL_SCALE: f32 = 0.50;
 /// Advances the 30-frame `grassXX_swing` clip in ~26 frames (~0.43s at 60 FPS), matching the
 /// player's crisp walk-step grass rustle duration.
 const GRASS_FRAME_STEP: f32 = 1.15;
-const LEAF_SPLASH_FRAMES: f32 = 15.0;
 const MAX_DISTURBED_GRASS_TILES: usize = 12;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
@@ -400,141 +399,6 @@ pub fn kalos_outdoor_time_tint(hour: u32, minute: u32) -> [f32; 3] {
     }
 }
 
-fn single_cut_leaf_texture() -> Scene3DTexture {
-    static LEAF_TEX: OnceLock<Scene3DTexture> = OnceLock::new();
-    LEAF_TEX
-        .get_or_init(|| {
-            let w = 16usize;
-            let h = 32usize;
-            let mut texels = vec![[0u8, 0, 0, 0]; w * h];
-            for y in 0..h {
-                let fy = (y as f32 + 0.5) / (h as f32);
-                // Tapered pointed grass clipping silhouette widest around fy=0.45
-                let profile = (fy * std::f32::consts::PI).sin().powf(0.75);
-                let half_w = 5.4 * profile;
-                let cx = (w as f32) * 0.5 + 1.1 * (fy - 0.5);
-                for x in 0..w {
-                    let fx = x as f32 + 0.5;
-                    if (fx - cx).abs() <= half_w {
-                        let shade = 0.80 + 0.20 * (1.0 - fy);
-                        texels[y * w + x] = [
-                            (102.0 * shade) as u8,
-                            (214.0 * shade) as u8,
-                            (68.0 * shade) as u8,
-                            255,
-                        ];
-                    }
-                }
-            }
-            Scene3DTexture {
-                width: w as u32,
-                height: h as u32,
-                texels: Arc::from(texels),
-            }
-        })
-        .clone()
-}
-
-/// Builds the 3 tiny fluttering cut-leaf clippings (`field::mmodel::EffectEncKusa`) that pop out
-/// of a disturbed grass/flower tile during the initial ~0.25s of a step (`anim_frame < 15.0`).
-fn build_grass_leaf_splash_instance(
-    d: &ActiveGrassDisturbance,
-    tint: [f32; 3],
-) -> Option<Scene3DInstance> {
-    if d.anim_frame >= LEAF_SPLASH_FRAMES {
-        return None;
-    }
-    let p = (d.anim_frame / LEAF_SPLASH_FRAMES).clamp(0.0, 1.0);
-    let leaf_scale = if p < 0.70 {
-        1.0
-    } else {
-        ((1.0 - p) / 0.30).clamp(0.0, 1.0)
-    };
-    if leaf_scale <= 0.05 {
-        return None;
-    }
-
-    let seed = ((d.tx.wrapping_mul(73856093) ^ d.tz.wrapping_mul(19349663)) as u32 & 0xFFFF) as f32
-        * (std::f32::consts::TAU / 65536.0);
-    let mut positions = Vec::with_capacity(12);
-    let mut uvs = Vec::with_capacity(12);
-    let mut colors = Vec::with_capacity(12);
-    let mut indices = Vec::with_capacity(18);
-
-    let petal_accent: Option<[f32; 4]> = match d.tile_class {
-        5 => Some([1.15, 1.05, 0.35, 1.0]), // yellow flower petal accent
-        6 => Some([0.95, 0.65, 1.25, 1.0]), // purple flower petal accent
-        7 => Some([1.25, 0.45, 0.45, 1.0]), // red flower petal accent
-        _ => None,
-    };
-
-    for k in 0..3usize {
-        let ang = seed + (k as f32) * (std::f32::consts::TAU / 3.0) + p * 0.45;
-        let radial = 1.2 + 4.5 * (1.0 - (1.0 - p) * (1.0 - p));
-        let arc_y = 2.6 + 5.8 * (4.0 * p * (1.0 - p)) - 1.0 * p + (k as f32) * 0.45;
-        let cx = ang.cos() * radial;
-        let cz = ang.sin() * radial;
-
-        let spin = seed * 0.7 + p * 2.8 + (k as f32) * 1.15;
-        let (ss, cs) = spin.sin_cos();
-        let hw = 0.68 * leaf_scale;
-        let hl = 1.25 * leaf_scale;
-        let rx = cs * hw;
-        let rz = ss * hw;
-        let ux = -ss * (hl * 0.45);
-        let uy = hl;
-        let uz = cs * (hl * 0.45);
-
-        let base = positions.len() as u32;
-        positions.push([cx - rx - ux, arc_y - uy, cz - rz - uz]);
-        positions.push([cx + rx - ux, arc_y - uy, cz + rz - uz]);
-        positions.push([cx + rx + ux, arc_y + uy, cz + rz + uz]);
-        positions.push([cx - rx + ux, arc_y + uy, cz - rz + uz]);
-        uvs.extend_from_slice(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
-
-        let col = if k == 2 {
-            petal_accent.unwrap_or([1.0, 1.0, 1.0, 1.0])
-        } else {
-            [1.0, 1.0, 1.0, 1.0]
-        };
-        colors.extend_from_slice(&[col; 4]);
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-
-    let model = Arc::new(Scene3DModel {
-        submeshes: vec![Scene3DSubMesh {
-            positions,
-            normals: Vec::new(),
-            uvs,
-            colors,
-            indices,
-            texture: Some(single_cut_leaf_texture()),
-            alpha_blend: false,
-            wrap_s: 0,
-            wrap_t: 0,
-            alpha_mask_texture: None,
-            alpha_mask_uvs: Vec::new(),
-            alpha_mask_wrap_s: 0,
-            alpha_mask_wrap_t: 0,
-        }],
-        min_y: 0.0,
-        height: 9.5,
-        max_radius: TILE_HALF,
-    });
-
-    Some(Scene3DInstance {
-        model,
-        world_pos: [d.tile_wx, d.tile_wy + 0.05, d.tile_wz],
-        yaw_rad: 0.0,
-        scale: 1.0,
-        bob_y: 0.0,
-        tilt_rad: 0.0,
-        shadow_radius: 0.0,
-        tint,
-        depth_bias: 0.85,
-    })
-}
-
 fn fallback_grass_blade_texture() -> Scene3DTexture {
     static FALLBACK: OnceLock<Scene3DTexture> = OnceLock::new();
     FALLBACK
@@ -717,6 +581,8 @@ fn build_fallback_disturbed_grass_instance(
 pub struct WildOverworldController {
     wilds: Vec<ActiveWild>,
     disturbed_grass: Vec<ActiveGrassDisturbance>,
+    hidden_grass_tiles: HashMap<(i32, i32), [f32; 3]>,
+    kusa_ops: VecDeque<(bool, [f32; 3])>,
     grass_lib: Option<NativeGrassLibrary>,
     active_zone: i32,
     ground_ref_y: f32,
@@ -752,6 +618,8 @@ impl WildOverworldController {
         Self {
             wilds: Vec::with_capacity(6),
             disturbed_grass: Vec::with_capacity(MAX_DISTURBED_GRASS_TILES),
+            hidden_grass_tiles: HashMap::with_capacity(MAX_DISTURBED_GRASS_TILES),
+            kusa_ops: VecDeque::with_capacity(16),
             grass_lib: None,
             active_zone: -1,
             ground_ref_y: 0.0,
@@ -784,6 +652,8 @@ impl WildOverworldController {
     pub fn clear(&mut self) {
         self.wilds.clear();
         self.disturbed_grass.clear();
+        self.hidden_grass_tiles.clear();
+        self.kusa_ops.clear();
         self.active_zone = -1;
         self.ground_ref_y = 0.0;
         self.has_ground_ref = false;
@@ -803,6 +673,18 @@ impl WildOverworldController {
         self.cached_nearby_tiles = 0;
         self.cached_has_explicit = false;
         set_status("Waiting for overworld".to_owned());
+    }
+
+    pub fn has_pending_kusa_op(&self) -> bool {
+        !self.kusa_ops.is_empty()
+    }
+
+    pub fn pop_kusa_op(&mut self) -> Option<(bool, [f32; 3])> {
+        self.kusa_ops.pop_front()
+    }
+
+    pub fn push_front_kusa_op(&mut self, op: (bool, [f32; 3])) {
+        self.kusa_ops.push_front(op);
     }
 
     pub fn step_frame(
@@ -834,6 +716,9 @@ impl WildOverworldController {
         if !cfg.overworld_wilds {
             self.wilds.clear();
             self.disturbed_grass.clear();
+            for (_, wpos) in self.hidden_grass_tiles.drain() {
+                self.kusa_ops.push_back((false, wpos));
+            }
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
@@ -851,6 +736,9 @@ impl WildOverworldController {
                     // Remove only the engaged wild so all other roaming wilds survive battle
                     self.wilds.retain(|w| w.id != id);
                 }
+                self.disturbed_grass.clear();
+                self.hidden_grass_tiles.clear();
+                self.kusa_ops.clear();
                 self.pending_trigger = None;
                 self.trigger_is_prearm = false;
                 self.contact_frames = 0;
@@ -885,6 +773,8 @@ impl WildOverworldController {
         if pose.zone_id as i32 != self.active_zone || teleported {
             self.wilds.clear();
             self.disturbed_grass.clear();
+            self.hidden_grass_tiles.clear();
+            self.kusa_ops.clear();
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
@@ -1386,7 +1276,7 @@ impl WildOverworldController {
 
         self.prev_player_pos = Some(p_pos);
 
-        // 4. Emit Scene3DInstance descriptors (disturbed tall grass + cut-leaf clippings + active wilds)
+        // 4. Emit Scene3DInstance descriptors (hidden static tile + native grassXX_swing replacement + wilds)
         let (clock_h, clock_m) = crate::pokexy_live::live_kalos_clock_hm();
         let grass_tint = kalos_outdoor_time_tint(clock_h, clock_m);
         let wild_actor_tint = [
@@ -1394,10 +1284,22 @@ impl WildOverworldController {
             0.55 + 0.45 * grass_tint[1],
             0.55 + 0.45 * grass_tint[2],
         ];
-        let mut instances = Vec::with_capacity(self.wilds.len() + self.disturbed_grass.len() * 2);
+        let in_player_kusa_zone =
+            |tx: i32, tz: i32| (tx - ptx).abs() <= 1 && (tz - pty).abs() <= 1;
+
+        let mut instances = Vec::with_capacity(self.wilds.len() + self.disturbed_grass.len());
         if !self.disturbed_grass.is_empty() {
             let (grass_tex, flower_tex) = pokexy_map::live_grass_textures();
             for d in &self.disturbed_grass {
+                // Player's own 3x3 grass neighborhood is already animated natively by EffectEncKusa.
+                if in_player_kusa_zone(d.tx, d.tz) {
+                    continue;
+                }
+                let wpos = [d.tile_wx, d.tile_wy, d.tile_wz];
+                if !self.hidden_grass_tiles.contains_key(&(d.tx, d.tz)) {
+                    self.hidden_grass_tiles.insert((d.tx, d.tz), wpos);
+                    self.kusa_ops.push_back((true, wpos));
+                }
                 if let Some(model) = self
                     .grass_lib
                     .as_mut()
@@ -1405,14 +1307,14 @@ impl WildOverworldController {
                 {
                     instances.push(Scene3DInstance {
                         model,
-                        world_pos: [d.tile_wx, d.tile_wy + 0.04, d.tile_wz],
+                        world_pos: [d.tile_wx, d.tile_wy, d.tile_wz],
                         yaw_rad: 0.0,
                         scale: NATIVE_GRASS_MODEL_SCALE,
                         bob_y: 0.0,
                         tilt_rad: 0.0,
                         shadow_radius: 0.0,
                         tint: grass_tint,
-                        depth_bias: 0.65,
+                        depth_bias: 0.0,
                     });
                 } else {
                     instances.push(build_fallback_disturbed_grass_instance(
@@ -1422,8 +1324,26 @@ impl WildOverworldController {
                         grass_tint,
                     ));
                 }
-                if let Some(splash) = build_grass_leaf_splash_instance(d, grass_tint) {
-                    instances.push(splash);
+            }
+        }
+        // Restore any previously hidden static grass tile once its swing settles (or release
+        // ownership cleanly if the player stepped within 1 tile so native EffectEncKusa handles it).
+        let to_restore: Vec<(i32, i32)> = self
+            .hidden_grass_tiles
+            .keys()
+            .copied()
+            .filter(|&(tx, tz)| {
+                in_player_kusa_zone(tx, tz)
+                    || !self
+                        .disturbed_grass
+                        .iter()
+                        .any(|d| d.tx == tx && d.tz == tz)
+            })
+            .collect();
+        for key in to_restore {
+            if let Some(wpos) = self.hidden_grass_tiles.remove(&key) {
+                if !in_player_kusa_zone(key.0, key.1) {
+                    self.kusa_ops.push_back((false, wpos));
                 }
             }
         }
@@ -2326,9 +2246,15 @@ mod tests {
         ctrl.wilds[0].state_timer = 120;
 
         let mut saw_grass = false;
+        let mut queued_hide = false;
         for _ in 0..10 {
             let (insts, _, _, _) =
                 ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+            while let Some((hide, _)) = ctrl.pop_kusa_op() {
+                if hide {
+                    queued_hide = true;
+                }
+            }
             let grass_insts: Vec<_> = insts.iter().filter(|i| i.shadow_radius == 0.0).collect();
             if !grass_insts.is_empty() {
                 saw_grass = true;
@@ -2343,13 +2269,22 @@ mod tests {
             }
         }
         assert!(saw_grass, "moving wild in tall grass must emit grounded grass animation");
+        assert!(queued_hide, "moving wild outside player's 3x3 zone must queue HideStaticGrass");
 
-        // Standing still for ~0.70s causes the grass disturbance to settle & expire cleanly
+        // Standing still for ~0.70s causes the grass disturbance to settle & queue ShowStaticGrass
         ctrl.wilds[0].is_walking = false;
         ctrl.wilds[0].state_timer = 200;
+        let mut queued_show = false;
         for _ in 0..45 {
             ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+            while let Some((hide, _)) = ctrl.pop_kusa_op() {
+                if !hide {
+                    queued_show = true;
+                }
+            }
         }
+        assert!(queued_show, "settling grass must queue ShowStaticGrass to restore static tuft");
+        assert!(ctrl.hidden_grass_tiles.is_empty());
         let (after_settle, _, _, _) =
             ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert!(
