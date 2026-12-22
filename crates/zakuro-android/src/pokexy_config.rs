@@ -33,6 +33,8 @@ pub struct PokeZConfig {
     pub no_random_encounters: bool,
     pub always_bite_fishing: bool,
     pub hard_level_cap: bool,
+    /// 0 = Vanilla (Key Item), 1 = Always On (Modern), 2 = Always Off (Classic)
+    pub exp_share_mode: u8,
     /// 0 = Off (Vanilla), 1 = Quick Prompt (<=5 steps), 2 = Auto-Renew
     pub repel_mode: u8,
     pub hm_freedom: bool,
@@ -74,6 +76,7 @@ impl Default for PokeZConfig {
             no_random_encounters: false,
             always_bite_fishing: true,
             hard_level_cap: false,
+            exp_share_mode: 0,
             repel_mode: 1,
             hm_freedom: true,
             fly_anywhere: true,
@@ -105,6 +108,7 @@ impl PokeZConfig {
         self.clock_override = self.clock_override.min(5);
         self.shiny_odds_mode = self.shiny_odds_mode.min(6);
         self.repel_mode = self.repel_mode.min(2);
+        self.exp_share_mode = self.exp_share_mode.min(2);
         self.overworld_wild_density = self.overworld_wild_density.clamp(1, 6);
         self.skateboard_board_color = self.skateboard_board_color.min(9);
         self.skateboard_wheel_color = self.skateboard_wheel_color.min(9);
@@ -203,6 +207,7 @@ mod tests {
             no_random_encounters: true,
             always_bite_fishing: false,
             hard_level_cap: true,
+            exp_share_mode: 9,
             repel_mode: 9,
             hm_freedom: true,
             fly_anywhere: false,
@@ -245,6 +250,7 @@ mod tests {
         assert!(cfg.disable_shiny_lock);
         assert!(cfg.no_random_encounters);
         assert!(cfg.hard_level_cap);
+        assert_eq!(cfg.exp_share_mode, 2);
 
         cfg.save(&dir).unwrap();
         let loaded = PokeZConfig::load(&dir);

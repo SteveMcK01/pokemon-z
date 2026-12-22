@@ -1046,6 +1046,25 @@ impl BattleHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_client_ptr)
     }
 
+    /// Returns the live active player `BtlPoke*` captured from `BtlClient` during battle.
+    pub fn active_player_btlpoke_ptr(&self, mem: &mut Memory) -> Option<u32> {
+        if !self.installed || !(0x0010_0000..0x4000_0000).contains(&self.last_client_ptr) {
+            return None;
+        }
+        if let Some(bpp) = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0x0C)) {
+            if (0x0010_0000..0x4000_0000).contains(&bpp) && mem.is_readable(bpp, 0x160) {
+                return Some(bpp);
+            }
+        }
+        let party_ptr = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8))?;
+        let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))?;
+        if !(1..=6).contains(&count) {
+            return None;
+        }
+        let bpp0 = Self::read_u32(mem, party_ptr)?;
+        ((0x0010_0000..0x4000_0000).contains(&bpp0) && mem.is_readable(bpp0, 0x160)).then_some(bpp0)
+    }
+
     pub fn is_yesno_live(&self) -> bool {
         self.installed
             && self.sites.and_then(|s| s.yesno_hook_addr).is_some()
@@ -1232,6 +1251,8 @@ impl BattleHook {
     pub fn sync_before_frame(&mut self, system: &mut System, in_battle: bool) -> Option<(String, u32)> {
         if !in_battle {
             self.mega_used_in_battle = false;
+            self.last_client_ptr = 0;
+            self.last_pokelist_out_ptr = 0;
         }
         let dllbattle = system
             .cro
@@ -2296,6 +2317,39 @@ mod tests {
             BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_POKELIST_WORD),
             Some(1u32 << 24)
         );
+    }
+
+    #[test]
+    fn active_player_btlpoke_ptr_uses_client_active_or_party0_fallback() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem.phys.allocate(MemoryRegion::Application, 0x10_000).unwrap();
+        mem.map(
+            0x08E0_0000,
+            heap.addr,
+            0x10_000,
+            Permission::RW,
+            MemoryState::Static,
+        );
+        let client = 0x08E0_2000u32;
+        let bpp_active = 0x08E0_3000u32;
+        let bpp_party0 = 0x08E0_3200u32;
+        let party_mgr = 0x08E0_4000u32;
+
+        mem.write32_privileged(client + 0x0C, bpp_active);
+        mem.write32_privileged(client + 0xB8, party_mgr);
+        mem.write32_privileged(party_mgr + 0x18, 2);
+        mem.write32_privileged(party_mgr, bpp_party0);
+
+        let hook = BattleHook {
+            installed: true,
+            last_client_ptr: client,
+            ..BattleHook::default()
+        };
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_active));
+
+        // Clearing [client + 0x0C] falls back to player BtlParty[0]
+        mem.write32_privileged(client + 0x0C, 0);
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
     }
 
     #[test]

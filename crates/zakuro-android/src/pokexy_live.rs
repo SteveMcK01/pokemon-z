@@ -1186,8 +1186,14 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
     if species == 0 || species > 721 || hp_max == 0 || hp_max > 999 || hp > hp_max {
         return None;
     }
+    let move_count = buf[0x152];
+    let max_slots = if (1..=4).contains(&move_count) {
+        move_count as usize
+    } else {
+        4
+    };
     let mut moves = Vec::with_capacity(4);
-    for slot in 0..4usize {
+    for slot in 0..max_slots {
         let off = 0x11C + slot * 0x0E;
         let id = u16::from_le_bytes([buf[off], buf[off + 1]]);
         let pp = buf[off + 2];
@@ -1205,6 +1211,63 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
         hp_max,
         moves,
     })
+}
+
+/// Selects the active player battler from an authoritative `BtlClient` hook pointer when present,
+/// otherwise scoring fallback RAM `BtlPoke` candidates `(battler, orig_slot, is_primary_ptr)`
+/// strictly against the player's own party (species + max HP + move overlap) so wild/enemy
+/// `BtlPoke` structs can never masquerade as the player's Pokémon even on species collisions.
+pub fn select_best_player_battler(
+    direct_hook_btl: Option<LivePlayerBattler>,
+    candidates: &[(LivePlayerBattler, u8, bool)],
+    party: &[PartyMonSummary],
+) -> Option<LivePlayerBattler> {
+    if let Some(pb) = direct_hook_btl {
+        return Some(pb);
+    }
+    if !party.is_empty() {
+        let lead_slot = party
+            .iter()
+            .position(|m| !m.is_egg && m.hp > 0)
+            .or_else(|| party.iter().position(|m| !m.is_egg));
+        let mut best: Option<(u32, &LivePlayerBattler)> = None;
+        for (pb, orig_slot, is_primary_ptr) in candidates {
+            let Some(mon) = party.get(*orig_slot as usize) else {
+                continue;
+            };
+            if mon.is_egg || mon.species != pb.species || mon.hp_max != pb.hp_max {
+                continue;
+            }
+            let matching_moves = pb
+                .moves
+                .iter()
+                .filter(|bm| mon.moves.contains(&bm.id))
+                .count();
+            if matching_moves == 0 {
+                continue;
+            }
+            let mut score = (matching_moves as u32) * 50;
+            if Some(*orig_slot as usize) == lead_slot {
+                score += 1000;
+            }
+            if matching_moves == pb.moves.len() {
+                score += 200;
+            }
+            if pb.hp == mon.hp {
+                score += 100;
+            }
+            if *is_primary_ptr {
+                score += 10;
+            }
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, pb));
+            }
+        }
+        if let Some((_, pb)) = best {
+            return Some(pb.clone());
+        }
+    }
+    synthesize_player_battler_from_party(party)
 }
 
 fn check_situation_addr(mem: &mut zakuro_core::memory::Memory, base: u32) -> Option<SituationPose> {
@@ -2155,6 +2218,7 @@ impl LiveZoneTracker {
         mem: &mut zakuro_core::memory::Memory,
         in_battle_scene: bool,
         allow_battle_flag: bool,
+        active_player_bpp: Option<u32>,
         cfg: &PokeZConfig,
         expected_aspect: f32,
     ) -> Option<String> {
@@ -2358,46 +2422,57 @@ impl LiveZoneTracker {
         let mut player_battler = None;
         let mut enemy_battler = None;
         if in_battle {
-            for ptr_addr in [
-                BATTLE_PLAYER_PTR_ADDR,
-                addr_with_delta(BATTLE_PLAYER_PTR_ADDR, delta),
-            ] {
-                if let Some(ptr) = read_u32(mem, ptr_addr) {
-                    if (0x0800_0000..0x1000_0000).contains(&ptr)
-                        && mem.is_readable(ptr, BTL_POKE_SIZE as u32)
-                    {
-                        let mut buf = [0u8; BTL_POKE_SIZE];
-                        mem.read_bytes(ptr, &mut buf);
-                        if let Some(pb) = parse_btlpoke_slice(&buf) {
-                            player_battler = Some(pb);
-                            break;
-                        }
-                    }
+            let direct_hook_btl = active_player_bpp.and_then(|bpp| {
+                if (0x0010_0000..0x4000_0000).contains(&bpp)
+                    && mem.is_readable(bpp, BTL_POKE_SIZE as u32)
+                {
+                    let mut buf = [0u8; BTL_POKE_SIZE];
+                    mem.read_bytes(bpp, &mut buf);
+                    parse_btlpoke_slice(&buf)
+                } else {
+                    None
                 }
-            }
-            if player_battler.is_none() && !party.is_empty() {
-                let mut scan_addr = 0x081F_B180u32;
-                while scan_addr <= 0x081F_B480 {
-                    if let Some(ptr) = read_u32(mem, scan_addr) {
-                        if (0x0800_0000..0x1000_0000).contains(&ptr)
+            });
+            let mut candidates: Vec<(LivePlayerBattler, u8, bool)> = Vec::new();
+            if direct_hook_btl.is_none() {
+                let mut seen_ptrs: Vec<u32> = Vec::with_capacity(16);
+                for ptr_addr in [
+                    BATTLE_PLAYER_PTR_ADDR,
+                    addr_with_delta(BATTLE_PLAYER_PTR_ADDR, delta),
+                ] {
+                    if let Some(ptr) = read_u32(mem, ptr_addr) {
+                        if (0x0010_0000..0x4000_0000).contains(&ptr)
+                            && !seen_ptrs.contains(&ptr)
                             && mem.is_readable(ptr, BTL_POKE_SIZE as u32)
                         {
+                            seen_ptrs.push(ptr);
                             let mut buf = [0u8; BTL_POKE_SIZE];
                             mem.read_bytes(ptr, &mut buf);
                             if let Some(pb) = parse_btlpoke_slice(&buf) {
-                                if party.iter().any(|m| !m.is_egg && m.species == pb.species) {
-                                    player_battler = Some(pb);
-                                    break;
-                                }
+                                candidates.push((pb, buf[0x19], true));
+                            }
+                        }
+                    }
+                }
+                let mut scan_addr = 0x081F_B180u32;
+                while scan_addr <= 0x081F_B480 {
+                    if let Some(ptr) = read_u32(mem, scan_addr) {
+                        if (0x0010_0000..0x4000_0000).contains(&ptr)
+                            && !seen_ptrs.contains(&ptr)
+                            && mem.is_readable(ptr, BTL_POKE_SIZE as u32)
+                        {
+                            seen_ptrs.push(ptr);
+                            let mut buf = [0u8; BTL_POKE_SIZE];
+                            mem.read_bytes(ptr, &mut buf);
+                            if let Some(pb) = parse_btlpoke_slice(&buf) {
+                                candidates.push((pb, buf[0x19], false));
                             }
                         }
                     }
                     scan_addr = scan_addr.wrapping_add(4);
                 }
             }
-            if player_battler.is_none() {
-                player_battler = synthesize_player_battler_from_party(&party);
-            }
+            player_battler = select_best_player_battler(direct_hook_btl, &candidates, &party);
 
             for enemy_addr in [
                 BATTLE_ENEMY_BASE_ADDR,
@@ -3694,6 +3769,88 @@ mod tests {
         assert_eq!(btl.moves.len(), 4);
         assert_eq!(btl.moves[0].id, 52);
         assert_eq!(btl.moves[0].pp_max, 0);
+    }
+
+    #[test]
+    fn select_best_player_battler_rejects_enemy_with_shared_party_species() {
+        let mk = |slot: usize, species: u16, hp: u16, hp_max: u16, moves: [u16; 4]| PartyMonSummary {
+            slot,
+            species,
+            form: 0,
+            gender: 0,
+            friendship: 70,
+            affection: 0,
+            fullness: 0,
+            enjoyment: 0,
+            tid: 12345,
+            ot_name: "Steve".to_owned(),
+            ribbon_count: 0,
+            nickname: format!("Mon{slot}"),
+            level: 7,
+            exp: 300,
+            hp,
+            hp_max,
+            held_item: 0,
+            ability: 67,
+            nature: 0,
+            moves,
+            ivs: [15; 6],
+            evs: [0; 6],
+            is_shiny: false,
+            is_egg: false,
+            egg_cycles: 0,
+            egg_steps: 0,
+            egg_steps_flame: 0,
+        };
+        // Player lead Froakie (#656) + benched Scatterbug (#664) in slot 3 (index 2)
+        let party = vec![
+            mk(1, 656, 8, 24, [1, 45, 145, 98]),
+            mk(2, 661, 20, 20, [33, 45, 64, 0]),
+            mk(3, 664, 18, 18, [33, 81, 0, 0]),
+        ];
+        // Enemy Wild Scatterbug Lv.3 (orig_slot=0) appears first in fallback scan!
+        let enemy_scatterbug = LivePlayerBattler {
+            species: 664,
+            hp: 15,
+            hp_max: 15,
+            moves: vec![
+                LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
+                LiveBattleMove { id: 81, pp: 40, pp_max: 40 },
+            ],
+        };
+        let bench_scatterbug = LivePlayerBattler {
+            species: 664,
+            hp: 18,
+            hp_max: 18,
+            moves: vec![
+                LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
+                LiveBattleMove { id: 81, pp: 40, pp_max: 40 },
+            ],
+        };
+        let lead_froakie = LivePlayerBattler {
+            species: 656,
+            hp: 8,
+            hp_max: 24,
+            moves: vec![
+                LiveBattleMove { id: 1, pp: 35, pp_max: 35 },
+                LiveBattleMove { id: 45, pp: 40, pp_max: 40 },
+                LiveBattleMove { id: 145, pp: 30, pp_max: 30 },
+                LiveBattleMove { id: 98, pp: 30, pp_max: 30 },
+            ],
+        };
+        let candidates = vec![
+            (enemy_scatterbug, 0u8, true),
+            (bench_scatterbug.clone(), 2u8, false),
+            (lead_froakie.clone(), 0u8, false),
+        ];
+        // Fallback selects lead Froakie (never wild Scatterbug or bench Scatterbug)
+        let selected = select_best_player_battler(None, &candidates, &party).unwrap();
+        assert_eq!(selected, lead_froakie);
+
+        // When BattleHook provides authoritative active BtlPoke* (e.g. switched to Scatterbug), it wins
+        let switched = select_best_player_battler(Some(bench_scatterbug.clone()), &candidates, &party)
+            .unwrap();
+        assert_eq!(switched, bench_scatterbug);
     }
 
     #[test]

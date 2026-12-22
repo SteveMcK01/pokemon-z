@@ -44,6 +44,11 @@ final class PokeZConfig {
     static final String[] WILD_DENSITY_NAMES = {
         "1 (Sparse)", "2 (Light)", "3 (Balanced)", "4 (Standard)", "5 (Lively)", "6 (Dense)"
     };
+    static final String[] EXP_SHARE_MODE_NAMES = {
+        "Vanilla (Key Item)",
+        "Always On (Modern)",
+        "Always Off (Classic)"
+    };
     static final String[] SKATEBOARD_BOARD_COLOR_NAMES = {
         "Crimson Red", "Cobalt Blue", "Forest Green", "Golden Yellow", "Royal Purple",
         "Blaze Orange", "Sakura Pink", "Ice Cyan", "Natural Maple", "Stealth Black"
@@ -79,6 +84,7 @@ final class PokeZConfig {
     boolean noRandomEncounters = false;
     boolean alwaysBiteFishing = true;
     boolean hardLevelCap = false;
+    int expShareMode = 0; // 0=Vanilla, 1=Always On (Modern), 2=Always Off (Classic)
     int repelMode = 1; // 0..2
     boolean hmFreedom = true;
     boolean flyAnywhere = true;
@@ -107,6 +113,7 @@ final class PokeZConfig {
         oneScreenSubStyle = Math.max(0, Math.min(2, oneScreenSubStyle));
         clockOverride = Math.max(0, Math.min(5, clockOverride));
         shinyOddsMode = Math.max(0, Math.min(6, shinyOddsMode));
+        expShareMode = Math.max(0, Math.min(2, expShareMode));
         repelMode = Math.max(0, Math.min(2, repelMode));
         skateboardBoardColor = Math.max(0, Math.min(9, skateboardBoardColor));
         skateboardWheelColor = Math.max(0, Math.min(9, skateboardWheelColor));
@@ -149,6 +156,7 @@ final class PokeZConfig {
             cfg.noRandomEncounters = obj.optBoolean("no_random_encounters", cfg.noRandomEncounters);
             cfg.alwaysBiteFishing = obj.optBoolean("always_bite_fishing", cfg.alwaysBiteFishing);
             cfg.hardLevelCap = obj.optBoolean("hard_level_cap", cfg.hardLevelCap);
+            cfg.expShareMode = obj.optInt("exp_share_mode", cfg.expShareMode);
             cfg.repelMode = obj.optInt("repel_mode", cfg.repelMode);
             cfg.hmFreedom = obj.optBoolean("hm_freedom", cfg.hmFreedom);
             cfg.flyAnywhere = obj.optBoolean("fly_anywhere", cfg.flyAnywhere);
@@ -197,6 +205,7 @@ final class PokeZConfig {
             obj.put("no_random_encounters", noRandomEncounters);
             obj.put("always_bite_fishing", alwaysBiteFishing);
             obj.put("hard_level_cap", hardLevelCap);
+            obj.put("exp_share_mode", expShareMode);
             obj.put("repel_mode", repelMode);
             obj.put("hm_freedom", hmFreedom);
             obj.put("fly_anywhere", flyAnywhere);
@@ -446,8 +455,29 @@ final class PokeZConfig {
         levelCapCheck.setMinHeight(p.dp(46));
         content.addView(levelCapCheck);
 
+        TextView expShareLabel = new TextView(activity);
+        expShareLabel.setText("Modern Exp. Share (live)");
+        expShareLabel.setTextSize(14);
+        expShareLabel.setTextColor(p.ink);
+        expShareLabel.setPadding(0, p.dp(4), 0, p.dp(2));
+        content.addView(expShareLabel);
+
+        Spinner expShareSpinner = new Spinner(activity);
+        ArrayAdapter<String> expShareAdapter = new ArrayAdapter<String>(
+                activity, android.R.layout.simple_spinner_dropdown_item, EXP_SHARE_MODE_NAMES) {
+            @Override
+            public View getView(int pos, View conv, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(pos, conv, parent);
+                tv.setTextColor(p.ink);
+                return tv;
+            }
+        };
+        expShareSpinner.setAdapter(expShareAdapter);
+        expShareSpinner.setSelection(Math.max(0, Math.min(2, cfg.expShareMode)));
+        content.addView(expShareSpinner);
+
         CheckBox noEncCheck = new CheckBox(activity);
-        noEncCheck.setText("No Random Encounters (grass/cave/surf, live)");
+        noEncCheck.setText("No Random Encounters (invisible only; 3D wilds still battle)");
         noEncCheck.setTextColor(p.ink);
         noEncCheck.setChecked(cfg.noRandomEncounters);
         noEncCheck.setMinHeight(p.dp(46));
@@ -609,6 +639,7 @@ final class PokeZConfig {
                     cfg.overworldWilds = wildsCheck.isChecked();
                     cfg.overworldWildDensity = Math.max(1, Math.min(6, wildDensitySpinner.getSelectedItemPosition() + 1));
                     cfg.hardLevelCap = levelCapCheck.isChecked();
+                    cfg.expShareMode = Math.max(0, Math.min(2, expShareSpinner.getSelectedItemPosition()));
                     cfg.noRandomEncounters = noEncCheck.isChecked();
                     cfg.disableShinyLock = shinyLockCheck.isChecked();
                     cfg.shinyOddsMode = Math.max(0, Math.min(6, shinySpinner.getSelectedItemPosition()));

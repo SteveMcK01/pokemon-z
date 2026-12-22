@@ -249,7 +249,10 @@ fn pick_best_foliage_texture(
         if lower == priority_names[idx] {
             score += 80;
         }
-        if lower.ends_with("_side") {
+        if lower.ends_with("_s") || lower.ends_with("_side") {
+            if lower.ends_with("_s") {
+                continue;
+            }
             score -= 20;
         }
         if best.is_none_or(|(bs, _)| score > bs) {
@@ -263,16 +266,13 @@ pub fn select_area_grass_and_flower_textures(
     textures: &HashMap<String, Scene3DTexture>,
 ) -> (Option<Scene3DTexture>, Option<Scene3DTexture>) {
     const GRASS_KEYS: &[&str] = &[
+        "enhana",
+        "su_hana01",
+        "au_hana01",
+        "wi_hana01",
         "tex_enkusa",
-        "eckusa",
-        "com_kusa",
-        "kusa01",
-        "kusa02",
-        "grass2",
-        "grass3",
-        "kusa",
     ];
-    const FLOWER_KEYS: &[&str] = &["enhana", "ohanas2", "ohana02", "ohana", "hati_hana"];
+    const FLOWER_KEYS: &[&str] = &["enhana", "su_hana01", "au_hana01", "wi_hana01"];
     (
         pick_best_foliage_texture(textures, GRASS_KEYS),
         pick_best_foliage_texture(textures, FLOWER_KEYS),

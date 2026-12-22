@@ -6,7 +6,9 @@
 //! Odds Multiplier, triggers battles cleanly on physical contact, and emits `WildEncounterCommand`
 //! to `PokeZPatcher` (`DllField.cro` / `.text` + live `ZO` table sync).
 
-use crate::pokexy_anim::PokemonAnimator;
+use crate::garc::GarcIndex;
+use crate::pokexy_anim::{NativeGrassAnimator, PokemonAnimator};
+use crate::pokexy_bch::decompress_lz11;
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{self, DexZoneSlot};
 use crate::pokexy_live::SituationPose;
@@ -14,13 +16,13 @@ use crate::pokexy_map;
 use crate::pokexy_models::PokemonModelLibrary;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
+use zakuro_fs::Title;
 use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel, Scene3DSubMesh, Scene3DTexture};
 
 const TILE_SIZE: f32 = 18.0;
 const TILE_HALF: f32 = 9.0;
-const GRASS_SWAY_DURATION_SECS: f32 = 0.65;
+const GRASS_FRAME_STEP: f32 = 0.75;
 const MAX_DISTURBED_GRASS_TILES: usize = 12;
-const GRASS_FRAME_DT_SECS: f32 = 1.0 / 60.0;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
 const CONTACT_TRIGGER_DIST: f32 = 19.0;
@@ -222,6 +224,7 @@ struct ActiveWild {
     offscreen_frames: u32,
     lifetime_frames: u32,
     hop_phase: f32,
+    last_grass_tile: Option<(i32, i32)>,
     model: Arc<Scene3DModel>,
     animator: Option<PokemonAnimator>,
 }
@@ -289,19 +292,71 @@ impl WildDataProvider for LiveWildProvider<'_> {
     }
 }
 
+/// Native encounter-grass disturbance models and 30-frame skeletal animations loaded from `a/2/3/0`.
+pub struct NativeGrassLibrary {
+    variants: [Option<NativeGrassAnimator>; 5],
+}
+
+impl NativeGrassLibrary {
+    pub fn load_from_title(title: &Title) -> Option<Self> {
+        let garc = title.romfs_file_slice("a/2/3/0")?;
+        let idx = GarcIndex::parse(garc).ok()?;
+        let entry0 = idx.entry_slice(garc, 0)?;
+        let dec = if entry0.first() == Some(&0x11) {
+            decompress_lz11(entry0, 2 * 1024 * 1024)?
+        } else {
+            entry0.to_vec()
+        };
+        let subs = pokexy_map::unpack_mini(&dec, *b"TM")?;
+        // Variant pairs `(model_sub, anim_sub)` for tile classes 3..=7:
+        // 3: Tall Grass (sub 7/8), 4: Very Tall Grass (sub 23/24),
+        // 5: Yellow Flowers (sub 11/12), 6: Purple Flowers (sub 15/16), 7: Red Flowers (sub 19/20).
+        const PAIRS: [(usize, usize); 5] = [(7, 8), (23, 24), (11, 12), (15, 16), (19, 20)];
+        let variants = PAIRS.map(|(m_idx, a_idx)| {
+            let mb = subs.get(m_idx)?;
+            let ab = subs.get(a_idx)?;
+            NativeGrassAnimator::from_bch(mb, ab)
+        });
+        variants.iter().any(Option::is_some).then_some(Self { variants })
+    }
+
+    pub fn variant_index_for_tile(tile_class: u8) -> usize {
+        match tile_class {
+            4 => 1,
+            5 => 2,
+            6 => 3,
+            7 => 4,
+            _ => 0,
+        }
+    }
+
+    pub fn eval_for_tile(
+        &mut self,
+        tile_class: u8,
+        frame: f32,
+        seasonal_enhana: Option<&Scene3DTexture>,
+    ) -> Option<Arc<Scene3DModel>> {
+        let idx = Self::variant_index_for_tile(tile_class);
+        let var = self.variants.get_mut(idx)?.as_mut()?;
+        let swap = if idx == 1 { None } else { seasonal_enhana };
+        Some(var.eval_at_frame(frame, swap))
+    }
+
+    pub fn max_frames_for_tile(&self, tile_class: u8) -> Option<f32> {
+        let idx = Self::variant_index_for_tile(tile_class);
+        self.variants.get(idx)?.as_ref().map(|v| v.frames_count())
+    }
+}
+
 struct ActiveGrassDisturbance {
     tx: i32,
     tz: i32,
     tile_wx: f32,
     tile_wy: f32,
     tile_wz: f32,
-    is_flower: bool,
-    actor_wx: f32,
-    actor_wz: f32,
-    idle_secs: f32,
-    phase_secs: f32,
-    intensity: f32,
-    touched_this_frame: bool,
+    tile_class: u8,
+    anim_frame: f32,
+    max_frames: f32,
 }
 
 fn fallback_grass_blade_texture() -> Scene3DTexture {
@@ -311,16 +366,15 @@ fn fallback_grass_blade_texture() -> Scene3DTexture {
             let w = 32usize;
             let h = 32usize;
             let mut texels = vec![[0u8, 0, 0, 0]; w * h];
-            // 5 tapered curved grass blades anchored at bottom row (y = 31) rising toward top (y = 2)
             let blades: [(f32, f32, f32, [u8; 3]); 5] = [
-                (6.0, -3.5, 4.0, [48, 102, 38]),
-                (11.0, -1.5, 2.0, [64, 128, 46]),
-                (16.0, 0.5, 1.0, [78, 145, 54]),
-                (21.0, 2.0, 3.0, [60, 120, 44]),
-                (26.0, 3.8, 5.0, [44, 96, 35]),
+                (6.0, -3.5, 4.0, [74, 176, 44]),
+                (11.0, -1.5, 2.0, [88, 195, 52]),
+                (16.0, 0.5, 1.0, [104, 212, 62]),
+                (21.0, 2.0, 3.0, [86, 192, 50]),
+                (26.0, 3.8, 5.0, [70, 168, 42]),
             ];
             for y in 0..h {
-                let fy = (h - 1 - y) as f32 / (h - 1) as f32; // 0 at bottom, 1 at top
+                let fy = (h - 1 - y) as f32 / (h - 1) as f32;
                 for x in 0..w {
                     let fx = x as f32 + 0.5;
                     for &(bx, curve, top_y, base_rgb) in &blades {
@@ -332,7 +386,7 @@ fn fallback_grass_blade_texture() -> Scene3DTexture {
                         let cx = bx + curve * (t * t);
                         let half_w = 2.6 * (1.0 - t * 0.85);
                         if (fx - cx).abs() <= half_w {
-                            let tip_shade = 0.78 + 0.22 * t;
+                            let tip_shade = 0.84 + 0.16 * t;
                             let r = (base_rgb[0] as f32 * tip_shade).min(255.0) as u8;
                             let g = (base_rgb[1] as f32 * tip_shade).min(255.0) as u8;
                             let b = (base_rgb[2] as f32 * tip_shade).min(255.0) as u8;
@@ -350,12 +404,13 @@ fn fallback_grass_blade_texture() -> Scene3DTexture {
         .clone()
 }
 
-fn build_disturbed_grass_instance(
+fn build_fallback_disturbed_grass_instance(
     d: &ActiveGrassDisturbance,
     grass_tex: Option<&Scene3DTexture>,
     flower_tex: Option<&Scene3DTexture>,
 ) -> Scene3DInstance {
-    let chosen_tex = if d.is_flower {
+    let is_flower = matches!(d.tile_class, 5..=7);
+    let chosen_tex = if is_flower {
         flower_tex
             .or(grass_tex)
             .cloned()
@@ -366,7 +421,7 @@ fn build_disturbed_grass_instance(
             .unwrap_or_else(fallback_grass_blade_texture)
     };
 
-    let blade_h = if d.is_flower { 9.0f32 } else { 10.5f32 };
+    let blade_h = if is_flower { 9.0f32 } else { 10.5f32 };
     let half_w = 4.2f32;
     let offsets = [
         [-4.2f32, -4.2f32],
@@ -381,28 +436,15 @@ fn build_disturbed_grass_instance(
     let mut uvs = Vec::with_capacity(4 * 2 * 6);
     let mut indices = Vec::with_capacity(4 * 2 * 24);
 
+    let t = (d.anim_frame / d.max_frames.max(1.0)).clamp(0.0, 1.0);
+    let damp = (1.0 - t) * (t * std::f32::consts::PI * 3.0).sin();
+
     for (tuft_i, [ox, oz]) in offsets.iter().enumerate() {
-        let tuft_wx = d.tile_wx + *ox;
-        let tuft_wz = d.tile_wz + *oz;
-        let dx = tuft_wx - d.actor_wx;
-        let dz = tuft_wz - d.actor_wz;
-        let dist = (dx * dx + dz * dz).sqrt();
-        let (dir_x, dir_z) = if dist > 0.25 {
-            (dx / dist, dz / dist)
-        } else {
-            let a = (tuft_i as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
-            (a.cos(), a.sin())
-        };
-        let prox = (1.0 - dist / 12.5).clamp(0.18, 1.0);
-        let bend = if d.idle_secs < 0.05 {
-            0.58 * prox * d.intensity + 0.08 * (d.phase_secs * 14.0 + tuft_i as f32 * 1.4).sin()
-        } else {
-            let t = d.idle_secs - 0.05;
-            0.52 * prox * (-5.2 * t).exp() * (18.5 * t).cos()
-        };
-        let bend_clamped = bend.clamp(-0.78, 0.85);
-        let sin_b = bend_clamped.sin();
-        let drop_1mcos = 1.0 - bend_clamped.cos();
+        let a = (tuft_i as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
+        let (dir_x, dir_z) = (a.cos(), a.sin());
+        let bend = (0.55 * damp).clamp(-0.78, 0.85);
+        let sin_b = bend.sin();
+        let drop_1mcos = 1.0 - bend.cos();
 
         let mid_dx = dir_x * (blade_h * 0.22 * sin_b);
         let mid_dz = dir_z * (blade_h * 0.22 * sin_b);
@@ -417,23 +459,16 @@ fn build_disturbed_grass_instance(
             let rz = ang.sin() * half_w;
             let base = positions.len() as u32;
 
-            // Bottom edge (flush on ground y=0.0)
             positions.push([ox - rx, 0.0, oz - rz]);
             positions.push([ox + rx, 0.0, oz + rz]);
-            // Middle segment
             positions.push([ox - rx + mid_dx, mid_y, oz - rz + mid_dz]);
             positions.push([ox + rx + mid_dx, mid_y, oz + rz + mid_dz]);
-            // Top tip segment
             positions.push([ox - rx + top_dx, top_y, oz - rz + top_dz]);
             positions.push([ox + rx + top_dx, top_y, oz + rz + top_dz]);
 
-            // Base vertices darker (shorter NdotL with sun [0.35,0.85,0.40]) for subtle ground AO
-            normals.push([0.0, 0.22, -0.45]);
-            normals.push([0.0, 0.22, -0.45]);
-            normals.push([0.15, 0.85, 0.15]);
-            normals.push([0.15, 0.85, 0.15]);
-            normals.push([0.35, 0.90, 0.35]);
-            normals.push([0.35, 0.90, 0.35]);
+            for _ in 0..6 {
+                normals.push([0.0, 0.95, 0.15]);
+            }
 
             uvs.push([0.0, 1.0]);
             uvs.push([1.0, 1.0]);
@@ -442,7 +477,6 @@ fn build_disturbed_grass_instance(
             uvs.push([0.0, 0.0]);
             uvs.push([1.0, 0.0]);
 
-            // Double-sided lower & upper quads
             indices.extend_from_slice(&[
                 base, base + 1, base + 3,
                 base, base + 3, base + 2,
@@ -478,7 +512,7 @@ fn build_disturbed_grass_instance(
 
     Scene3DInstance {
         model,
-        world_pos: [d.tile_wx, d.tile_wy, d.tile_wz],
+        world_pos: [d.tile_wx, d.tile_wy + 0.05, d.tile_wz],
         yaw_rad: 0.0,
         scale: 1.0,
         bob_y: 0.0,
@@ -490,6 +524,7 @@ fn build_disturbed_grass_instance(
 pub struct WildOverworldController {
     wilds: Vec<ActiveWild>,
     disturbed_grass: Vec<ActiveGrassDisturbance>,
+    grass_lib: Option<NativeGrassLibrary>,
     active_zone: i32,
     ground_ref_y: f32,
     has_ground_ref: bool,
@@ -524,6 +559,7 @@ impl WildOverworldController {
         Self {
             wilds: Vec::with_capacity(6),
             disturbed_grass: Vec::with_capacity(MAX_DISTURBED_GRASS_TILES),
+            grass_lib: None,
             active_zone: -1,
             ground_ref_y: 0.0,
             has_ground_ref: false,
@@ -546,6 +582,10 @@ impl WildOverworldController {
             cached_has_explicit: false,
             hook_label: "Init",
         }
+    }
+
+    pub fn attach_title(&mut self, title: &Title) {
+        self.grass_lib = NativeGrassLibrary::load_from_title(title);
     }
 
     pub fn clear(&mut self) {
@@ -783,10 +823,7 @@ impl WildOverworldController {
         }
 
         // 2. Update roaming kinematics, Grayscale despawn rules, staggered 20 Hz skinning,
-        // and tall-grass disturbance events
-        for d in &mut self.disturbed_grass {
-            d.touched_this_frame = false;
-        }
+        // and native tall-grass disturbance events
         let tick = self.frame_tick;
         let mut i = 0usize;
         while i < self.wilds.len() {
@@ -929,47 +966,55 @@ impl WildOverworldController {
                 let (wtx, wtz) = world_to_tile(w_wx_now, w_wz_now);
                 let live_tile = provider.tile_at(wtx, wtz);
                 if matches!(live_tile, 3..=7) {
-                    let is_flower = matches!(live_tile, 5..=7);
-                    let (tile_wx, tile_wz) = tile_to_world_xz(wtx, wtz);
-                    let tile_wy = resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
-                    if let Some(existing) = self
+                    let entered_new_tile = self.wilds[i].last_grass_tile != Some((wtx, wtz));
+                    let has_active = self
                         .disturbed_grass
-                        .iter_mut()
-                        .find(|d| d.tx == wtx && d.tz == wtz)
-                    {
-                        existing.tile_wy = tile_wy;
-                        existing.is_flower = is_flower;
-                        existing.actor_wx = w_wx_now;
-                        existing.actor_wz = w_wz_now;
-                        existing.idle_secs = 0.0;
-                        existing.intensity = (existing.intensity + 0.25).min(1.0);
-                        existing.touched_this_frame = true;
-                    } else {
-                        if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
-                            if let Some((evict_idx, _)) = self
-                                .disturbed_grass
-                                .iter()
-                                .enumerate()
-                                .max_by(|(_, a), (_, b)| a.idle_secs.total_cmp(&b.idle_secs))
-                            {
-                                self.disturbed_grass.swap_remove(evict_idx);
+                        .iter()
+                        .any(|d| d.tx == wtx && d.tz == wtz);
+                    if entered_new_tile || (!has_active && self.wilds[i].is_walking) {
+                        let (tile_wx, tile_wz) = tile_to_world_xz(wtx, wtz);
+                        let tile_wy =
+                            resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
+                        let max_frames = self
+                            .grass_lib
+                            .as_ref()
+                            .and_then(|lib| lib.max_frames_for_tile(live_tile))
+                            .unwrap_or(30.0);
+                        if let Some(existing) = self
+                            .disturbed_grass
+                            .iter_mut()
+                            .find(|d| d.tx == wtx && d.tz == wtz)
+                        {
+                            existing.tile_wy = tile_wy;
+                            existing.tile_class = live_tile;
+                            existing.anim_frame = 0.0;
+                            existing.max_frames = max_frames;
+                        } else {
+                            if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
+                                if let Some((evict_idx, _)) = self
+                                    .disturbed_grass
+                                    .iter()
+                                    .enumerate()
+                                    .max_by(|(_, a), (_, b)| a.anim_frame.total_cmp(&b.anim_frame))
+                                {
+                                    self.disturbed_grass.swap_remove(evict_idx);
+                                }
                             }
+                            self.disturbed_grass.push(ActiveGrassDisturbance {
+                                tx: wtx,
+                                tz: wtz,
+                                tile_wx,
+                                tile_wy,
+                                tile_wz,
+                                tile_class: live_tile,
+                                anim_frame: 0.0,
+                                max_frames,
+                            });
                         }
-                        self.disturbed_grass.push(ActiveGrassDisturbance {
-                            tx: wtx,
-                            tz: wtz,
-                            tile_wx,
-                            tile_wy,
-                            tile_wz,
-                            is_flower,
-                            actor_wx: w_wx_now,
-                            actor_wz: w_wz_now,
-                            idle_secs: 0.0,
-                            phase_secs: (wtx.wrapping_mul(31) ^ wtz.wrapping_mul(17)) as f32 * 0.1,
-                            intensity: 0.45,
-                            touched_this_frame: true,
-                        });
                     }
+                    self.wilds[i].last_grass_tile = Some((wtx, wtz));
+                } else {
+                    self.wilds[i].last_grass_tile = None;
                 }
             }
 
@@ -977,21 +1022,15 @@ impl WildOverworldController {
         }
 
         for d in &mut self.disturbed_grass {
-            d.phase_secs += GRASS_FRAME_DT_SECS;
-            if !d.touched_this_frame {
-                d.idle_secs += GRASS_FRAME_DT_SECS;
-                d.intensity = (d.intensity - 0.035).max(0.0);
-            }
+            d.anim_frame += GRASS_FRAME_STEP;
         }
         self.disturbed_grass
-            .retain(|d| d.idle_secs < GRASS_SWAY_DURATION_SECS);
+            .retain(|d| d.anim_frame < d.max_frames);
 
         // 3. Evaluate physical-contact & predictive-approach wild battle initiation
-        let default_cmd = if cfg.no_random_encounters {
-            WildEncounterCommand::Vanilla
-        } else {
-            WildEncounterCommand::Suppress
-        };
+        // Invisible random encounters are suppressed; 3D overworld wild Pokémon still engage on contact
+        // even when `cfg.no_random_encounters` is enabled.
+        let default_cmd = WildEncounterCommand::Suppress;
 
         let (vel_x, vel_z, speed) = match self.prev_player_pos {
             Some(prev) => {
@@ -1031,7 +1070,7 @@ impl WildOverworldController {
         };
 
         let mut cmd = default_cmd;
-        if !cfg.no_random_encounters && self.post_battle_cooldown == 0 {
+        if self.post_battle_cooldown == 0 {
             if self.pending_trigger.is_some() {
                 let matched_idx = self
                     .engaged_id
@@ -1163,11 +1202,25 @@ impl WildOverworldController {
         if !self.disturbed_grass.is_empty() {
             let (grass_tex, flower_tex) = pokexy_map::live_grass_textures();
             for d in &self.disturbed_grass {
-                instances.push(build_disturbed_grass_instance(
-                    d,
-                    grass_tex.as_ref(),
-                    flower_tex.as_ref(),
-                ));
+                if let Some(model) = self.grass_lib.as_mut().and_then(|lib| {
+                    lib.eval_for_tile(d.tile_class, d.anim_frame, grass_tex.as_ref())
+                }) {
+                    instances.push(Scene3DInstance {
+                        model,
+                        world_pos: [d.tile_wx, d.tile_wy + 0.05, d.tile_wz],
+                        yaw_rad: 0.0,
+                        scale: 1.0,
+                        bob_y: 0.0,
+                        tilt_rad: 0.0,
+                        shadow_radius: 0.0,
+                    });
+                } else {
+                    instances.push(build_fallback_disturbed_grass_instance(
+                        d,
+                        grass_tex.as_ref(),
+                        flower_tex.as_ref(),
+                    ));
+                }
             }
         }
         for w in &self.wilds {
@@ -1359,6 +1412,7 @@ impl WildOverworldController {
                 offscreen_frames: 0,
                 lifetime_frames,
                 hop_phase: (id as f32) * 0.9,
+                last_grass_tile: None,
                 model,
                 animator,
             },
@@ -2307,6 +2361,88 @@ mod tests {
             assert!(
                 rendered_xz <= 21.0,
                 "species #{species} rendered XZ span {rendered_xz:.2} exceeded 21.0 world units"
+            );
+        }
+    }
+
+    #[test]
+    fn no_random_encounters_keeps_overworld_wild_contact_triggers_active() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 1;
+        cfg.no_random_encounters = true;
+
+        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        for _ in 0..45 {
+            let (_insts, cmd, _, _) =
+                ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+            assert_eq!(cmd, WildEncounterCommand::Suppress);
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+
+        let w_pos = ctrl.wilds[0].world_pos;
+        let contact_pose = SituationPose {
+            world_x: w_pos[0] + 8.0,
+            world_z: w_pos[2],
+            ..pose
+        };
+        let (_insts, cmd_hit, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(contact_pose), &cfg, false, None, "CRO+RAM");
+        assert!(matches!(cmd_hit, WildEncounterCommand::Trigger { species: 653, .. }));
+    }
+
+    #[test]
+    fn real_rom_loads_all_five_native_grass_swing_models_and_animates_vertices() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = Title::load(rom_path).expect("load Pokemon X");
+        let mut lib = NativeGrassLibrary::load_from_title(&title).expect("a/2/3/0 native grass");
+        for tile_class in 3u8..=7u8 {
+            let max_f = lib
+                .max_frames_for_tile(tile_class)
+                .unwrap_or_else(|| panic!("missing max_frames for tile {tile_class}"));
+            assert!(
+                (max_f - 30.0).abs() < 1.0,
+                "tile {tile_class} expected 30-frame clip, got {max_f}"
+            );
+            let m0 = lib
+                .eval_for_tile(tile_class, 0.0, None)
+                .unwrap_or_else(|| panic!("missing frame 0 for tile {tile_class}"));
+            let m3 = lib
+                .eval_for_tile(tile_class, 3.0, None)
+                .unwrap_or_else(|| panic!("missing frame 3 for tile {tile_class}"));
+            assert!(!m0.submeshes.is_empty());
+            let (max_h, max_r) = if tile_class == 4 {
+                (65.0f32, 25.0f32)
+            } else {
+                (38.0f32, 20.0f32)
+            };
+            assert!(
+                m0.min_y >= -2.0 && m0.height <= max_h && m0.max_radius <= max_r,
+                "tile {tile_class} unexpected bounds min_y={} h={} r={}",
+                m0.min_y,
+                m0.height,
+                m0.max_radius
+            );
+            assert!(
+                m0.submeshes.iter().any(|sm| sm.texture.is_some()),
+                "tile {tile_class} missing embedded texture"
+            );
+            let mut max_delta = 0.0f32;
+            for (s0, s3) in m0.submeshes.iter().zip(m3.submeshes.iter()) {
+                for (p0, p3) in s0.positions.iter().zip(s3.positions.iter()) {
+                    let dx = p3[0] - p0[0];
+                    let dy = p3[1] - p0[1];
+                    let dz = p3[2] - p0[2];
+                    max_delta = max_delta.max((dx * dx + dy * dy + dz * dz).sqrt());
+                }
+            }
+            assert!(
+                max_delta > 0.25,
+                "tile {tile_class} vertices barely moved between frame 0 and 3 (delta={max_delta})"
             );
         }
     }

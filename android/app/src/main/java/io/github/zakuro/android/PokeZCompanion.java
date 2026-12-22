@@ -1649,7 +1649,17 @@ final class PokeZCompanion {
                 8);
         qolSwitchRow(challengeCard, "Hard Badge Level Caps", "Enforce Kalos Gym Ace level caps (Live)",
                 cfg.hardLevelCap, true, v -> { cfg.hardLevelCap = v; saveQolConfig(cfg); });
-        qolSwitchRow(challengeCard, "No Random Encounters", "Disable grass, cave, and surf random battles (Live)",
+        String[] expShareShort = {"Vanilla", "Always On", "Always Off"};
+        qolPillGroup(challengeCard, "Modern Exp. Share", expShareShort, cfg.expShareMode, true, idx -> {
+            cfg.expShareMode = idx;
+            saveQolConfig(cfg);
+        });
+        TextView expHint = label(
+                "Vanilla follows the Key Item (unlocked after Gym 1) · Always On grants party-wide 100%/50% EXP from the start (Live)",
+                11f, 0xff94a3b8, false);
+        expHint.setPadding(0, 0, 0, dp(4));
+        challengeCard.addView(expHint);
+        qolSwitchRow(challengeCard, "No Random Encounters", "Disable invisible grass, cave, and surf battles (3D Overworld Pokémon still battle on contact)",
                 cfg.noRandomEncounters, true, v -> { cfg.noRandomEncounters = v; saveQolConfig(cfg); });
         qolSwitchRow(challengeCard, "Always-Bite Fishing", "Guarantee a Pokémon bite on every fishing cast (Live)",
                 cfg.alwaysBiteFishing, true, v -> { cfg.alwaysBiteFishing = v; saveQolConfig(cfg); });

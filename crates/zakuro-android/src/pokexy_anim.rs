@@ -129,6 +129,12 @@ fn read_u16(data: &[u8], off: usize) -> Option<u16> {
 }
 
 #[inline]
+fn read_i16(data: &[u8], off: usize) -> Option<i16> {
+    let b = data.get(off..off + 2)?;
+    Some(i16::from_le_bytes([b[0], b[1]]))
+}
+
+#[inline]
 fn read_u24(data: &[u8], off: usize) -> Option<u32> {
     let b = data.get(off..off + 3)?;
     Some((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16))
@@ -552,6 +558,146 @@ pub fn parse_gfl2_motion(data: &[u8]) -> Option<Gfl2Motion> {
     })
 }
 
+fn parse_bch_float_curve(bch: &[u8], main_off: usize, curve_rel: usize) -> Option<MotCurve> {
+    let co = main_off.checked_add(curve_rel)?;
+    let seg_ptr = read_u32(bch, co + 12)? as usize;
+    let seg_cnt = read_u32(bch, co + 16)?;
+    if seg_cnt == 0 {
+        return None;
+    }
+    let so = main_off.checked_add(seg_ptr)?;
+    let qflag = read_u32(bch, so + 8)?;
+    let vscale = read_f32(bch, so + 16)?;
+    let voff = read_f32(bch, so + 20)?;
+    let dptr = read_u32(bch, so + 28)? as usize;
+    let quant = (qflag >> 8) & 0xFF;
+    let kcnt = ((qflag >> 16) & 0xFFFF) as usize;
+    if kcnt == 0 || kcnt > 4096 {
+        return None;
+    }
+    let doff = main_off.checked_add(dptr)?;
+    match quant {
+        0 => {
+            // Hermite128: (f32 frame, f32 val, f32 in_slope, f32 _out_slope)
+            let mut keys = Vec::with_capacity(kcnt);
+            for ki in 0..kcnt {
+                let ko = doff + ki * 16;
+                keys.push((read_f32(bch, ko)?, read_f32(bch, ko + 4)?, read_f32(bch, ko + 8)?));
+            }
+            Some(MotCurve::Hermite(keys))
+        }
+        3 => {
+            // UnifiedHermite96: (f32 frame, f32 val, f32 slope)
+            let mut keys = Vec::with_capacity(kcnt);
+            for ki in 0..kcnt {
+                let ko = doff + ki * 12;
+                keys.push((read_f32(bch, ko)?, read_f32(bch, ko + 4)?, read_f32(bch, ko + 8)?));
+            }
+            Some(MotCurve::Hermite(keys))
+        }
+        4 => {
+            // UnifiedHermite48: (u16 frame*32, u16 val_q, i16 slope*256)
+            let mut keys = Vec::with_capacity(kcnt);
+            for ki in 0..kcnt {
+                let ko = doff + ki * 6;
+                let fq = read_u16(bch, ko)? as f32 / 32.0;
+                let vq = read_u16(bch, ko + 2)? as f32 * vscale + voff;
+                let sq = read_i16(bch, ko + 4)? as f32 / 256.0;
+                keys.push((fq, vq, sq));
+            }
+            Some(MotCurve::Hermite(keys))
+        }
+        6 => {
+            // StepLinear64: (f32 frame, f32 val)
+            let mut keys = Vec::with_capacity(kcnt);
+            for ki in 0..kcnt {
+                let ko = doff + ki * 8;
+                keys.push((read_f32(bch, ko)?, read_f32(bch, ko + 4)?));
+            }
+            Some(MotCurve::Linear(keys))
+        }
+        7 => {
+            // StepLinear32: packed u32 (frame*32 : 12, val_q : 20)
+            let mut keys = Vec::with_capacity(kcnt);
+            for ki in 0..kcnt {
+                let w = read_u32(bch, doff + ki * 4)?;
+                let fq = (w & 0xFFF) as f32 / 32.0;
+                let vq = ((w >> 12) as f32) * vscale + voff;
+                keys.push((fq, vq));
+            }
+            Some(MotCurve::Linear(keys))
+        }
+        _ => None,
+    }
+}
+
+/// Parses a `BCH\0` v0x07 `skl_anim` (`H3DAnimation`, e.g. `a/2/3/0` `grassXX_swing`) into a `Gf1Motion`.
+pub fn parse_bch_skeletal_animation(bch: &[u8]) -> Option<Gf1Motion> {
+    if bch.get(0..4) != Some(b"BCH\0") || bch.len() < 0x40 {
+        return None;
+    }
+    let main_off = read_u32(bch, 0x08)? as usize;
+    let str_off = read_u32(bch, 0x0C)? as usize;
+    let skl_ptr = read_u32(bch, main_off + 8 * 12)? as usize;
+    let skl_cnt = read_u32(bch, main_off + 8 * 12 + 4)?;
+    if skl_cnt == 0 {
+        return None;
+    }
+    let anim_ptr = read_u32(bch, main_off.checked_add(skl_ptr)?)? as usize;
+    let anim_off = main_off.checked_add(anim_ptr)?;
+    let frames_count = read_f32(bch, anim_off + 0x08)?.round().clamp(1.0, 600.0) as u16;
+    let el_ptr = read_u32(bch, anim_off + 0x0C)? as usize;
+    let el_cnt = read_u32(bch, anim_off + 0x10)? as usize;
+    if el_cnt == 0 || el_cnt > MAX_BONES {
+        return None;
+    }
+    let mut bones = Vec::with_capacity(el_cnt);
+    for ei in 0..el_cnt {
+        let e_rel = read_u32(bch, main_off.checked_add(el_ptr + ei * 4)?)? as usize;
+        let eoff = main_off.checked_add(e_rel)?;
+        let name_off = (read_u32(bch, eoff)? & 0x0FFF_FFFF) as usize;
+        let str_start = str_off.checked_add(name_off)?;
+        let str_end = bch.get(str_start..)?.iter().position(|&c| c == 0)?;
+        let name = String::from_utf8_lossy(&bch[str_start..str_start + str_end]).into_owned();
+        if read_u16(bch, eoff + 6)? != 4 {
+            continue;
+        }
+        let tflags = read_u32(bch, eoff + 8)?;
+        let mut channels: [Option<MotCurve>; 9] =
+            [None, None, None, None, None, None, None, None, None];
+        // BCH H3DAnimTransform slot order: [SX, SY, SZ, RX, RY, RZ, TX, TY, TZ]
+        for k in 0..9usize {
+            let not_exist = (tflags & (1u32 << (16 + k))) != 0;
+            if not_exist {
+                continue;
+            }
+            let is_const = (tflags & (1u32 << (6 + k))) != 0;
+            let curve = if is_const {
+                Some(MotCurve::Const(read_f32(bch, eoff + 12 + k * 4)?))
+            } else {
+                let ptr = read_u32(bch, eoff + 12 + k * 4)? as usize;
+                parse_bch_float_curve(bch, main_off, ptr)
+            };
+            let ch = match k {
+                0..=2 => k + 6,
+                3..=5 => k,
+                _ => k - 6,
+            };
+            channels[ch] = curve;
+        }
+        bones.push(Gf1BoneTrack {
+            name,
+            is_world_space: false,
+            channels,
+        });
+    }
+    (!bones.is_empty()).then_some(Gf1Motion {
+        slot: 1,
+        frames_count,
+        bones,
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BonePose {
     trans: [f32; 3],
@@ -892,16 +1038,18 @@ fn pick_cheer_clip<'a>(pack: &'a Gf1MotionPack, exclude_slot: Option<u16>) -> Op
 }
 
 impl PokemonAnimator {
-    /// Builds a ready-to-step skeletal animator from a skinned BCH model, resolved textures,
-    /// XY `PB`/`PK` packs, and optional BYOD Sun/Moon `GFL2` Idle/Walk/Run motions.
-    pub fn build(
+    #[allow(clippy::too_many_arguments)]
+    fn build_from_clips(
         skinned: &ExtractedBchSkinnedModel,
         mesh_textures: &[Option<Scene3DTexture>],
         mesh_alpha: &[bool],
         mesh_masks: &[Option<Scene3DTexture>],
-        pb_pack: Option<&Gf1MotionPack>,
-        pk_pack: Option<&Gf1MotionPack>,
-        sm_clips: Option<&SmMotionSet>,
+        idle_clip: Option<ResolvedMotion>,
+        sm_walk_clip: Option<ResolvedMotion>,
+        sm_run_clip: Option<ResolvedMotion>,
+        cheer_clip: Option<ResolvedMotion>,
+        clip_count: usize,
+        sm_pm_id: u16,
     ) -> Option<Self> {
         let mut bone_metas = Vec::with_capacity(skinned.bones.len());
         let mut rest_eulers = Vec::with_capacity(skinned.bones.len());
@@ -1030,66 +1178,12 @@ impl PokemonAnimator {
             return None;
         }
 
-        let mut idle_slot_picked: Option<u16> = None;
-        let idle_raw = pb_pack
-            .and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty()))
-            .inspect(|m| {
-                if pb_pack.is_some() {
-                    idle_slot_picked = Some(m.slot);
-                }
-            })
-            .or_else(|| pk_pack.and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty())));
-
-        let cheer_raw = pk_pack
-            .and_then(pick_amie_cheer)
-            .or_else(|| pb_pack.and_then(|p| pick_cheer_clip(p, idle_slot_picked)));
-
-        let has_bones = !skinned.bones.is_empty();
-        let sm_walk_clip = sm_clips
-            .and_then(|s| s.walk.as_ref())
-            .filter(|_| has_bones)
-            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true))
-            .filter(|rm| rm.track_count() >= 2);
-        let sm_run_clip = sm_clips
-            .and_then(|s| s.run.as_ref())
-            .filter(|_| has_bones)
-            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true))
-            .filter(|rm| rm.track_count() >= 2);
         let has_sm_walk = sm_walk_clip.is_some() || sm_run_clip.is_some();
-
-        let sm_idle_clip = sm_clips
-            .and_then(|s| s.idle.as_ref())
-            .filter(|_| has_bones && has_sm_walk)
-            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, false))
-            .filter(|rm| rm.track_count() >= 2);
-
-        let sm_pm_id = if has_sm_walk {
-            sm_clips.map_or(0, |s| s.matched_pm_id)
-        } else {
-            0
-        };
         let sm_walk_tracks = sm_walk_clip.as_ref().map_or(0, ResolvedMotion::track_count);
         let sm_walk_frames = sm_walk_clip
             .as_ref()
             .map_or(0, |c| c.frames_count.round() as u32);
         let sm_run_tracks = sm_run_clip.as_ref().map_or(0, ResolvedMotion::track_count);
-
-        let idle_clip = sm_idle_clip.or_else(|| {
-            idle_raw
-                .filter(|_| has_bones)
-                .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones))
-        });
-        let cheer_clip = cheer_raw
-            .filter(|_| has_bones)
-            .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones));
-
-        let mut clip_count = 0usize;
-        if let Some(p) = pb_pack {
-            clip_count += p.motions.len();
-        }
-        if let Some(p) = pk_pack {
-            clip_count += p.motions.len();
-        }
 
         let working_model = Scene3DModel {
             submeshes,
@@ -1136,7 +1230,6 @@ impl PokemonAnimator {
             last_snapshot,
         };
 
-        // Evaluate initial frame (idle frame 0 or rest pose) and capture grounded bounding box once
         anim.skin_current_pose();
         let (min_y, max_y, max_r) = compute_bounds(&anim.working_model.submeshes);
         anim.working_model.min_y = min_y;
@@ -1145,6 +1238,95 @@ impl PokemonAnimator {
         anim.last_snapshot = Arc::new(anim.working_model.clone());
 
         Some(anim)
+    }
+
+    pub fn build(
+        skinned: &ExtractedBchSkinnedModel,
+        mesh_textures: &[Option<Scene3DTexture>],
+        mesh_alpha: &[bool],
+        mesh_masks: &[Option<Scene3DTexture>],
+        pb_pack: Option<&Gf1MotionPack>,
+        pk_pack: Option<&Gf1MotionPack>,
+        sm_clips: Option<&SmMotionSet>,
+    ) -> Option<Self> {
+        let mut idle_slot_picked: Option<u16> = None;
+        let idle_raw = pb_pack
+            .and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty()))
+            .inspect(|m| {
+                if pb_pack.is_some() {
+                    idle_slot_picked = Some(m.slot);
+                }
+            })
+            .or_else(|| pk_pack.and_then(|p| p.find_slot(1).or_else(|| p.first_non_empty())));
+
+        let cheer_raw = pk_pack
+            .and_then(pick_amie_cheer)
+            .or_else(|| pb_pack.and_then(|p| pick_cheer_clip(p, idle_slot_picked)));
+
+        let has_bones = !skinned.bones.is_empty();
+        let sm_walk_clip = sm_clips
+            .and_then(|s| s.walk.as_ref())
+            .filter(|_| has_bones)
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true))
+            .filter(|rm| rm.track_count() >= 2);
+        let sm_run_clip = sm_clips
+            .and_then(|s| s.run.as_ref())
+            .filter(|_| has_bones)
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, true))
+            .filter(|rm| rm.track_count() >= 2);
+        let has_sm_walk = sm_walk_clip.is_some() || sm_run_clip.is_some();
+
+        let sm_idle_clip = sm_clips
+            .and_then(|s| s.idle.as_ref())
+            .filter(|_| has_bones && has_sm_walk)
+            .map(|m| ResolvedMotion::from_gfl2(m, &skinned.bones, false))
+            .filter(|rm| rm.track_count() >= 2);
+
+        let sm_pm_id = if has_sm_walk {
+            sm_clips.map_or(0, |s| s.matched_pm_id)
+        } else {
+            0
+        };
+        let idle_clip = sm_idle_clip.or_else(|| {
+            idle_raw
+                .filter(|_| has_bones)
+                .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones))
+        });
+        let cheer_clip = cheer_raw
+            .filter(|_| has_bones)
+            .map(|m| ResolvedMotion::from_gf1(m, &skinned.bones));
+
+        let mut clip_count = 0usize;
+        if let Some(p) = pb_pack {
+            clip_count += p.motions.len();
+        }
+        if let Some(p) = pk_pack {
+            clip_count += p.motions.len();
+        }
+
+        Self::build_from_clips(
+            skinned,
+            mesh_textures,
+            mesh_alpha,
+            mesh_masks,
+            idle_clip,
+            sm_walk_clip,
+            sm_run_clip,
+            cheer_clip,
+            clip_count,
+            sm_pm_id,
+        )
+    }
+
+    /// Evaluates the base clip at an explicit frame without advancing counters (used by native grass).
+    pub(crate) fn eval_idle_frame_snapshot(&mut self, frame: f32) -> &mut Scene3DModel {
+        let max_f = self
+            .idle_clip
+            .as_ref()
+            .map_or(1.0, |c| c.frames_count);
+        self.idle_frame = frame.clamp(0.0, max_f);
+        self.skin_current_pose();
+        &mut self.working_model
     }
 
     pub fn has_skeletal_clips(&self) -> bool {
@@ -1431,6 +1613,95 @@ impl PokemonAnimator {
                 };
             }
         }
+    }
+}
+
+/// Native 3D encounter-grass disturbance animator (`a/2/3/0` `grassXX_swing` BCH + animation).
+#[derive(Debug, Clone)]
+pub struct NativeGrassAnimator {
+    anim: PokemonAnimator,
+    frames_count: f32,
+    base_textures: Vec<Option<Scene3DTexture>>,
+    is_enhana: Vec<bool>,
+}
+
+impl NativeGrassAnimator {
+    pub fn from_bch(model_bch: &[u8], anim_bch: &[u8]) -> Option<Self> {
+        let skinned = crate::pokexy_bch::extract_bch_skinned_model(model_bch)?;
+        let tex_map = crate::pokexy_bch::extract_bch_textures(model_bch);
+        let motion = parse_bch_skeletal_animation(anim_bch)?;
+        let resolved = ResolvedMotion::from_gf1(&motion, &skinned.bones);
+        if resolved.track_count() == 0 {
+            return None;
+        }
+        let fallback_tex = tex_map
+            .iter()
+            .find(|(k, _)| !k.ends_with("_s"))
+            .map(|(_, t)| t.clone());
+        let mut mesh_textures = Vec::with_capacity(skinned.meshes.len());
+        let mut mesh_alpha = Vec::with_capacity(skinned.meshes.len());
+        let mut mesh_masks = Vec::with_capacity(skinned.meshes.len());
+        let mut is_enhana = Vec::with_capacity(skinned.meshes.len());
+        for m in &skinned.meshes {
+            let key = m.material_tex_name.to_ascii_lowercase();
+            let tex = tex_map
+                .get(&key)
+                .or_else(|| {
+                    tex_map
+                        .iter()
+                        .find(|(k, _)| key.starts_with(k.as_str()) || k.starts_with(key.as_str()))
+                        .map(|(_, t)| t)
+                })
+                .cloned()
+                .or_else(|| fallback_tex.clone());
+            is_enhana.push(key.contains("enhana") || tex_map.contains_key("enhana"));
+            mesh_textures.push(tex);
+            mesh_alpha.push(false);
+            mesh_masks.push(None);
+        }
+        let frames_count = resolved.frames_count;
+        let anim = PokemonAnimator::build_from_clips(
+            &skinned,
+            &mesh_textures,
+            &mesh_alpha,
+            &mesh_masks,
+            Some(resolved),
+            None,
+            None,
+            None,
+            1,
+            0,
+        )?;
+        Some(Self {
+            anim,
+            frames_count,
+            base_textures: mesh_textures,
+            is_enhana,
+        })
+    }
+
+    pub fn frames_count(&self) -> f32 {
+        self.frames_count
+    }
+
+    pub fn eval_at_frame(
+        &mut self,
+        frame: f32,
+        seasonal_enhana: Option<&Scene3DTexture>,
+    ) -> Arc<Scene3DModel> {
+        let model = self.anim.eval_idle_frame_snapshot(frame);
+        for (i, sm) in model.submeshes.iter_mut().enumerate() {
+            let base = self.base_textures.get(i).and_then(|t| t.as_ref());
+            let can_swap = self.is_enhana.get(i).copied().unwrap_or(false);
+            sm.texture = match (seasonal_enhana, base, can_swap) {
+                (Some(seas), Some(b), true) if seas.width == b.width && seas.height == b.height => {
+                    Some(seas.clone())
+                }
+                (Some(seas), None, true) => Some(seas.clone()),
+                _ => base.cloned(),
+            };
+        }
+        Arc::new(model.clone())
     }
 }
 

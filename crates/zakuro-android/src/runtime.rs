@@ -1495,6 +1495,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     files_dir.as_deref().or(data_dir),
                 );
                 follower.attach_title(title, files_dir.as_deref().or(data_dir));
+                wild_ctrl.attach_title(title);
             })
             .map_err(|e| e.to_string())?;
             loaded.set_clock_override(pz_cfg.clock_override_hour_min());
@@ -1913,6 +1914,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let overworld_ready = raw_overworld && overworld_entered_once && live_zone >= 0;
         let battle_prompt_state = battle_hook_ro.prompt_state_code();
+        let active_player_bpp = if in_battle {
+            battle_hook_ro.active_player_btlpoke_ptr(&mut system.memory)
+        } else {
+            None
+        };
         one_screen::publish_ui_state(
             in_battle,
             one_screen.x_menu_open(),
@@ -1930,6 +1936,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             &mut system.memory,
             in_battle_scene,
             allow_battle_flag,
+            active_player_bpp,
             &pz_cfg,
             active_aspect.unwrap_or(5.0 / 3.0),
         ) {

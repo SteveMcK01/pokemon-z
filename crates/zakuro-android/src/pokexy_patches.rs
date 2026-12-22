@@ -100,6 +100,33 @@ const CYCLE_LIGHT_RTTI: &[u8] = b"N5field6mmodel16EffectCycleLightE\0";
 const CYCLE_LIGHT_CMP: u32 = 0xE350_0002;
 const CYCLE_LIGHT_ORIG: u32 = 0x23A0_6001;
 
+// Verified DllBattle.cro `CalcPartyExpShares` Exp. Share gate (`ldrb r0, [r0, #0x8c]`):
+//   ldr   r0, [sp, #0x50] ; 0xE59D0050
+//   ldr   r0, [r0, #0x04] ; 0xE5900004
+//   ldr   r0, [r0, #0x10] ; 0xE5900010
+//   ldrb  r0, [r0, #0x8c] ; 0xE5D0008C <-- patch site (+0x0C)
+//   cmp   r0, #0          ; 0xE3500000
+//   beq   +0x18           ; 0x0A000004
+//   ldr   r8, [sp, #0x30] ; 0xE59D8030
+//   mov   r12, #1         ; 0xE3A0C001
+//   cmp   r8, #0          ; 0xE3580000
+//   moveq r8, #1          ; 0x03A08001
+const DLLBATTLE_EXP_SHARE_SIG: [u32; 10] = [
+    0xE59D_0050,
+    0xE590_0004,
+    0xE590_0010,
+    0xE5D0_008C,
+    0xE350_0000,
+    0x0A00_0004,
+    0xE59D_8030,
+    0xE3A0_C001,
+    0xE358_0000,
+    0x03A0_8001,
+];
+const DLLBATTLE_EXP_SHARE_ORIG: u32 = 0xE5D0_008C;
+const DLLBATTLE_EXP_SHARE_ON: u32 = 0xE3A0_0001; // mov r0, #1
+const DLLBATTLE_EXP_SHARE_OFF: u32 = 0xE3A0_0000; // mov r0, #0
+
 // Active zone ZO encounter table pointer in RAM (`Battle.cpp` InitPokemon):
 const LIVE_ZO_ENC_PTR_ADDR: u32 = 0x08CE_C564;
 const LIVE_ZO_ENC_TABLE_LEN: usize = 0x178;
@@ -415,6 +442,77 @@ pub fn scan_dllfield_cycle_light_hook(cro_base: u32, cro_code: &[u8]) -> Option<
     None
 }
 
+/// Scans loaded `DllBattle.cro` machine code for `CalcPartyExpShares`'s `setup->is_exp_share_on`
+/// gate (`ldrb r0, [r0, #0x8c]`).
+pub fn scan_dllbattle_exp_share_hook(cro_base: u32, cro_buf: &[u8]) -> Option<HookSite> {
+    let byte_len = DLLBATTLE_EXP_SHARE_SIG.len() * 4;
+    if cro_buf.len() < byte_len {
+        return None;
+    }
+    for off in (0..=cro_buf.len() - byte_len).step_by(4) {
+        let mut matched = true;
+        for (i, &expected) in DLLBATTLE_EXP_SHARE_SIG.iter().enumerate() {
+            let Some(word) = read_u32_le(cro_buf, off + i * 4) else {
+                matched = false;
+                break;
+            };
+            if i == 3 {
+                if word != DLLBATTLE_EXP_SHARE_ORIG
+                    && word != DLLBATTLE_EXP_SHARE_ON
+                    && word != DLLBATTLE_EXP_SHARE_OFF
+                {
+                    matched = false;
+                    break;
+                }
+            } else if word != expected {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(HookSite {
+                addr: cro_base.wrapping_add((off + 0x0C) as u32),
+                original: DLLBATTLE_EXP_SHARE_ORIG,
+            });
+        }
+    }
+    None
+}
+
+/// Maps `PokeZConfig::exp_share_mode` (`0=Vanilla, 1=Always On, 2=Always Off`) to its patch word.
+pub fn exp_share_patch_word(mode: u8) -> Option<u32> {
+    match mode {
+        1 => Some(DLLBATTLE_EXP_SHARE_ON),
+        2 => Some(DLLBATTLE_EXP_SHARE_OFF),
+        _ => None,
+    }
+}
+
+/// Resolves the encounter-rate check word so `No Random Encounters` blocks invisible random battles
+/// without blocking physical-contact `WildEncounterCommand::Trigger` overworld battles.
+pub fn resolve_encounter_patch_word(
+    orig: u32,
+    in_battle: bool,
+    no_random_encounters: bool,
+    wild_cmd: WildEncounterCommand,
+) -> u32 {
+    if in_battle {
+        orig
+    } else {
+        match wild_cmd {
+            WildEncounterCommand::Trigger { .. } => DLLFIELD_ENC_INSTANT,
+            WildEncounterCommand::Suppress => DLLFIELD_ENC_SUPPRESS,
+            WildEncounterCommand::Vanilla => {
+                if no_random_encounters {
+                    DLLFIELD_ENC_SUPPRESS
+                } else {
+                    orig
+                }
+            }
+        }
+    }
+}
+
 /// Scans loaded `DllField.cro` machine code for the verified encounter-rate gate `(patch, check + 8)`
 /// with a position-independent ARM32 pattern fallback when relocated.
 pub fn scan_dllfield_encounter_hook(cro_base: u32, cro_code: &[u8]) -> Option<HookSite> {
@@ -523,6 +621,8 @@ pub struct PokeZPatcher {
     speed_applied: bool,
     fishing_slot: PatchSlot,
     cycle_light_slot: PatchSlot,
+    dllbattle_exp_base: Option<u32>,
+    exp_share_slot: PatchSlot,
     dllfield_enc_site: Option<HookSite>,
     dllfield_enc_applied: Option<u32>,
     dllfield_enc_cro: Option<(String, u32)>,
@@ -868,11 +968,12 @@ impl PokeZPatcher {
             }
         }
 
+        let wild_triggering = !in_battle && matches!(wild_cmd, WildEncounterCommand::Trigger { .. });
         let want_reroll = shiny_reroll_word(cfg.shiny_odds_mode);
         let want_always = (cfg.shiny_odds_mode == 6 || self.wild_force_shiny_frames > 0)
             .then_some(ALWAYS_SHINY_PATCH);
         let want_lock = cfg.disable_shiny_lock.then_some(ARM_NOP);
-        let want_no_enc = cfg.no_random_encounters.then_some(ARM_BX_LR);
+        let want_no_enc = (cfg.no_random_encounters && !wild_triggering).then_some(ARM_BX_LR);
         let want_no_outlines = cfg.no_outlines.then_some(0u32);
 
         let mut text_dirty = false;
@@ -886,15 +987,12 @@ impl PokeZPatcher {
 
         if self.dllfield_enc_site.is_none() {
             if let Some(site) = self.text_enc_site {
-                let desired = if in_battle {
-                    site.original
-                } else {
-                    match wild_cmd {
-                        WildEncounterCommand::Vanilla => site.original,
-                        WildEncounterCommand::Suppress => DLLFIELD_ENC_SUPPRESS,
-                        WildEncounterCommand::Trigger { .. } => DLLFIELD_ENC_INSTANT,
-                    }
-                };
+                let desired = resolve_encounter_patch_word(
+                    site.original,
+                    in_battle,
+                    cfg.no_random_encounters,
+                    wild_cmd,
+                );
                 let cur = self.text_enc_applied.unwrap_or(site.original);
                 let prev_was_orig = self.text_enc_applied.is_none();
                 let new_is_orig = desired == site.original;
@@ -911,12 +1009,14 @@ impl PokeZPatcher {
             }
         }
 
-        // Fallback if `.text` No-Encounters offset didn't match (e.g. non-1.5 build): sustain Repel.
+        // Fallback if encounter suppression offsets didn't match (e.g. unknown build): sustain Repel.
         let repel_addr = addr_with_delta(ENCOUNT_REPEL_STEPS_ADDR, live_ram_delta());
         if self.no_encounters.site.is_none()
+            && self.dllfield_enc_site.is_none()
+            && self.text_enc_site.is_none()
             && system.memory.is_writable(repel_addr, 1)
         {
-            if cfg.no_random_encounters && !in_battle {
+            if cfg.no_random_encounters && !in_battle && !wild_triggering {
                 if self.frame_counter.is_multiple_of(15) {
                     system.memory.write_bytes(repel_addr, &[250]);
                     self.repel_fallback_active = true;
@@ -925,6 +1025,9 @@ impl PokeZPatcher {
                 system.memory.write_bytes(repel_addr, &[0]);
                 self.repel_fallback_active = false;
             }
+        } else if self.repel_fallback_active && system.memory.is_writable(repel_addr, 1) {
+            system.memory.write_bytes(repel_addr, &[0]);
+            self.repel_fallback_active = false;
         }
 
         // Snapshot pre-battle levels periodically in overworld; evaluate Hard Cap during battle.
@@ -1077,15 +1180,12 @@ impl PokeZPatcher {
                 if let (Some(site), Some((enc_cro_name, enc_cro_base))) =
                     (self.dllfield_enc_site, self.dllfield_enc_cro.clone())
                 {
-                    let desired = if in_battle {
-                        site.original
-                    } else {
-                        match wild_cmd {
-                            WildEncounterCommand::Vanilla => site.original,
-                            WildEncounterCommand::Suppress => DLLFIELD_ENC_SUPPRESS,
-                            WildEncounterCommand::Trigger { .. } => DLLFIELD_ENC_INSTANT,
-                        }
-                    };
+                    let desired = resolve_encounter_patch_word(
+                        site.original,
+                        in_battle,
+                        cfg.no_random_encounters,
+                        wild_cmd,
+                    );
                     let cur = Self::read_u32_mem(&mut system.memory, site.addr)
                         .unwrap_or_else(|| self.dllfield_enc_applied.unwrap_or(site.original));
                     let prev_was_orig = cur == site.original;
@@ -1149,6 +1249,43 @@ impl PokeZPatcher {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // DllBattle.cro Modern Exp. Share live gate scan & patch (`CalcPartyExpShares`)
+        let dllbattle_exp = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllBattle"))
+            .map(|m| (m.base, m.size));
+        match dllbattle_exp {
+            None => {
+                self.dllbattle_exp_base = None;
+                self.exp_share_slot = PatchSlot::default();
+            }
+            Some((cro_base, cro_size)) => {
+                if self.dllbattle_exp_base != Some(cro_base) {
+                    self.dllbattle_exp_base = Some(cro_base);
+                    self.exp_share_slot = PatchSlot::default();
+                    let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+                    if cro_buf.len() >= 0x1000 {
+                        self.exp_share_slot.site = scan_dllbattle_exp_share_hook(cro_base, &cro_buf);
+                    }
+                    log::info!(
+                        "PokeZPatcher scanned DllBattle.cro Exp. Share hook @ {:?}",
+                        self.exp_share_slot.site.map(|s| s.addr)
+                    );
+                }
+                if self
+                    .exp_share_slot
+                    .sync(&mut system.memory, exp_share_patch_word(cfg.exp_share_mode))
+                    && !cro_dirty
+                        .iter()
+                        .any(|(n, b)| *b == cro_base && n == "DllBattle")
+                {
+                    cro_dirty.push(("DllBattle".to_owned(), cro_base));
                 }
             }
         }
@@ -1673,5 +1810,43 @@ mod tests {
                 original: CYCLE_LIGHT_ORIG,
             })
         );
+    }
+
+    #[test]
+    fn scans_dllbattle_exp_share_hook_and_decouples_wild_encounters() {
+        let cro_base = 0x080F_0000u32;
+        let mut cro = vec![0u8; 0x1000];
+        let off = 0x3C0usize;
+        for (i, w) in DLLBATTLE_EXP_SHARE_SIG.iter().enumerate() {
+            cro[off + i * 4..off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(
+            scan_dllbattle_exp_share_hook(cro_base, &cro),
+            Some(HookSite {
+                addr: cro_base + (off + 0x0C) as u32,
+                original: DLLBATTLE_EXP_SHARE_ORIG,
+            })
+        );
+        assert_eq!(exp_share_patch_word(0), None);
+        assert_eq!(exp_share_patch_word(1), Some(DLLBATTLE_EXP_SHARE_ON));
+        assert_eq!(exp_share_patch_word(2), Some(DLLBATTLE_EXP_SHARE_OFF));
+
+        let orig = 0xE3A0_B010u32;
+        let trig = WildEncounterCommand::Trigger {
+            species: 664,
+            form: 0,
+            level: 3,
+            is_shiny: false,
+        };
+        assert_eq!(resolve_encounter_patch_word(orig, false, true, trig), DLLFIELD_ENC_INSTANT);
+        assert_eq!(
+            resolve_encounter_patch_word(orig, false, true, WildEncounterCommand::Vanilla),
+            DLLFIELD_ENC_SUPPRESS
+        );
+        assert_eq!(
+            resolve_encounter_patch_word(orig, false, false, WildEncounterCommand::Vanilla),
+            orig
+        );
+        assert_eq!(resolve_encounter_patch_word(orig, true, true, trig), orig);
     }
 }
