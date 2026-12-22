@@ -5892,8 +5892,14 @@ final class PokeZHudOverlay {
             }
         }
         if (activity.isFinishing() || activity.isDestroyed()) return;
+        card.setClickable(true);
         Dialog d = PokeZTheme.createFullscreenDialog(activity, card, 0xee070f1d);
         d.setCancelable(false);
+        Window w = d.getWindow();
+        if (w != null) {
+            // Keep Game NativeActivity focused so 3DS frames run continuously while unloading DllLangSelect.
+            w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        }
         d.show();
         introOverlayDialog = d;
     }
