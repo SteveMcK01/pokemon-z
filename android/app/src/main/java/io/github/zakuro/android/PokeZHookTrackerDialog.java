@@ -85,6 +85,7 @@ final class PokeZHookTrackerDialog {
             tv.setGravity(Gravity.CENTER);
             tv.setPadding(px(d, 8), px(d, 7), px(d, 8), px(d, 7));
             tv.setOnClickListener(v -> {
+                PokeZSfx.playSelect();
                 filterMode[0] = idx;
                 rebuild[0].run();
             });

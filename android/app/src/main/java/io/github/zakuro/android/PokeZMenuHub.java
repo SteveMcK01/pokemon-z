@@ -326,7 +326,10 @@ final class PokeZMenuHub {
         tv.setPadding(dp(10), dp(7), dp(10), dp(7));
         tv.setBackground(boxBg(bg, stroke, 1, 8));
         PokeZTheme.applyTextShadow(activity, tv);
-        if (onClick != null) tv.setOnClickListener(v -> onClick.run());
+        if (onClick != null) tv.setOnClickListener(v -> {
+            PokeZSfx.playForLabel(s);
+            onClick.run();
+        });
         return PokeZTheme.makeInteractive(tv);
     }
 
@@ -336,7 +339,10 @@ final class PokeZMenuHub {
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         tv.setBackground(PokeZTheme.glossButton(activity, topC, botC, strokeC, 9));
         PokeZTheme.applyTextShadow(activity, tv);
-        if (onClick != null) tv.setOnClickListener(v -> onClick.run());
+        if (onClick != null) tv.setOnClickListener(v -> {
+            PokeZSfx.playForLabel(s);
+            onClick.run();
+        });
         return PokeZTheme.makeInteractive(tv);
     }
 
@@ -413,6 +419,7 @@ final class PokeZMenuHub {
             tab.addView(tic, tilp);
             tab.addView(txt(tabNames[i], 12, 0xffffffff, true));
             tab.setOnClickListener(v -> {
+                PokeZSfx.playSelect();
                 if (activeTab == idx && idx == 0 && partySummaryMode) {
                     partySummaryMode = false;
                 } else if (activeTab == idx && idx == 1 && dexPanel.isEntrySummaryMode()) {
@@ -1108,6 +1115,7 @@ final class PokeZMenuHub {
                             border, (sel || isSwapSrc) ? 2 : 1, 14));
                     card.setOnClickListener(v -> {
                         if (partySwapSourceIdx >= 0 && partySwapSourceIdx != fIdx) {
+                            PokeZSfx.playDecide2();
                             int src = partySwapSourceIdx;
                             partySwapSourceIdx = -1;
                             selectedPartyIdx = fIdx;
@@ -1115,6 +1123,7 @@ final class PokeZMenuHub {
                             Toast.makeText(activity, "Swapping party slots…", Toast.LENGTH_SHORT).show();
                             refreshLiveHudLater(110L);
                         } else {
+                            PokeZSfx.playSelect();
                             selectedPartyIdx = fIdx;
                             renderTab();
                         }
@@ -2083,6 +2092,7 @@ final class PokeZMenuHub {
                 pTv.setEllipsize(TextUtils.TruncateAt.END);
                 rowTab.addView(pTv, new LinearLayout.LayoutParams(0, -2, 1f));
                 rowTab.setOnClickListener(v -> {
+                    PokeZSfx.playSelect();
                     bagPocket = pi;
                     bagSelectedItemId = -1;
                     renderTab();
@@ -2112,6 +2122,7 @@ final class PokeZMenuHub {
         sortBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
         sortBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 8));
         sortBtn.setOnClickListener(v -> {
+            PokeZSfx.playSelect();
             PokeZCompanion.nativeSortBagPouch(nativePouchCode);
             Toast.makeText(activity, "Sorted " + pNames[bagPocket], Toast.LENGTH_SHORT).show();
             pollBagAsync(0);
@@ -2186,6 +2197,7 @@ final class PokeZMenuHub {
                     }
 
                     cell.setOnClickListener(v -> {
+                        PokeZSfx.playSelect();
                         bagSelectedItemId = iid;
                         renderTab();
                     });
@@ -2278,40 +2290,49 @@ final class PokeZMenuHub {
             useBtn.setOnClickListener(v -> {
                 boolean isRepel = (selectedId == 79 || selectedId == 76 || selectedId == 77);
                 if (isRepel) {
+                    PokeZSfx.playDecide2();
                     PokeZCompanion.nativeUseBagItem(nativePouchCode, selectedId, 0);
                     Toast.makeText(activity, "Applied " + itemName(selectedId), Toast.LENGTH_SHORT).show();
                     refreshLiveHudLater(120L);
                     pollBagAsync(0);
                 } else if (bagPocket == 0 || bagPocket == 1 || bagPocket == 4) {
+                    PokeZSfx.playDecide();
                     bagPartyActionMode = 1;
                     bagActionItemId = selectedId;
                     bagActionPouchCode = nativePouchCode;
                     renderTab();
                 } else if (bagPocket == 2) {
                     if (liveBagObj.optBoolean("in_battle")) {
+                        PokeZSfx.playDecide();
                         PokeZCompanion.nativeQuickThrowBall(selectedId);
                         if (dialog != null) dialog.dismiss();
                     } else {
+                        PokeZSfx.playBeep();
                         Toast.makeText(activity, "Throw Poké Balls in wild battles — tap REGISTER to set as default", Toast.LENGTH_SHORT).show();
                     }
                 } else if (bagPocket == 3) {
                     int hmMoveId = fieldMoveIdForItem(selectedId);
                     if (hmMoveId > 0) {
+                        PokeZSfx.playDecide();
                         PokeZCompanion.nativeUseFieldMove(hmMoveId);
                         dismissWithoutCallback();
                         callbacks.onClassic3dsAction(0);
                     } else {
+                        PokeZSfx.playBeep();
                         Toast.makeText(activity, itemName(selectedId) + " — teach TMs from Party Summary", Toast.LENGTH_SHORT).show();
                     }
                 } else {
                     if (selectedId == 442) {
+                        PokeZSfx.playDecide();
                         dismissWithoutCallback();
                         callbacks.onClassic3dsAction(52);
                     } else if (isUsableKeyItem(selectedId)) {
+                        PokeZSfx.playDecide();
                         PokeZCompanion.nativeUseKeyItem(selectedId);
                         dismissWithoutCallback();
                         callbacks.onClassic3dsAction(0);
                     } else {
+                        PokeZSfx.playBeep();
                         Toast.makeText(activity, itemName(selectedId) + " is active in your Satchel", Toast.LENGTH_SHORT).show();
                     }
                 }
@@ -2328,11 +2349,13 @@ final class PokeZMenuHub {
                     canHold ? 0xff94a3b8 : 0xffcbd5e1, 10));
             giveBtn.setOnClickListener(v -> {
                 if (canHold) {
+                    PokeZSfx.playDecide();
                     bagPartyActionMode = 2;
                     bagActionItemId = selectedId;
                     bagActionPouchCode = nativePouchCode;
                     renderTab();
                 } else {
+                    PokeZSfx.playBeep();
                     Toast.makeText(activity, "Key Items and TMs/HMs cannot be held", Toast.LENGTH_SHORT).show();
                 }
             });
@@ -2349,6 +2372,7 @@ final class PokeZMenuHub {
                     isRegistered ? 0xffdbeafe : 0xffe2eaf4,
                     isRegistered ? 0xff3b82f6 : 0xff94a3b8, 10));
             regBtn.setOnClickListener(v -> {
+                PokeZSfx.playDecide2();
                 if (bagPocket == 5) {
                     if (isRegistered) {
                         registeredItems.remove(selectedId);
@@ -2710,6 +2734,7 @@ final class PokeZMenuHub {
         prevBtn.setGravity(Gravity.CENTER);
         prevBtn.setPadding(dp(10), dp(6), dp(8), dp(6));
         prevBtn.setOnClickListener(v -> {
+            PokeZSfx.playSelect();
             pcBoxIdx = (pcBoxIdx + 30) % 31;
             pcSelectedSlot = -1;
             pcSelectedPartyIdx = -1;
@@ -2725,7 +2750,10 @@ final class PokeZMenuHub {
         TextView boxJumpBtn = txt("Box " + (pcBoxIdx + 1), 12.5f, 0xff0f172a, true);
         boxJumpBtn.setGravity(Gravity.CENTER);
         boxJumpBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        boxJumpBtn.setOnClickListener(v -> showBoxJumpDialog());
+        boxJumpBtn.setOnClickListener(v -> {
+            PokeZSfx.playDecide();
+            showBoxJumpDialog();
+        });
         navGroup.addView(boxJumpBtn);
 
         View navDiv2 = new View(activity);
@@ -2736,6 +2764,7 @@ final class PokeZMenuHub {
         nextBtn.setGravity(Gravity.CENTER);
         nextBtn.setPadding(dp(8), dp(6), dp(10), dp(6));
         nextBtn.setOnClickListener(v -> {
+            PokeZSfx.playSelect();
             pcBoxIdx = (pcBoxIdx + 1) % 31;
             pcSelectedSlot = -1;
             pcSelectedPartyIdx = -1;
@@ -2953,6 +2982,7 @@ final class PokeZMenuHub {
                     cell.setOnClickListener(v -> {
                         if (pcSwapPartySourceIdx >= 0) {
                             if (mon != null) {
+                                PokeZSfx.playDecide2();
                                 PokeZCompanion.nativePcSwapParty(pcSwapPartySourceIdx, pcBoxIdx, slotIdx);
                                 pcSwapPartySourceIdx = -1;
                                 pcSelectedPartyIdx = -1;
@@ -2961,9 +2991,11 @@ final class PokeZMenuHub {
                                 PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
                                 pollPcAsync(1);
                             } else {
+                                PokeZSfx.playBeep();
                                 Toast.makeText(activity, "Tap an occupied Box slot to swap with Party", Toast.LENGTH_SHORT).show();
                             }
                         } else if (pcMoveSourceSlot >= 0) {
+                            PokeZSfx.playDecide2();
                             if (pcMoveSourceBox == pcBoxIdx && pcMoveSourceSlot == slotIdx) {
                                 pcMoveSourceBox = -1;
                                 pcMoveSourceSlot = -1;
@@ -3821,6 +3853,7 @@ final class PokeZMenuHub {
         saveBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 12));
         PokeZTheme.setLeftIcon(activity, saveBtn, PokeZTheme.ICON_SAVE, 18, 8);
         saveBtn.setOnClickListener(v -> {
+            PokeZSfx.playDecide();
             dismissWithoutCallback();
             callbacks.onClassic3dsAction(51);
         });
@@ -3839,6 +3872,7 @@ final class PokeZMenuHub {
         restartBtn.setMinimumHeight(dp(38));
         restartBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 10));
         restartBtn.setOnClickListener(v -> {
+            PokeZSfx.playDecide();
             dismissWithoutCallback();
             callbacks.onRestartGame();
         });
@@ -3849,6 +3883,7 @@ final class PokeZMenuHub {
         quitBtn.setMinimumHeight(dp(38));
         quitBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xfffee2e2, 0xfffca5a5, 10));
         quitBtn.setOnClickListener(v -> {
+            PokeZSfx.playCancel();
             dismissWithoutCallback();
             callbacks.onQuitToLibrary();
         });

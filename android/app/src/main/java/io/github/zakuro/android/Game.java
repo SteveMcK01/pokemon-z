@@ -14,7 +14,9 @@ public final class Game extends NativeActivity {
     // Register bridge exports with ART as well as NativeActivity's native loader.
     static { System.loadLibrary("zakuro_android"); }
     // Shared with bridge.rs.
-    private static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, LEAVEROOM=8, JOINROOM=9, RELOADCHEATS=10, CYCLELAYOUT=11, SCREENSHOT=12;
+    private static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, LEAVEROOM=8, JOINROOM=9, RELOADCHEATS=10, CYCLELAYOUT=11, SCREENSHOT=12, MENU_PAUSE=13, MENU_RESUME=14;
+    private boolean softPauseMenuOpen = false;
+    public static native float nativeAudioGain();
     private native void nativeCommand(int command);
     private native void nativeButton(int keyCode, boolean pressed);
     private native void nativeStick(int stick, float x, float y);
@@ -347,7 +349,12 @@ public final class Game extends NativeActivity {
                 true,
                 initialTab,
                 this::reloadConfigAndHud,
-                () -> { menuOpen = false; nativeCommand(RESUME); });
+                () -> {
+                    menuOpen = false;
+                    softPauseMenuOpen = false;
+                    PokeZSfx.playClose();
+                    nativeCommand(MENU_RESUME);
+                });
     }
 
     private void showWardrobeAfterPause() {
@@ -357,26 +364,37 @@ public final class Game extends NativeActivity {
                 getIntent().getStringExtra("game_id"),
                 true,
                 this::reloadConfigAndHud,
-                () -> { menuOpen = false; nativeCommand(RESUME); });
+                () -> {
+                    menuOpen = false;
+                    softPauseMenuOpen = false;
+                    PokeZSfx.playClose();
+                    nativeCommand(MENU_RESUME);
+                });
     }
 
     private void openCompanionDirect(int initialTab) {
         if (menuOpen || errorDialog != null || isFinishing()) return;
         menuOpen = true;
-        nativeCommand(PAUSE);
+        softPauseMenuOpen = true;
+        PokeZSfx.playOpen();
+        nativeCommand(MENU_PAUSE);
         showCompanionAfterPause(initialTab);
     }
 
     private void openWardrobeDirect() {
         if (menuOpen || errorDialog != null || isFinishing()) return;
         menuOpen = true;
-        nativeCommand(PAUSE);
+        softPauseMenuOpen = true;
+        PokeZSfx.playOpen();
+        nativeCommand(MENU_PAUSE);
         showWardrobeAfterPause();
     }
 
     private void openEmulatorSettingsDirect() {
         if (menuOpen || errorDialog != null || isFinishing()) return;
         menuOpen = true;
+        softPauseMenuOpen = false;
+        PokeZSfx.playOpen();
         nativeCommand(PAUSE);
         openSettingsAfterPause();
     }
@@ -384,7 +402,9 @@ public final class Game extends NativeActivity {
     private void openMenuHubDirect(int initialTab, boolean openedByXButton) {
         if (menuOpen || errorDialog != null || isFinishing()) return;
         menuOpen = true;
-        nativeCommand(PAUSE);
+        softPauseMenuOpen = true;
+        PokeZSfx.playOpen();
+        nativeCommand(MENU_PAUSE);
         PokeZMenuHub.show(
                 this,
                 palette,
@@ -393,8 +413,10 @@ public final class Game extends NativeActivity {
                 new PokeZMenuHub.HubCallbacks() {
                     @Override public void onDismiss() {
                         menuOpen = false;
+                        softPauseMenuOpen = false;
+                        PokeZSfx.playClose();
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
-                        nativeCommand(RESUME);
+                        nativeCommand(MENU_RESUME);
                     }
                     @Override public void onOpenCompanion(int tab) {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
@@ -409,6 +431,8 @@ public final class Game extends NativeActivity {
                         showCompanionAfterPause(PokeZCompanion.TAB_GAMEPLAY);
                     }
                     @Override public void onOpenEmulatorSettings() {
+                        softPauseMenuOpen = false;
+                        nativeCommand(PAUSE);
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
                         openSettingsAfterPause();
                     }
@@ -420,15 +444,18 @@ public final class Game extends NativeActivity {
                         reloadConfigAndHud();
                     }
                     @Override public void onRestartGame() {
+                        softPauseMenuOpen = false;
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
                         confirmRestart();
                     }
                     @Override public void onQuitToLibrary() {
+                        softPauseMenuOpen = false;
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
                         confirmExit();
                     }
                     @Override public void onClassic3dsAction(int uiActionCode) {
                         menuOpen = false;
+                        softPauseMenuOpen = false;
                         if (uiActionCode > 0) {
                             PokeZCompanion.nativeUiAction(uiActionCode);
                         }
@@ -570,6 +597,7 @@ public final class Game extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         Diagnostics.installCrashHandler(this);
         super.onCreate(state);
+        PokeZSfx.init(this);
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         fullscreen();
@@ -654,6 +682,7 @@ public final class Game extends NativeActivity {
         panels.clear();
         if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
         saveWatchExec.shutdownNow();
+        PokeZSfx.release();
         // NativeActivity unload joins android_main; only then may a new native session start.
         super.onDestroy();
         if (saveGuard != null) {
@@ -687,6 +716,9 @@ public final class Game extends NativeActivity {
         playClock.postDelayed(playCheckpoint,60_000);
         updateSecondDisplay();
         fullscreen();
+        if (menuOpen && softPauseMenuOpen) {
+            nativeCommand(MENU_PAUSE);
+        }
     }
     private long playStart;
     // a game that is killed loses at most the last minute of play time, not the session

@@ -112,6 +112,11 @@ fn load_area_textures(area_garc: Option<&[u8]>, area_id: u16) -> Arc<HashMap<Str
     arc
 }
 
+#[cfg(test)]
+pub(crate) fn load_area_textures_for_test(area_garc: &[u8], area_id: u16) -> HashMap<String, Scene3DTexture> {
+    load_area_textures(Some(area_garc), area_id).as_ref().clone()
+}
+
 fn load_bm_model(bm_garc: &[u8], bm_idx: &GarcIndex, model_id: u32) -> Option<Arc<CachedBmModel>> {
     {
         let guard = BM_MODEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -449,6 +454,7 @@ pub fn render_zone_map_orthographic(
     }
     let area_id = u16::from_le_bytes([zd_entry[2], zd_entry[3]]);
     let area_textures = load_area_textures(area_garc, area_id);
+    crate::pokexy_map::publish_live_grass_textures(snap.zone_id, &area_textures);
 
     let mm_idx = GarcIndex::parse(map_matrix).ok()?;
     let mm_raw = entry_decoded(map_matrix, &mm_idx, snap.map_matrix as usize)?;

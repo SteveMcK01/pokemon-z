@@ -1137,6 +1137,26 @@ impl System {
         self.pacing.between
     }
 
+    /// Real 3DS Teak DSP frame period: 160 / (268,111,856 / 8192) ≈ 4,888,706 ns.
+    pub(crate) const DSP_FRAME_WALL: std::time::Duration = std::time::Duration::from_nanos(4_888_706);
+
+    /// Advances the wall-clock DSP deadline by at most one step per emulated audio interval.
+    /// Never burst-fires multiple DSP ticks in 0 guest cycles (which starves the guest audio thread).
+    pub(crate) fn step_dsp_realtime_due(
+        now: std::time::Instant,
+        last_due: Option<std::time::Instant>,
+    ) -> (bool, std::time::Instant) {
+        let mut due = last_due.unwrap_or(now);
+        if now < due {
+            return (false, due);
+        }
+        due += Self::DSP_FRAME_WALL;
+        if now.saturating_duration_since(due) > Self::DSP_FRAME_WALL * 2 {
+            due = now - Self::DSP_FRAME_WALL;
+        }
+        (true, due)
+    }
+
     /// Enables or disables real-time wall-clock DSP cadence decoupling during Fast-Forward
     /// so game music and sound effects keep true 1x tempo and pitch while gameplay speeds up.
     pub fn set_dsp_realtime_pacing(&mut self, enabled: bool) {
@@ -1156,21 +1176,13 @@ impl System {
                 services::dsp::advance(self);
                 services::dsp::signal_semaphore(self);
             } else {
-                // Real 3DS Teak DSP frame period: 160 / (268,111,856 / 8192) ≈ 4,888,706 ns.
-                const DSP_FRAME_WALL: std::time::Duration = std::time::Duration::from_nanos(4_888_706);
-                let now = std::time::Instant::now();
-                let mut due = *self.next_dsp_wall_tick.get_or_insert(now);
-                if now.saturating_duration_since(due) > DSP_FRAME_WALL * 6 {
-                    due = now;
-                }
-                let mut steps = 0u8;
-                while now >= due && steps < 4 {
+                let (should_tick, next_due) =
+                    Self::step_dsp_realtime_due(std::time::Instant::now(), self.next_dsp_wall_tick);
+                self.next_dsp_wall_tick = Some(next_due);
+                if should_tick {
                     services::dsp::advance(self);
                     services::dsp::signal_semaphore(self);
-                    due += DSP_FRAME_WALL;
-                    steps += 1;
                 }
-                self.next_dsp_wall_tick = Some(due);
             }
         }
         // the devices that report at a rate a title sets, which this is
@@ -3302,5 +3314,33 @@ mod tests {
             system.audio_frame();
         }
         assert_eq!(system.take_audio().len(), 160 * 4);
+    }
+
+    #[test]
+    fn dsp_realtime_pacing_never_bursts_and_skips_early_ticks() {
+        let t0 = std::time::Instant::now();
+        let (tick0, due0) = System::step_dsp_realtime_due(t0, None);
+        assert!(tick0);
+        assert_eq!(due0, t0 + System::DSP_FRAME_WALL);
+
+        // Calling before deadline does not advance `due` or tick again.
+        let (tick_early, due_early) =
+            System::step_dsp_realtime_due(t0 + std::time::Duration::from_millis(2), Some(due0));
+        assert!(!tick_early);
+        assert_eq!(due_early, due0);
+
+        // Calling right on deadline advances by exactly one frame.
+        let (tick1, due1) = System::step_dsp_realtime_due(due0, Some(due0));
+        assert!(tick1);
+        assert_eq!(due1, due0 + System::DSP_FRAME_WALL);
+    }
+
+    #[test]
+    fn dsp_realtime_pacing_clamps_long_stall_smoothly() {
+        let t0 = std::time::Instant::now();
+        let stall = t0 + std::time::Duration::from_millis(100);
+        let (tick, next_due) = System::step_dsp_realtime_due(stall, Some(t0));
+        assert!(tick);
+        assert_eq!(next_due, stall - System::DSP_FRAME_WALL);
     }
 }

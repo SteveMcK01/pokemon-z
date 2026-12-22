@@ -827,6 +827,7 @@ final class PokeZHudOverlay {
         gearBtn.setBackground(PokeZTheme.glassPanel(activity, 0xe8182e54, 0xe80b162a, 0xff5b7db1, 1, 17));
         gearBtn.addView(PokeZTheme.iconView(activity, PokeZTheme.ICON_SETTINGS, 18, 0xffe2e8f0));
         gearBtn.setOnClickListener(v -> {
+            PokeZSfx.playDecide();
             if (hostActions != null) hostActions.openEmulatorSettings();
         });
 
@@ -842,6 +843,7 @@ final class PokeZHudOverlay {
             eyeBtn.setBackground(PokeZTheme.glassPanel(activity, 0xe8182e54, 0xe80b162a, 0xff5b7db1, 1, 17));
             eyeBtn.addView(PokeZTheme.iconView(activity, PokeZTheme.ICON_EYE_OFF, 18, 0xffe2e8f0));
             eyeBtn.setOnClickListener(v -> {
+                PokeZSfx.playSelect();
                 cfg.pipCollapsed = false;
                 try { cfg.save(activity); } catch (Exception ignored) {}
                 renderPip();
@@ -1011,7 +1013,10 @@ final class PokeZHudOverlay {
         TextView minusBtn = txt("−", 10, 0xffe2e8f0, true);
         minusBtn.setPadding(dp(7), dp(1), dp(7), dp(1));
         minusBtn.setBackground(boxBg(KALOS_NAVY, 0xff334155, 1, 5));
-        minusBtn.setOnClickListener(v -> pipMapView.zoomBy(0.77f));
+        minusBtn.setOnClickListener(v -> {
+            PokeZSfx.playSelect();
+            pipMapView.zoomBy(0.77f);
+        });
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-2, -2);
         mlp.setMarginStart(dp(4));
         hdr.addView(minusBtn, mlp);
@@ -1019,7 +1024,10 @@ final class PokeZHudOverlay {
         TextView plusBtn = txt("+", 10, 0xffe2e8f0, true);
         plusBtn.setPadding(dp(7), dp(1), dp(7), dp(1));
         plusBtn.setBackground(boxBg(KALOS_NAVY, 0xff334155, 1, 5));
-        plusBtn.setOnClickListener(v -> pipMapView.zoomBy(1.3f));
+        plusBtn.setOnClickListener(v -> {
+            PokeZSfx.playSelect();
+            pipMapView.zoomBy(1.3f);
+        });
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-2, -2);
         plp.setMarginStart(dp(3));
         hdr.addView(plusBtn, plp);
@@ -1344,7 +1352,10 @@ final class PokeZHudOverlay {
         tv.setSingleLine(true);
         tv.setShadowLayer(2f, 0f, dp(1), 0xaa000000);
         btn.addView(tv);
-        if (onTap != null) btn.setOnClickListener(v -> onTap.run());
+        if (onTap != null) btn.setOnClickListener(v -> {
+            PokeZSfx.playForLabel(label);
+            onTap.run();
+        });
         return btn;
     }
 
@@ -1361,7 +1372,10 @@ final class PokeZHudOverlay {
         tv.setBackground(boxBg(bg, border, border != 0 ? 1 : 0, 8));
         PokeZTheme.applyTextShadow(activity, tv);
         if (onTap != null) {
-            tv.setOnClickListener(v -> onTap.run());
+            tv.setOnClickListener(v -> {
+                PokeZSfx.playForLabel(label);
+                onTap.run();
+            });
         }
         return PokeZTheme.makeInteractive(tv);
     }
@@ -2186,7 +2200,10 @@ final class PokeZHudOverlay {
             throwBtn.setGravity(Gravity.CENTER);
             throwBtn.setBackground(boxBg(0xffdc2626, 0xfffca5a5, 1, 6));
             throwBtn.setPadding(dp(10), dp(3), dp(10), dp(3));
-            throwBtn.setOnClickListener(v -> PokeZCompanion.nativeQuickThrowBall(chosenId));
+            throwBtn.setOnClickListener(v -> {
+                PokeZSfx.playDecide();
+                PokeZCompanion.nativeQuickThrowBall(chosenId);
+            });
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
             tlp.setMarginStart(dp(5));
             carousel.addView(throwBtn, tlp);
@@ -2208,6 +2225,7 @@ final class PokeZHudOverlay {
             return;
         }
         boolean wasHidden = xMenuRoot.getVisibility() != View.VISIBLE;
+        if (wasHidden) PokeZSfx.playOpen();
 
         // Sheet 1 #02 & Sheet 4: Full-height docked right Classic Side Menu over 40% dimmed overworld scrim
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
@@ -2218,7 +2236,10 @@ final class PokeZHudOverlay {
 
         View scrim = new View(activity);
         scrim.setBackgroundColor(0x66060d1a);
-        scrim.setOnClickListener(v -> PokeZCompanion.nativeUiAction(46));
+        scrim.setOnClickListener(v -> {
+            PokeZSfx.playClose();
+            PokeZCompanion.nativeUiAction(46);
+        });
         container.addView(scrim, new LinearLayout.LayoutParams(0, -1, 1f));
 
         LinearLayout drawer = new LinearLayout(activity);
@@ -2265,7 +2286,10 @@ final class PokeZHudOverlay {
             rowBtn.setBackground(PokeZTheme.kalosSideMenuBtn(activity));
             rowBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
             rowBtn.setMinimumHeight(dp(44));
-            rowBtn.setOnClickListener(v -> act.run());
+            rowBtn.setOnClickListener(v -> {
+                PokeZSfx.playDecide();
+                act.run();
+            });
 
             View ic = PokeZTheme.iconView(activity, iconIds[i], 24, 0xffffffff);
             LinearLayout.LayoutParams ilp = (LinearLayout.LayoutParams) ic.getLayoutParams();
@@ -6978,6 +7002,7 @@ final class PokeZHudOverlay {
             backTop.setPadding(dp(12), dp(7), dp(12), dp(7));
             backTop.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
             backTop.setOnClickListener(v -> {
+                PokeZSfx.playCancel();
                 if (uiBattlePromptState == 4) {
                     PokeZCompanion.nativeUiAction(79);
                 }
@@ -7032,6 +7057,7 @@ final class PokeZHudOverlay {
                             isSel ? 0xff122744 : (hp == 0 && !isEgg ? 0xff160a0e : 0xff0c182f),
                             rim, isSel ? 2 : 1, 11));
                     card.setOnClickListener(v -> {
+                        PokeZSfx.playSelect();
                         battlePartySelectedIdx = idx;
                         battlePartySummaryOpen = false;
                         lastBattlePartyKey = "";
@@ -7354,6 +7380,7 @@ final class PokeZHudOverlay {
             final int targetSlot = Math.max(0, Math.min(5, selMon.optInt("slot", battlePartySelectedIdx + 1) - 1));
             swBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
             swBtn.setOnClickListener(v -> {
+                PokeZSfx.playDecide();
                 battlePartyOpen = false;
                 dismissBattlePartyOverlay();
                 PokeZCompanion.nativeUiAction(71 + targetSlot);
@@ -7570,7 +7597,10 @@ final class PokeZHudOverlay {
         TextView backTop = txt("← Back to Battle  (B)", 12f, 0xffffffff, true);
         backTop.setPadding(dp(12), dp(7), dp(12), dp(7));
         backTop.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
-        backTop.setOnClickListener(v -> dismissBattleBagOverlay());
+        backTop.setOnClickListener(v -> {
+            PokeZSfx.playCancel();
+            dismissBattleBagOverlay();
+        });
         hdr.addView(backTop);
         root.addView(hdr);
 
@@ -7611,6 +7641,7 @@ final class PokeZHudOverlay {
             tv.setEllipsize(TextUtils.TruncateAt.END);
             tab.addView(tv, new LinearLayout.LayoutParams(0, -2, 1f));
             tab.setOnClickListener(v -> {
+                PokeZSfx.playSelect();
                 battleBagPocket = pi;
                 battleBagSelectedItemId = -1;
                 lastBattleBagKey = "";
@@ -7694,6 +7725,7 @@ final class PokeZHudOverlay {
                     tile.addView(qBadge, qLp);
 
                     tile.setOnClickListener(v -> {
+                        PokeZSfx.playSelect();
                         battleBagSelectedItemId = iid;
                         lastBattleBagKey = "";
                         showBattleBagOverlay(0);
@@ -7838,6 +7870,7 @@ final class PokeZHudOverlay {
             final int actOrigSlot = activeMon != null ? Math.max(0, Math.min(5, activeMon.optInt("slot", 1) - 1)) : 0;
             useBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xfffbbf24, 0xffe67e22, 0xff92400e, 0xfffef08a, 10));
             useBtn.setOnClickListener(v -> {
+                PokeZSfx.playDecide();
                 if (isPokeballId(chosenId)) {
                     dismissBattleBagOverlay();
                     PokeZCompanion.nativeQuickThrowBall(chosenId);

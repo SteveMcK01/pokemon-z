@@ -321,6 +321,7 @@ final class PokeZCompanion {
         closeBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
         closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xffef4444, 0xffb91c1c, 0xfffca5a5, 9));
         closeBtn.setOnClickListener(v -> {
+            PokeZSfx.playCancel();
             if (dlgHolder[0] != null) dlgHolder[0].dismiss();
         });
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
@@ -355,7 +356,10 @@ final class PokeZCompanion {
             btn.setMinimumHeight(dp(38));
             btn.setStateListAnimator(null);
             PokeZTheme.setLeftIcon(activity, btn, tabIcons[i], 16, 6);
-            btn.setOnClickListener(v -> selectTab(idx));
+            btn.setOnClickListener(v -> {
+                PokeZSfx.playSelect();
+                selectTab(idx);
+            });
             tabButtons[i] = btn;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
             if (i > 0) lp.setMarginStart(dp(5));
@@ -794,6 +798,7 @@ final class PokeZCompanion {
                     activePill ? 0xff93c5fd : 0xff3b598a, 1, 8));
             b.setTextColor(0xffffffff);
             b.setOnClickListener(v -> {
+                PokeZSfx.playSelect();
                 switch (idx) {
                     case 0: mapView.zoomBy(1.3f); break;
                     case 1: mapView.zoomBy(0.77f); break;
@@ -832,6 +837,7 @@ final class PokeZCompanion {
             TextView row = label(String.format(Locale.ROOT, "• %s  (%.0f, %.0f)", lbl, tx, ty), 12f, 0xff93c5fd, false);
             row.setPadding(0, dp(4), 0, dp(4));
             row.setOnClickListener(v -> {
+                PokeZSfx.playDecide();
                 mapWpX = tx;
                 mapWpY = ty;
                 mapWpLabel = lbl;
@@ -1390,6 +1396,7 @@ final class PokeZCompanion {
         closeBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
         closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xff1e3a5f, 0xff11233b, 0xff4b7cb0, 9));
         closeBtn.setOnClickListener(v -> {
+            PokeZSfx.playCancel();
             if (dlgHolder[0] != null) dlgHolder[0].dismiss();
         });
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
@@ -2030,7 +2037,10 @@ final class PokeZCompanion {
         PokeZTheme.styleKalosSwitch(activity, sw);
         if (!enabled) sw.setAlpha(0.45f);
         if (enabled) {
-            sw.setOnCheckedChangeListener((b, isChecked) -> onChanged.accept(isChecked));
+            sw.setOnCheckedChangeListener((b, isChecked) -> {
+                PokeZSfx.playDecide2();
+                onChanged.accept(isChecked);
+            });
             row.setOnClickListener(v -> sw.toggle());
         }
         LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(-2, -2);
@@ -2294,6 +2304,7 @@ final class PokeZCompanion {
             tv.setEnabled(enabled);
             if (enabled) {
                 tv.setOnClickListener(v -> {
+                    PokeZSfx.playSelect();
                     activeIdx[0] = idx;
                     refreshStyles.run();
                     if (title.startsWith("Overworld Wild Spawn Density")) {
@@ -2329,7 +2340,10 @@ final class PokeZCompanion {
         valTv.setBackground(PokeZTheme.glassPanel(activity, 0xff0f1e3a, 0xff091326, 0xff3b5b92, 1, 8));
         valTv.setPadding(dp(10), dp(6), dp(10), dp(6));
         row.addView(valTv);
-        row.setOnClickListener(v -> onClick.accept(valTv));
+        row.setOnClickListener(v -> {
+            PokeZSfx.playDecide();
+            onClick.accept(valTv);
+        });
         parent.addView(row, rlp);
     }
 

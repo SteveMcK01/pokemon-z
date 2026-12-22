@@ -304,7 +304,10 @@ final class PokeZDexPanel {
         d.setStroke(dp(1), stroke);
         tv.setBackground(d);
         PokeZTheme.applyTextShadow(activity, tv);
-        if (onClick != null) tv.setOnClickListener(v -> onClick.run());
+        if (onClick != null) tv.setOnClickListener(v -> {
+            PokeZSfx.playForLabel(s);
+            onClick.run();
+        });
         return PokeZTheme.makeInteractive(tv);
     }
 
@@ -314,7 +317,10 @@ final class PokeZDexPanel {
         tv.setPadding(dp(10), dp(8), dp(10), dp(8));
         tv.setBackground(PokeZTheme.glossButton(activity, topC, botC, strokeC, 9));
         PokeZTheme.applyTextShadow(activity, tv);
-        if (onClick != null) tv.setOnClickListener(v -> onClick.run());
+        if (onClick != null) tv.setOnClickListener(v -> {
+            PokeZSfx.playForLabel(s);
+            onClick.run();
+        });
         return PokeZTheme.makeInteractive(tv);
     }
 

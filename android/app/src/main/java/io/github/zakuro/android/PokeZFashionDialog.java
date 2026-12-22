@@ -439,6 +439,7 @@ final class PokeZFashionDialog {
         closeBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
         closeBtn.setBackground(PokeZTheme.glossButton(activity, 0xffdc2626, 0xff991b1b, 0xfff87171, 9));
         closeBtn.setOnClickListener(v -> {
+            PokeZSfx.playCancel();
             if (dialog != null) dialog.dismiss();
         });
         header.addView(closeBtn);
@@ -560,7 +561,10 @@ final class PokeZFashionDialog {
             boyBtn.setTypeface(Typeface.DEFAULT_BOLD);
             boyBtn.setBackground(p.shape(0xff14532d, 0xff22c55e, 2, 8));
             boyBtn.setTextColor(0xffffffff);
-            boyBtn.setOnClickListener(v -> applyGrayscaleCustomBoyPreset());
+            boyBtn.setOnClickListener(v -> {
+                PokeZSfx.playDecide2();
+                applyGrayscaleCustomBoyPreset();
+            });
             LinearLayout.LayoutParams gblp = new LinearLayout.LayoutParams(-1, dp(40));
             gblp.topMargin = dp(6);
             c.addView(boyBtn, gblp);
@@ -756,7 +760,10 @@ final class PokeZFashionDialog {
         applyBtn.setAllCaps(false);
         applyBtn.setBackground(p.shape(KALOS_BLUE, 0xff93c5fd, 1, 8));
         applyBtn.setTextColor(0xffffffff);
-        applyBtn.setOnClickListener(v -> submitOutfit());
+        applyBtn.setOnClickListener(v -> {
+            PokeZSfx.playDecide2();
+            submitOutfit();
+        });
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
         alp.topMargin = dp(8);
         c.addView(applyBtn, alp);

@@ -63,6 +63,17 @@ const PROFILE_BANNER_TEXTURE_ID: u64 = u64::MAX - 4;
 const PROFILE_CAPTION_TEXTURE_ID: u64 = u64::MAX - 5;
 const PROFILE_BANNER_W: u32 = 512;
 const PROFILE_BANNER_H: u32 = 62;
+
+static CURRENT_AUDIO_GAIN_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_Game_nativeAudioGain(
+    _: jni::JNIEnv<'_>,
+    _: jni::objects::JObject<'_>,
+) -> jni::sys::jfloat {
+    f32::from_bits(CURRENT_AUDIO_GAIN_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
 const PROFILE_BANNER_V_START: f32 = 644.0 / 768.0;
 const PROFILE_BANNER_RGBA: &[u8] = include_bytes!("assets/profile_banner.rgba");
 
@@ -810,6 +821,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // Declared before surfaces/core so custom libraries outlive every Vulkan object.
     let driver = crate::driver::Driver::load(launch.driver.as_ref())?;
     let mut paused = false;
+    let mut menu_soft_paused = false;
+    let init_gain = if settings.mute { 0.0 } else { settings.volume.clamp(0.0, 1.0) };
+    CURRENT_AUDIO_GAIN_BITS.store(init_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
     let (mut keyboard_shown, mut keyboard_refused) = (false, false);
     for axis in [
         Axis::Z,
@@ -877,10 +891,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     });
     // Benchmark window baselines: game pictures, distinct pictures, interpolation counts (between, rough, off beat).
     let (mut bench_game, mut bench_distinct, mut bench_counts) = (hud_game, hud_distinct, (0u64, 0u64, 0u64));
-    let hint_target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
+    let hint_target = if emulation_interval.is_zero() || emulation_interval < frame_time / 2 {
+        frame_time / 2
+    } else {
+        emulation_interval
+    };
     platform::start_performance_hints(app, hint_target.as_nanos() as i64);
     loop {
-        let active = resumed && focused && !paused && surface.is_some();
+        let active = resumed && (focused || menu_soft_paused) && !paused && surface.is_some();
         let timeout = if active {
             // ms-granular wakeup: stop 1 ms short, the tail is spun below.
             next_frame
@@ -965,7 +983,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 MainEvent::LostFocus => {
                     focused = false;
-                    audio = None;
+                    if !menu_soft_paused {
+                        audio = None;
+                    }
                     input = Input::default();
                     last_display_key = None;
                     touch_ctrl.clear();
@@ -1069,7 +1089,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if let Some(sensors) = &mut sensors {
                 sensors.set_active(resumed && focused && !paused && settings.motion_enabled && surface.is_some());
             }
-            if !(resumed && focused && !paused && surface.is_some()) {
+            if !(resumed && (focused || menu_soft_paused) && !paused && surface.is_some()) {
                 benchmark_frames = 0;
                 benchmark_cycles = 0;
                 benchmark_presented = 0;
@@ -1121,14 +1141,36 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         }
                     }
                     paused = true;
+                    menu_soft_paused = false;
                     audio = None;
                     input = Input::default();
                     last_display_key = None;
                     touch_ctrl.clear();
                     bridge::clear_input();
                 }
+                Command::SoftPause => {
+                    if let Some(sys) = system.as_mut() {
+                        if let Some(msg) =
+                            field_ctrl.restore_active_borrow(&mut sys.memory, pokexy_live::live_in_battle())
+                        {
+                            platform::message(app, &msg);
+                        }
+                    }
+                    paused = false;
+                    menu_soft_paused = true;
+                    input = Input::default();
+                    last_display_key = None;
+                    touch_ctrl.clear();
+                    bridge::clear_input();
+                    next_frame = Instant::now();
+                }
+                Command::SoftResume => {
+                    menu_soft_paused = false;
+                    next_frame = Instant::now();
+                }
                 Command::Resume => {
                     paused = false;
+                    menu_soft_paused = false;
                     next_frame = Instant::now();
                 }
                 // Java calls finish() right after; leave on its MainEvent::Destroy. Returning
@@ -1140,6 +1182,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     field_ctrl.reset();
                     paused = true;
+                    menu_soft_paused = false;
                 }
                 // the connection goes before the room this device opened, as at the end of run
                 Command::ReloadCheats => {
@@ -1193,6 +1236,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                     audio = None;
                     input = Input::default();
+                    menu_soft_paused = false;
                     one_screen.reset();
                     overworld_entered_once = false;
                     aspect_patcher.reset();
@@ -1404,7 +1448,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 platform::message(app, &msg);
             }
         }
-        if !(resumed && focused && !paused && surface.is_some()) {
+        if !(resumed && (focused || menu_soft_paused) && !paused && surface.is_some()) {
             continue;
         }
         let s = surface.as_mut().unwrap();
@@ -1446,6 +1490,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 crate::pokexy_sprites::attach_title(title);
                 crate::pokexy_model_render::attach_title(title);
                 crate::pokexy_cry::attach_title(title);
+                crate::pokexy_sfx::ensure_extracted_from_title(
+                    title,
+                    files_dir.as_deref().or(data_dir),
+                );
                 follower.attach_title(title, files_dir.as_deref().or(data_dir));
             })
             .map_err(|e| e.to_string())?;
@@ -1597,12 +1645,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             system.cro.modules.iter().map(|m| m.name.as_str()),
             pz_cfg.one_screen_mode && pz_cfg.native_gen6_ui,
         );
-        let interpolate = settings.interpolate_on_main(second.is_some())
-            && s.shared
-            && system.gpu.shows_directly();
-        if system.gpu.interpolates() != interpolate {
-            system.set_interpolation(interpolate);
-        }
         let mut virtual_input = bridge::input();
         if one_screen.effective_touch_visible(&pz_cfg) {
             virtual_input.buttons |= touch_ctrl.pad_bits();
@@ -1619,7 +1661,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, if on { "Fast-forward on" } else { "Fast-forward off" });
         }
         let held_ff = input.fast_forward(&settings, &virtual_input);
-        let speed = if ff_active {
+        let speed = if menu_soft_paused {
+            100
+        } else if ff_active {
             pz_cfg.fast_forward_percent()
         } else if held_ff {
             settings.fast_forward_speed
@@ -1633,11 +1677,23 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             emulation_interval = paced.emulation_interval(frame_time);
             display_paced = speed == 100 && settings.frame_cap == 60;
             next_frame = Instant::now();
-            let target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
+            let target = if emulation_interval.is_zero() || emulation_interval < frame_time / 2 {
+                frame_time / 2
+            } else {
+                emulation_interval
+            };
             platform::start_performance_hints(app, target.as_nanos() as i64);
             log::info!("Fast-forward speed changed: {}%", speed);
         }
         system.set_dsp_realtime_pacing(effective_speed != 100);
+        let interpolate = settings.interpolate_on_main(second.is_some())
+            && s.shared
+            && system.gpu.shows_directly()
+            && display_paced
+            && !menu_soft_paused;
+        if system.gpu.interpolates() != interpolate {
+            system.set_interpolation(interpolate);
+        }
         blowing.store(input.held(&settings, &virtual_input, Binding::Blow), std::sync::atomic::Ordering::Relaxed);
         let mut configured = input.configured(&settings, &virtual_input, motion);
         one_screen.observe_buttons(
@@ -1835,10 +1891,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             amie_switch_screen,
             pss_subscreen,
         );
-        field_ctrl.apply_macro_input(&mut configured, user_active);
-        if one_screen.scene() == one_screen::SceneKind::TownMap {
-            if let Some((tx, ty)) = configured.touch {
-                one_screen::publish_town_map_touch(tx, ty);
+        if !menu_soft_paused {
+            field_ctrl.apply_macro_input(&mut configured, user_active);
+            if one_screen.scene() == one_screen::SceneKind::TownMap {
+                if let Some((tx, ty)) = configured.touch {
+                    one_screen::publish_town_map_touch(tx, ty);
+                }
             }
         }
         one_screen.drain_requests();
@@ -1895,7 +1953,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             scene3d_resume_cooldown = scene3d_resume_cooldown.saturating_sub(1);
         }
-        let suppress_overworld_3d = raw_suppress_3d || scene3d_resume_cooldown > 0;
+        let suppress_overworld_3d = raw_suppress_3d || scene3d_resume_cooldown > 0 || menu_soft_paused;
         let a_pressed = (configured.buttons.bits() & 1) != 0;
         let mut instances = Vec::with_capacity(7);
         if let Some(f_inst) = follower.step_frame(
@@ -1934,16 +1992,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             player_input_xz,
             patcher.wild_hook_status(),
         );
-        if let Some([nx, ny]) = wild_nudge {
-            if configured.buttons.is_empty()
-                && configured.touch.is_none()
-                && player_input_xz.is_none()
-            {
-                configured.circle_x = nx;
-                configured.circle_y = ny;
+        if menu_soft_paused {
+            system.set_input(zakuro_core::services::hid::InputState::default());
+        } else {
+            if let Some([nx, ny]) = wild_nudge {
+                if configured.buttons.is_empty()
+                    && configured.touch.is_none()
+                    && player_input_xz.is_none()
+                {
+                    configured.circle_x = nx;
+                    configured.circle_y = ny;
+                }
             }
+            system.set_input(configured);
         }
-        system.set_input(configured);
         instances.extend(w_insts);
         if let Some(msg) = wild_toast {
             platform::message(app, &msg);
@@ -1996,16 +2058,15 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 .ok();
             retry_audio = Instant::now() + Duration::from_secs(2);
         }
+        let effective_gain = if pokexy_live::live_audio_muted(settings.mute) {
+            0.0
+        } else {
+            settings.volume.clamp(0.0, 1.0)
+        };
+        CURRENT_AUDIO_GAIN_BITS.store(effective_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if let Some(audio) = &audio {
             if !sound.is_empty() {
-                audio.push(
-                    &sound,
-                    if pokexy_live::live_audio_muted(settings.mute) {
-                        0.0
-                    } else {
-                        settings.volume
-                    },
-                );
+                audio.push(&sound, effective_gain);
             }
         }
         match outcome {
@@ -2021,13 +2082,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             told_frame_generation_failed = true;
             platform::message(app, "Frame generation could not start on this device or driver. The game goes on without it.");
         }
-        let generating = settings.frame_generation && !failed && display_paced && s.shared && settings.frame_cap == 60;
+        let generating = settings.frame_generation
+            && !failed
+            && display_paced
+            && s.shared
+            && settings.frame_cap == 60
+            && !menu_soft_paused;
         let generation = frame_generation.as_ref().filter(|_| generating);
         s.presenter.set_frame_generation(generation);
         s.set_rate(generation.map_or(60.0, |options| options.per_tick() as f32 * 60.0));
-        s.presenter.set_vsync((settings.vsync_pacing || generating) && display_paced);
+        s.presenter.set_vsync((settings.vsync_pacing || generating) && display_paced && !menu_soft_paused);
         s.presenter.set_short_queue(settings.short_vsync_queue);
-        let vsync = s.presenter.waits_for_display() && display_paced;
+        let vsync = s.presenter.waits_for_display() && display_paced && !menu_soft_paused;
         if vsync || present_start >= next_present {
             let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
             let safe = bridge::safe_rect(ww, wh);
@@ -2102,7 +2168,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     }
                 }
             }
-            next_present = (next_present + present_interval).max(present_start);
+            let effective_present_interval = if menu_soft_paused {
+                Duration::from_millis(66)
+            } else {
+                present_interval
+            };
+            next_present = (next_present + effective_present_interval).max(present_start);
         }
         let present = present_start.elapsed();
         present_time += present;

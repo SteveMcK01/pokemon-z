@@ -73,6 +73,8 @@ mod pokexy_qol;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_save;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_sfx;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_sm_anim;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_sprites;

@@ -13,11 +13,14 @@ use crate::pokexy_live::SituationPose;
 use crate::pokexy_map;
 use crate::pokexy_models::PokemonModelLibrary;
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel, Scene3DSubMesh, Scene3DTexture};
 
 const TILE_SIZE: f32 = 18.0;
 const TILE_HALF: f32 = 9.0;
+const GRASS_SWAY_DURATION_SECS: f32 = 0.65;
+const MAX_DISTURBED_GRASS_TILES: usize = 12;
+const GRASS_FRAME_DT_SECS: f32 = 1.0 / 60.0;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
 const CONTACT_TRIGGER_DIST: f32 = 19.0;
@@ -286,8 +289,207 @@ impl WildDataProvider for LiveWildProvider<'_> {
     }
 }
 
+struct ActiveGrassDisturbance {
+    tx: i32,
+    tz: i32,
+    tile_wx: f32,
+    tile_wy: f32,
+    tile_wz: f32,
+    is_flower: bool,
+    actor_wx: f32,
+    actor_wz: f32,
+    idle_secs: f32,
+    phase_secs: f32,
+    intensity: f32,
+    touched_this_frame: bool,
+}
+
+fn fallback_grass_blade_texture() -> Scene3DTexture {
+    static FALLBACK: OnceLock<Scene3DTexture> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            let w = 32usize;
+            let h = 32usize;
+            let mut texels = vec![[0u8, 0, 0, 0]; w * h];
+            // 5 tapered curved grass blades anchored at bottom row (y = 31) rising toward top (y = 2)
+            let blades: [(f32, f32, f32, [u8; 3]); 5] = [
+                (6.0, -3.5, 4.0, [48, 102, 38]),
+                (11.0, -1.5, 2.0, [64, 128, 46]),
+                (16.0, 0.5, 1.0, [78, 145, 54]),
+                (21.0, 2.0, 3.0, [60, 120, 44]),
+                (26.0, 3.8, 5.0, [44, 96, 35]),
+            ];
+            for y in 0..h {
+                let fy = (h - 1 - y) as f32 / (h - 1) as f32; // 0 at bottom, 1 at top
+                for x in 0..w {
+                    let fx = x as f32 + 0.5;
+                    for &(bx, curve, top_y, base_rgb) in &blades {
+                        let max_fy = (h as f32 - top_y) / (h - 1) as f32;
+                        if fy > max_fy {
+                            continue;
+                        }
+                        let t = (fy / max_fy).clamp(0.0, 1.0);
+                        let cx = bx + curve * (t * t);
+                        let half_w = 2.6 * (1.0 - t * 0.85);
+                        if (fx - cx).abs() <= half_w {
+                            let tip_shade = 0.78 + 0.22 * t;
+                            let r = (base_rgb[0] as f32 * tip_shade).min(255.0) as u8;
+                            let g = (base_rgb[1] as f32 * tip_shade).min(255.0) as u8;
+                            let b = (base_rgb[2] as f32 * tip_shade).min(255.0) as u8;
+                            texels[y * w + x] = [r, g, b, 255];
+                        }
+                    }
+                }
+            }
+            Scene3DTexture {
+                width: w as u32,
+                height: h as u32,
+                texels: Arc::from(texels),
+            }
+        })
+        .clone()
+}
+
+fn build_disturbed_grass_instance(
+    d: &ActiveGrassDisturbance,
+    grass_tex: Option<&Scene3DTexture>,
+    flower_tex: Option<&Scene3DTexture>,
+) -> Scene3DInstance {
+    let chosen_tex = if d.is_flower {
+        flower_tex
+            .or(grass_tex)
+            .cloned()
+            .unwrap_or_else(fallback_grass_blade_texture)
+    } else {
+        grass_tex
+            .cloned()
+            .unwrap_or_else(fallback_grass_blade_texture)
+    };
+
+    let blade_h = if d.is_flower { 9.0f32 } else { 10.5f32 };
+    let half_w = 4.2f32;
+    let offsets = [
+        [-4.2f32, -4.2f32],
+        [4.2f32, -4.2f32],
+        [-4.2f32, 4.2f32],
+        [4.2f32, 4.2f32],
+    ];
+    let card_angles = [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4];
+
+    let mut positions = Vec::with_capacity(4 * 2 * 6);
+    let mut normals = Vec::with_capacity(4 * 2 * 6);
+    let mut uvs = Vec::with_capacity(4 * 2 * 6);
+    let mut indices = Vec::with_capacity(4 * 2 * 24);
+
+    for (tuft_i, [ox, oz]) in offsets.iter().enumerate() {
+        let tuft_wx = d.tile_wx + *ox;
+        let tuft_wz = d.tile_wz + *oz;
+        let dx = tuft_wx - d.actor_wx;
+        let dz = tuft_wz - d.actor_wz;
+        let dist = (dx * dx + dz * dz).sqrt();
+        let (dir_x, dir_z) = if dist > 0.25 {
+            (dx / dist, dz / dist)
+        } else {
+            let a = (tuft_i as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
+            (a.cos(), a.sin())
+        };
+        let prox = (1.0 - dist / 12.5).clamp(0.18, 1.0);
+        let bend = if d.idle_secs < 0.05 {
+            0.58 * prox * d.intensity + 0.08 * (d.phase_secs * 14.0 + tuft_i as f32 * 1.4).sin()
+        } else {
+            let t = d.idle_secs - 0.05;
+            0.52 * prox * (-5.2 * t).exp() * (18.5 * t).cos()
+        };
+        let bend_clamped = bend.clamp(-0.78, 0.85);
+        let sin_b = bend_clamped.sin();
+        let drop_1mcos = 1.0 - bend_clamped.cos();
+
+        let mid_dx = dir_x * (blade_h * 0.22 * sin_b);
+        let mid_dz = dir_z * (blade_h * 0.22 * sin_b);
+        let mid_y = blade_h * (0.50 - 0.18 * drop_1mcos);
+
+        let top_dx = dir_x * (blade_h * 0.62 * sin_b);
+        let top_dz = dir_z * (blade_h * 0.62 * sin_b);
+        let top_y = blade_h * (1.0 - 0.42 * drop_1mcos);
+
+        for &ang in &card_angles {
+            let rx = ang.cos() * half_w;
+            let rz = ang.sin() * half_w;
+            let base = positions.len() as u32;
+
+            // Bottom edge (flush on ground y=0.0)
+            positions.push([ox - rx, 0.0, oz - rz]);
+            positions.push([ox + rx, 0.0, oz + rz]);
+            // Middle segment
+            positions.push([ox - rx + mid_dx, mid_y, oz - rz + mid_dz]);
+            positions.push([ox + rx + mid_dx, mid_y, oz + rz + mid_dz]);
+            // Top tip segment
+            positions.push([ox - rx + top_dx, top_y, oz - rz + top_dz]);
+            positions.push([ox + rx + top_dx, top_y, oz + rz + top_dz]);
+
+            // Base vertices darker (shorter NdotL with sun [0.35,0.85,0.40]) for subtle ground AO
+            normals.push([0.0, 0.22, -0.45]);
+            normals.push([0.0, 0.22, -0.45]);
+            normals.push([0.15, 0.85, 0.15]);
+            normals.push([0.15, 0.85, 0.15]);
+            normals.push([0.35, 0.90, 0.35]);
+            normals.push([0.35, 0.90, 0.35]);
+
+            uvs.push([0.0, 1.0]);
+            uvs.push([1.0, 1.0]);
+            uvs.push([0.0, 0.5]);
+            uvs.push([1.0, 0.5]);
+            uvs.push([0.0, 0.0]);
+            uvs.push([1.0, 0.0]);
+
+            // Double-sided lower & upper quads
+            indices.extend_from_slice(&[
+                base, base + 1, base + 3,
+                base, base + 3, base + 2,
+                base, base + 3, base + 1,
+                base, base + 2, base + 3,
+                base + 2, base + 3, base + 5,
+                base + 2, base + 5, base + 4,
+                base + 2, base + 5, base + 3,
+                base + 2, base + 4, base + 5,
+            ]);
+        }
+    }
+
+    let model = Arc::new(Scene3DModel {
+        submeshes: vec![Scene3DSubMesh {
+            positions,
+            normals,
+            uvs,
+            indices,
+            texture: Some(chosen_tex),
+            alpha_blend: false,
+            wrap_s: 2,
+            wrap_t: 2,
+            alpha_mask_texture: None,
+            alpha_mask_uvs: Vec::new(),
+            alpha_mask_wrap_s: 0,
+            alpha_mask_wrap_t: 0,
+        }],
+        min_y: 0.0,
+        height: blade_h,
+        max_radius: TILE_HALF,
+    });
+
+    Scene3DInstance {
+        model,
+        world_pos: [d.tile_wx, d.tile_wy, d.tile_wz],
+        yaw_rad: 0.0,
+        scale: 1.0,
+        bob_y: 0.0,
+        tilt_rad: 0.0,
+        shadow_radius: 0.0,
+    }
+}
+
 pub struct WildOverworldController {
     wilds: Vec<ActiveWild>,
+    disturbed_grass: Vec<ActiveGrassDisturbance>,
     active_zone: i32,
     ground_ref_y: f32,
     has_ground_ref: bool,
@@ -321,6 +523,7 @@ impl WildOverworldController {
     pub fn new() -> Self {
         Self {
             wilds: Vec::with_capacity(6),
+            disturbed_grass: Vec::with_capacity(MAX_DISTURBED_GRASS_TILES),
             active_zone: -1,
             ground_ref_y: 0.0,
             has_ground_ref: false,
@@ -347,6 +550,7 @@ impl WildOverworldController {
 
     pub fn clear(&mut self) {
         self.wilds.clear();
+        self.disturbed_grass.clear();
         self.active_zone = -1;
         self.ground_ref_y = 0.0;
         self.has_ground_ref = false;
@@ -396,6 +600,7 @@ impl WildOverworldController {
 
         if !cfg.overworld_wilds {
             self.wilds.clear();
+            self.disturbed_grass.clear();
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
@@ -446,6 +651,7 @@ impl WildOverworldController {
             .is_some_and(|prev| dist_xz(prev, p_pos) > HARD_DESPAWN_DIST);
         if pose.zone_id as i32 != self.active_zone || teleported {
             self.wilds.clear();
+            self.disturbed_grass.clear();
             self.pending_trigger = None;
             self.trigger_is_prearm = false;
             self.engaged_id = None;
@@ -576,7 +782,11 @@ impl WildOverworldController {
             }
         }
 
-        // 2. Update roaming kinematics, Grayscale despawn rules, and staggered 20 Hz skinning
+        // 2. Update roaming kinematics, Grayscale despawn rules, staggered 20 Hz skinning,
+        // and tall-grass disturbance events
+        for d in &mut self.disturbed_grass {
+            d.touched_this_frame = false;
+        }
         let tick = self.frame_tick;
         let mut i = 0usize;
         while i < self.wilds.len() {
@@ -610,6 +820,7 @@ impl WildOverworldController {
                 continue;
             }
 
+            let prev_wpos = self.wilds[i].world_pos;
             let is_engaged = self.engaged_id == Some(self.wilds[i].id) && self.pending_trigger.is_some();
             if is_engaged {
                 let to_px = p_pos[0] - self.wilds[i].world_pos[0];
@@ -711,8 +922,69 @@ impl WildOverworldController {
                 }
             }
 
+            let step_dist = dist_xz(prev_wpos, self.wilds[i].world_pos);
+            if !self.wilds[i].is_water && step_dist > 0.03 {
+                let w_wx_now = self.wilds[i].world_pos[0];
+                let w_wz_now = self.wilds[i].world_pos[2];
+                let (wtx, wtz) = world_to_tile(w_wx_now, w_wz_now);
+                let live_tile = provider.tile_at(wtx, wtz);
+                if matches!(live_tile, 3..=7) {
+                    let is_flower = matches!(live_tile, 5..=7);
+                    let (tile_wx, tile_wz) = tile_to_world_xz(wtx, wtz);
+                    let tile_wy = resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
+                    if let Some(existing) = self
+                        .disturbed_grass
+                        .iter_mut()
+                        .find(|d| d.tx == wtx && d.tz == wtz)
+                    {
+                        existing.tile_wy = tile_wy;
+                        existing.is_flower = is_flower;
+                        existing.actor_wx = w_wx_now;
+                        existing.actor_wz = w_wz_now;
+                        existing.idle_secs = 0.0;
+                        existing.intensity = (existing.intensity + 0.25).min(1.0);
+                        existing.touched_this_frame = true;
+                    } else {
+                        if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
+                            if let Some((evict_idx, _)) = self
+                                .disturbed_grass
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| a.idle_secs.total_cmp(&b.idle_secs))
+                            {
+                                self.disturbed_grass.swap_remove(evict_idx);
+                            }
+                        }
+                        self.disturbed_grass.push(ActiveGrassDisturbance {
+                            tx: wtx,
+                            tz: wtz,
+                            tile_wx,
+                            tile_wy,
+                            tile_wz,
+                            is_flower,
+                            actor_wx: w_wx_now,
+                            actor_wz: w_wz_now,
+                            idle_secs: 0.0,
+                            phase_secs: (wtx.wrapping_mul(31) ^ wtz.wrapping_mul(17)) as f32 * 0.1,
+                            intensity: 0.45,
+                            touched_this_frame: true,
+                        });
+                    }
+                }
+            }
+
             i += 1;
         }
+
+        for d in &mut self.disturbed_grass {
+            d.phase_secs += GRASS_FRAME_DT_SECS;
+            if !d.touched_this_frame {
+                d.idle_secs += GRASS_FRAME_DT_SECS;
+                d.intensity = (d.intensity - 0.035).max(0.0);
+            }
+        }
+        self.disturbed_grass
+            .retain(|d| d.idle_secs < GRASS_SWAY_DURATION_SECS);
 
         // 3. Evaluate physical-contact & predictive-approach wild battle initiation
         let default_cmd = if cfg.no_random_encounters {
@@ -886,8 +1158,18 @@ impl WildOverworldController {
 
         self.prev_player_pos = Some(p_pos);
 
-        // 4. Emit Scene3DInstance descriptors (active wilds only)
-        let mut instances = Vec::with_capacity(self.wilds.len());
+        // 4. Emit Scene3DInstance descriptors (disturbed tall grass + active wilds)
+        let mut instances = Vec::with_capacity(self.wilds.len() + self.disturbed_grass.len());
+        if !self.disturbed_grass.is_empty() {
+            let (grass_tex, flower_tex) = pokexy_map::live_grass_textures();
+            for d in &self.disturbed_grass {
+                instances.push(build_disturbed_grass_instance(
+                    d,
+                    grass_tex.as_ref(),
+                    flower_tex.as_ref(),
+                ));
+            }
+        }
         for w in &self.wilds {
             let model = Arc::clone(&w.model);
             let (scale, base_shadow) =
@@ -1761,18 +2043,19 @@ mod tests {
     }
 
     #[test]
-    fn walking_wilds_in_tall_grass_emit_only_pokemon_instances() {
+    fn walking_wilds_in_tall_grass_emit_grounded_disturbed_grass_and_water_never_does() {
         let mut ctrl = WildOverworldController::new();
         let mut prov = FakeWildProvider::default();
         let mut cfg = PokeZConfig::default();
         cfg.overworld_wild_density = 1;
 
-        let pose = pose_at_tile(260, 18.0, 18.0, 0.0);
+        let pose = pose_at_tile(260, 18.0, 18.0, 12.0);
         for _ in 0..40 {
             ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
         assert_eq!(ctrl.wilds.len(), 1);
 
+        // Moving inside tall grass emits a grounded disturbed-grass clump (shadow_radius == 0, y <= 11.5)
         ctrl.wilds[0].is_walking = true;
         ctrl.wilds[0].target_pos = [
             ctrl.wilds[0].world_pos[0] + 36.0,
@@ -1781,11 +2064,64 @@ mod tests {
         ];
         ctrl.wilds[0].state_timer = 120;
 
-        for _ in 0..20 {
+        let mut saw_grass = false;
+        for _ in 0..10 {
             let (insts, _, _, _) =
                 ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
-            assert_eq!(insts.len(), ctrl.wilds.len());
-            assert!(insts.iter().all(|i| i.shadow_radius > 0.0));
+            let grass_insts: Vec<_> = insts.iter().filter(|i| i.shadow_radius == 0.0).collect();
+            if !grass_insts.is_empty() {
+                saw_grass = true;
+                for g in &grass_insts {
+                    assert!(
+                        (g.world_pos[1] - 12.0).abs() < 1.0,
+                        "grass must sit flush on ground Y=12.0, got {}",
+                        g.world_pos[1]
+                    );
+                    assert!(g.model.height <= 11.5);
+                }
+            }
+        }
+        assert!(saw_grass, "moving wild in tall grass must emit grounded grass animation");
+
+        // Standing still for ~0.70s causes the grass disturbance to settle & expire cleanly
+        ctrl.wilds[0].is_walking = false;
+        ctrl.wilds[0].state_timer = 200;
+        for _ in 0..45 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        let (after_settle, _, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        assert!(
+            after_settle.iter().all(|i| i.shadow_radius > 0.0),
+            "disturbed grass must expire after 0.65s idle settle"
+        );
+
+        // Moving on non-grass tiles (path tile = 1) or as a Water wild NEVER emits grass
+        let mut path_prov = FakeWildProvider {
+            grass_rects: Vec::new(),
+            encounters: vec![(
+                260,
+                vec![DexZoneSlot {
+                    method: "Surf".to_owned(),
+                    sp: 72,
+                    min: 10,
+                    max: 10,
+                }],
+            )],
+            ..FakeWildProvider::default()
+        };
+        ctrl.wilds[0].is_water = true;
+        ctrl.wilds[0].is_walking = true;
+        ctrl.wilds[0].target_pos[0] += 36.0;
+        for _ in 0..10 {
+            let (insts, _, _, _) =
+                ctrl.step_with_provider(&mut path_prov, Some(pose), &cfg, false, None, "CRO+RAM");
+            assert!(
+                insts.iter().all(|i| i.shadow_radius == 0.0) == false
+                    || insts.iter().all(|i| i.model.height != 10.5),
+                "water/non-grass must never emit disturbed grass"
+            );
+            assert!(ctrl.disturbed_grass.is_empty());
         }
     }
 

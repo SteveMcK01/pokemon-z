@@ -5,15 +5,25 @@ use crate::garc::GarcIndex;
 use crate::pokexy_dex::{cached_loc_names, cached_zone_names, try_decompress_lz11};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+use zakuro_gpu::scene3d::Scene3DTexture;
 
 static LIVE_ZONE_MAP: RwLock<Option<ZoneMapSnapshot>> = RwLock::new(None);
 static LIVE_ZONE_MAP_JSON: RwLock<String> = RwLock::new(String::new());
+static LIVE_GRASS_TEXTURES: Mutex<Option<ZoneGrassTextures>> = Mutex::new(None);
 static CACHED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_CHUNK_KEY: AtomicI32 = AtomicI32::new(-1);
 static REQUESTED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static RENDER_SEQ_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone)]
+struct ZoneGrassTextures {
+    zone_id: u16,
+    grass: Option<Scene3DTexture>,
+    flower: Option<Scene3DTexture>,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MapWarp {
@@ -196,7 +206,95 @@ pub fn clear() {
     REQUESTED_ZONE_ID.store(-1, Ordering::Release);
     *LIVE_ZONE_MAP.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_ZONE_MAP_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
+    *LIVE_GRASS_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::pokexy_map_render::clear_cached_map_image();
+}
+
+fn has_cutout_alpha(tex: &Scene3DTexture) -> bool {
+    let total = tex.texels.len();
+    if total == 0 {
+        return false;
+    }
+    let transparent = tex.texels.iter().filter(|p| p[3] < 128).count();
+    let opaque = total - transparent;
+    transparent * 20 >= total && opaque * 20 >= total
+}
+
+fn pick_best_foliage_texture(
+    textures: &HashMap<String, Scene3DTexture>,
+    priority_names: &[&str],
+) -> Option<Scene3DTexture> {
+    let mut best: Option<(i32, &Scene3DTexture)> = None;
+    for (name, tex) in textures {
+        let lower = name.to_ascii_lowercase();
+        let Some((idx, _)) = priority_names
+            .iter()
+            .enumerate()
+            .find(|&(_, kw)| lower == *kw || lower.starts_with(kw) || lower.contains(kw))
+        else {
+            continue;
+        };
+        if tex.width < 8 || tex.height < 8 || tex.texels.is_empty() {
+            continue;
+        }
+        let cutout = has_cutout_alpha(tex);
+        let non_empty = tex.texels.iter().any(|p| p[3] >= 128);
+        if !non_empty {
+            continue;
+        }
+        let mut score = 1000 - (idx as i32) * 40;
+        if cutout {
+            score += 500;
+        }
+        if lower == priority_names[idx] {
+            score += 80;
+        }
+        if lower.ends_with("_side") {
+            score -= 20;
+        }
+        if best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, tex));
+        }
+    }
+    best.map(|(_, t)| t.clone())
+}
+
+pub fn select_area_grass_and_flower_textures(
+    textures: &HashMap<String, Scene3DTexture>,
+) -> (Option<Scene3DTexture>, Option<Scene3DTexture>) {
+    const GRASS_KEYS: &[&str] = &[
+        "tex_enkusa",
+        "eckusa",
+        "com_kusa",
+        "kusa01",
+        "kusa02",
+        "grass2",
+        "grass3",
+        "kusa",
+    ];
+    const FLOWER_KEYS: &[&str] = &["enhana", "ohanas2", "ohana02", "ohana", "hati_hana"];
+    (
+        pick_best_foliage_texture(textures, GRASS_KEYS),
+        pick_best_foliage_texture(textures, FLOWER_KEYS),
+    )
+}
+
+pub fn publish_live_grass_textures(zone_id: u16, textures: &HashMap<String, Scene3DTexture>) {
+    let (grass, flower) = select_area_grass_and_flower_textures(textures);
+    *LIVE_GRASS_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZoneGrassTextures {
+        zone_id,
+        grass,
+        flower,
+    });
+}
+
+pub fn live_grass_textures() -> (Option<Scene3DTexture>, Option<Scene3DTexture>) {
+    LIVE_GRASS_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|z| (z.grass.clone(), z.flower.clone()))
+        .unwrap_or((None, None))
 }
 
 /// Unpacks a Gen 6 Mini container (`ZO`, `MM`, `GR`) into borrowed subfile slices.
@@ -4088,5 +4186,36 @@ mod tests {
                 snap.npcs.iter().map(|n| (n.kind, n.x, n.y)).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn real_rom_extracts_alpha_cutout_grass_texture_for_kalos_route() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let area_garc = title.romfs_file_slice("a/0/1/3").expect("read a/0/1/3");
+        let enc_garc = title.romfs_file_slice("a/0/1/2").expect("read a/0/1/2");
+        let enc_idx = GarcIndex::parse(enc_garc).unwrap();
+        let mut found_cutout = false;
+        // Check Route 2 (zone 259), Route 3 (zone 260), and Santalune Forest (zone 285).
+        for zone_id in [259usize, 260, 285] {
+            if let Some(raw) = enc_idx.entry_slice(enc_garc, zone_id + 1) {
+                let dec = try_decompress_lz11(raw).unwrap_or_else(|| raw.to_vec());
+                if let Some(zo) = unpack_mini(&dec, *b"ZO") {
+                    if let Some(zd) = zo.first().filter(|b| b.len() >= 6) {
+                        let area_id = u16::from_le_bytes([zd[2], zd[3]]);
+                        let tex_bank = crate::pokexy_map_render::load_area_textures_for_test(area_garc, area_id);
+                        let (grass, _flower) = select_area_grass_and_flower_textures(&tex_bank);
+                        if let Some(g) = grass.filter(has_cutout_alpha) {
+                            found_cutout = true;
+                            assert!(g.width >= 16 && g.height >= 16);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found_cutout, "expected alpha-cutout grass texture from a/0/1/3");
     }
 }
