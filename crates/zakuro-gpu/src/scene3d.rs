@@ -19,6 +19,7 @@ pub struct Scene3DSubMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub texture: Option<Scene3DTexture>,
     pub alpha_blend: bool,
@@ -47,6 +48,8 @@ pub struct Scene3DInstance {
     pub bob_y: f32,
     pub tilt_rad: f32,
     pub shadow_radius: f32,
+    pub tint: [f32; 3],
+    pub depth_bias: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -615,6 +618,8 @@ mod tests {
             bob_y: 0.0,
             tilt_rad: 0.0,
             shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
         });
 
         let target = CapturedTarget {
@@ -697,6 +702,8 @@ mod tests {
             bob_y: 0.0,
             tilt_rad: 0.0,
             shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
         });
         let target = CapturedTarget {
             registers_target_addr: 0x1800_0000,
@@ -782,6 +789,8 @@ mod tests {
             bob_y: 0.0,
             tilt_rad: 0.0,
             shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
         });
         let target = CapturedTarget {
             registers_target_addr: 0x1800_0000,
@@ -844,6 +853,8 @@ mod tests {
             bob_y: 0.0,
             tilt_rad: 0.0,
             shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
         });
 
         // 256x256 mirror RTT viewport inside a 256x512 POT texture buffer -> rejected!

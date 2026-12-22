@@ -295,6 +295,8 @@ impl FollowerController {
             bob_y: walk_bob,
             tilt_rad,
             shadow_radius,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
         })
     }
 

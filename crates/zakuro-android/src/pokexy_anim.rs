@@ -1155,6 +1155,7 @@ impl PokemonAnimator {
                     positions: bind_pos.clone(),
                     normals: bind_nrm.clone(),
                     uvs,
+                    colors: Vec::new(),
                     indices,
                     texture: mesh_textures.get(mi).and_then(|t| t.clone()),
                     alpha_blend,
@@ -1621,8 +1622,6 @@ impl PokemonAnimator {
 pub struct NativeGrassAnimator {
     anim: PokemonAnimator,
     frames_count: f32,
-    base_textures: Vec<Option<Scene3DTexture>>,
-    is_enhana: Vec<bool>,
 }
 
 impl NativeGrassAnimator {
@@ -1641,7 +1640,6 @@ impl NativeGrassAnimator {
         let mut mesh_textures = Vec::with_capacity(skinned.meshes.len());
         let mut mesh_alpha = Vec::with_capacity(skinned.meshes.len());
         let mut mesh_masks = Vec::with_capacity(skinned.meshes.len());
-        let mut is_enhana = Vec::with_capacity(skinned.meshes.len());
         for m in &skinned.meshes {
             let key = m.material_tex_name.to_ascii_lowercase();
             let tex = tex_map
@@ -1654,13 +1652,12 @@ impl NativeGrassAnimator {
                 })
                 .cloned()
                 .or_else(|| fallback_tex.clone());
-            is_enhana.push(key.contains("enhana") || tex_map.contains_key("enhana"));
             mesh_textures.push(tex);
             mesh_alpha.push(false);
             mesh_masks.push(None);
         }
         let frames_count = resolved.frames_count;
-        let anim = PokemonAnimator::build_from_clips(
+        let mut anim = PokemonAnimator::build_from_clips(
             &skinned,
             &mesh_textures,
             &mesh_alpha,
@@ -1672,12 +1669,52 @@ impl NativeGrassAnimator {
             1,
             0,
         )?;
-        Some(Self {
-            anim,
-            frames_count,
-            base_textures: mesh_textures,
-            is_enhana,
-        })
+
+        // Bake authentic FieldH3dKusaModel concave-bowl green AO vertex colors and clamp atlas UVs
+        // (`wrap_s = 0, wrap_t = 0`) so out-of-cell UVs (e.g. `1.023` on `sm[5]`) never wrap across
+        // the `enhana` 4x4 atlas edge into flower stem texels.
+        let max_y = anim
+            .working_model
+            .submeshes
+            .iter()
+            .flat_map(|sm| sm.positions.iter())
+            .map(|p| p[1])
+            .fold(14.0f32, f32::max);
+        let tip_y = (max_y * 0.68).max(12.0);
+        const ROOT_RGB: [f32; 3] = [0.34, 0.62, 0.28];
+        for sm in &mut anim.working_model.submeshes {
+            sm.wrap_s = 0;
+            sm.wrap_t = 0;
+            let (pad_u, pad_v) = match sm.texture.as_ref() {
+                Some(t) if t.width > 2 && t.height > 2 => {
+                    (0.5 / (t.width as f32), 0.5 / (t.height as f32))
+                }
+                _ => (0.004, 0.004),
+            };
+            for uv in &mut sm.uvs {
+                uv[0] = uv[0].clamp(pad_u, 1.0 - pad_u);
+                uv[1] = uv[1].clamp(pad_v, 1.0 - pad_v);
+            }
+            sm.colors = sm
+                .positions
+                .iter()
+                .map(|p| {
+                    let t = (p[1] / tip_y).clamp(0.0, 1.0);
+                    let smooth = t * (2.0 - t);
+                    let r_xz = (p[0] * p[0] + p[2] * p[2]).sqrt();
+                    let rim = (r_xz / 18.0).clamp(0.0, 1.0) * 0.18;
+                    let k = (smooth + rim * (1.0 - smooth)).clamp(0.0, 1.0);
+                    [
+                        ROOT_RGB[0] + (1.0 - ROOT_RGB[0]) * k,
+                        ROOT_RGB[1] + (1.0 - ROOT_RGB[1]) * k,
+                        ROOT_RGB[2] + (1.0 - ROOT_RGB[2]) * k,
+                        1.0,
+                    ]
+                })
+                .collect();
+        }
+
+        Some(Self { anim, frames_count })
     }
 
     pub fn frames_count(&self) -> f32 {
@@ -1687,21 +1724,15 @@ impl NativeGrassAnimator {
     pub fn eval_at_frame(
         &mut self,
         frame: f32,
-        seasonal_enhana: Option<&Scene3DTexture>,
+        _seasonal_enhana: Option<&Scene3DTexture>,
     ) -> Arc<Scene3DModel> {
-        let model = self.anim.eval_idle_frame_snapshot(frame);
-        for (i, sm) in model.submeshes.iter_mut().enumerate() {
-            let base = self.base_textures.get(i).and_then(|t| t.as_ref());
-            let can_swap = self.is_enhana.get(i).copied().unwrap_or(false);
-            sm.texture = match (seasonal_enhana, base, can_swap) {
-                (Some(seas), Some(b), true) if seas.width == b.width && seas.height == b.height => {
-                    Some(seas.clone())
-                }
-                (Some(seas), None, true) => Some(seas.clone()),
-                _ => base.cloned(),
-            };
+        let mut model = self.anim.eval_idle_frame_snapshot(frame).clone();
+        // Clear normals on the snapshot so `flush_scene3d` uses pure baked concave-bowl AO +
+        // live Kalos time-of-day tint without artificial directional normal darkening.
+        for sm in &mut model.submeshes {
+            sm.normals.clear();
         }
-        Arc::new(model.clone())
+        Arc::new(model)
     }
 }
 

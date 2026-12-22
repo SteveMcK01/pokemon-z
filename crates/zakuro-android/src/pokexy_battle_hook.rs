@@ -32,14 +32,14 @@ const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
 
 const CAVE_ROOT_OFF: usize = 0x000;
-const CAVE_ROOT_SIZE: usize = 0x240;
-const CAVE_YESNO_OFF: usize = 0x240;
+const CAVE_ROOT_SIZE: usize = 0x2C0;
+const CAVE_YESNO_OFF: usize = CAVE_ROOT_OFF + CAVE_ROOT_SIZE;
 const CAVE_YESNO_SIZE: usize = 0x080;
-const CAVE_POKELIST_OFF: usize = 0x2C0;
+const CAVE_POKELIST_OFF: usize = CAVE_YESNO_OFF + CAVE_YESNO_SIZE;
 const CAVE_POKELIST_SIZE: usize = 0x0A0;
-const MAILBOX_OFF: usize = 0x360;
+const MAILBOX_OFF: usize = CAVE_POKELIST_OFF + CAVE_POKELIST_SIZE;
 const MAILBOX_SIZE: usize = 0x050;
-const TOTAL_CAVE_BYTES: usize = MAILBOX_OFF + MAILBOX_SIZE; // 0x3B0
+const TOTAL_CAVE_BYTES: usize = MAILBOX_OFF + MAILBOX_SIZE; // 0x430
 
 // Masked ARM32 instruction signatures `(word, mask)` inside `DllBattle.cro` `.text`:
 const BTL_WAIT_ACT_SIG: [(u32, u32); 10] = [
@@ -660,16 +660,31 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
         insns.push(0);
     };
 
-    // r1 = mailbox_addr
+    // 1. WaitActionSelect is only awaiting UI input while PollBtlvActionSelect returns r0 == 0.
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASSTHROUGH); // bne passthrough
+
+    // 2. Verify r4 is the human player's local BtlClient (never wild/AI enemy BtlClient[1]).
+    insns.push(0xE594_20C8); // ldr r2, [r4, #0xc8] (this->btlv != NULL)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASSTHROUGH); // beq passthrough
+    insns.push(0xE5D4_2094); // ldrb r2, [r4, #0x94] (is_remote == 0)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASSTHROUGH); // bne passthrough
+    insns.push(0xE594_2000); // ldr r2, [r4, #0x00] (btl_main != NULL)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASSTHROUGH); // beq passthrough
+    insns.push(0xE5D4_3090); // ldrb r3, [r4, #0x90] (my_client_id)
+    insns.push(0xE5D2_C815); // ldrb r12, [r2, #0x815] (primary_player_client_id)
+    insns.push(0xE153_000C); // cmp r3, r12
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASSTHROUGH); // bne passthrough
+
+    // 3. r1 = mailbox_addr; record heartbeat++ and authoritative player client_ptr = r4.
     emit_ldr_lit(&mut insns, &mut fixups, 1, L_LIT_MAILBOX);
-    // heartbeat++ and client_ptr = r4
     insns.push(0xE591_2000); // ldr r2, [r1, #0]
     insns.push(0xE282_2001); // add r2, r2, #1
     insns.push(0xE581_2000); // str r2, [r1, #0]
     insns.push(0xE581_4004); // str r4, [r1, #4]
-    // WaitActionSelect only while r0 == 0
-    insns.push(0xE350_0000); // cmp r0, #0
-    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASSTHROUGH); // bne passthrough
     // r2 = mailbox.cmd; if == 0 -> passthrough
     insns.push(0xE591_2008); // ldr r2, [r1, #8]
     insns.push(0xE352_0000); // cmp r2, #0
@@ -1046,9 +1061,35 @@ impl BattleHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_client_ptr)
     }
 
+    /// Verifies that `client` is the local human player's `BtlClient` (`btlv != NULL`,
+    /// `is_remote == 0`, and `my_client_id == btl_main->primary_player_client_id`).
+    pub(crate) fn is_player_btl_client(mem: &mut Memory, client: u32) -> bool {
+        if !(0x0010_0000..0x4000_0000).contains(&client) || !mem.is_readable(client, 0xD0) {
+            return false;
+        }
+        let Some(btlv) = Self::read_u32(mem, client.wrapping_add(0xC8)) else {
+            return false;
+        };
+        if !(0x0010_0000..0x4000_0000).contains(&btlv) {
+            return false;
+        }
+        if Self::read_u8(mem, client.wrapping_add(0x94)) != Some(0) {
+            return false;
+        }
+        let Some(btl_main) = Self::read_u32(mem, client) else {
+            return false;
+        };
+        if !(0x0010_0000..0x4000_0000).contains(&btl_main) || !mem.is_readable(btl_main, 0x820) {
+            return false;
+        }
+        let my_id = Self::read_u8(mem, client.wrapping_add(0x90));
+        let primary_id = Self::read_u8(mem, btl_main.wrapping_add(0x815));
+        my_id.is_some() && my_id == primary_id
+    }
+
     /// Returns the live active player `BtlPoke*` captured from `BtlClient` during battle.
     pub fn active_player_btlpoke_ptr(&self, mem: &mut Memory) -> Option<u32> {
-        if !self.installed || !(0x0010_0000..0x4000_0000).contains(&self.last_client_ptr) {
+        if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
             return None;
         }
         if let Some(bpp) = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0x0C)) {
@@ -1404,8 +1445,12 @@ impl BattleHook {
 
         if heartbeat != self.last_heartbeat {
             self.last_heartbeat = heartbeat;
-            self.frames_since_heartbeat = 0;
-            self.last_client_ptr = client_ptr;
+            if Self::is_player_btl_client(mem, client_ptr) {
+                self.frames_since_heartbeat = 0;
+                self.last_client_ptr = client_ptr;
+            } else {
+                self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
+            }
         } else {
             self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
         }
@@ -2198,6 +2243,7 @@ mod tests {
         mem.write32_privileged(client + 0x08, party_mgr);
         mem.write32_privileged(client + 0x0C, bpp0);
         mem.write32_privileged(client + 0xB8, party_mgr);
+        mem.write32_privileged(client + 0xC8, 0x08E0_7000); // non-null Btlv* for player client
         mem.write32_privileged(party_mgr + 0x00, bpp0);
         mem.write32_privileged(party_mgr + 0x04, bpp1);
         mem.write32_privileged(party_mgr + 0x18, 2); // party count
@@ -2320,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn active_player_btlpoke_ptr_uses_client_active_or_party0_fallback() {
+    fn active_player_btlpoke_ptr_uses_client_active_or_party0_and_rejects_enemy_client() {
         let mut mem = Memory::new(false, 0x0400_0000);
         let heap = mem.phys.allocate(MemoryRegion::Application, 0x10_000).unwrap();
         mem.map(
@@ -2330,17 +2376,24 @@ mod tests {
             Permission::RW,
             MemoryState::Static,
         );
+        let btl_main = 0x08E0_1000u32;
         let client = 0x08E0_2000u32;
         let bpp_active = 0x08E0_3000u32;
         let bpp_party0 = 0x08E0_3200u32;
         let party_mgr = 0x08E0_4000u32;
+        let btlv = 0x08E0_5000u32;
 
+        mem.write32_privileged(client, btl_main);
+        mem.write_bytes(btl_main + 0x815, &[0]); // primary_player_client_id = 0
+        mem.write_bytes(client + 0x90, &[0]); // my_client_id = 0
+        mem.write_bytes(client + 0x94, &[0]); // local player
+        mem.write32_privileged(client + 0xC8, btlv);
         mem.write32_privileged(client + 0x0C, bpp_active);
         mem.write32_privileged(client + 0xB8, party_mgr);
         mem.write32_privileged(party_mgr + 0x18, 2);
         mem.write32_privileged(party_mgr, bpp_party0);
 
-        let hook = BattleHook {
+        let mut hook = BattleHook {
             installed: true,
             last_client_ptr: client,
             ..BattleHook::default()
@@ -2350,6 +2403,58 @@ mod tests {
         // Clearing [client + 0x0C] falls back to player BtlParty[0]
         mem.write32_privileged(client + 0x0C, 0);
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
+
+        // AI / wild enemy BtlClient (my_client_id = 1 != primary_player_client_id = 0) -> rejected!
+        mem.write32_privileged(client + 0x0C, bpp_active);
+        mem.write_bytes(client + 0x90, &[1]);
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), None);
+
+        // Headless AI BtlClient (btlv == NULL) -> rejected even if my_client_id == 0!
+        mem.write_bytes(client + 0x90, &[0]);
+        mem.write32_privileged(client + 0xC8, 0);
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), None);
+
+        // Remote communication client (is_remote == 1) -> rejected!
+        mem.write32_privileged(client + 0xC8, btlv);
+        mem.write_bytes(client + 0x94, &[1]);
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), None);
+
+        // sync_after_frame refuses to overwrite last_client_ptr with an enemy BtlClient
+        mem.write_bytes(client + 0x94, &[0]);
+        let enemy_client = 0x08E0_6000u32;
+        mem.write32_privileged(enemy_client, btl_main);
+        mem.write_bytes(enemy_client + 0x90, &[1]);
+        mem.write32_privileged(enemy_client + 0xC8, 0);
+        let mb = 0x08E0_7000u32;
+        let mut sites = BattleHookSites {
+            hook_addr: 0x0800_1000,
+            resume_addr: 0x0800_1004,
+            next_poke_addr: 0x0800_2000,
+            check_legal_addr: 0x0800_3000,
+            cancel_act_addr: 0x0800_4000,
+            bag_sub_item_addr: None,
+            yesno_hook_addr: None,
+            yesno_resume_addr: None,
+            shift_yesno_ret_addr: None,
+            learn_yesno_ret_addr: None,
+            giveup_yesno_ret_addr: None,
+            learn_rec_lit_addr: None,
+            pokelist_hook_addr: None,
+            pokelist_resume_addr: None,
+            wait_end_pokelist_addr: None,
+            forced_switch_ret_addr: None,
+            shift_pokelist_ret_addr: None,
+            cave_addr: 0x08E0_6A00,
+            mailbox_addr: mb,
+        };
+        let _ = &mut sites;
+        hook.sites = Some(sites);
+        hook.frames_since_heartbeat = 0;
+        mem.write32_privileged(mb + MB_HEARTBEAT, 1);
+        mem.write32_privileged(mb + MB_CLIENT_PTR, enemy_client);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.last_client_ptr, client);
+        assert_eq!(hook.frames_since_heartbeat, 1);
     }
 
     #[test]
@@ -2372,5 +2477,36 @@ mod tests {
             BattleHook::read_u32(&mut mem, sites.hook_addr),
             Some(BTL_WAIT_ACT_SIG[0].0)
         );
+    }
+
+    #[test]
+    fn real_rom_dllbattle_cro_scans_and_builds_all_trampolines() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let cro = title
+            .romfs_file_slice("DllBattle.cro")
+            .or_else(|| title.romfs_file_slice("cro/DllBattle.cro"))
+            .expect("DllBattle.cro in RomFS");
+        let base = 0x0070_0000u32;
+        // Patch CRO header seg[0] addr/size in a local copy as loader maps it in RAM
+        let mut mapped = cro.to_vec();
+        let seg_table_off = u32::from_le_bytes(mapped[0xC8..0xCC].try_into().unwrap()) as usize;
+        let seg_count = u32::from_le_bytes(mapped[0xCC..0xD0].try_into().unwrap()) as usize;
+        assert!(seg_count >= 2);
+        let s0_off = u32::from_le_bytes(mapped[seg_table_off..seg_table_off + 4].try_into().unwrap());
+        let s0_sz = u32::from_le_bytes(mapped[seg_table_off + 4..seg_table_off + 8].try_into().unwrap());
+        let s1_off = u32::from_le_bytes(mapped[seg_table_off + 12..seg_table_off + 16].try_into().unwrap());
+        write_u32_le(&mut mapped, 0xB0, base.wrapping_add(s0_off));
+        write_u32_le(&mut mapped, 0xB4, s0_sz);
+        let sites = scan_dllbattle_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
+            .expect("real DllBattle.cro must scan cleanly with 0x430 cave");
+        let root = build_battle_trampoline(&sites).expect("real DllBattle root trampoline");
+        assert!(root.len() * 4 <= CAVE_ROOT_SIZE);
+        assert!(!contains_armv7_only(&root));
+        assert!(build_yesno_trampoline(&sites).is_some());
+        assert!(build_pokelist_trampoline(&sites).is_some());
     }
 }

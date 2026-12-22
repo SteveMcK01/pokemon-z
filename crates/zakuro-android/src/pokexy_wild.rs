@@ -21,7 +21,13 @@ use zakuro_gpu::scene3d::{Scene3DInstance, Scene3DModel, Scene3DSubMesh, Scene3D
 
 const TILE_SIZE: f32 = 18.0;
 const TILE_HALF: f32 = 9.0;
-const GRASS_FRAME_STEP: f32 = 0.75;
+/// `a/2/3/0` `grass00..04` models are authored at `[-18, +18]` (`36x36`); `FieldH3dKusaModel`
+/// renders them at `0.50` scale (`18x18` = exact 1-tile footprint, `~12.3` height for `grass00`).
+const NATIVE_GRASS_MODEL_SCALE: f32 = 0.50;
+/// Advances the 30-frame `grassXX_swing` clip in ~26 frames (~0.43s at 60 FPS), matching the
+/// player's crisp walk-step grass rustle duration.
+const GRASS_FRAME_STEP: f32 = 1.15;
+const LEAF_SPLASH_FRAMES: f32 = 15.0;
 const MAX_DISTURBED_GRASS_TILES: usize = 12;
 const MIN_PLAYER_SPAWN_DIST: f32 = 54.0;
 const MIN_WILD_SEPARATION: f32 = 54.0;
@@ -359,6 +365,176 @@ struct ActiveGrassDisturbance {
     max_frames: f32,
 }
 
+/// Computes the Kalos outdoor foliage ambient tint for `(hour, minute)` (`0..=23, 0..=59`),
+/// matching native `FieldH3dKusaModel` Route lighting across Day (`06:00..19:29` -> `[1, 1, 1]`),
+/// Evening transition (`19:30..19:59`), Night (`20:00..03:59` -> `[0.49, 0.43, 0.58]`), and Dawn
+/// (`04:00..05:59`).
+pub fn kalos_outdoor_time_tint(hour: u32, minute: u32) -> [f32; 3] {
+    const DAY: [f32; 3] = [1.0, 1.0, 1.0];
+    const NIGHT: [f32; 3] = [0.49, 0.43, 0.58];
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let t = t.clamp(0.0, 1.0);
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    let h = hour % 24;
+    let m = minute.min(59);
+    match h {
+        6..=18 => DAY,
+        19 => {
+            if m < 30 {
+                DAY
+            } else {
+                lerp3(DAY, NIGHT, (m - 30) as f32 / 30.0)
+            }
+        }
+        20..=23 | 0..=3 => NIGHT,
+        4..=5 => {
+            let mins = (h - 4) * 60 + m;
+            lerp3(NIGHT, DAY, mins as f32 / 120.0)
+        }
+        _ => DAY,
+    }
+}
+
+fn single_cut_leaf_texture() -> Scene3DTexture {
+    static LEAF_TEX: OnceLock<Scene3DTexture> = OnceLock::new();
+    LEAF_TEX
+        .get_or_init(|| {
+            let w = 16usize;
+            let h = 32usize;
+            let mut texels = vec![[0u8, 0, 0, 0]; w * h];
+            for y in 0..h {
+                let fy = (y as f32 + 0.5) / (h as f32);
+                // Tapered pointed grass clipping silhouette widest around fy=0.45
+                let profile = (fy * std::f32::consts::PI).sin().powf(0.75);
+                let half_w = 5.4 * profile;
+                let cx = (w as f32) * 0.5 + 1.1 * (fy - 0.5);
+                for x in 0..w {
+                    let fx = x as f32 + 0.5;
+                    if (fx - cx).abs() <= half_w {
+                        let shade = 0.80 + 0.20 * (1.0 - fy);
+                        texels[y * w + x] = [
+                            (102.0 * shade) as u8,
+                            (214.0 * shade) as u8,
+                            (68.0 * shade) as u8,
+                            255,
+                        ];
+                    }
+                }
+            }
+            Scene3DTexture {
+                width: w as u32,
+                height: h as u32,
+                texels: Arc::from(texels),
+            }
+        })
+        .clone()
+}
+
+/// Builds the 3 tiny fluttering cut-leaf clippings (`field::mmodel::EffectEncKusa`) that pop out
+/// of a disturbed grass/flower tile during the initial ~0.25s of a step (`anim_frame < 15.0`).
+fn build_grass_leaf_splash_instance(
+    d: &ActiveGrassDisturbance,
+    tint: [f32; 3],
+) -> Option<Scene3DInstance> {
+    if d.anim_frame >= LEAF_SPLASH_FRAMES {
+        return None;
+    }
+    let p = (d.anim_frame / LEAF_SPLASH_FRAMES).clamp(0.0, 1.0);
+    let leaf_scale = if p < 0.70 {
+        1.0
+    } else {
+        ((1.0 - p) / 0.30).clamp(0.0, 1.0)
+    };
+    if leaf_scale <= 0.05 {
+        return None;
+    }
+
+    let seed = ((d.tx.wrapping_mul(73856093) ^ d.tz.wrapping_mul(19349663)) as u32 & 0xFFFF) as f32
+        * (std::f32::consts::TAU / 65536.0);
+    let mut positions = Vec::with_capacity(12);
+    let mut uvs = Vec::with_capacity(12);
+    let mut colors = Vec::with_capacity(12);
+    let mut indices = Vec::with_capacity(18);
+
+    let petal_accent: Option<[f32; 4]> = match d.tile_class {
+        5 => Some([1.15, 1.05, 0.35, 1.0]), // yellow flower petal accent
+        6 => Some([0.95, 0.65, 1.25, 1.0]), // purple flower petal accent
+        7 => Some([1.25, 0.45, 0.45, 1.0]), // red flower petal accent
+        _ => None,
+    };
+
+    for k in 0..3usize {
+        let ang = seed + (k as f32) * (std::f32::consts::TAU / 3.0) + p * 0.45;
+        let radial = 1.2 + 4.5 * (1.0 - (1.0 - p) * (1.0 - p));
+        let arc_y = 2.6 + 5.8 * (4.0 * p * (1.0 - p)) - 1.0 * p + (k as f32) * 0.45;
+        let cx = ang.cos() * radial;
+        let cz = ang.sin() * radial;
+
+        let spin = seed * 0.7 + p * 2.8 + (k as f32) * 1.15;
+        let (ss, cs) = spin.sin_cos();
+        let hw = 0.68 * leaf_scale;
+        let hl = 1.25 * leaf_scale;
+        let rx = cs * hw;
+        let rz = ss * hw;
+        let ux = -ss * (hl * 0.45);
+        let uy = hl;
+        let uz = cs * (hl * 0.45);
+
+        let base = positions.len() as u32;
+        positions.push([cx - rx - ux, arc_y - uy, cz - rz - uz]);
+        positions.push([cx + rx - ux, arc_y - uy, cz + rz - uz]);
+        positions.push([cx + rx + ux, arc_y + uy, cz + rz + uz]);
+        positions.push([cx - rx + ux, arc_y + uy, cz - rz + uz]);
+        uvs.extend_from_slice(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+
+        let col = if k == 2 {
+            petal_accent.unwrap_or([1.0, 1.0, 1.0, 1.0])
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        colors.extend_from_slice(&[col; 4]);
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    let model = Arc::new(Scene3DModel {
+        submeshes: vec![Scene3DSubMesh {
+            positions,
+            normals: Vec::new(),
+            uvs,
+            colors,
+            indices,
+            texture: Some(single_cut_leaf_texture()),
+            alpha_blend: false,
+            wrap_s: 0,
+            wrap_t: 0,
+            alpha_mask_texture: None,
+            alpha_mask_uvs: Vec::new(),
+            alpha_mask_wrap_s: 0,
+            alpha_mask_wrap_t: 0,
+        }],
+        min_y: 0.0,
+        height: 9.5,
+        max_radius: TILE_HALF,
+    });
+
+    Some(Scene3DInstance {
+        model,
+        world_pos: [d.tile_wx, d.tile_wy + 0.05, d.tile_wz],
+        yaw_rad: 0.0,
+        scale: 1.0,
+        bob_y: 0.0,
+        tilt_rad: 0.0,
+        shadow_radius: 0.0,
+        tint,
+        depth_bias: 0.85,
+    })
+}
+
 fn fallback_grass_blade_texture() -> Scene3DTexture {
     static FALLBACK: OnceLock<Scene3DTexture> = OnceLock::new();
     FALLBACK
@@ -408,6 +584,7 @@ fn build_fallback_disturbed_grass_instance(
     d: &ActiveGrassDisturbance,
     grass_tex: Option<&Scene3DTexture>,
     flower_tex: Option<&Scene3DTexture>,
+    tint: [f32; 3],
 ) -> Scene3DInstance {
     let is_flower = matches!(d.tile_class, 5..=7);
     let chosen_tex = if is_flower {
@@ -490,16 +667,30 @@ fn build_fallback_disturbed_grass_instance(
         }
     }
 
+    let colors = positions
+        .iter()
+        .map(|p| {
+            let k = (p[1] / blade_h.max(1.0)).clamp(0.0, 1.0);
+            [
+                0.34 + 0.66 * k,
+                0.62 + 0.38 * k,
+                0.28 + 0.72 * k,
+                1.0,
+            ]
+        })
+        .collect();
+    let _ = normals;
     let model = Arc::new(Scene3DModel {
         submeshes: vec![Scene3DSubMesh {
             positions,
-            normals,
+            normals: Vec::new(),
             uvs,
+            colors,
             indices,
             texture: Some(chosen_tex),
             alpha_blend: false,
-            wrap_s: 2,
-            wrap_t: 2,
+            wrap_s: 0,
+            wrap_t: 0,
             alpha_mask_texture: None,
             alpha_mask_uvs: Vec::new(),
             alpha_mask_wrap_s: 0,
@@ -512,12 +703,14 @@ fn build_fallback_disturbed_grass_instance(
 
     Scene3DInstance {
         model,
-        world_pos: [d.tile_wx, d.tile_wy + 0.05, d.tile_wz],
+        world_pos: [d.tile_wx, d.tile_wy + 0.04, d.tile_wz],
         yaw_rad: 0.0,
         scale: 1.0,
         bob_y: 0.0,
         tilt_rad: 0.0,
         shadow_radius: 0.0,
+        tint,
+        depth_bias: 0.65,
     }
 }
 
@@ -967,11 +1160,7 @@ impl WildOverworldController {
                 let live_tile = provider.tile_at(wtx, wtz);
                 if matches!(live_tile, 3..=7) {
                     let entered_new_tile = self.wilds[i].last_grass_tile != Some((wtx, wtz));
-                    let has_active = self
-                        .disturbed_grass
-                        .iter()
-                        .any(|d| d.tx == wtx && d.tz == wtz);
-                    if entered_new_tile || (!has_active && self.wilds[i].is_walking) {
+                    if entered_new_tile {
                         let (tile_wx, tile_wz) = tile_to_world_xz(wtx, wtz);
                         let tile_wy =
                             resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
@@ -1197,29 +1386,44 @@ impl WildOverworldController {
 
         self.prev_player_pos = Some(p_pos);
 
-        // 4. Emit Scene3DInstance descriptors (disturbed tall grass + active wilds)
-        let mut instances = Vec::with_capacity(self.wilds.len() + self.disturbed_grass.len());
+        // 4. Emit Scene3DInstance descriptors (disturbed tall grass + cut-leaf clippings + active wilds)
+        let (clock_h, clock_m) = crate::pokexy_live::live_kalos_clock_hm();
+        let grass_tint = kalos_outdoor_time_tint(clock_h, clock_m);
+        let wild_actor_tint = [
+            0.55 + 0.45 * grass_tint[0],
+            0.55 + 0.45 * grass_tint[1],
+            0.55 + 0.45 * grass_tint[2],
+        ];
+        let mut instances = Vec::with_capacity(self.wilds.len() + self.disturbed_grass.len() * 2);
         if !self.disturbed_grass.is_empty() {
             let (grass_tex, flower_tex) = pokexy_map::live_grass_textures();
             for d in &self.disturbed_grass {
-                if let Some(model) = self.grass_lib.as_mut().and_then(|lib| {
-                    lib.eval_for_tile(d.tile_class, d.anim_frame, grass_tex.as_ref())
-                }) {
+                if let Some(model) = self
+                    .grass_lib
+                    .as_mut()
+                    .and_then(|lib| lib.eval_for_tile(d.tile_class, d.anim_frame, None))
+                {
                     instances.push(Scene3DInstance {
                         model,
-                        world_pos: [d.tile_wx, d.tile_wy + 0.05, d.tile_wz],
+                        world_pos: [d.tile_wx, d.tile_wy + 0.04, d.tile_wz],
                         yaw_rad: 0.0,
-                        scale: 1.0,
+                        scale: NATIVE_GRASS_MODEL_SCALE,
                         bob_y: 0.0,
                         tilt_rad: 0.0,
                         shadow_radius: 0.0,
+                        tint: grass_tint,
+                        depth_bias: 0.65,
                     });
                 } else {
                     instances.push(build_fallback_disturbed_grass_instance(
                         d,
                         grass_tex.as_ref(),
                         flower_tex.as_ref(),
+                        grass_tint,
                     ));
+                }
+                if let Some(splash) = build_grass_leaf_splash_instance(d, grass_tint) {
+                    instances.push(splash);
                 }
             }
         }
@@ -1229,7 +1433,7 @@ impl WildOverworldController {
                 crate::pokexy_models::overworld_pokemon_scale(&model, w.dex_height_cm);
             let shadow_radius = if w.is_water {
                 if w.is_flying {
-                    base_shadow * 0.55
+                    base_shadow * 0.65
                 } else {
                     0.0
                 }
@@ -1259,6 +1463,8 @@ impl WildOverworldController {
                 bob_y,
                 tilt_rad: 0.0,
                 shadow_radius,
+                tint: wild_actor_tint,
+                depth_bias: 0.0,
             });
         }
 
@@ -1545,6 +1751,7 @@ mod tests {
                     positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                     normals: vec![[0.0, 1.0, 0.0]; 3],
                     uvs: vec![[0.0, 0.0]; 3],
+                    colors: Vec::new(),
                     indices: vec![0, 1, 2],
                     texture: None,
                     alpha_blend: false,
@@ -2431,6 +2638,33 @@ mod tests {
                 m0.submeshes.iter().any(|sm| sm.texture.is_some()),
                 "tile {tile_class} missing embedded texture"
             );
+            for sm in &m0.submeshes {
+                assert_eq!(sm.wrap_s, 0, "tile {tile_class} wrap_s must be ClampToEdge");
+                assert_eq!(sm.wrap_t, 0, "tile {tile_class} wrap_t must be ClampToEdge");
+                assert!(
+                    sm.normals.is_empty(),
+                    "tile {tile_class} normals must be cleared on grass snapshot"
+                );
+                assert_eq!(
+                    sm.colors.len(),
+                    sm.positions.len(),
+                    "tile {tile_class} must bake concave bowl AO vertex colors"
+                );
+                assert!(
+                    sm.uvs
+                        .iter()
+                        .all(|uv| uv[0] > 0.0 && uv[0] < 1.0 && uv[1] > 0.0 && uv[1] < 1.0),
+                    "tile {tile_class} UVs must be clamped strictly inside (0, 1) to prevent atlas wrap"
+                );
+            }
+            // Verify 0.50 world scale matches 1-tile (18x18) Kalos footprint
+            let world_diam = m0.max_radius * 2.0 * NATIVE_GRASS_MODEL_SCALE;
+            if tile_class != 4 {
+                assert!(
+                    (17.0..=19.0).contains(&world_diam),
+                    "tile {tile_class} scaled footprint {world_diam} should match 18.0-unit tile"
+                );
+            }
             let mut max_delta = 0.0f32;
             for (s0, s3) in m0.submeshes.iter().zip(m3.submeshes.iter()) {
                 for (p0, p3) in s0.positions.iter().zip(s3.positions.iter()) {
@@ -2445,5 +2679,34 @@ mod tests {
                 "tile {tile_class} vertices barely moved between frame 0 and 3 (delta={max_delta})"
             );
         }
+    }
+
+    #[test]
+    fn kalos_time_tint_and_actor_shadows_match_overworld_expectations() {
+        assert_eq!(kalos_outdoor_time_tint(12, 0), [1.0, 1.0, 1.0]);
+        assert_eq!(kalos_outdoor_time_tint(19, 26), [1.0, 1.0, 1.0]);
+        let night = kalos_outdoor_time_tint(20, 19);
+        assert!(
+            (night[0] - 0.49).abs() < 0.02
+                && (night[1] - 0.43).abs() < 0.02
+                && (night[2] - 0.58).abs() < 0.02,
+            "unexpected night tint {night:?}"
+        );
+        let dusk = kalos_outdoor_time_tint(19, 45);
+        assert!(dusk[1] > night[1] && dusk[1] < 1.0);
+
+        // Verify small starter/wild models receive a clearly visible >= 6.4-unit shadow ring
+        let small_model = Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 36.0,
+            max_radius: 15.0,
+        };
+        let (scale, shadow_r) = crate::pokexy_models::overworld_pokemon_scale(&small_model, 40);
+        let body_r = small_model.max_radius * scale;
+        assert!(
+            shadow_r >= 6.4 && shadow_r > body_r,
+            "small Pokemon shadow_r={shadow_r} must extend past body_r={body_r}"
+        );
     }
 }

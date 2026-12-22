@@ -715,6 +715,7 @@ impl PokemonModelLibrary {
                     positions: m.positions.clone(),
                     normals: m.normals.clone(),
                     uvs: m.uvs.clone(),
+                    colors: Vec::new(),
                     indices: m.indices.clone(),
                     texture: tex,
                     alpha_blend,
@@ -764,7 +765,7 @@ pub fn overworld_pokemon_scale(model: &Scene3DModel, dex_height_cm: u16) -> (f32
         .min(24.0 / h)
         .min(28.0 / diam)
         .max(8.5 / dominant);
-    let shadow_radius = (model.max_radius * scale * 0.62).clamp(3.2, 11.0);
+    let shadow_radius = (model.max_radius * scale * 1.05).clamp(6.4, 15.0);
     (scale, shadow_radius)
 }
 

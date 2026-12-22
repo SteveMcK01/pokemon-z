@@ -3565,6 +3565,8 @@ fn project_and_draw_placed<M: GpuMemory>(
     depth_write: bool,
     wrap_s: u8,
     wrap_t: u8,
+    tint: [f32; 3],
+    depth_bias_world: f32,
 ) -> bool {
     if positions.is_empty() || indices.len() < 3 {
         return false;
@@ -3634,10 +3636,32 @@ fn project_and_draw_placed<M: GpuMemory>(
             valid.push(false);
             continue;
         }
-        let inv_w = 1.0 / w;
-        let ndc_x = clip[0] * inv_w;
-        let ndc_y = clip[1] * inv_w;
-        let ndc_z = (clip[2] * inv_w).clamp(-1.0, 0.0);
+        let inv_w_screen = 1.0 / w;
+        let ndc_x = clip[0] * inv_w_screen;
+        let ndc_y = clip[1] * inv_w_screen;
+
+        // Optional view-ray depth bias shifts depth closer to the camera in all 3 camera modes
+        // (including Mode 3 combined ViewProj and W-buffering) with zero screen-space (sx, sy) parallax!
+        let (inv_w, ndc_z) = if depth_bias_world > 0.0 {
+            let w_axis = [cap.proj[3][0], cap.proj[3][1], cap.proj[3][2]];
+            let max_shift = (w - 0.6).max(0.0);
+            let shift = depth_bias_world.min(max_shift);
+            let eye_b = [
+                eye[0] - w_axis[0] * shift,
+                eye[1] - w_axis[1] * shift,
+                eye[2] - w_axis[2] * shift,
+                1.0,
+            ];
+            let clip_b = crate::scene3d::mul_mat4_vec4(&cap.proj, eye_b);
+            if clip_b[3].is_finite() && clip_b[3] > 0.5 {
+                let iw = 1.0 / clip_b[3];
+                (iw, (clip_b[2] * iw).clamp(-1.0, 0.0))
+            } else {
+                (inv_w_screen, (clip[2] * inv_w_screen).clamp(-1.0, 0.0))
+            }
+        } else {
+            (inv_w_screen, (clip[2] * inv_w_screen).clamp(-1.0, 0.0))
+        };
 
         let sx = vx + (ndc_x * 0.5 + 0.5) * vw;
         let sy_raw = vy + (ndc_y * 0.5 + 0.5) * vh;
@@ -3657,6 +3681,9 @@ fn project_and_draw_placed<M: GpuMemory>(
             base_c[1] *= shade;
             base_c[2] *= shade;
         }
+        base_c[0] = (base_c[0] * tint[0]).clamp(0.0, 1.0);
+        base_c[1] = (base_c[1] * tint[1]).clamp(0.0, 1.0);
+        base_c[2] = (base_c[2] * tint[2]).clamp(0.0, 1.0);
 
         let [u, v] = uvs.get(i).copied().unwrap_or([0.5, 0.5]);
         let [mu, mv] = active_mask
@@ -3816,33 +3843,51 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
             w_buffer: regs[REG_DEPTHMAP_ENABLE] & 1 == 0,
         };
 
-        // Precompute reusable 12-segment contact shadow fan in unit space
-        let mut sh_pos = Vec::with_capacity(13);
-        let mut sh_col = Vec::with_capacity(13);
-        let mut sh_uv = Vec::with_capacity(13);
-        let mut sh_idx = Vec::with_capacity(36);
+        // Precompute reusable 2-ring, 16-segment contact shadow disc matching native X/Y actor
+        // contact shadows (uniform dark translucent core across 0..78% radius + soft outer feather).
+        const SH_SEGS: usize = 16;
+        const SH_CORE_R: f32 = 0.78;
+        let mut sh_pos = Vec::with_capacity(1 + SH_SEGS * 2);
+        let mut sh_col = Vec::with_capacity(1 + SH_SEGS * 2);
+        let mut sh_uv = Vec::with_capacity(1 + SH_SEGS * 2);
+        let mut sh_idx = Vec::with_capacity(SH_SEGS * 9);
         sh_pos.push([0.0f32, 0.0, 0.0]);
-        sh_col.push([0.0, 0.0, 0.0, 0.52]);
+        sh_col.push([0.02, 0.03, 0.05, 0.48]);
         sh_uv.push([0.5, 0.5]);
-        for s in 0..12 {
-            let ang = (s as f32) * std::f32::consts::TAU / 12.0;
-            sh_pos.push([ang.cos(), 0.0, ang.sin()]);
-            sh_col.push([0.0, 0.0, 0.0, 0.0]);
+        for s in 0..SH_SEGS {
+            let ang = (s as f32) * std::f32::consts::TAU / (SH_SEGS as f32);
+            let (sn, cs) = ang.sin_cos();
+            sh_pos.push([cs * SH_CORE_R, 0.0, sn * SH_CORE_R]);
+            sh_col.push([0.02, 0.03, 0.05, 0.44]);
             sh_uv.push([0.5, 0.5]);
         }
-        for s in 0..12u32 {
-            sh_idx.extend_from_slice(&[0, 1 + s, 1 + ((s + 1) % 12)]);
+        for s in 0..SH_SEGS {
+            let ang = (s as f32) * std::f32::consts::TAU / (SH_SEGS as f32);
+            let (sn, cs) = ang.sin_cos();
+            sh_pos.push([cs, 0.0, sn]);
+            sh_col.push([0.02, 0.03, 0.05, 0.0]);
+            sh_uv.push([0.5, 0.5]);
+        }
+        for s in 0..(SH_SEGS as u32) {
+            let next = (s + 1) % (SH_SEGS as u32);
+            let c0 = 1 + s;
+            let c1 = 1 + next;
+            let o0 = 1 + (SH_SEGS as u32) + s;
+            let o1 = 1 + (SH_SEGS as u32) + next;
+            sh_idx.extend_from_slice(&[0, c0, c1, c0, o0, o1, c0, o1, c1]);
         }
 
         let mut drawn_instances = 0u32;
         let white_tex = scene.white_tex.clone();
         for inst in &scene.instances {
-            // 1. Ground contact shadow disc
+            // 1. Ground contact shadow disc (depth-biased 2.4 world units toward camera so raised
+            // dirt-road / path decal meshes and sloped ground triangles never swallow the shadow,
+            // while opaque Pokémon geometry drawn immediately after still paints cleanly on top).
             if inst.shadow_radius > 0.1 {
                 let sr = inst.shadow_radius;
                 let sh_mat = [
                     [sr, 0.0, 0.0, inst.world_pos[0]],
-                    [0.0, 1.0, 0.0, inst.world_pos[1] + 0.12],
+                    [0.0, 1.0, 0.0, inst.world_pos[1] + 0.18],
                     [0.0, 0.0, sr, inst.world_pos[2]],
                     [0.0, 0.0, 0.0, 1.0],
                 ];
@@ -3867,10 +3912,12 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                     false,
                     2,
                     2,
+                    [1.0, 1.0, 1.0],
+                    2.4,
                 );
             }
 
-            // 2. 3D Pokémon submeshes (opaque first so depth buffer is populated before alpha decals)
+            // 2. 3D Pokémon / foliage submeshes (opaque first so depth buffer is populated before alpha decals)
             let model_mat = crate::scene3d::instance_model_matrix(inst);
             let mut any_submesh = false;
             for pass_alpha in [false, true] {
@@ -3903,7 +3950,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                         &sm.positions,
                         &sm.normals,
                         &sm.uvs,
-                        &[],
+                        &sm.colors,
                         &sm.indices,
                         &model_mat,
                         tex,
@@ -3912,6 +3959,8 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                         !sm.alpha_blend,
                         sm.wrap_s,
                         sm.wrap_t,
+                        inst.tint,
+                        inst.depth_bias,
                     ) {
                         any_submesh = true;
                     }

@@ -911,6 +911,7 @@ fn skin_part_into(
                 positions,
                 normals,
                 uvs: mesh.uvs.clone(),
+                colors: Vec::new(),
                 indices: sm.indices.clone(),
                 texture: Some(tex.clone()),
                 alpha_blend,
