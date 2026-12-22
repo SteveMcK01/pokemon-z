@@ -302,7 +302,7 @@ pub fn maybe_auto_equip_grayscale_boy(
     in_battle: bool,
     zone_id: i32,
 ) -> Option<String> {
-    if !enabled || in_battle || zone_id <= 0 || AUTO_EQUIPPED_ONCE.load(Ordering::Acquire) {
+    if !enabled || in_battle || zone_id < 0 || AUTO_EQUIPPED_ONCE.load(Ordering::Acquire) {
         return None;
     }
     let base = addr_with_delta(MY_STATUS_RAM_V15, live_ram_delta());
@@ -419,7 +419,7 @@ pub fn process_fashion_commands(
         return None;
     };
 
-    let safe_to_edit = !in_battle && zone_id > 0;
+    let safe_to_edit = !in_battle && zone_id >= 0;
     match cmd {
         FashionCommand::Refresh => {
             let snap = FashionSnapshot {

@@ -1097,7 +1097,7 @@ pub fn parse_live_situation_head(buf: &[u8]) -> Option<SituationPose> {
         return None;
     }
     let m1 = u16::from_le_bytes([buf[0x02], buf[0x03]]);
-    if m1 == 0 || m1 > MAX_XY_ZONE_ID {
+    if m1 > MAX_XY_ZONE_ID {
         return None;
     }
     let rot = u16::from_le_bytes([buf[0x06], buf[0x07]]);
@@ -1113,7 +1113,7 @@ pub fn parse_live_situation_head(buf: &[u8]) -> Option<SituationPose> {
     {
         return None;
     }
-    if x == 0.0 && z == 0.0 {
+    if x.abs() < 1.0 && z.abs() < 1.0 {
         return None;
     }
     Some(SituationPose {
@@ -1133,6 +1133,11 @@ pub fn parse_situation_slice(buf: &[u8]) -> Option<SituationPose> {
         return None;
     }
     let pose = parse_live_situation_head(buf)?;
+    if pose.zone_id == 0
+        && (pose.world_x < 9.0 || pose.world_z < 9.0 || pose.world_y.abs() > 2_000.0)
+    {
+        return None;
+    }
     let m2 = u16::from_le_bytes([buf[0xF4], buf[0xF5]]);
     let r2 = u16::from_le_bytes([buf[0xF6], buf[0xF7]]);
     if pose.zone_id != m2 || pose.rot != r2 {
@@ -2302,7 +2307,7 @@ impl LiveZoneTracker {
             }
             if !found && read_u16(mem, WARP_MAGIC_ADDR) == Some(WARP_MAGIC) {
                 if let Some(zone) = read_u16(mem, WARP_ZONE_ADDR) {
-                    if zone > 0 && zone <= MAX_XY_ZONE_ID {
+                    if zone <= MAX_XY_ZONE_ID {
                         self.publish_zone(zone as i32, 2);
                         found = true;
                     }
@@ -2467,7 +2472,7 @@ impl LiveZoneTracker {
         let zone_id = live_zone_id();
         let repel_total: u32 =
             repel_counts[0] as u32 + repel_counts[1] as u32 + repel_counts[2] as u32;
-        if cfg.repel_mode == 0 || in_battle || zone_id <= 0 || !bag_valid || repel_total == 0 {
+        if cfg.repel_mode == 0 || in_battle || zone_id < 0 || !bag_valid || repel_total == 0 {
             self.repel_prompt = false;
         } else if cfg.repel_mode == 2 {
             self.repel_prompt = false;
@@ -3233,6 +3238,20 @@ mod tests {
         assert_eq!(live_pose.zone_id, 359);
         assert!((live_pose.tile_x - 20.0).abs() < 0.01);
         assert!((live_pose.tile_y - 27.0).abs() < 0.01);
+
+        // Vaniville Town (zone_id == 0) is accepted when Kalos coords are valid
+        let mut vani = [0u8; 0x100];
+        vani[0x10..0x14].copy_from_slice(&8307.0f32.to_le_bytes());
+        vani[0x18..0x1C].copy_from_slice(&9945.0f32.to_le_bytes());
+        let vani_head = parse_live_situation_head(&vani).expect("vaniville head");
+        assert_eq!(vani_head.zone_id, 0);
+        assert_eq!(match_situation_slice(&vani), Some(0));
+
+        // Zone 0 with sub-1.0 / zeroed coords is still rejected
+        vani[0x10..0x14].copy_from_slice(&0.5f32.to_le_bytes());
+        vani[0x18..0x1C].copy_from_slice(&0.25f32.to_le_bytes());
+        assert_eq!(parse_live_situation_head(&vani), None);
+        assert_eq!(match_situation_slice(&vani), None);
     }
 
     #[test]

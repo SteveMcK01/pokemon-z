@@ -24,6 +24,10 @@ pub struct Scene3DSubMesh {
     pub alpha_blend: bool,
     pub wrap_s: u8,
     pub wrap_t: u8,
+    pub alpha_mask_texture: Option<Scene3DTexture>,
+    pub alpha_mask_uvs: Vec<[f32; 2]>,
+    pub alpha_mask_wrap_s: u8,
+    pub alpha_mask_wrap_t: u8,
 }
 
 #[derive(Debug, Clone)]

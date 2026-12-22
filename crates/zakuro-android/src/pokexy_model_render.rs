@@ -192,6 +192,7 @@ struct ProjVert {
     sy: f32,
     inv_z: f32,
     uv: [f32; 2],
+    mask_uv: [f32; 2],
     normal: [f32; 3],
     valid: bool,
 }
@@ -418,6 +419,10 @@ fn rasterize_scene3d_argb(model: &Scene3DModel, cam: &CameraSpec) -> (u32, u32, 
                 continue;
             }
             let has_normals = sm.normals.len() == sm.positions.len();
+            let mask_tex_ref = sm
+                .alpha_mask_texture
+                .as_ref()
+                .filter(|_| sm.alpha_mask_uvs.len() == sm.positions.len());
             projected.clear();
             projected.reserve(sm.positions.len());
 
@@ -428,6 +433,7 @@ fn rasterize_scene3d_argb(model: &Scene3DModel, cam: &CameraSpec) -> (u32, u32, 
                         sy: 0.0,
                         inv_z: 0.0,
                         uv: [0.0, 0.0],
+                        mask_uv: [0.0, 0.0],
                         normal: [0.0, 0.0, 1.0],
                         valid: false,
                     });
@@ -453,11 +459,17 @@ fn rasterize_scene3d_argb(model: &Scene3DModel, cam: &CameraSpec) -> (u32, u32, 
                     [0.0, 0.0, 1.0]
                 };
                 let uv = sm.uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+                let mask_uv = if mask_tex_ref.is_some() {
+                    sm.alpha_mask_uvs.get(i).copied().unwrap_or([0.5, 0.5])
+                } else {
+                    [0.0, 0.0]
+                };
                 projected.push(ProjVert {
                     sx,
                     sy,
                     inv_z,
                     uv,
+                    mask_uv,
                     normal,
                     valid: ok,
                 });
@@ -539,7 +551,25 @@ fn rasterize_scene3d_argb(model: &Scene3DModel, cam: &CameraSpec) -> (u32, u32, 
                             + w2 * c.uv[1] * c.inv_z)
                             * z;
 
-                        let texel = sample_texture(tex_ref, u, v, sm.wrap_s, sm.wrap_t);
+                        let mut texel = sample_texture(tex_ref, u, v, sm.wrap_s, sm.wrap_t);
+                        if let Some(mtex) = mask_tex_ref {
+                            let mu = (w0 * a.mask_uv[0] * a.inv_z
+                                + w1 * b.mask_uv[0] * b.inv_z
+                                + w2 * c.mask_uv[0] * c.inv_z)
+                                * z;
+                            let mv = (w0 * a.mask_uv[1] * a.inv_z
+                                + w1 * b.mask_uv[1] * b.inv_z
+                                + w2 * c.mask_uv[1] * c.inv_z)
+                                * z;
+                            let mask = sample_texture(
+                                Some(mtex),
+                                mu,
+                                mv,
+                                sm.alpha_mask_wrap_s,
+                                sm.alpha_mask_wrap_t,
+                            );
+                            texel[3] *= mask[3];
+                        }
                         if !pass_alpha && texel[3] <= (24.0 / 255.0) {
                             continue;
                         }
@@ -618,6 +648,10 @@ mod tests {
             alpha_blend: false,
             wrap_s: 0,
             wrap_t: 0,
+            alpha_mask_texture: None,
+            alpha_mask_uvs: Vec::new(),
+            alpha_mask_wrap_s: 2,
+            alpha_mask_wrap_t: 2,
         }];
         if let Some((zb, rgba)) = z_b {
             let tex_b = Scene3DTexture {
@@ -639,6 +673,10 @@ mod tests {
                 alpha_blend: false,
                 wrap_s: 2,
                 wrap_t: 2,
+                alpha_mask_texture: None,
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             });
         }
         Scene3DModel {
@@ -702,5 +740,90 @@ mod tests {
         assert_eq!(wrap_coord(5, 4, 2), 1);
         assert_eq!(wrap_coord(4, 4, 3), 3); // MirroredRepeat
         assert_eq!(wrap_coord(-1, 4, 3), 0);
+    }
+
+    #[test]
+    fn alpha_mask_clips_alpha_blended_decal_to_mask_alpha() {
+        let base_blue = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![[20, 60, 220, 255]; 4]),
+        };
+        let red_iris = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![[230, 30, 30, 255]; 4]),
+        };
+        // Top half (row 0, v near 1) is opaque in mask; bottom half (row 1, v near 0) is alpha=0
+        let eye_mask = Scene3DTexture {
+            width: 2,
+            height: 2,
+            texels: Arc::from(vec![
+                [128, 128, 128, 255],
+                [128, 128, 128, 255],
+                [128, 128, 128, 0],
+                [128, 128, 128, 0],
+            ]),
+        };
+        let quad_pos = vec![
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ];
+        let decal_pos = vec![
+            [-1.0, -1.0, 0.05],
+            [1.0, -1.0, 0.05],
+            [1.0, 1.0, 0.05],
+            [-1.0, 1.0, 0.05],
+        ];
+        let quad_uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let model = Scene3DModel {
+            submeshes: vec![
+                Scene3DSubMesh {
+                    positions: quad_pos,
+                    normals: vec![[0.0, 0.0, 1.0]; 4],
+                    uvs: quad_uvs.clone(),
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                    texture: Some(base_blue),
+                    alpha_blend: false,
+                    wrap_s: 0,
+                    wrap_t: 0,
+                    alpha_mask_texture: None,
+                    alpha_mask_uvs: Vec::new(),
+                    alpha_mask_wrap_s: 2,
+                    alpha_mask_wrap_t: 2,
+                },
+                Scene3DSubMesh {
+                    positions: decal_pos,
+                    normals: vec![[0.0, 0.0, 1.0]; 4],
+                    uvs: quad_uvs.clone(),
+                    indices: vec![0, 1, 2, 0, 2, 3],
+                    texture: Some(red_iris),
+                    alpha_blend: true,
+                    wrap_s: 0,
+                    wrap_t: 0,
+                    alpha_mask_texture: Some(eye_mask),
+                    alpha_mask_uvs: quad_uvs,
+                    alpha_mask_wrap_s: 0,
+                    alpha_mask_wrap_t: 0,
+                },
+            ],
+            min_y: -1.0,
+            height: 2.0,
+            max_radius: 1.5,
+        };
+
+        let (_, _, px) = render_scene3d_model_argb(&model, 96, 0.0);
+        let top = px[30 * 96 + 48];
+        let bot = px[66 * 96 + 48];
+        assert!(
+            ((top >> 16) & 0xFF) > (top & 0xFF),
+            "top unmasked half must show red decal: 0x{top:08X}"
+        );
+        assert!(
+            (bot & 0xFF) > ((bot >> 16) & 0xFF),
+            "bottom masked-out half must preserve blue base: 0x{bot:08X}"
+        );
     }
 }

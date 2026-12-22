@@ -307,7 +307,7 @@ fn read_box_snapshot(
         box_index,
         box_count: BOX_COUNT,
         in_battle,
-        safe_to_edit: !in_battle && zone_id > 0,
+        safe_to_edit: !in_battle && zone_id >= 0,
         slots,
         occupied_counts,
     })
@@ -335,7 +335,7 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
             box_index,
             box_slot,
         } => {
-            if in_battle || zone_id <= 0 {
+            if in_battle || zone_id < 0 {
                 return Some("PC Anywhere is only available in the overworld".to_owned());
             }
             if party_slot >= 6 || box_index >= BOX_COUNT || box_slot >= BOX_SLOTS {
@@ -392,7 +392,7 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
             dst_box,
             dst_slot,
         } => {
-            if in_battle || zone_id <= 0 {
+            if in_battle || zone_id < 0 {
                 return Some("PC Anywhere is only available in the overworld".to_owned());
             }
             if src_box >= BOX_COUNT
@@ -432,7 +432,7 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
             active_box,
             mode,
         } => {
-            if in_battle || zone_id <= 0 {
+            if in_battle || zone_id < 0 {
                 return Some("PC sorting is only available in the overworld".to_owned());
             }
             let delta = live_ram_delta();

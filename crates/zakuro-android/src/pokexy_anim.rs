@@ -898,6 +898,7 @@ impl PokemonAnimator {
         skinned: &ExtractedBchSkinnedModel,
         mesh_textures: &[Option<Scene3DTexture>],
         mesh_alpha: &[bool],
+        mesh_masks: &[Option<Scene3DTexture>],
         pb_pack: Option<&Gf1MotionPack>,
         pk_pack: Option<&Gf1MotionPack>,
         sm_clips: Option<&SmMotionSet>,
@@ -925,86 +926,105 @@ impl PokemonAnimator {
         let mut prepared_meshes = Vec::with_capacity(skinned.meshes.len());
         let mut submeshes = Vec::with_capacity(skinned.meshes.len());
 
-        for (mi, mesh) in skinned.meshes.iter().enumerate() {
-            let mut bind_pos = Vec::new();
-            let mut bind_nrm = Vec::new();
-            let mut uvs = Vec::new();
-            let mut indices = Vec::new();
-            let mut skin_mode = Vec::new();
-            let mut bone_idx = Vec::new();
-            let mut bone_wt = Vec::new();
+        for pass_alpha in [false, true] {
+            for (mi, mesh) in skinned.meshes.iter().enumerate() {
+                let alpha_blend = mesh_alpha.get(mi).copied().unwrap_or(false);
+                if alpha_blend != pass_alpha {
+                    continue;
+                }
+                let mask_tex = mesh_masks.get(mi).and_then(|t| t.clone());
+                let has_mask =
+                    mask_tex.is_some() && mesh.alpha_mask_uvs.len() == mesh.bind_positions.len();
 
-            for sm in &mesh.submeshes {
-                let base_v = bind_pos.len() as u32;
-                let pal = &sm.bone_palette;
-                for vi in 0..mesh.bind_positions.len() {
-                    bind_pos.push(mesh.bind_positions[vi]);
-                    bind_nrm.push(mesh.bind_normals[vi]);
-                    uvs.push(mesh.uvs[vi]);
+                let mut bind_pos = Vec::new();
+                let mut bind_nrm = Vec::new();
+                let mut uvs = Vec::new();
+                let mut mask_uvs =
+                    Vec::with_capacity(if has_mask { mesh.bind_positions.len() } else { 0 });
+                let mut indices = Vec::new();
+                let mut skin_mode = Vec::new();
+                let mut bone_idx = Vec::new();
+                let mut bone_wt = Vec::new();
 
-                    let eff_mode = if num_bones == 0 || pal.is_empty() {
-                        0u8
-                    } else {
-                        sm.skinning
-                    };
-                    skin_mode.push(eff_mode);
-
-                    let raw_i = mesh.bone_indices[vi];
-                    let raw_w = mesh.bone_weights[vi];
-                    let mut g_idx = [0u16; 4];
-                    if !pal.is_empty() && num_bones > 0 {
-                        for k in 0..4 {
-                            let pal_slot = (raw_i[k] as usize).min(pal.len() - 1);
-                            g_idx[k] = (pal[pal_slot] as usize).min(num_bones - 1) as u16;
+                for sm in &mesh.submeshes {
+                    let base_v = bind_pos.len() as u32;
+                    let pal = &sm.bone_palette;
+                    for vi in 0..mesh.bind_positions.len() {
+                        bind_pos.push(mesh.bind_positions[vi]);
+                        bind_nrm.push(mesh.bind_normals[vi]);
+                        uvs.push(mesh.uvs[vi]);
+                        if has_mask {
+                            mask_uvs.push(mesh.alpha_mask_uvs[vi]);
                         }
-                    }
-                    bone_idx.push(g_idx);
 
-                    let mut wt = if eff_mode == 1 {
-                        let mut w = raw_w;
-                        for (c, v) in w.iter_mut().enumerate() {
-                            if c >= mesh.weight_elements as usize {
-                                *v = 0.0;
+                        let eff_mode = if num_bones == 0 || pal.is_empty() {
+                            0u8
+                        } else {
+                            sm.skinning
+                        };
+                        skin_mode.push(eff_mode);
+
+                        let raw_i = mesh.bone_indices[vi];
+                        let raw_w = mesh.bone_weights[vi];
+                        let mut g_idx = [0u16; 4];
+                        if !pal.is_empty() && num_bones > 0 {
+                            for k in 0..4 {
+                                let pal_slot = (raw_i[k] as usize).min(pal.len() - 1);
+                                g_idx[k] = (pal[pal_slot] as usize).min(num_bones - 1) as u16;
                             }
                         }
-                        w
-                    } else {
-                        [1.0, 0.0, 0.0, 0.0]
-                    };
-                    let sum: f32 = wt.iter().sum();
-                    if sum > 1e-6 {
-                        for v in &mut wt {
-                            *v /= sum;
+                        bone_idx.push(g_idx);
+
+                        let mut wt = if eff_mode == 1 {
+                            let mut w = raw_w;
+                            for (c, v) in w.iter_mut().enumerate() {
+                                if c >= mesh.weight_elements as usize {
+                                    *v = 0.0;
+                                }
+                            }
+                            w
+                        } else {
+                            [1.0, 0.0, 0.0, 0.0]
+                        };
+                        let sum: f32 = wt.iter().sum();
+                        if sum > 1e-6 {
+                            for v in &mut wt {
+                                *v /= sum;
+                            }
+                        } else {
+                            wt = [1.0, 0.0, 0.0, 0.0];
                         }
-                    } else {
-                        wt = [1.0, 0.0, 0.0, 0.0];
+                        bone_wt.push(wt);
                     }
-                    bone_wt.push(wt);
+                    for &idx in &sm.indices {
+                        indices.push(base_v + idx);
+                    }
                 }
-                for &idx in &sm.indices {
-                    indices.push(base_v + idx);
+                if indices.len() < 3 {
+                    continue;
                 }
+                submeshes.push(Scene3DSubMesh {
+                    positions: bind_pos.clone(),
+                    normals: bind_nrm.clone(),
+                    uvs,
+                    indices,
+                    texture: mesh_textures.get(mi).and_then(|t| t.clone()),
+                    alpha_blend,
+                    wrap_s: mesh.wrap_s,
+                    wrap_t: mesh.wrap_t,
+                    alpha_mask_texture: if has_mask { mask_tex } else { None },
+                    alpha_mask_uvs: mask_uvs,
+                    alpha_mask_wrap_s: mesh.alpha_mask_wrap_s,
+                    alpha_mask_wrap_t: mesh.alpha_mask_wrap_t,
+                });
+                prepared_meshes.push(PreparedSkinMesh {
+                    bind_pos,
+                    bind_nrm,
+                    skin_mode,
+                    bone_idx,
+                    bone_wt,
+                });
             }
-            if indices.len() < 3 {
-                continue;
-            }
-            submeshes.push(Scene3DSubMesh {
-                positions: bind_pos.clone(),
-                normals: bind_nrm.clone(),
-                uvs,
-                indices,
-                texture: mesh_textures.get(mi).and_then(|t| t.clone()),
-                alpha_blend: mesh_alpha.get(mi).copied().unwrap_or(false),
-                wrap_s: mesh.wrap_s,
-                wrap_t: mesh.wrap_t,
-            });
-            prepared_meshes.push(PreparedSkinMesh {
-                bind_pos,
-                bind_nrm,
-                skin_mode,
-                bone_idx,
-                bone_wt,
-            });
         }
         if submeshes.is_empty() {
             return None;
@@ -1722,6 +1742,11 @@ mod tests {
                 ],
                 wrap_s: 2,
                 wrap_t: 2,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             }],
         };
 
@@ -1747,7 +1772,8 @@ mod tests {
                 }],
             }],
         };
-        let mut animator = PokemonAnimator::build(&skinned, &[None], &[false], Some(&pb), None, None)
+        let mut animator =
+            PokemonAnimator::build(&skinned, &[None], &[false], &[None], Some(&pb), None, None)
             .expect("animator");
         assert!(animator.has_skeletal_clips());
 
@@ -1804,6 +1830,11 @@ mod tests {
                 }],
                 wrap_s: 2,
                 wrap_t: 2,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             }],
         };
 
@@ -1832,8 +1863,9 @@ mod tests {
             walk: Some(single_track),
             run: None,
         };
-        let bad_anim = PokemonAnimator::build(&skinned, &[None], &[false], None, None, Some(&bad_sm))
-            .expect("animator");
+        let bad_anim =
+            PokemonAnimator::build(&skinned, &[None], &[false], &[None], None, None, Some(&bad_sm))
+                .expect("animator");
         assert!(!bad_anim.has_sm_walk_clips());
         assert!(bad_anim.sm_diag_tag().is_none());
 
@@ -1869,7 +1901,8 @@ mod tests {
             walk: Some(make_mot(2.0)),
             run: Some(make_mot(6.0)),
         };
-        let mut anim = PokemonAnimator::build(&skinned, &[None], &[false], None, None, Some(&good_sm))
+        let mut anim =
+            PokemonAnimator::build(&skinned, &[None], &[false], &[None], None, None, Some(&good_sm))
             .expect("animator");
         assert!(anim.has_sm_walk_clips());
         assert_eq!(anim.sm_diag_tag().as_deref(), Some("pm653:w2b/10f,r2b"));
@@ -1994,10 +2027,15 @@ mod tests {
                 }],
                 wrap_s: 2,
                 wrap_t: 2,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             }],
         };
 
-        let anim = PokemonAnimator::build(&skinned, &[None], &[false], None, None, None)
+        let anim = PokemonAnimator::build(&skinned, &[None], &[false], &[None], None, None, None)
             .expect("animator");
         let f0 = anim.rest_snapshot();
         assert!((f0.submeshes[0].positions[0][1] - 5.0).abs() < 1e-4);

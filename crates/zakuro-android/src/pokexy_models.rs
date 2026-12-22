@@ -8,7 +8,7 @@ use crate::garc::GarcIndex;
 use crate::pokexy_anim::{self, Gf1MotionPack, PokemonAnimator};
 use crate::pokexy_bch;
 use crate::pokexy_sm_anim::{self, SmWalkPackLibrary};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zakuro_fs::{RomImage, Title};
@@ -386,7 +386,7 @@ impl PokemonModelLibrary {
         }
     }
 
-    fn absorb_species_textures(
+    fn absorb_species_textures_with(
         &self,
         species: u16,
         model_entry: usize,
@@ -394,6 +394,7 @@ impl PokemonModelLibrary {
         shiny_tex_entry: usize,
         used_entry0_table: bool,
         shiny: bool,
+        mask_filter: Option<&HashSet<String>>,
         tex_map: &mut HashMap<String, Scene3DTexture>,
     ) {
         let count = self.index.entries().len();
@@ -411,13 +412,20 @@ impl PokemonModelLibrary {
                                 }
                             }
                         }
-                        for (k, v) in pokexy_bch::extract_bch_textures(bch) {
+                        let extracted = match mask_filter {
+                            Some(wanted) => pokexy_bch::extract_bch_textures_by_names(bch, wanted),
+                            None => pokexy_bch::extract_bch_textures(bch),
+                        };
+                        for (k, v) in extracted {
                             dst.insert(k, v);
                         }
                     });
                 }
             };
 
+        if mask_filter.is_some() {
+            absorb_tex_entry(model_entry, !used_entry0_table, tex_map);
+        }
         absorb_tex_entry(norm_tex_entry, !used_entry0_table, tex_map);
         if used_entry0_table && tex_map.is_empty() {
             absorb_tex_entry(model_entry + 1, false, tex_map);
@@ -425,6 +433,28 @@ impl PokemonModelLibrary {
         if shiny {
             absorb_tex_entry(shiny_tex_entry, !used_entry0_table, tex_map);
         }
+    }
+
+    fn absorb_species_textures(
+        &self,
+        species: u16,
+        model_entry: usize,
+        norm_tex_entry: usize,
+        shiny_tex_entry: usize,
+        used_entry0_table: bool,
+        shiny: bool,
+        tex_map: &mut HashMap<String, Scene3DTexture>,
+    ) {
+        self.absorb_species_textures_with(
+            species,
+            model_entry,
+            norm_tex_entry,
+            shiny_tex_entry,
+            used_entry0_table,
+            shiny,
+            None,
+            tex_map,
+        );
     }
 
     fn load_motion_pack(&self, entry_idx: usize) -> Option<Gf1MotionPack> {
@@ -475,17 +505,48 @@ impl PokemonModelLibrary {
         if skinned.meshes.is_empty() {
             return None;
         }
+        let needed_masks: HashSet<String> = skinned
+            .meshes
+            .iter()
+            .filter(|m| !m.alpha_mask_tex_name.is_empty())
+            .map(|m| m.alpha_mask_tex_name.to_ascii_lowercase())
+            .collect();
+        let mut mask_tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
+        if !needed_masks.is_empty() {
+            self.absorb_species_textures_with(
+                species,
+                model_entry,
+                norm_tex_entry,
+                shiny_tex_entry,
+                used_entry0_table,
+                shiny,
+                Some(&needed_masks),
+                &mut mask_tex_map,
+            );
+        }
+
         let fallback_tex = pick_fallback_tex(&tex_map);
         let mut mesh_textures = Vec::with_capacity(skinned.meshes.len());
         let mut mesh_alpha = Vec::with_capacity(skinned.meshes.len());
+        let mut mesh_masks = Vec::with_capacity(skinned.meshes.len());
         for m in &skinned.meshes {
             let tex =
                 resolve_texture(&tex_map, &m.material_tex_name).or_else(|| fallback_tex.clone());
             let lower = m.material_tex_name.to_ascii_lowercase();
-            let alpha =
-                lower.contains("smoke") || lower.contains("flame") || lower.contains("glow");
+            let alpha = m.alpha_blend
+                || lower.contains("smoke")
+                || lower.contains("flame")
+                || lower.contains("glow");
+            let mask = if !m.alpha_mask_tex_name.is_empty() {
+                mask_tex_map
+                    .get(&m.alpha_mask_tex_name.to_ascii_lowercase())
+                    .cloned()
+            } else {
+                None
+            };
             mesh_textures.push(tex);
             mesh_alpha.push(alpha);
+            mesh_masks.push(mask);
         }
 
         let pb_pack = if used_entry0_table {
@@ -506,6 +567,7 @@ impl PokemonModelLibrary {
             &skinned,
             &mesh_textures,
             &mesh_alpha,
+            &mesh_masks,
             pb_pack.as_ref(),
             pk_pack.as_ref(),
             sm_clips.as_ref(),
@@ -599,24 +661,71 @@ impl PokemonModelLibrary {
             raw_min_y
         };
 
+        let needed_masks: HashSet<String> = valid_indices
+            .iter()
+            .map(|&i| extracted_meshes[i].alpha_mask_tex_name.as_str())
+            .filter(|n| !n.is_empty())
+            .map(|n| n.to_ascii_lowercase())
+            .collect();
+        let mut mask_tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
+        if !needed_masks.is_empty() {
+            self.absorb_species_textures_with(
+                species,
+                model_entry,
+                norm_tex_entry,
+                shiny_tex_entry,
+                used_entry0_table,
+                shiny,
+                Some(&needed_masks),
+                &mut mask_tex_map,
+            );
+        }
+
         let fallback_tex = pick_fallback_tex(&tex_map);
 
         let mut submeshes = Vec::with_capacity(valid_indices.len());
-        for i in valid_indices {
-            let m = &extracted_meshes[i];
-            let tex = resolve_texture(&tex_map, &m.material_tex_name).or_else(|| fallback_tex.clone());
-            let lower = m.material_tex_name.to_ascii_lowercase();
-            let alpha_blend = lower.contains("smoke") || lower.contains("flame") || lower.contains("glow");
-            submeshes.push(Scene3DSubMesh {
-                positions: m.positions.clone(),
-                normals: m.normals.clone(),
-                uvs: m.uvs.clone(),
-                indices: m.indices.clone(),
-                texture: tex,
-                alpha_blend,
-                wrap_s: m.wrap_s,
-                wrap_t: m.wrap_t,
-            });
+        for pass_alpha in [false, true] {
+            for &i in &valid_indices {
+                let m = &extracted_meshes[i];
+                let lower = m.material_tex_name.to_ascii_lowercase();
+                let alpha_blend = m.alpha_blend
+                    || lower.contains("smoke")
+                    || lower.contains("flame")
+                    || lower.contains("glow");
+                if alpha_blend != pass_alpha {
+                    continue;
+                }
+                let tex = resolve_texture(&tex_map, &m.material_tex_name)
+                    .or_else(|| fallback_tex.clone());
+                let alpha_mask_texture = if !m.alpha_mask_tex_name.is_empty()
+                    && m.alpha_mask_uvs.len() == m.positions.len()
+                {
+                    mask_tex_map
+                        .get(&m.alpha_mask_tex_name.to_ascii_lowercase())
+                        .cloned()
+                } else {
+                    None
+                };
+                let alpha_mask_uvs = if alpha_mask_texture.is_some() {
+                    m.alpha_mask_uvs.clone()
+                } else {
+                    Vec::new()
+                };
+                submeshes.push(Scene3DSubMesh {
+                    positions: m.positions.clone(),
+                    normals: m.normals.clone(),
+                    uvs: m.uvs.clone(),
+                    indices: m.indices.clone(),
+                    texture: tex,
+                    alpha_blend,
+                    wrap_s: m.wrap_s,
+                    wrap_t: m.wrap_t,
+                    alpha_mask_texture,
+                    alpha_mask_uvs,
+                    alpha_mask_wrap_s: m.alpha_mask_wrap_s,
+                    alpha_mask_wrap_t: m.alpha_mask_wrap_t,
+                });
+            }
         }
 
         let height = (max_y - min_y).max(1.0);
@@ -953,5 +1062,41 @@ mod tests {
         // Wailord (1450 cm, 583 tall x 1488.7 long): capped at <= 28.0 world units
         let (s_wai, _) = overworld_pokemon_scale(&make(583.0, 744.35), 1450);
         assert!((1488.7 * s_wai) <= 28.1 && (583.0 * s_wai) <= 24.1, "wailord scale={s_wai}");
+    }
+
+    #[test]
+    fn real_rom_bulbasaur_extracts_alpha_blended_iris_with_eyenor_mask() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let mut lib = PokemonModelLibrary::open(&title).expect("open a/0/0/7");
+
+        let model = lib.load(1, 0, false).expect("load static Bulbasaur");
+        let iris_subs: Vec<_> = model
+            .submeshes
+            .iter()
+            .filter(|s| s.alpha_blend && s.alpha_mask_texture.is_some())
+            .collect();
+        assert_eq!(iris_subs.len(), 2, "Bulbasaur LIris and RIris must have alpha mask");
+        for sm in &iris_subs {
+            let mtex = sm.alpha_mask_texture.as_ref().unwrap();
+            assert_eq!((mtex.width, mtex.height), (256, 256));
+            assert_eq!(sm.alpha_mask_uvs.len(), sm.positions.len());
+            assert!(
+                sm.alpha_mask_uvs.iter().any(|uv| (uv[0].abs() + uv[1].abs()) > 0.01),
+                "expected transformed EyeNor UVs"
+            );
+        }
+
+        let mut anim = lib.load_animated(1, 0, false).expect("load animated Bulbasaur");
+        let snap = anim.sample_idle_frame(0);
+        let anim_iris_count = snap
+            .submeshes
+            .iter()
+            .filter(|s| s.alpha_blend && s.alpha_mask_texture.is_some())
+            .count();
+        assert_eq!(anim_iris_count, 2);
     }
 }

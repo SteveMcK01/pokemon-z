@@ -6,7 +6,7 @@
 //! `gdkchan/SPICA` (`H3DHeader`, `H3DRelocator`, `H3DTexture`, `H3DModel`, `H3DMesh`,
 //! `H3DSubMesh`, `PICACommandReader`) and `zakuro-gpu/src/texture.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zakuro_gpu::scene3d::Scene3DTexture;
 use zakuro_gpu::texture::{decode_etc1_texture, decode_texture, sample_texel, TextureFormat};
@@ -3805,6 +3805,11 @@ pub struct ExtractedBchMesh {
     pub indices: Vec<u32>,
     pub wrap_s: u8,
     pub wrap_t: u8,
+    pub alpha_blend: bool,
+    pub alpha_mask_tex_name: String,
+    pub alpha_mask_uvs: Vec<[f32; 2]>,
+    pub alpha_mask_wrap_s: u8,
+    pub alpha_mask_wrap_t: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -3837,6 +3842,11 @@ pub struct ExtractedSkinnedMesh {
     pub submeshes: Vec<ExtractedSkinnedSubMesh>,
     pub wrap_s: u8,
     pub wrap_t: u8,
+    pub alpha_blend: bool,
+    pub alpha_mask_tex_name: String,
+    pub alpha_mask_uvs: Vec<[f32; 2]>,
+    pub alpha_mask_wrap_s: u8,
+    pub alpha_mask_wrap_t: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -3884,6 +3894,12 @@ struct ExtractedMaterialInfo {
     uv_mat: [f32; 6],
     wrap_s: u8,
     wrap_t: u8,
+    alpha_blend: bool,
+    alpha_mask_tex_name: String,
+    alpha_mask_src_coord: u8,
+    alpha_mask_uv_mat: [f32; 6],
+    alpha_mask_wrap_s: u8,
+    alpha_mask_wrap_t: u8,
     is_additive: bool,
     is_subtractive: bool,
     depth_write: bool,
@@ -3973,6 +3989,9 @@ fn parse_model_materials(
         let mut blend_enabled = false;
         let mut blend_func: u32 = 0;
         let mut depth_write = true;
+        let mut tev_src = [0u32; 6];
+        let mut tev_op = [0u32; 6];
+        let mut tev_comb = [0u32; 6];
 
         let mappers_base: Option<usize> = if hdr.bc < 0x21 {
             Some(entry + 0x18)
@@ -4064,7 +4083,22 @@ fn parse_model_materials(
                                     depth_write = (cmd.param & (1 << 12)) != 0;
                                 }
                             }
-                            _ => {}
+                            _ => {
+                                const STAGE_BASES: [u16; 6] =
+                                    [0x00C0, 0x00C8, 0x00D0, 0x00D8, 0x00F0, 0x00F8];
+                                for (si, &sb) in STAGE_BASES.iter().enumerate() {
+                                    if cmd.reg == sb {
+                                        tev_src[si] =
+                                            (tev_src[si] & !cmd.mask) | (cmd.param & cmd.mask);
+                                    } else if cmd.reg == sb + 1 {
+                                        tev_op[si] =
+                                            (tev_op[si] & !cmd.mask) | (cmd.param & cmd.mask);
+                                    } else if cmd.reg == sb + 2 {
+                                        tev_comb[si] =
+                                            (tev_comb[si] & !cmd.mask) | (cmd.param & cmd.mask);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4091,9 +4125,75 @@ fn parse_model_materials(
         let (wrap_s, wrap_t) = unit_wraps[picked_unit];
         let src_coord = (coord_packed[picked_unit] & 0xFF).min(2) as u8;
         let rgb_eq = blend_func & 7;
+        let rgb_src = (blend_func >> 16) & 0xF;
         let rgb_dst = (blend_func >> 20) & 0xF;
         let is_additive = blend_enabled && rgb_eq == 0 && rgb_dst == 1;
         let is_subtractive = blend_enabled && (rgb_eq == 1 || rgb_eq == 2);
+        let alpha_blend = blend_enabled && rgb_eq == 0 && rgb_src == 6 && rgb_dst == 7;
+
+        let mut alpha_mask_unit: Option<usize> = None;
+        if alpha_blend {
+            let valid_mask_unit = |src: u32| -> Option<usize> {
+                if !(3..=5).contains(&src) {
+                    return None;
+                }
+                let u = (src - 3) as usize;
+                if u == picked_unit
+                    || tex_names[u].is_empty()
+                    || tex_names[u].eq_ignore_ascii_case("DummyTex")
+                    || tex_names[u].eq_ignore_ascii_case("DummyTex_Black")
+                {
+                    return None;
+                }
+                Some(u)
+            };
+            for si in 0..6 {
+                let ac = (tev_comb[si] >> 16) & 0xF;
+                let as0 = (tev_src[si] >> 16) & 0xF;
+                let as1 = (tev_src[si] >> 20) & 0xF;
+                let ao0 = (tev_op[si] >> 12) & 0x7;
+                let ao1 = (tev_op[si] >> 16) & 0x7;
+                if ac == 1 && ao0 == 0 && ao1 == 0 {
+                    // Modulate: prefer an explicit helper/mask texture unit, otherwise operand 1 then 0
+                    let u0 = valid_mask_unit(as0);
+                    let u1 = valid_mask_unit(as1);
+                    let picked = u1
+                        .filter(|&u| is_mask_or_helper_texture(&tex_names[u]))
+                        .or_else(|| u0.filter(|&u| is_mask_or_helper_texture(&tex_names[u])))
+                        .or(u1)
+                        .or(u0);
+                    if picked.is_some() {
+                        alpha_mask_unit = picked;
+                    }
+                } else if ac == 0 && ao0 == 0 {
+                    if let Some(u) = valid_mask_unit(as0) {
+                        alpha_mask_unit = Some(u);
+                    }
+                }
+            }
+        }
+        let (
+            alpha_mask_tex_name,
+            alpha_mask_src_coord,
+            alpha_mask_uv_mat,
+            alpha_mask_wrap_s,
+            alpha_mask_wrap_t,
+        ) = if let Some(mu) = alpha_mask_unit {
+            let m_uv = compute_coord_uv_matrix(
+                coord_packed[mu],
+                coords[mu][0],
+                coords[mu][1],
+                coords[mu][2],
+                coords[mu][3],
+                coords[mu][4],
+            );
+            let (m_ws, m_wt) = unit_wraps[mu];
+            let m_src = (coord_packed[mu] & 0xFF).min(2) as u8;
+            (tex_names[mu].clone(), m_src, m_uv, m_ws, m_wt)
+        } else {
+            (String::new(), 0, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 2, 2)
+        };
+
         mats.push(ExtractedMaterialInfo {
             mat_name,
             tex_name: tex_names[picked_unit].clone(),
@@ -4101,6 +4201,12 @@ fn parse_model_materials(
             uv_mat,
             wrap_s,
             wrap_t,
+            alpha_blend,
+            alpha_mask_tex_name,
+            alpha_mask_src_coord,
+            alpha_mask_uv_mat,
+            alpha_mask_wrap_s,
+            alpha_mask_wrap_t,
             is_additive,
             is_subtractive,
             depth_write,
@@ -4254,15 +4360,30 @@ pub fn decode_bch_texture_rgba(bch: &[u8], tex: &BchTextureInfo) -> Option<Scene
 
 /// Decodes all non-mask textures inside a `BCH\0` keyed by lowercase texture name.
 pub fn extract_bch_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
-    extract_bch_textures_filtered(bch, true)
+    extract_bch_textures_filtered(bch, true, None)
 }
 
 /// Decodes every texture inside a `BCH\0` keyed by lowercase texture name, including mask/L8/A8 textures.
 pub fn extract_bch_all_textures(bch: &[u8]) -> HashMap<String, Scene3DTexture> {
-    extract_bch_textures_filtered(bch, false)
+    extract_bch_textures_filtered(bch, false, None)
 }
 
-fn extract_bch_textures_filtered(bch: &[u8], skip_masks: bool) -> HashMap<String, Scene3DTexture> {
+/// Decodes only textures whose lowercase name matches `wanted_lower` (including mask/helper textures).
+pub fn extract_bch_textures_by_names(
+    bch: &[u8],
+    wanted_lower: &HashSet<String>,
+) -> HashMap<String, Scene3DTexture> {
+    if wanted_lower.is_empty() {
+        return HashMap::new();
+    }
+    extract_bch_textures_filtered(bch, false, Some(wanted_lower))
+}
+
+fn extract_bch_textures_filtered(
+    bch: &[u8],
+    skip_masks: bool,
+    wanted_lower: Option<&HashSet<String>>,
+) -> HashMap<String, Scene3DTexture> {
     let mut map = HashMap::new();
     let Some(hdr) = BchHeader::parse(bch) else {
         return map;
@@ -4274,8 +4395,14 @@ fn extract_bch_textures_filtered(bch: &[u8], skip_masks: bool) -> HashMap<String
         if skip_masks && (is_mask_or_helper_texture(&tex.name) || matches!(tex.format, 6 | 8 | 11)) {
             continue;
         }
+        let key = tex.name.to_ascii_lowercase();
+        if let Some(wanted) = wanted_lower {
+            if !wanted.contains(&key) {
+                continue;
+            }
+        }
         if let Some(decoded) = decode_bch_texture_rgba(bch, &tex) {
-            map.insert(tex.name.to_ascii_lowercase(), decoded);
+            map.insert(key, decoded);
         }
     }
     map
@@ -4361,10 +4488,22 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             .find(|a| a.name == want_uv_attr)
             .or_else(|| mesh.attrs.iter().find(|a| a.name == 4));
         let uv_mat = mat_info.map_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], |m| m.uv_mat);
+        let has_mask = mat_info.is_some_and(|m| !m.alpha_mask_tex_name.is_empty());
+        let mask_uv_attr = if has_mask {
+            let want_m = mat_info.map_or(4u8, |m| 4 + m.alpha_mask_src_coord);
+            mesh.attrs
+                .iter()
+                .find(|a| a.name == want_m)
+                .or_else(|| mesh.attrs.iter().find(|a| a.name == 4))
+        } else {
+            None
+        };
+        let mask_uv_mat = mat_info.map_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], |m| m.alpha_mask_uv_mat);
 
         let mut base_positions = Vec::with_capacity(mesh.vertex_count);
         let mut base_normals = Vec::with_capacity(mesh.vertex_count);
         let mut base_uvs = Vec::with_capacity(mesh.vertex_count);
+        let mut base_mask_uvs = Vec::with_capacity(if has_mask { mesh.vertex_count } else { 0 });
         let mut base_bone_slots = Vec::with_capacity(mesh.vertex_count);
 
         for vi in 0..mesh.vertex_count {
@@ -4390,6 +4529,16 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             } else {
                 base_uvs.push([0.5, 0.5]);
             }
+            if has_mask {
+                if let Some(mua) = mask_uv_attr {
+                    let uv = read_attr_floats(v_slice, mua);
+                    let tu = mask_uv_mat[0] * uv[0] + mask_uv_mat[1] * uv[1] + mask_uv_mat[2];
+                    let tv = mask_uv_mat[3] * uv[0] + mask_uv_mat[4] * uv[1] + mask_uv_mat[5];
+                    base_mask_uvs.push([tu, tv]);
+                } else {
+                    base_mask_uvs.push([0.5, 0.5]);
+                }
+            }
             let bslot = bone_idx_attr
                 .map(|ba| read_attr_floats(v_slice, ba)[0].round().clamp(0.0, 255.0) as u8)
                 .unwrap_or(mesh.fixed_bone_indices[0]);
@@ -4402,10 +4551,11 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
                 .iter()
                 .any(|sm| sm.skinning == 2 && !sm.bone_palette.is_empty());
 
-        let (positions, normals, uvs, indices) = if needs_rigid {
+        let (positions, normals, uvs, alpha_mask_uvs, indices) = if needs_rigid {
             let mut pos = Vec::new();
             let mut nrm = Vec::new();
             let mut uv = Vec::new();
+            let mut muv = Vec::with_capacity(if has_mask { base_positions.len() } else { 0 });
             let mut idxs = Vec::new();
             for sm in &mesh.submeshes {
                 let sm_tris = decode_submesh_triangles(bch, sm);
@@ -4439,24 +4589,33 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
                         nrm.push(n0);
                     }
                     uv.push(base_uvs[vi]);
+                    if has_mask {
+                        muv.push(base_mask_uvs[vi]);
+                    }
                 }
                 for i in sm_tris {
                     idxs.push(base_v + i);
                 }
             }
-            (pos, nrm, uv, idxs)
+            (pos, nrm, uv, muv, idxs)
         } else {
             let mut indices = Vec::new();
             for sm in &mesh.submeshes {
                 indices.extend_from_slice(&decode_submesh_triangles(bch, sm));
             }
-            (base_positions, base_normals, base_uvs, indices)
+            (base_positions, base_normals, base_uvs, base_mask_uvs, indices)
         };
         if indices.len() < 3 {
             continue;
         }
         let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
         let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
+        let alpha_blend = mat_info.is_some_and(|m| m.alpha_blend);
+        let alpha_mask_tex_name = mat_info
+            .map(|m| m.alpha_mask_tex_name.clone())
+            .unwrap_or_default();
+        let (alpha_mask_wrap_s, alpha_mask_wrap_t) =
+            mat_info.map_or((2, 2), |m| (m.alpha_mask_wrap_s, m.alpha_mask_wrap_t));
         out.push(ExtractedBchMesh {
             material_tex_name,
             positions,
@@ -4465,6 +4624,11 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             indices,
             wrap_s,
             wrap_t,
+            alpha_blend,
+            alpha_mask_tex_name,
+            alpha_mask_uvs,
+            alpha_mask_wrap_s,
+            alpha_mask_wrap_t,
         });
     }
     out
@@ -4728,10 +4892,22 @@ fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<Extra
             .find(|a| a.name == want_uv_attr)
             .or_else(|| mesh.attrs.iter().find(|a| a.name == 4));
         let uv_mat = mat_info.map_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], |m| m.uv_mat);
+        let has_mask = mat_info.is_some_and(|m| !m.alpha_mask_tex_name.is_empty());
+        let mask_uv_attr = if has_mask {
+            let want_m = mat_info.map_or(4u8, |m| 4 + m.alpha_mask_src_coord);
+            mesh.attrs
+                .iter()
+                .find(|a| a.name == want_m)
+                .or_else(|| mesh.attrs.iter().find(|a| a.name == 4))
+        } else {
+            None
+        };
+        let mask_uv_mat = mat_info.map_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], |m| m.alpha_mask_uv_mat);
 
         let mut bind_positions = Vec::with_capacity(mesh.vertex_count);
         let mut bind_normals = Vec::with_capacity(mesh.vertex_count);
         let mut uvs = Vec::with_capacity(mesh.vertex_count);
+        let mut alpha_mask_uvs = Vec::with_capacity(if has_mask { mesh.vertex_count } else { 0 });
         let mut bone_indices = Vec::with_capacity(mesh.vertex_count);
         let mut bone_weights = Vec::with_capacity(mesh.vertex_count);
 
@@ -4757,6 +4933,16 @@ fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<Extra
                 uvs.push([tu, tv]);
             } else {
                 uvs.push([0.5, 0.5]);
+            }
+            if has_mask {
+                if let Some(mua) = mask_uv_attr {
+                    let uv = read_attr_floats(v_slice, mua);
+                    let tu = mask_uv_mat[0] * uv[0] + mask_uv_mat[1] * uv[1] + mask_uv_mat[2];
+                    let tv = mask_uv_mat[3] * uv[0] + mask_uv_mat[4] * uv[1] + mask_uv_mat[5];
+                    alpha_mask_uvs.push([tu, tv]);
+                } else {
+                    alpha_mask_uvs.push([0.5, 0.5]);
+                }
             }
             let b_idx = if let Some(ba) = bone_idx_attr {
                 let f = read_attr_floats(v_slice, ba);
@@ -4808,6 +4994,12 @@ fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<Extra
         }
         let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
         let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
+        let alpha_blend = mat_info.is_some_and(|m| m.alpha_blend);
+        let alpha_mask_tex_name = mat_info
+            .map(|m| m.alpha_mask_tex_name.clone())
+            .unwrap_or_default();
+        let (alpha_mask_wrap_s, alpha_mask_wrap_t) =
+            mat_info.map_or((2, 2), |m| (m.alpha_mask_wrap_s, m.alpha_mask_wrap_t));
         parts.push(ExtractedSkinnedPartMesh {
             mesh: ExtractedSkinnedMesh {
                 material_tex_name,
@@ -4820,6 +5012,11 @@ fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<Extra
                 submeshes,
                 wrap_s,
                 wrap_t,
+                alpha_blend,
+                alpha_mask_tex_name,
+                alpha_mask_uvs,
+                alpha_mask_wrap_s,
+                alpha_mask_wrap_t,
             },
             node_index: mesh.node_index,
             visible: mesh.visible,

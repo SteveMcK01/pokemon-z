@@ -916,6 +916,10 @@ fn skin_part_into(
                 alpha_blend,
                 wrap_s: mesh.wrap_s,
                 wrap_t: mesh.wrap_t,
+                alpha_mask_texture: None,
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             });
         }
     }

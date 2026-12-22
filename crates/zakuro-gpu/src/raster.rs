@@ -3560,6 +3560,7 @@ fn project_and_draw_placed<M: GpuMemory>(
     indices: &[u32],
     model: &[[f32; 4]; 4],
     tex: &crate::scene3d::Scene3DTexture,
+    alpha_mask: Option<(&crate::scene3d::Scene3DTexture, &[[f32; 2]], u8, u8)>,
     alpha_blend: bool,
     depth_write: bool,
     wrap_s: u8,
@@ -3587,6 +3588,20 @@ fn project_and_draw_placed<M: GpuMemory>(
     regs[REG_TEXTURE0_DIMENSIONS] = (tex.width << 16) | tex.height;
     regs[REG_TEXTURE0_PARAMETERS] =
         ((wrap_t as u32 & 7) << 8) | ((wrap_s as u32 & 7) << 12) | 0x2;
+    let active_mask = alpha_mask.filter(|(_, m_uvs, _, _)| m_uvs.len() == positions.len());
+    if let Some((m_tex, _, m_ws, m_wt)) = active_mask {
+        regs[REG_TEXTURE_CONFIG] = 0x3;
+        regs[0x0092] = (m_tex.width << 16) | m_tex.height;
+        regs[0x0093] = ((m_wt as u32 & 7) << 8) | ((m_ws as u32 & 7) << 12) | 0x2;
+        // TEV Stage 0: RGB = Texture(0) * PrimaryColor, Alpha = Texture(0) * Texture(1)
+        regs[0x00C0] = 0x0F43_0F03;
+        regs[0x00C2] = 0x0001_0001;
+    } else {
+        regs[REG_TEXTURE_CONFIG] = 0x1;
+        // TEV Stage 0: RGBA = Texture(0) * PrimaryColor
+        regs[0x00C0] = 0x0F03_0F03;
+        regs[0x00C2] = 0x0001_0001;
+    }
 
     let (vx, vy, vw, vh) = t.viewport;
     let mut placed: Vec<Screen> = Vec::with_capacity(positions.len());
@@ -3644,6 +3659,9 @@ fn project_and_draw_placed<M: GpuMemory>(
         }
 
         let [u, v] = uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+        let [mu, mv] = active_mask
+            .and_then(|(_, m_uvs, _, _)| m_uvs.get(i).copied())
+            .unwrap_or([0.0, 0.0]);
         // Flip V into PICA top-down decoded texture orientation if needed? Kept consistent with BCH TexCoord0.
         placed.push(Screen {
             x: sx,
@@ -3656,7 +3674,7 @@ fn project_and_draw_placed<M: GpuMemory>(
                 base_c[2] * inv_w,
                 base_c[3] * inv_w,
             ],
-            texcoords_over_w: [[u * inv_w, v * inv_w], [0.0; 2], [0.0; 2]],
+            texcoords_over_w: [[u * inv_w, v * inv_w], [mu * inv_w, mv * inv_w], [0.0; 2]],
             quaternion_over_w: [0.0; 4],
             view_over_w: [0.0; 3],
             texcoord0_w_over_w: inv_w,
@@ -3699,7 +3717,26 @@ fn project_and_draw_placed<M: GpuMemory>(
             between: false,
         },
     };
-    let textures = [Some(bound), None, None];
+    let bound1 = active_mask.map(|(m_tex, _, m_ws, m_wt)| BoundTexture {
+        texels: m_tex.texels.clone(),
+        drawn: None,
+        linear: true,
+        wrap_s: Wrap::from_raw(m_ws as u32),
+        wrap_t: Wrap::from_raw(m_wt as u32),
+        width: m_tex.width,
+        height: m_tex.height,
+        border: [0.0; 4],
+        replacement: None,
+        levels: 1,
+        lod: Lod {
+            bias: 0,
+            min: 0,
+            max: 0,
+            linear: true,
+            between: false,
+        },
+    });
+    let textures = [Some(bound), bound1, None];
     let draw = hardware::Draw {
         registers: regs,
         target: t.registers_target_addr,
@@ -3825,6 +3862,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                     &sh_idx,
                     &sh_mat,
                     &white_tex,
+                    None,
                     true,
                     false,
                     2,
@@ -3832,33 +3870,51 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                 );
             }
 
-            // 2. 3D Pokémon submeshes
+            // 2. 3D Pokémon submeshes (opaque first so depth buffer is populated before alpha decals)
             let model_mat = crate::scene3d::instance_model_matrix(inst);
             let mut any_submesh = false;
-            for sm in &inst.model.submeshes {
-                let tex = sm.texture.as_ref().unwrap_or(&white_tex);
-                if project_and_draw_placed(
-                    hardware,
-                    memory,
-                    &cap,
-                    &mut regs,
-                    depth_map,
-                    light_tables,
-                    proctex_tables,
-                    fog_table,
-                    &sm.positions,
-                    &sm.normals,
-                    &sm.uvs,
-                    &[],
-                    &sm.indices,
-                    &model_mat,
-                    tex,
-                    sm.alpha_blend,
-                    !sm.alpha_blend,
-                    sm.wrap_s,
-                    sm.wrap_t,
-                ) {
-                    any_submesh = true;
+            for pass_alpha in [false, true] {
+                for sm in &inst.model.submeshes {
+                    if sm.alpha_blend != pass_alpha {
+                        continue;
+                    }
+                    let tex = sm.texture.as_ref().unwrap_or(&white_tex);
+                    let mask = sm
+                        .alpha_mask_texture
+                        .as_ref()
+                        .filter(|_| sm.alpha_mask_uvs.len() == sm.positions.len())
+                        .map(|t| {
+                            (
+                                t,
+                                sm.alpha_mask_uvs.as_slice(),
+                                sm.alpha_mask_wrap_s,
+                                sm.alpha_mask_wrap_t,
+                            )
+                        });
+                    if project_and_draw_placed(
+                        hardware,
+                        memory,
+                        &cap,
+                        &mut regs,
+                        depth_map,
+                        light_tables,
+                        proctex_tables,
+                        fog_table,
+                        &sm.positions,
+                        &sm.normals,
+                        &sm.uvs,
+                        &[],
+                        &sm.indices,
+                        &model_mat,
+                        tex,
+                        mask,
+                        sm.alpha_blend,
+                        !sm.alpha_blend,
+                        sm.wrap_s,
+                        sm.wrap_t,
+                    ) {
+                        any_submesh = true;
+                    }
                 }
             }
             if any_submesh {

@@ -3839,6 +3839,11 @@ mod tests {
                 indices: vec![0, 1, 2],
                 wrap_s: 0,
                 wrap_t: 0,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             },
             // Full grass tile covering (5,5) and all 5 sample points
             ExtractedBchMesh {
@@ -3854,6 +3859,11 @@ mod tests {
                 indices: vec![0, 1, 2, 1, 3, 2],
                 wrap_s: 0,
                 wrap_t: 0,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             },
             // Small brick sliver touching only the NE sub-sample (103.5, 94.5) of (5,5)
             ExtractedBchMesh {
@@ -3868,6 +3878,11 @@ mod tests {
                 indices: vec![0, 1, 2],
                 wrap_s: 0,
                 wrap_t: 0,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             },
             // Dirt path tiles around (6,6): cover (6,5), (7,6), (6,7), leaving (6,6) missed for neighbor fill
             ExtractedBchMesh {
@@ -3891,6 +3906,11 @@ mod tests {
                 indices: vec![0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6, 8, 9, 10, 9, 11, 10],
                 wrap_s: 0,
                 wrap_t: 0,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
             },
         ];
 
