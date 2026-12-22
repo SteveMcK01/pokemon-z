@@ -255,6 +255,10 @@ impl SceneKind {
                 | Self::SalonHairColor
         )
     }
+
+    pub fn allows_battle_flag(self) -> bool {
+        matches!(self, Self::Battle | Self::Overworld | Self::Menu)
+    }
 }
 
 pub fn request_sheet3_mode(mode: u8) {
@@ -662,14 +666,14 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::PrVideoTimeline
     } else if has_salon {
         SceneKind::SalonHairstyle
-    } else if has_battle {
-        SceneKind::Battle
     } else if has_lang {
         SceneKind::LangSelect
     } else if has_intro {
         SceneKind::Intro
     } else if has_starter {
         SceneKind::StarterSelect
+    } else if has_battle {
+        SceneKind::Battle
     } else if has_amie_minigame {
         SceneKind::AmieMinigame
     } else if has_egg_hatch {
@@ -907,13 +911,28 @@ impl OneScreenState {
                 | SceneKind::PssOffline
                 | SceneKind::ShopSell
                 | SceneKind::Wardrobe
-                | SceneKind::StrInput
-                | SceneKind::LangSelect
-                | SceneKind::StarterSelect
         ) && cfg.one_screen_mode
             && cfg.native_gen6_ui
         {
             return false;
+        }
+        if cfg.one_screen_mode && cfg.native_gen6_ui {
+            match eff {
+                SceneKind::LangSelect
+                    if crate::pokexy_intro_hook::is_lang_overlay_claiming_screen() =>
+                {
+                    return false;
+                }
+                SceneKind::StarterSelect
+                    if crate::pokexy_intro_hook::is_starter_overlay_claiming_screen() =>
+                {
+                    return false;
+                }
+                SceneKind::StrInput if crate::pokexy_strinput_hook::is_session_live() => {
+                    return false;
+                }
+                _ => {}
+            }
         }
         if eff == SceneKind::SuperTrainingArena && cfg.one_screen_mode && cfg.native_gen6_ui {
             return true;
@@ -1014,11 +1033,22 @@ impl OneScreenState {
             | SceneKind::CaptureRegister
             | SceneKind::HoloCasterPlayback
             | SceneKind::PhotoReview => false,
-            SceneKind::Battle
-            | SceneKind::StrInput
-            | SceneKind::LangSelect
-            | SceneKind::Intro
-            | SceneKind::StarterSelect => !(cfg.one_screen_mode && cfg.native_gen6_ui),
+            SceneKind::Battle | SceneKind::Intro => !(cfg.one_screen_mode && cfg.native_gen6_ui),
+            SceneKind::StrInput => {
+                !(cfg.one_screen_mode
+                    && cfg.native_gen6_ui
+                    && crate::pokexy_strinput_hook::is_session_live())
+            }
+            SceneKind::LangSelect => {
+                !(cfg.one_screen_mode
+                    && cfg.native_gen6_ui
+                    && crate::pokexy_intro_hook::is_lang_overlay_claiming_screen())
+            }
+            SceneKind::StarterSelect => {
+                !(cfg.one_screen_mode
+                    && cfg.native_gen6_ui
+                    && crate::pokexy_intro_hook::is_starter_overlay_claiming_screen())
+            }
             SceneKind::BootOrTitle
             | SceneKind::Menu
             | SceneKind::TownMap
@@ -2260,10 +2290,15 @@ mod tests {
         prof_st.reset();
 
         // DllStrInput (Screen 32 Android IME): wins even when DllBattle is also loaded (Catch & Nickname),
-        // hides raw bottom + touch controls, and keeps top 5:3 display centered in the upper ~44%.
+        // falls back to native bottom+touch until the hook session is live, and once live hides raw
+        // bottom + touch controls while keeping top 5:3 display centered in the upper ~44%.
         let mut str_st = OneScreenState::default();
         str_st.update_cros(["DllBattle.cro", "DllStrInput.cro"], true);
         assert_eq!(str_st.scene(), SceneKind::StrInput);
+        crate::pokexy_strinput_hook::set_session_live_for_test(false);
+        assert!(str_st.bottom_visible(&cfg));
+        assert!(str_st.effective_touch_visible(&cfg));
+        crate::pokexy_strinput_hook::set_session_live_for_test(true);
         assert!(!str_st.bottom_visible(&cfg));
         assert!(!str_st.effective_touch_visible(&cfg));
         let str_fold = effective_display(&base, 2208, 1768, &cfg, false, None, SceneKind::StrInput, false);
@@ -2271,6 +2306,7 @@ mod tests {
         assert_eq!(str_fold.bottom_size, 0);
         assert_eq!(str_fold.top_y, 2);
         assert!(str_fold.top_size >= 50 && str_fold.top_x > 10);
+        crate::pokexy_strinput_hook::set_session_live_for_test(false);
         str_st.reset();
 
         // Boot-skip active suppresses the bottom 3DS screen on BootOrTitle and Menu (DllTitle/DllStartMenu)
@@ -2287,12 +2323,18 @@ mod tests {
         assert!(boot_st.bottom_visible(&cfg));
         boot_st.reset();
 
-        // New Game Intro scenes (Screens 29, 30, 31): hide bottom floating box while keeping top screen active.
+        // New Game Intro scenes (Screens 29, 30, 31): only hide bottom/touch when overlay is claiming,
+        // so non-picker states (e.g. notices in state[3..8]) never softlock on a blank mosaic screen.
         let mut intro_st = OneScreenState::default();
+        crate::pokexy_intro_hook::set_overlay_claiming_for_test(false, false);
         intro_st.update_cros(["DllLangSelect.cro"], true);
         assert_eq!(intro_st.scene(), SceneKind::LangSelect);
+        assert!(intro_st.bottom_visible(&cfg));
+        assert!(intro_st.effective_touch_visible(&cfg));
+        crate::pokexy_intro_hook::set_overlay_claiming_for_test(true, false);
         assert!(!intro_st.bottom_visible(&cfg));
         assert!(!intro_st.effective_touch_visible(&cfg));
+        crate::pokexy_intro_hook::set_overlay_claiming_for_test(false, false);
 
         intro_st.update_cros(["DllIntro.cro"], true);
         assert_eq!(intro_st.scene(), SceneKind::Intro);
@@ -2305,8 +2347,12 @@ mod tests {
 
         intro_st.update_cros(["DllPoke3Select.cro"], true);
         assert_eq!(intro_st.scene(), SceneKind::StarterSelect);
+        assert!(intro_st.bottom_visible(&cfg));
+        assert!(intro_st.effective_touch_visible(&cfg));
+        crate::pokexy_intro_hook::set_overlay_claiming_for_test(false, true);
         assert!(!intro_st.bottom_visible(&cfg));
         assert!(!intro_st.effective_touch_visible(&cfg));
+        crate::pokexy_intro_hook::set_overlay_claiming_for_test(false, false);
         intro_st.reset();
     }
 
@@ -2448,5 +2494,29 @@ mod tests {
         assert!(bot_v.x + bot_v.width <= top_v.x + 1.0);
 
         st.reset();
+    }
+
+    #[test]
+    fn intro_and_lang_outrank_battle_and_gate_battle_flag() {
+        assert_eq!(
+            classify_scene(["DllIntro.cro", "DllBattle.cro"]),
+            SceneKind::Intro
+        );
+        assert_eq!(
+            classify_scene(["DllLangSelect.cro", "DllBattle.cro"]),
+            SceneKind::LangSelect
+        );
+        assert_eq!(
+            classify_scene(["DllPoke3Select.cro", "DllBattle.cro"]),
+            SceneKind::StarterSelect
+        );
+        assert!(!SceneKind::BootOrTitle.allows_battle_flag());
+        assert!(!SceneKind::LangSelect.allows_battle_flag());
+        assert!(!SceneKind::Intro.allows_battle_flag());
+        assert!(!SceneKind::StarterSelect.allows_battle_flag());
+        assert!(!SceneKind::Cutscene.allows_battle_flag());
+        assert!(SceneKind::Battle.allows_battle_flag());
+        assert!(SceneKind::Overworld.allows_battle_flag());
+        assert!(SceneKind::Menu.allows_battle_flag());
     }
 }

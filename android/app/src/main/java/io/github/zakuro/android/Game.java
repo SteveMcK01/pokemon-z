@@ -673,6 +673,7 @@ public final class Game extends NativeActivity {
     @Override protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (PokeZFashionDialog.handleActivityResult(this, requestCode, resultCode, data)) return;
+        if (PokeZHookTrackerDialog.handleActivityResult(this, requestCode, resultCode, data)) return;
         SaveManager.handleActivityResult(this, requestCode, resultCode, data);
     }
     @Override public void onWindowFocusChanged(boolean focused) {

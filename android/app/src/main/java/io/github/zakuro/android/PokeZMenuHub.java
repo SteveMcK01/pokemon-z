@@ -3921,6 +3921,19 @@ final class PokeZMenuHub {
                 optCol, "Save Folder", SaveManager.describeShortFolder(activity),
                 valTv -> callbacks.onOpenSaveFolder());
 
+        addInlineOptionRow(
+                optCol, "Sync PC → Pokédex", "Register Caught",
+                valTv -> {
+                    PokeZCompanion.nativeSyncPcToPokedexLive();
+                    Toast.makeText(activity,
+                            "Registering Party & PC Box Pokémon as Caught in Pokédex…",
+                            Toast.LENGTH_SHORT).show();
+                });
+
+        addInlineOptionRow(
+                optCol, "Hook Test Tracker", "View / Export",
+                valTv -> PokeZHookTrackerDialog.show(activity, p));
+
         TextView inGameHdr = txt("IN-GAME OPTIONS", 10.5f, 0xff475569, true);
         inGameHdr.setPadding(dp(18), dp(10), dp(18), dp(4));
         optCol.addView(inGameHdr);

@@ -13,6 +13,7 @@ use crate::pokexy_battle_hook::{encode_arm_branch, encode_arm_cond_branch};
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
@@ -161,6 +162,22 @@ impl Default for SharedIntroBridge {
 }
 
 static INTRO_BRIDGE: Mutex<Option<SharedIntroBridge>> = Mutex::new(None);
+static LANG_OVERLAY_CLAIMING: AtomicBool = AtomicBool::new(false);
+static STARTER_OVERLAY_CLAIMING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_lang_overlay_claiming_screen() -> bool {
+    LANG_OVERLAY_CLAIMING.load(Ordering::Acquire)
+}
+
+pub fn is_starter_overlay_claiming_screen() -> bool {
+    STARTER_OVERLAY_CLAIMING.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub fn set_overlay_claiming_for_test(lang: bool, starter: bool) {
+    LANG_OVERLAY_CLAIMING.store(lang, Ordering::Release);
+    STARTER_OVERLAY_CLAIMING.store(starter, Ordering::Release);
+}
 
 fn publish_snapshot(snap: IntroSnapshot) {
     if let Ok(mut guard) = INTRO_BRIDGE.lock() {
@@ -186,6 +203,8 @@ fn pop_cmd() -> Option<PendingIntroCmd> {
 }
 
 pub fn reset_intro_state() {
+    LANG_OVERLAY_CLAIMING.store(false, Ordering::Release);
+    STARTER_OVERLAY_CLAIMING.store(false, Ordering::Release);
     if let Ok(mut guard) = INTRO_BRIDGE.lock() {
         if let Some(state) = guard.as_mut() {
             state.snapshot = IntroSnapshot::default();
@@ -800,6 +819,8 @@ struct LangHookState {
     stale_frames: u8,
     last_work_ptr: u32,
     last_state: u32,
+    last_logged_state: Option<u32>,
+    confirm_dispatched: bool,
 }
 
 #[derive(Default)]
@@ -906,6 +927,10 @@ impl IntroHookSuite {
                             self.lang.last_hb = hb;
                             self.lang.stale_frames = 0;
                             self.lang.last_state = st;
+                            if self.lang.last_logged_state != Some(st) {
+                                self.lang.last_logged_state = Some(st);
+                                log::info!("IntroHook: DllLangSelect state -> {st}");
+                            }
                         } else {
                             self.lang.stale_frames = self.lang.stale_frames.saturating_add(1);
                         }
@@ -1075,6 +1100,7 @@ impl IntroHookSuite {
                                     .memory
                                     .write32_privileged(sites.mailbox_addr + MB_CMD, LANG_CMD_SELECT);
                             if ok {
+                                self.lang.confirm_dispatched = true;
                                 toasts.push("[HOOK] Direct Language Select".to_owned());
                             }
                         }
@@ -1172,6 +1198,11 @@ impl IntroHookSuite {
         let starter_active = self.starter.installed
             && self.starter.stale_frames < STALE_HB_THRESHOLD
             && self.starter.last_state == 6;
+
+        let lang_claiming =
+            lang_active || (self.lang.cro_base.is_some() && self.lang.confirm_dispatched);
+        LANG_OVERLAY_CLAIMING.store(lang_claiming, Ordering::Release);
+        STARTER_OVERLAY_CLAIMING.store(starter_active, Ordering::Release);
 
         publish_snapshot(IntroSnapshot {
             lang_cro_loaded: self.lang.cro_base.is_some(),

@@ -166,6 +166,7 @@ final class PokeZHudOverlay {
     private Dialog introOverlayDialog = null;
     private String lastIntroOverlayKey = "";
     private int confirmedLangSession = -1;
+    private long confirmedLangAtMs = 0L;
     private int introSelectedStarterIdx = -1;
     private int introSelectedLangId = 2;
     private int introSelectedSkin = 0;
@@ -1367,8 +1368,10 @@ final class PokeZHudOverlay {
 
     private void renderBattleDock() {
         battleRoot.removeAllViews();
-        boolean inBattle = uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle"));
-        if (!inBattle || uiSceneCode == 12 || uiSceneCode >= 19 || uiFacilityKind == 1) {
+        boolean battleAllowedScene = uiSceneCode == 3 || uiSceneCode == 1 || uiSceneCode == 4;
+        boolean inBattle = battleAllowedScene
+                && (uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle")));
+        if (!inBattle || uiFacilityKind == 1) {
             battleRoot.setBackground(null);
             syncBattleDockWindow(false, false, 0);
             battleRoot.setVisibility(View.GONE);
@@ -5777,6 +5780,7 @@ final class PokeZHudOverlay {
             boolean langCroLoaded = obj.optBoolean("lang_cro_loaded", false);
             boolean langActive = obj.optBoolean("lang_active", false);
             int langSess = obj.optInt("lang_session_id", 0);
+            int langState = obj.optInt("lang_state", 0);
             boolean introActive = obj.optBoolean("intro_active", false);
             int introSess = obj.optInt("intro_session_id", 0);
             int introState = obj.optInt("intro_state", 0);
@@ -5786,8 +5790,13 @@ final class PokeZHudOverlay {
             int starterSess = obj.optInt("starter_session_id", 0);
             int starterTrio = obj.optInt("starter_trio", 0);
 
-            if (!langCroLoaded) {
+            if (!langCroLoaded
+                    || (langState >= 3 && langState <= 8)
+                    || (confirmedLangSession >= 0
+                        && confirmedLangAtMs > 0L
+                        && (System.currentTimeMillis() - confirmedLangAtMs) > 5000L)) {
                 confirmedLangSession = -1;
+                confirmedLangAtMs = 0L;
             } else if (confirmedLangSession >= 0) {
                 // Keep our fullscreen overlay up while DllLangSelect finishes state[1] teardown and unloads.
                 return;
@@ -5825,6 +5834,7 @@ final class PokeZHudOverlay {
     void dismissIntroOverlay() {
         lastIntroOverlayKey = "";
         confirmedLangSession = -1;
+        confirmedLangAtMs = 0L;
         introSelectedStarterIdx = -1;
         Dialog d = introOverlayDialog;
         introOverlayDialog = null;
@@ -6009,6 +6019,7 @@ final class PokeZHudOverlay {
         confirmBtn.setOnClickListener(v -> {
             if (confirmedLangSession == langSess) return;
             confirmedLangSession = langSess;
+            confirmedLangAtMs = System.currentTimeMillis();
             confirmBtn.setEnabled(false);
             confirmBtn.setText("Starting Kalos Adventure…");
             PokeZCompanion.nativeLangSelectConfirm(confirmLangId);

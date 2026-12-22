@@ -757,6 +757,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
+    if let Some(dir) = files_dir.as_deref() {
+        patcher.attach_files_dir(dir);
+    }
     patcher.set_boot_mode(launch.boot_mode);
     one_screen::set_boot_skip_active(launch.boot_mode != 0);
     let mut field_ctrl = pokexy_field::FieldAndBattleController::default();
@@ -1648,8 +1651,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
         let want_fs = pz_cfg.one_screen_mode && pz_cfg.full_screen_3d && second.is_none();
-        let in_battle_scene = one_screen.scene() == one_screen::SceneKind::Battle;
-        let in_battle = in_battle_scene || pokexy_live::live_in_battle();
+        let raw_scene = one_screen.scene();
+        let in_battle_scene = raw_scene == one_screen::SceneKind::Battle;
+        let allow_battle_flag =
+            raw_scene.allows_battle_flag() && (in_battle_scene || overworld_entered_once);
+        let in_battle = in_battle_scene || (allow_battle_flag && pokexy_live::live_in_battle());
         let win_aspect = ww / wh;
         let cam_target_aspect = if in_battle
             && pz_cfg.one_screen_mode
@@ -1865,6 +1871,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
+            allow_battle_flag,
             &pz_cfg,
             active_aspect.unwrap_or(5.0 / 3.0),
         ) {

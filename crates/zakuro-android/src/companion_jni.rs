@@ -2,8 +2,8 @@
 
 use crate::{
     pokexy_cry, pokexy_custom_boy, pokexy_facility_hook, pokexy_fashion, pokexy_field,
-    pokexy_intro_hook, pokexy_live, pokexy_map, pokexy_pc, pokexy_save, pokexy_sm_anim,
-    pokexy_sprites, pokexy_strinput_hook, pokexy_types,
+    pokexy_hook_verify, pokexy_intro_hook, pokexy_live, pokexy_map, pokexy_pc, pokexy_save,
+    pokexy_sm_anim, pokexy_sprites, pokexy_strinput_hook, pokexy_types,
 };
 use jni::{
     objects::{JObject, JString},
@@ -1026,6 +1026,90 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeUnlock
             .to_string(),
             Err(e) => error_json(&e),
         },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSyncPcToPokedexLive(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+) {
+    pokexy_live::request_sync_pokedex_from_pc();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeSyncPcToPokedexSave(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    save_path: JString<'_>,
+) -> jstring {
+    let Ok(path_str): Result<String, _> = env.get_string(&save_path).map(Into::into) else {
+        return return_json(env, &error_json("invalid save path"));
+    };
+    let path = Path::new(&path_str);
+    let mut raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return return_json(env, &error_json(&format!("Cannot read main save: {e}"))),
+    };
+    let json = match pokexy_save::sync_pc_and_party_to_zukan(&mut raw) {
+        Ok(added) => match write_atomic(path, &raw) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "added": added,
+                "message": if added > 0 {
+                    format!("Registered {added} PC/Party Pokémon as Caught in native Pokédex!")
+                } else {
+                    "All PC Box & Party Pokémon are already marked Caught in your save.".to_owned()
+                }
+            })
+            .to_string(),
+            Err(e) => error_json(&e),
+        },
+        Err(e) => error_json(&e),
+    };
+    return_json(env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeHookTrackerJson(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    files_dir: JString<'_>,
+) -> jstring {
+    let Ok(dir_str): Result<String, _> = env.get_string(&files_dir).map(Into::into) else {
+        return return_json(env, &error_json("invalid filesDir path"));
+    };
+    return_json(env, &pokexy_hook_verify::load_tracker_json(Path::new(&dir_str)))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeHookTrackerMarkdown(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    files_dir: JString<'_>,
+) -> jstring {
+    let Ok(dir_str): Result<String, _> = env.get_string(&files_dir).map(Into::into) else {
+        return return_json(env, "# Pokémon Z — Hook Input Verification Report\n\n_Error: invalid filesDir path._\n");
+    };
+    return_json(
+        env,
+        &pokexy_hook_verify::render_tracker_markdown(Path::new(&dir_str)),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeResetHookTracker(
+    mut env: JNIEnv<'_>,
+    _: JObject<'_>,
+    files_dir: JString<'_>,
+) -> jstring {
+    let Ok(dir_str): Result<String, _> = env.get_string(&files_dir).map(Into::into) else {
+        return return_json(env, &error_json("invalid filesDir path"));
+    };
+    let json = match pokexy_hook_verify::reset_persisted_tracker(Path::new(&dir_str)) {
+        Ok(()) => serde_json::json!({ "ok": true }).to_string(),
         Err(e) => error_json(&e),
     };
     return_json(env, &json)

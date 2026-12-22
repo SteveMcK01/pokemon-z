@@ -115,6 +115,14 @@ pub fn is_session_live() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
+pub fn set_session_live_for_test(live: bool) {
+    let mut snap = StrInputSnapshot::default();
+    snap.active = live;
+    snap.max_len = if live { 12 } else { 0 };
+    publish_snapshot(snap);
+}
+
 pub fn strinput_state_json() -> String {
     let snap = LIVE_SNAPSHOT
         .lock()

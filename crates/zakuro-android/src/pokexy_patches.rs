@@ -548,8 +548,15 @@ pub struct PokeZPatcher {
 }
 
 impl PokeZPatcher {
+    pub fn attach_files_dir(&mut self, dir: &std::path::Path) {
+        self.hook_verify.attach_files_dir(dir);
+    }
+
     pub fn reset(&mut self) {
+        let mut tracker = std::mem::take(&mut self.hook_verify);
+        tracker.reset();
         *self = Self::default();
+        self.hook_verify = tracker;
     }
 
     pub fn hooks(

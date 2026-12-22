@@ -371,6 +371,7 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
                     let p_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
                     mem.write_bytes(p_addr, &party_slots[party_slot]);
                     mem.write_bytes(box_addr, &box_buf);
+                    crate::pokexy_live::mark_pc_boxes_dirty();
                     refresh_party_only(mem);
                     if let Some(snap) = read_box_snapshot(mem, box_index, in_battle, zone_id) {
                         *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);

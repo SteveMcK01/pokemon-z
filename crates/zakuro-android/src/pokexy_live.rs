@@ -17,6 +17,8 @@ static LIVE_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static LIVE_ZONE_SOURCE: AtomicU8 = AtomicU8::new(0);
 static LIVE_RAM_DELTA: AtomicI32 = AtomicI32::new(0);
 static LIVE_IN_BATTLE: AtomicBool = AtomicBool::new(false);
+static PENDING_PC_ZUKAN_REFRESH: AtomicBool = AtomicBool::new(true);
+static LIVE_PC_CAUGHT: RwLock<[bool; 722]> = RwLock::new([false; 722]);
 static PENDING_REPEL_ITEM: AtomicU16 = AtomicU16::new(0);
 static PENDING_GRANT_SKATEBOARD: AtomicBool = AtomicBool::new(false);
 static PENDING_GRANT_MEGA_STONES: AtomicU8 = AtomicU8::new(0);
@@ -137,6 +139,7 @@ enum MenuRamCommand {
     SetRegisteredKeyItem { item_id: u16, register: bool },
     SortBagPouch { pouch: u8 },
     SetGameConfig { raw: u32 },
+    SyncPcToPokedex,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,6 +179,16 @@ pub struct LiveHudSnapshot {
     pub pending_learn_move_id: u16,
     pub caught_ids: Vec<u16>,
     pub seen_ids: Vec<u16>,
+}
+
+/// Queues a live RAM sync of all Party & PC Box Pokémon into native `ZukanData` (Owned/Foreign/Seen/Displayed).
+pub fn request_sync_pokedex_from_pc() {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(MenuRamCommand::SyncPcToPokedex);
+}
+
+pub fn mark_pc_boxes_dirty() {
+    PENDING_PC_ZUKAN_REFRESH.store(true, Ordering::Release);
 }
 
 pub fn request_grant_skateboard() {
@@ -1872,6 +1885,7 @@ pub struct LiveZoneTracker {
     field_pos: FieldPosTracker,
     frame_counter: u32,
     scan_cooldown: u32,
+    pc_scan_cooldown: u16,
     last_logged_zone: i32,
     last_logged_delta: i32,
     last_pose: Option<SituationPose>,
@@ -1881,24 +1895,34 @@ pub struct LiveZoneTracker {
     dismissed_repel_cycle: bool,
 }
 
+const ZUKAN_LIVE_OWNED_OFF: usize = 0x0C;
+const ZUKAN_LIVE_SEEN_OFF: usize = 0x6C;
+const ZUKAN_LIVE_DISPLAYED_OFF: usize = 0x1EC;
+const ZUKAN_LIVE_FOREIGN_OFF: usize = 0x36C;
+const ZUKAN_LIVE_FULL_LEN: usize = 0x3CC;
+const ZUKAN_LIVE_MIN_LEN: usize = 0x1EC;
+
 fn parse_zukan_sets_slice(buf: &[u8]) -> (Vec<u16>, Vec<u16>) {
-    if buf.len() < 0x1EC {
+    if buf.len() < ZUKAN_LIVE_MIN_LEN {
         return (Vec::new(), Vec::new());
     }
+    let has_foreign = buf.len() >= ZUKAN_LIVE_FULL_LEN;
     let mut caught_ids = Vec::new();
     let mut seen_ids = Vec::new();
     for sp in 1..=721usize {
         let idx = sp - 1;
         let byte_i = idx >> 3;
         let mask = 1u8 << (idx & 7);
-        let caught = (buf[0x0C + byte_i] & mask) != 0;
+        let owned = (buf[ZUKAN_LIVE_OWNED_OFF + byte_i] & mask) != 0;
+        let foreign = has_foreign && (buf[ZUKAN_LIVE_FOREIGN_OFF + byte_i] & mask) != 0;
+        let caught = owned || foreign;
         if caught {
             caught_ids.push(sp as u16);
         }
         let mut seen = caught;
         if !seen {
             for region in 0..4usize {
-                if (buf[0x6C + region * 0x60 + byte_i] & mask) != 0 {
+                if (buf[ZUKAN_LIVE_SEEN_OFF + region * 0x60 + byte_i] & mask) != 0 {
                     seen = true;
                     break;
                 }
@@ -1909,6 +1933,30 @@ fn parse_zukan_sets_slice(buf: &[u8]) -> (Vec<u16>, Vec<u16>) {
         }
     }
     (caught_ids, seen_ids)
+}
+
+fn scan_live_pc_caught_mask(mem: &mut zakuro_core::memory::Memory, delta: i32) -> [bool; 722] {
+    let mut mask = [false; 722];
+    let pc_base = addr_with_delta(crate::pokexy_pc::PC_BOXES_BASE_V15, delta);
+    let mut box_buf = vec![0u8; crate::pokexy_pc::BOX_STRIDE];
+    for box_idx in 0..crate::pokexy_pc::BOX_COUNT {
+        let box_addr = pc_base.wrapping_add((box_idx * crate::pokexy_pc::BOX_STRIDE) as u32);
+        if !mem.is_readable(box_addr, crate::pokexy_pc::BOX_STRIDE as u32) {
+            break;
+        }
+        mem.read_bytes(box_addr, &mut box_buf);
+        for slot in 0..crate::pokexy_pc::BOX_SLOTS {
+            let start = slot * SIZE_6STORED;
+            let s = &box_buf[start..start + SIZE_6STORED];
+            if s[..8].iter().all(|&b| b == 0) {
+                continue;
+            }
+            if let Some((sp, _, _, _)) = pokexy_save::inspect_pk6_for_zukan(s) {
+                mask[sp as usize] = true;
+            }
+        }
+    }
+    mask
 }
 
 fn read_zukan_sets_live(
@@ -1925,8 +1973,15 @@ fn read_zukan_sets_live(
             read_u32(mem, ZUKAN_PTR_ADDR).filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
         })
     {
-        if mem.is_readable(ptr, 0x1EC) {
-            let mut buf = [0u8; 0x1EC];
+        let read_len = if mem.is_readable(ptr, ZUKAN_LIVE_FULL_LEN as u32) {
+            ZUKAN_LIVE_FULL_LEN
+        } else if mem.is_readable(ptr, ZUKAN_LIVE_MIN_LEN as u32) {
+            ZUKAN_LIVE_MIN_LEN
+        } else {
+            0
+        };
+        if read_len > 0 {
+            let mut buf = vec![0u8; read_len];
             mem.read_bytes(ptr, &mut buf);
             let (c_list, s_list) = parse_zukan_sets_slice(&buf);
             for sp in c_list {
@@ -1943,6 +1998,14 @@ fn read_zukan_sets_live(
         if !mon.is_egg && (1..=721).contains(&mon.species) {
             caught[mon.species as usize] = true;
             seen[mon.species as usize] = true;
+        }
+    }
+    if let Ok(pc_guard) = LIVE_PC_CAUGHT.read() {
+        for sp in 1..=721usize {
+            if pc_guard[sp] {
+                caught[sp] = true;
+                seen[sp] = true;
+            }
         }
     }
 
@@ -1966,8 +2029,24 @@ fn read_zukan_caught_live(
                 .filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
         })?;
     let idx = (species - 1) as u32;
-    let byte = read_u8(mem, ptr.wrapping_add(0x0C + (idx >> 3)))?;
-    Some((byte & (1u8 << (idx & 7))) != 0)
+    let byte_i = idx >> 3;
+    let mask = 1u8 << (idx & 7);
+    let owned_b = read_u8(mem, ptr.wrapping_add(ZUKAN_LIVE_OWNED_OFF as u32 + byte_i))?;
+    if (owned_b & mask) != 0 {
+        return Some(true);
+    }
+    if let Some(foreign_b) = read_u8(mem, ptr.wrapping_add(ZUKAN_LIVE_FOREIGN_OFF as u32 + byte_i))
+    {
+        if (foreign_b & mask) != 0 {
+            return Some(true);
+        }
+    }
+    if let Ok(pc_guard) = LIVE_PC_CAUGHT.read() {
+        if pc_guard[species as usize] {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn apply_repel_from_ram(
@@ -2058,6 +2137,11 @@ fn read_owned_field_items_mask(mem: &mut zakuro_core::memory::Memory, delta: i32
 impl LiveZoneTracker {
     pub fn reset(&mut self) {
         *self = Self::default();
+        LIVE_IN_BATTLE.store(false, Ordering::Release);
+        PENDING_PC_ZUKAN_REFRESH.store(true, Ordering::Release);
+        if let Ok(mut guard) = LIVE_PC_CAUGHT.write() {
+            guard.fill(false);
+        }
         clear_live_zone();
     }
 
@@ -2065,6 +2149,7 @@ impl LiveZoneTracker {
         &mut self,
         mem: &mut zakuro_core::memory::Memory,
         in_battle_scene: bool,
+        allow_battle_flag: bool,
         cfg: &PokeZConfig,
         expected_aspect: f32,
     ) -> Option<String> {
@@ -2247,11 +2332,24 @@ impl LiveZoneTracker {
         }
 
         // 2) Live Battle, Party, Bag, Badges, Repel & Day Care snapshot
-        let flag_in_battle = read_u32(mem, BATTLE_FLAG_ADDR) == Some(0x0004_0001);
+        let flag_in_battle =
+            allow_battle_flag && read_u32(mem, BATTLE_FLAG_ADDR) == Some(0x0004_0001);
         let in_battle = in_battle_scene || flag_in_battle;
         LIVE_IN_BATTLE.store(in_battle, Ordering::Release);
 
         let party = read_live_overworld_party(mem, delta);
+        if !in_battle {
+            if PENDING_PC_ZUKAN_REFRESH.swap(false, Ordering::AcqRel) || self.pc_scan_cooldown == 0
+            {
+                let pc_mask = scan_live_pc_caught_mask(mem, delta);
+                if let Ok(mut guard) = LIVE_PC_CAUGHT.write() {
+                    *guard = pc_mask;
+                }
+                self.pc_scan_cooldown = 6;
+            } else {
+                self.pc_scan_cooldown = self.pc_scan_cooldown.saturating_sub(1);
+            }
+        }
         let mut player_battler = None;
         let mut enemy_battler = None;
         if in_battle {
@@ -2996,6 +3094,112 @@ pub fn process_menu_commands(
             }
             None
         }
+        MenuRamCommand::SyncPcToPokedex => {
+            if in_battle {
+                return Some("Finish the current battle before syncing Pokédex flags".to_owned());
+            }
+            let Some(ptr) = read_u32(mem, addr_with_delta(ZUKAN_PTR_ADDR, delta))
+                .filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
+                .or_else(|| {
+                    read_u32(mem, ZUKAN_PTR_ADDR)
+                        .filter(|&p| (0x0800_0000..0x08DF_0000).contains(&p))
+                })
+            else {
+                return Some("Pokédex RAM not initialized yet".to_owned());
+            };
+            if !mem.is_readable(ptr, ZUKAN_LIVE_FULL_LEN as u32)
+                || !mem.is_writable(ptr, ZUKAN_LIVE_FULL_LEN as u32)
+            {
+                return Some("Pokédex RAM unavailable right now".to_owned());
+            }
+
+            let mut mons = Vec::new();
+            let mut pbuf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            for i in 0..6u32 {
+                let p_addr = party_base.wrapping_add(i * STRIDE_PARTY_RAM);
+                if !mem.is_readable(p_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32) {
+                    break;
+                }
+                mem.read_bytes(p_addr, &mut pbuf);
+                if let Some(info) = pokexy_save::inspect_pk6_for_zukan(&pbuf) {
+                    mons.push(info);
+                }
+            }
+            let pc_base = addr_with_delta(crate::pokexy_pc::PC_BOXES_BASE_V15, delta);
+            let mut box_buf = vec![0u8; crate::pokexy_pc::BOX_STRIDE];
+            let mut pc_mask = [false; 722];
+            for box_idx in 0..crate::pokexy_pc::BOX_COUNT {
+                let box_addr =
+                    pc_base.wrapping_add((box_idx * crate::pokexy_pc::BOX_STRIDE) as u32);
+                if !mem.is_readable(box_addr, crate::pokexy_pc::BOX_STRIDE as u32) {
+                    break;
+                }
+                mem.read_bytes(box_addr, &mut box_buf);
+                for slot in 0..crate::pokexy_pc::BOX_SLOTS {
+                    let start = slot * SIZE_6STORED;
+                    let s = &box_buf[start..start + SIZE_6STORED];
+                    if let Some(info) = pokexy_save::inspect_pk6_for_zukan(s) {
+                        pc_mask[info.0 as usize] = true;
+                        mons.push(info);
+                    }
+                }
+            }
+            if let Ok(mut guard) = LIVE_PC_CAUGHT.write() {
+                *guard = pc_mask;
+            }
+            PENDING_PC_ZUKAN_REFRESH.store(false, Ordering::Release);
+
+            let mut zbuf = vec![0u8; ZUKAN_LIVE_FULL_LEN];
+            mem.read_bytes(ptr, &mut zbuf);
+            let mut newly_caught = 0usize;
+            let mut changed = false;
+            for (species, gender, is_shiny, origin_version) in mons {
+                let idx = (species - 1) as usize;
+                let byte_i = idx >> 3;
+                let mask = 1u8 << (idx & 7);
+                if (zbuf[ZUKAN_LIVE_OWNED_OFF + byte_i] & mask) == 0 {
+                    zbuf[ZUKAN_LIVE_OWNED_OFF + byte_i] |= mask;
+                    newly_caught += 1;
+                    changed = true;
+                }
+                if origin_version > 0 && origin_version < 24
+                    && (zbuf[ZUKAN_LIVE_FOREIGN_OFF + byte_i] & mask) == 0
+                {
+                    zbuf[ZUKAN_LIVE_FOREIGN_OFF + byte_i] |= mask;
+                    changed = true;
+                }
+                let region = (if is_shiny { 2 } else { 0 }) + (if gender == 1 { 1 } else { 0 });
+                let seen_any = (0..4usize)
+                    .any(|r| (zbuf[ZUKAN_LIVE_SEEN_OFF + r * 0x60 + byte_i] & mask) != 0);
+                if !seen_any {
+                    zbuf[ZUKAN_LIVE_SEEN_OFF + region * 0x60 + byte_i] |= mask;
+                    changed = true;
+                }
+                let disp_any = (0..4usize)
+                    .any(|r| (zbuf[ZUKAN_LIVE_DISPLAYED_OFF + r * 0x60 + byte_i] & mask) != 0);
+                if !disp_any {
+                    zbuf[ZUKAN_LIVE_DISPLAYED_OFF + region * 0x60 + byte_i] |= mask;
+                    changed = true;
+                }
+            }
+            if changed {
+                mem.write_bytes(ptr, &zbuf);
+            }
+            let party_now = read_live_overworld_party(mem, delta);
+            let (caught_ids, seen_ids) = read_zukan_sets_live(mem, delta, &party_now);
+            if let Ok(mut hud_guard) = LIVE_HUD.write() {
+                if let Some(snap) = hud_guard.as_mut() {
+                    snap.caught_ids = caught_ids;
+                    snap.seen_ids = seen_ids;
+                    publish_live_hud_json(snap);
+                }
+            }
+            Some(if newly_caught > 0 {
+                format!("Registered {newly_caught} PC/Party Pokémon as Caught in Pokédex!")
+            } else {
+                "All Party & PC Box Pokémon are already registered as Caught.".to_owned()
+            })
+        }
     }
 }
 
@@ -3585,17 +3789,19 @@ mod tests {
     }
 
     #[test]
-    fn zukan_sets_parse_caught_and_multiregion_seen() {
-        let mut zukan = vec![0u8; 0x1EC];
+    fn zukan_sets_parse_caught_foreign_and_multiregion_seen() {
+        let mut zukan = vec![0u8; ZUKAN_LIVE_FULL_LEN];
         // Caught: #1 (byte 0 bit 0) and #653 Fennekin (idx=652 => byte 81 bit 4)
-        zukan[0x0C] |= 1 << 0;
-        zukan[0x0C + (652 >> 3)] |= 1 << (652 & 7);
+        zukan[ZUKAN_LIVE_OWNED_OFF] |= 1 << 0;
+        zukan[ZUKAN_LIVE_OWNED_OFF + (652 >> 3)] |= 1 << (652 & 7);
+        // Foreign-only transferred Gen 5 Pokémon: #497 Serperior (idx=496)
+        zukan[ZUKAN_LIVE_FOREIGN_OFF + (496 >> 3)] |= 1 << (496 & 7);
         // Seen only in region 2 (Female / Shiny): #16 Pidgey (idx=15 => byte 1 bit 7)
-        let r2 = 0x6C + 2 * 0x60;
+        let r2 = ZUKAN_LIVE_SEEN_OFF + 2 * 0x60;
         zukan[r2 + (15 >> 3)] |= 1 << (15 & 7);
 
         let (caught, seen) = parse_zukan_sets_slice(&zukan);
-        assert_eq!(caught, vec![1, 653]);
-        assert_eq!(seen, vec![1, 16, 653]);
+        assert_eq!(caught, vec![1, 497, 653]);
+        assert_eq!(seen, vec![1, 16, 497, 653]);
     }
 }

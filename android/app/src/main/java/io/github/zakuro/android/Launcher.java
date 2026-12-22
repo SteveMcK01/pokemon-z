@@ -235,6 +235,7 @@ public final class Launcher extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent intent) {
         super.onActivityResult(request, result, intent);
         if (PokeZFashionDialog.handleActivityResult(this, request, result, intent)) return;
+        if (PokeZHookTrackerDialog.handleActivityResult(this, request, result, intent)) return;
         if (SaveManager.handleActivityResult(this, request, result, intent)) return;
         if (request == READ_IISU && result == RESULT_OK && intent != null && intent.getData() != null) {
             pendingIisu = intent.getData();
@@ -381,11 +382,12 @@ public final class Launcher extends Activity {
             {"Frontends…", "Export launch files so another game frontend can start your games."},
             {"Storage…", "See free space and delete old imports and backups you no longer need."},
             {"Export diagnostics…", "Save a text file with app, device, crash and builder log details to attach to a bug report."},
+            {"Hook Test Tracker & Export…", "Inspect verified CRO hook progress, hit counts & timestamps, and export a Markdown checklist."},
             {"Export settings…", "Save every game's settings and controller mapping to a file."},
             {"Import settings…", "Load a file saved with Export settings. If anything in it is invalid, nothing is changed."},
             {"Check for updates…", "Look for a newer Pokémon Z on GitHub, and choose whether to check when the app opens."}};
         String activeId = resolveActiveRomId();
-        chooser("Tools & Setup", GameImport.nightly(this) ? items : Arrays.copyOf(items, 10),
+        chooser("Tools & Setup", GameImport.nightly(this) ? items : Arrays.copyOf(items, 11),
             new Runnable[]{
                 this::startBuildRom,
                 () -> help(true),
@@ -395,6 +397,7 @@ public final class Launcher extends Activity {
                 this::frontends,
                 () -> StorageDialog.show(this),
                 this::exportDiagnostics,
+                () -> PokeZHookTrackerDialog.show(this, p),
                 this::exportSettings,
                 this::importSettings,
                 this::updates});

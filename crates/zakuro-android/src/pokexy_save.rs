@@ -15,6 +15,10 @@ const BOX_LAYOUT_OFFSET: usize = 0x04400;
 const MY_STATUS_OFFSET: usize = 0x14000;
 const PARTY_OFFSET: usize = 0x14200;
 const ZUKAN_OFFSET: usize = 0x15000;
+const ZUKAN_OWNED_OFF: usize = 0x08;
+const ZUKAN_SEEN_OFF: usize = 0x68;
+const ZUKAN_DISPLAYED_OFF: usize = 0x1E8;
+const ZUKAN_FOREIGN_OFF: usize = 0x368;
 const ENCOUNT_OFFSET: usize = 0x17E00;
 const DAYCARE_OFFSET: usize = 0x1B200;
 const BOX_OFFSET: usize = 0x22600;
@@ -1026,26 +1030,28 @@ pub fn inspect_save(raw: &[u8]) -> Result<SaveSummary, String> {
     let current_zone = u16::from_le_bytes([raw[SITUATION_OFFSET + 2], raw[SITUATION_OFFSET + 3]]);
     let current_box = raw[BOX_LAYOUT_OFFSET + 0x43F].min(30);
 
-    // Zukan6 caught (OFS_CAUGHT=0x08, len 0x60) & seen (4x 0x60 starting at 0x68)
-    let mut caught_ids = Vec::new();
-    let mut seen_ids = Vec::new();
+    // Zukan6 caught (Owned=0x08 + Foreign=0x368, len 0x60 each) & seen (4x 0x60 starting at 0x68),
+    // plus unioning any non-egg Pokémon currently held in Party or PC Boxes.
+    let mut caught_flags = [false; 722];
+    let mut seen_flags = [false; 722];
     for sp in 1..=721usize {
         let bit_idx = sp - 1;
         let byte_i = bit_idx >> 3;
         let mask = 1u8 << (bit_idx & 7);
-        if (raw[ZUKAN_OFFSET + 0x08 + byte_i] & mask) != 0 {
-            caught_ids.push(sp as u16);
+        let owned = (raw[ZUKAN_OFFSET + ZUKAN_OWNED_OFF + byte_i] & mask) != 0;
+        let foreign = (raw[ZUKAN_OFFSET + ZUKAN_FOREIGN_OFF + byte_i] & mask) != 0;
+        if owned || foreign {
+            caught_flags[sp] = true;
+            seen_flags[sp] = true;
         }
-        let mut seen = false;
-        for region in 0..4usize {
-            let off = ZUKAN_OFFSET + 0x68 + region * 0x60 + byte_i;
-            if (raw[off] & mask) != 0 {
-                seen = true;
-                break;
+        if !seen_flags[sp] {
+            for region in 0..4usize {
+                let off = ZUKAN_OFFSET + ZUKAN_SEEN_OFF + region * 0x60 + byte_i;
+                if (raw[off] & mask) != 0 {
+                    seen_flags[sp] = true;
+                    break;
+                }
             }
-        }
-        if seen {
-            seen_ids.push(sp as u16);
         }
     }
 
@@ -1054,6 +1060,10 @@ pub fn inspect_save(raw: &[u8]) -> Result<SaveSummary, String> {
     for slot in 0..party_count {
         let start = PARTY_OFFSET + slot * SIZE_6PARTY;
         if let Some(mon) = parse_pk6_summary(slot + 1, &raw[start..start + SIZE_6PARTY], true) {
+            if !mon.is_egg && (1..=721).contains(&mon.species) {
+                caught_flags[mon.species as usize] = true;
+                seen_flags[mon.species as usize] = true;
+            }
             party.push(mon);
         }
     }
@@ -1089,10 +1099,20 @@ pub fn inspect_save(raw: &[u8]) -> Result<SaveSummary, String> {
     let mut box_occupied = 0usize;
     for slot in 0..TOTAL_BOX_SLOTS {
         let start = BOX_OFFSET + slot * SIZE_6STORED;
-        if parse_pk6_summary(slot, &raw[start..start + SIZE_6STORED], false).is_some() {
+        if let Some(mon) = parse_pk6_summary(slot, &raw[start..start + SIZE_6STORED], false) {
             box_occupied += 1;
+            if !mon.is_egg && (1..=721).contains(&mon.species) {
+                caught_flags[mon.species as usize] = true;
+                seen_flags[mon.species as usize] = true;
+            }
         }
     }
+    let caught_ids: Vec<u16> = (1..=721u16)
+        .filter(|&sp| caught_flags[sp as usize])
+        .collect();
+    let seen_ids: Vec<u16> = (1..=721u16)
+        .filter(|&sp| seen_flags[sp as usize])
+        .collect();
 
     let mut bag_pouches = Vec::with_capacity(POUCHES.len());
     for &(name, p_off, cap) in &POUCHES {
@@ -1367,6 +1387,98 @@ pub fn grant_mega_stones_in_save(
     Ok(added)
 }
 
+/// Extracts `(species, gender, is_shiny, origin_version)` from a valid non-Egg `PK6` record.
+pub(crate) fn inspect_pk6_for_zukan(raw_slot: &[u8]) -> Option<(u16, u8, bool, u8)> {
+    if raw_slot.len() < SIZE_6STORED || raw_slot[..8].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let mut buf = raw_slot[..SIZE_6STORED].to_vec();
+    if pk6_is_encrypted(&buf) {
+        pk6_decrypt_if_needed(&mut buf);
+    }
+    let sanity = u16::from_le_bytes([buf[0x04], buf[0x05]]);
+    let species = u16::from_le_bytes([buf[0x08], buf[0x09]]);
+    let chk = u16::from_le_bytes([buf[0x06], buf[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&buf) {
+        return None;
+    }
+    let iv32 = u32::from_le_bytes([buf[0x74], buf[0x75], buf[0x76], buf[0x77]]);
+    if ((iv32 >> 30) & 1) == 1 {
+        return None;
+    }
+    let tid = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
+    let sid = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
+    let pid = u32::from_le_bytes([buf[0x18], buf[0x19], buf[0x1A], buf[0x1B]]);
+    let is_shiny = ((tid ^ sid) >> 4) == ((((pid >> 16) as u16) ^ (pid as u16)) >> 4);
+    let gender = (buf[0x1D] >> 1) & 0x03;
+    let origin_version = buf[0xDF];
+    Some((species, gender, is_shiny, origin_version))
+}
+
+/// Registers every valid non-Egg Party and PC Box Pokémon into `ZukanData` (Owned, Foreign if
+/// Gen 3-5 origin, Seen, and Displayed) so imported/transferred Pokémon appear as Caught in the
+/// native 3DS Pokédex as well, updating Block 20 CRC-16-CCITT.
+pub fn sync_pc_and_party_to_zukan(raw: &mut [u8]) -> Result<usize, String> {
+    if raw.len() != SAV6XY_SIZE {
+        return Err("invalid Gen 6 save size".to_owned());
+    }
+    let mut mons = Vec::new();
+    let party_count = (raw[PARTY_OFFSET + 6 * SIZE_6PARTY] as usize).min(6);
+    for slot in 0..party_count {
+        let start = PARTY_OFFSET + slot * SIZE_6PARTY;
+        if let Some(info) = inspect_pk6_for_zukan(&raw[start..start + SIZE_6STORED]) {
+            mons.push(info);
+        }
+    }
+    for slot in 0..TOTAL_BOX_SLOTS {
+        let start = BOX_OFFSET + slot * SIZE_6STORED;
+        if let Some(info) = inspect_pk6_for_zukan(&raw[start..start + SIZE_6STORED]) {
+            mons.push(info);
+        }
+    }
+
+    let mut newly_caught = 0usize;
+    let mut changed = false;
+    for (species, gender, is_shiny, origin_version) in mons {
+        let bit_idx = (species - 1) as usize;
+        let byte_i = bit_idx >> 3;
+        let mask = 1u8 << (bit_idx & 7);
+
+        let owned_off = ZUKAN_OFFSET + ZUKAN_OWNED_OFF + byte_i;
+        if (raw[owned_off] & mask) == 0 {
+            raw[owned_off] |= mask;
+            newly_caught += 1;
+            changed = true;
+        }
+        if origin_version > 0 && origin_version < 24 {
+            let foreign_off = ZUKAN_OFFSET + ZUKAN_FOREIGN_OFF + byte_i;
+            if (raw[foreign_off] & mask) == 0 {
+                raw[foreign_off] |= mask;
+                changed = true;
+            }
+        }
+        let region = (if is_shiny { 2 } else { 0 }) + (if gender == 1 { 1 } else { 0 });
+        let already_seen = (0..4usize).any(|r| {
+            (raw[ZUKAN_OFFSET + ZUKAN_SEEN_OFF + r * 0x60 + byte_i] & mask) != 0
+        });
+        if !already_seen {
+            raw[ZUKAN_OFFSET + ZUKAN_SEEN_OFF + region * 0x60 + byte_i] |= mask;
+            changed = true;
+        }
+        let already_disp = (0..4usize).any(|r| {
+            (raw[ZUKAN_OFFSET + ZUKAN_DISPLAYED_OFF + r * 0x60 + byte_i] & mask) != 0
+        });
+        if !already_disp {
+            raw[ZUKAN_OFFSET + ZUKAN_DISPLAYED_OFF + region * 0x60 + byte_i] |= mask;
+            changed = true;
+        }
+    }
+    if changed {
+        update_block_checksum(raw, 20)?;
+    }
+    Ok(newly_caught)
+}
+
 /// Unlocks 3rd Pokémon slots & visited status (`0x3D`) for populated Friend Safari slots in Block 45
 /// (`0x1E800`, 100 × 21 bytes) and seeds offline multi-type Safari keys if fewer than 18 exist.
 pub fn unlock_friend_safari_slots_in_save(raw: &mut [u8]) -> Result<usize, String> {
@@ -1488,8 +1600,8 @@ mod tests {
         let sum = inspect_save(&raw).unwrap();
         assert!(sum.valid);
         assert_eq!(sum.current_zone, 105);
-        assert_eq!(sum.caught_ids, vec![1]);
-        assert_eq!(sum.seen_ids, vec![1, 653]);
+        assert_eq!(sum.caught_ids, vec![1, 4]);
+        assert_eq!(sum.seen_ids, vec![1, 4, 653]);
         assert_eq!(sum.box_occupied, 2);
         assert_eq!(sum.party.len(), 1);
         assert!(sum.party[0].is_egg);
@@ -1704,5 +1816,52 @@ mod tests {
         assert_eq!(updated_fs, 18);
         assert_eq!(count_invalid_blocks(&raw), 0);
         assert_eq!(unlock_friend_safari_slots_in_save(&mut raw).unwrap(), 0);
+    }
+
+    #[test]
+    fn foreign_and_pc_box_mon_register_caught_in_inspect_and_sync() {
+        let mut raw = vec![0u8; SAV6XY_SIZE];
+
+        // 1. Foreign-only bit (0x368) for Mewtwo (#150) without Owned (0x08) must count as caught
+        let mewtwo_idx = 150usize - 1;
+        raw[ZUKAN_OFFSET + ZUKAN_FOREIGN_OFF + (mewtwo_idx >> 3)] |= 1 << (mewtwo_idx & 7);
+
+        // 2. Imported Gen 5 Pokémon Black (#21) Serperior (#497) placed in Box 1 slot 0 with
+        //    only Seen bit set (Owned=0, Foreign=0) — typical PKForge import gap
+        let mut pk_serp = make_pk6(497, 125_000, 0x2222, 0x4444_0000, None);
+        pk6_decrypt_if_needed(&mut pk_serp);
+        pk_serp[0xDF] = 21; // Pokémon Black
+        let chk = pk6_checksum(&pk_serp);
+        pk_serp[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pk6_encrypt(&mut pk_serp);
+        raw[BOX_OFFSET..BOX_OFFSET + SIZE_6STORED].copy_from_slice(&pk_serp);
+        let serp_idx = 497usize - 1;
+        raw[ZUKAN_OFFSET + ZUKAN_SEEN_OFF + (serp_idx >> 3)] |= 1 << (serp_idx & 7);
+
+        for id in 0..BLOCKS_XY.len() {
+            update_block_checksum(&mut raw, id).unwrap();
+        }
+
+        let before = inspect_save(&raw).unwrap();
+        assert_eq!(before.caught_ids, vec![150, 497]);
+        assert_eq!(before.seen_ids, vec![150, 497]);
+
+        // Now sync PC Boxes into native ZukanData Block 20 and verify Owned + Foreign + CRC
+        let newly = sync_pc_and_party_to_zukan(&mut raw).unwrap();
+        assert_eq!(newly, 1); // Serperior newly marked Owned; Mewtwo was not in PC
+        assert_eq!(count_invalid_blocks(&raw), 0);
+        assert_ne!(
+            raw[ZUKAN_OFFSET + ZUKAN_OWNED_OFF + (serp_idx >> 3)] & (1 << (serp_idx & 7)),
+            0
+        );
+        assert_ne!(
+            raw[ZUKAN_OFFSET + ZUKAN_FOREIGN_OFF + (serp_idx >> 3)] & (1 << (serp_idx & 7)),
+            0
+        );
+        assert_ne!(
+            raw[ZUKAN_OFFSET + ZUKAN_DISPLAYED_OFF + (serp_idx >> 3)] & (1 << (serp_idx & 7)),
+            0
+        );
+        assert_eq!(sync_pc_and_party_to_zukan(&mut raw).unwrap(), 0);
     }
 }

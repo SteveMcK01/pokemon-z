@@ -119,6 +119,11 @@ final class PokeZCompanion {
     static native void nativeGrantMegaStonesLive(int mode);
     static native String nativeGrantMegaStonesSave(String savePath, boolean includeAll);
     static native String nativeUnlockFriendSafariSave(String savePath);
+    static native void nativeSyncPcToPokedexLive();
+    static native String nativeSyncPcToPokedexSave(String savePath);
+    static native String nativeHookTrackerJson(String filesDir);
+    static native String nativeHookTrackerMarkdown(String filesDir);
+    static native String nativeResetHookTracker(String filesDir);
 
     private static final int KALOS_BLUE = 0xff2563eb;
     private static final int KALOS_CYAN = 0xff38bdf8;
@@ -1744,6 +1749,39 @@ final class PokeZCompanion {
             extSaveCard.addView(btnRow);
         }
 
+        LinearLayout toolsCard = qolSectionCard(
+                "Diagnostics & Tools",
+                "Sync imported Gen 5 PC Box Pokémon to the native Pokédex or export Hook verification progress.",
+                8);
+        LinearLayout toolsBtnRow = new LinearLayout(activity);
+        toolsBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        toolsBtnRow.setPadding(0, dp(6), 0, 0);
+
+        Button syncDexBtn = new Button(activity);
+        syncDexBtn.setText("Sync PC → Pokédex");
+        syncDexBtn.setAllCaps(false);
+        syncDexBtn.setTextSize(12.5f);
+        syncDexBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        syncDexBtn.setTextColor(0xffffffff);
+        syncDexBtn.setMinimumHeight(dp(42));
+        syncDexBtn.setBackground(PokeZTheme.glossButton(activity, 0xff16a34a, 0xff15803d, 0xff86efac, 9));
+        syncDexBtn.setOnClickListener(v -> syncPcToPokedexFromCompanion());
+        toolsBtnRow.addView(syncDexBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        Button hookTrackerBtn = new Button(activity);
+        hookTrackerBtn.setText("Hook Test Tracker…");
+        hookTrackerBtn.setAllCaps(false);
+        hookTrackerBtn.setTextSize(12.5f);
+        hookTrackerBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        hookTrackerBtn.setTextColor(0xffffffff);
+        hookTrackerBtn.setMinimumHeight(dp(42));
+        hookTrackerBtn.setBackground(PokeZTheme.glossButton(activity, 0xff2563eb, 0xff1d4ed8, 0xff93c5fd, 9));
+        hookTrackerBtn.setOnClickListener(v -> PokeZHookTrackerDialog.show(activity, p));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, -2, 1f);
+        hlp.setMarginStart(dp(8));
+        toolsBtnRow.addView(hookTrackerBtn, hlp);
+        toolsCard.addView(toolsBtnRow);
+
         if (wide) {
             LinearLayout twoCol = new LinearLayout(activity);
             twoCol.setOrientation(LinearLayout.HORIZONTAL);
@@ -1760,6 +1798,7 @@ final class PokeZCompanion {
             rightCol.addView(smCard);
             rightCol.addView(challengeCard);
             if (extSaveCard != null) rightCol.addView(extSaveCard);
+            rightCol.addView(toolsCard);
             LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, -2, 1f);
             rclp.setMarginStart(dp(10));
             twoCol.addView(rightCol, rclp);
@@ -1772,7 +1811,51 @@ final class PokeZCompanion {
             host.addView(trainerCard);
             host.addView(challengeCard);
             if (extSaveCard != null) host.addView(extSaveCard);
+            host.addView(toolsCard);
         }
+    }
+
+    private void syncPcToPokedexFromCompanion() {
+        if (gameRunning) {
+            nativeSyncPcToPokedexLive();
+            Toast.makeText(activity,
+                    "Syncing Party & PC Boxes to live Pokédex…",
+                    Toast.LENGTH_SHORT).show();
+            uiHandler.postDelayed(() -> new Thread(() -> {
+                loadSaveSummarySync();
+                uiHandler.post(() -> {
+                    if (headerSub != null) updateHeaderSubtitle();
+                });
+            }, "pokez-sync-dex-refresh").start(), 350L);
+            return;
+        }
+        new Thread(() -> {
+            String msg;
+            try (SaveArchive.Guard ignored = SaveArchive.lock(activity.getFilesDir(), titleId)) {
+                SaveArchive.recover(activity.getFilesDir(), titleId);
+                File main = SaveManager.findMainSaveFile(activity, titleId);
+                if (!main.isFile()) throw new IllegalStateException("No main save found yet.");
+                byte[] backup = SaveManager.readFileBytes(main);
+                File safety = new File(activity.getFilesDir(), "savedata/" + titleId + "/backups/pre_dex_sync_main");
+                SaveManager.writeFileAtomic(safety, backup, System.currentTimeMillis());
+
+                String resRaw = nativeSyncPcToPokedexSave(main.getAbsolutePath());
+                JSONObject res = new JSONObject(resRaw == null ? "{}" : resRaw);
+                if (!res.optBoolean("ok", false)) {
+                    throw new IllegalStateException(res.optString("error", "Pokédex sync failed"));
+                }
+                SaveManager.syncToExternal(activity, titleId);
+                loadSaveSummarySync();
+                msg = res.optString("message", "PC & Party synced to Pokédex!");
+            } catch (Exception e) {
+                msg = "Sync skipped: " + e.getMessage();
+            }
+            final String finalMsg = msg;
+            uiHandler.post(() -> {
+                if (headerSub != null) updateHeaderSubtitle();
+                Toast.makeText(activity, finalMsg, Toast.LENGTH_LONG).show();
+            });
+        }, "pokez-qol-sync-dex").start();
     }
 
     private void saveQolConfig(PokeZConfig cfg) {
