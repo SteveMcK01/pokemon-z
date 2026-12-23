@@ -12,17 +12,17 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x590;
+const CAVE_SIZE: usize = 0x5B8;
 const MAILBOX_SIZE: usize = 0x48;
-const KUSA_MB_OFFSET: u32 = 0x5D8;
+const KUSA_MB_OFFSET: u32 = 0x600;
 const KUSA_MB_SIZE: usize = 0x90;
-const PROXY_MM_OFFSET: u32 = 0x668;
+const PROXY_MM_OFFSET: u32 = 0x690;
 const PROXY_MM_SIZE: usize = 0x8B0;
-const TOTAL_CAVE_BYTES: usize = 0xF18;
+const TOTAL_CAVE_BYTES: usize = 0xF40;
 const CAM3D_TRAMP_OFFSET: u32 = 0x370;
 const SHOOT_TRAMP_OFFSET: u32 = 0x398;
 const EFF_TRAMP_OFFSET: u32 = 0x3C4;
-const EFF_TRAMP_SIZE: usize = 0x1CC;
+const EFF_TRAMP_SIZE: usize = 0x1F4;
 
 pub const MAX_KUSA_ACTORS: usize = 6;
 const KMB_EFF_HB: u32 = 0x00;
@@ -640,8 +640,10 @@ pub fn scan_dllfield_hook(
 #[derive(Clone, Copy)]
 enum FixupKind {
     CondBranch(u32, usize),
+    BranchLink(usize),
     AbsBranch(u32, bool),
     LdrLiteral(u32, usize),
+    VldrS3Literal(usize),
 }
 
 /// Assembles the dual ARM32 `FieldMenu` trampolines placed at `sites.cave_addr`,
@@ -984,6 +986,7 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
                 let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
                 insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
             }
+            FixupKind::BranchLink(_) | FixupKind::VldrS3Literal(_) => return None,
             FixupKind::AbsBranch(dst, link) => {
                 insns[idx] = encode_arm_branch(src, dst, link)?;
             }
@@ -1075,10 +1078,12 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     const L_LIT_KUSA_MB: usize = 6;
     const L_LIT_PROXY_MM: usize = 7;
     const L_LIT_FAR: usize = 8;
+    const L_WRITE_POS: usize = 9;
+    const L_LIT_18: usize = 10;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(128);
-    let mut labels = [0usize; 9];
-    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(24);
+    let mut insns: Vec<u32> = Vec::with_capacity(144);
+    let mut labels = [0usize; 11];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(28);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
         fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
@@ -1122,13 +1127,11 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     insns.push(0xE350_0000); // cmp r0, #0
     emit_b_lbl(&mut insns, &mut fixups, 0x0, L_NEXT); // beq L_NEXT
 
-    // Populate proxy_mm_addr position & move_state for GetMapAttr / AddEffect
-    insns.push(0xE285_3004); // add r3, r5, #4 (&wx)
-    insns.push(0xE893_0007); // ldm r3, {r0, r1, r2}
-    insns.push(0xE288_3F45); // add r3, r8, #0x114
-    insns.push(0xE883_0007); // stm r3, {r0, r1, r2}
-    insns.push(0xE288_30C0); // add r3, r8, #0xc0
-    insns.push(0xE883_0007); // stm r3, {r0, r1, r2}
+    // Populate proxy_mm_addr world pos (+0x114), grid pos (+0xC0), & move_state (+0x58)
+    insns.push(0xE1A0_0008); // mov r0, r8 (proxy_mm_addr)
+    insns.push(0xE285_1004); // add r1, r5, #4 (&actor.wx)
+    fixups.push((insns.len(), FixupKind::BranchLink(L_WRITE_POS)));
+    insns.push(0);
     insns.push(0xE5D5_0001); // ldrb r0, [r5, #1] (KA_MOVE_STATE)
     insns.push(0xE5C8_0058); // strb r0, [r8, #0x58]
 
@@ -1218,14 +1221,12 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     insns.push(0xE5D2_0000); // ldrb r0, [r2, #0] (KA_ACTIVE)
     insns.push(0xE350_0000); // cmp r0, #0
     emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SLOT_FAR); // beq L_SLOT_FAR
-    insns.push(0xE282_3004); // add r3, r2, #4
-    insns.push(0xE893_000B); // ldm r3, {r0, r1, r3}
-    insns.push(0xE28C_EF45); // add lr, r12, #0x114
-    insns.push(0xE88E_000B); // stm lr, {r0, r1, r3}
-    insns.push(0xE28C_E0C0); // add lr, r12, #0xc0
-    insns.push(0xE88E_000B); // stm lr, {r0, r1, r3}
     insns.push(0xE5D2_0001); // ldrb r0, [r2, #1] (KA_MOVE_STATE)
     insns.push(0xE5CC_0058); // strb r0, [r12, #0x58]
+    insns.push(0xE1A0_000C); // mov r0, r12 (proxy_mm_addr)
+    insns.push(0xE282_1004); // add r1, r2, #4 (&actor.wx)
+    fixups.push((insns.len(), FixupKind::BranchLink(L_WRITE_POS)));
+    insns.push(0);
     emit_b_lbl(&mut insns, &mut fixups, 0xE, L_SLOT_ORIG); // b L_SLOT_ORIG
 
     labels[L_SLOT_FAR] = insns.len();
@@ -1242,12 +1243,35 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     ));
     insns.push(0);
 
+    // === Shared helper: write world pos to [r0+0x114] and grid pos (wx/18, wy/18, wz/18) to [r0+0xC0] ===
+    // Inputs: r0 = proxy_mm_addr, r1 = &Vec3f(wx, wy, wz). Clobbers r2, lr; preserves r0, r1, r3-r12, d0-d1.
+    labels[L_WRITE_POS] = insns.len();
+    insns.push(0xED2D_0B04); // vpush {d0, d1}
+    insns.push(0xEC91_0A03); // vldmia r1, {s0, s1, s2}
+    insns.push(0xE280_2F45); // add r2, r0, #0x114
+    insns.push(0xEC82_0A03); // vstmia r2, {s0, s1, s2}
+    fixups.push((insns.len(), FixupKind::VldrS3Literal(L_LIT_18)));
+    insns.push(0); // vldr s3, [pc, #off] (= 18.0f)
+    insns.push(0xEE80_0A21); // vdiv.f32 s0, s0, s3
+    insns.push(0xEEC0_0AA1); // vdiv.f32 s1, s1, s3
+    insns.push(0xEE81_1A21); // vdiv.f32 s2, s2, s3
+    insns.push(0xEEBD_0AC0); // vcvt.s32.f32 s0, s0
+    insns.push(0xEEBD_1AC1); // vcvt.s32.f32 s2, s2
+    insns.push(0xEEB8_0AC0); // vcvt.f32.s32 s0, s0
+    insns.push(0xEEB8_1AC1); // vcvt.f32.s32 s2, s2
+    insns.push(0xE280_20C0); // add r2, r0, #0xc0
+    insns.push(0xEC82_0A03); // vstmia r2, {s0, s1, s2}
+    insns.push(0xECBD_0B04); // vpop {d0, d1}
+    insns.push(0xE12F_FF1E); // bx lr
+
     labels[L_LIT_KUSA_MB] = insns.len();
     insns.push(kusa.kusa_mb_addr);
     labels[L_LIT_PROXY_MM] = insns.len();
     insns.push(kusa.proxy_mm_addr);
     labels[L_LIT_FAR] = insns.len();
     insns.push(99999.0f32.to_bits()); // 0x47C3_4F80
+    labels[L_LIT_18] = insns.len();
+    insns.push(18.0f32.to_bits()); // 0x4190_0000
 
     if insns.len() * 4 > EFF_TRAMP_SIZE {
         return None;
@@ -1260,6 +1284,10 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
                 let dst = tramp_base.wrapping_add((labels[lbl] * 4) as u32);
                 insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
             }
+            FixupKind::BranchLink(lbl) => {
+                let dst = tramp_base.wrapping_add((labels[lbl] * 4) as u32);
+                insns[idx] = encode_arm_branch(src, dst, true)?;
+            }
             FixupKind::AbsBranch(dst, link) => {
                 insns[idx] = encode_arm_branch(src, dst, link)?;
             }
@@ -1270,6 +1298,14 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
                     return None;
                 }
                 insns[idx] = 0xE59F_0000 | (rd << 12) | off;
+            }
+            FixupKind::VldrS3Literal(lbl) => {
+                let dst = tramp_base.wrapping_add((labels[lbl] * 4) as u32);
+                let off = dst.checked_sub(src.wrapping_add(8))?;
+                if (off & 3) != 0 || off >= 1024 {
+                    return None;
+                }
+                insns[idx] = 0xEDDF_1A00 | (off >> 2);
             }
         }
     }
@@ -1302,6 +1338,7 @@ pub struct FieldHook {
     kusa_eff_hb: u32,
     kusa_diag_frames: u16,
     kusa_diag_reported: bool,
+    kusa_spawn_reported: bool,
     kusa_fail_frames: u16,
     kusa_fail_reported: bool,
     kusa_diag_toast: Option<String>,
@@ -1339,6 +1376,7 @@ impl Default for FieldHook {
             kusa_eff_hb: 0,
             kusa_diag_frames: 0,
             kusa_diag_reported: false,
+            kusa_spawn_reported: false,
             kusa_fail_frames: 0,
             kusa_fail_reported: false,
             kusa_diag_toast: None,
@@ -1421,6 +1459,7 @@ impl FieldHook {
         self.kusa_eff_hb = 0;
         self.kusa_diag_frames = 0;
         self.kusa_diag_reported = false;
+        self.kusa_spawn_reported = false;
         self.kusa_fail_frames = 0;
         self.kusa_fail_reported = false;
         self.kusa_diag_toast = None;
@@ -1455,7 +1494,7 @@ impl FieldHook {
         self.set_kusa_stage(stage);
         if !in_battle && overworld_ready && !self.kusa_fail_reported {
             self.kusa_fail_frames = self.kusa_fail_frames.saturating_add(1);
-            if self.kusa_fail_frames >= 60 {
+            if self.kusa_fail_frames >= 240 {
                 self.kusa_fail_reported = true;
                 let msg = format!(
                     "[KUSA FAIL] st={} inst={} fm={} kinst={} hb={}",
@@ -2273,6 +2312,7 @@ impl FieldHook {
                                     self.kusa_ready = true;
                                     self.kusa_diag_frames = 0;
                                     self.kusa_diag_reported = false;
+                                    self.kusa_spawn_reported = false;
                                     self.kusa_last_nz_attr = [0; MAX_KUSA_ACTORS];
                                     self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
                                     self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
@@ -2393,8 +2433,8 @@ impl FieldHook {
                 continue;
             };
 
-            let tx = ((pos[0] - 9.0) / 18.0).round() as i32;
-            let tz = ((pos[2] - 9.0) / 18.0).round() as i32;
+            let tx = (pos[0] / 18.0).floor() as i32;
+            let tz = (pos[2] / 18.0).floor() as i32;
             let _ = mem.write32_privileged(a_off + KA_POS_X, pos[0].to_bits());
             let _ = mem.write32_privileged(a_off + KA_POS_X + 4, pos[1].to_bits());
             let _ = mem.write32_privileged(a_off + KA_POS_X + 8, pos[2].to_bits());
@@ -2455,12 +2495,16 @@ impl FieldHook {
             let attr_cnt = Self::read_u32(mem, mb + KMB_ATTR_COUNT).unwrap_or(0);
             let spn_cnt = Self::read_u32(mem, mb + KMB_SPAWN_COUNT).unwrap_or(0);
             self.kusa_diag_frames = self.kusa_diag_frames.saturating_add(1);
-            if !self.kusa_diag_reported
+            let want_init_toast = !self.kusa_diag_reported
                 && ((spn_cnt > 0 && self.kusa_diag_frames >= 8)
                     || (attr_cnt >= 3 && spn_cnt == 0 && self.kusa_diag_frames >= 20)
-                    || self.kusa_diag_frames >= 120)
-            {
+                    || self.kusa_diag_frames >= 120);
+            let want_spawn_toast = self.kusa_diag_reported && !self.kusa_spawn_reported && spn_cnt > 0;
+            if want_init_toast || want_spawn_toast {
                 self.kusa_diag_reported = true;
+                if spn_cnt > 0 {
+                    self.kusa_spawn_reported = true;
+                }
                 let msg = format!(
                     "[KUSA] st={} hb={} attr={} spn={} ps={} h3d={} free={}/{} a0={:08X} a1={:08X}",
                     self.kusa_diag_stage,
@@ -2954,7 +2998,7 @@ mod tests {
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D5F0);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D618);
         assert!(sites.cam3d_hook_addr.is_some());
         assert!(sites.shoot_hook_addr.is_some());
         assert_eq!(sites.kusa_hide_addr, None);
@@ -3308,22 +3352,40 @@ mod tests {
         );
         assert_eq!(k_entry, sites.cave_addr + EFF_TRAMP_OFFSET);
         assert!(k_slot > k_entry);
-        assert_eq!(kusa_words[kusa_words.len() - 3], kusa.kusa_mb_addr);
-        assert_eq!(kusa_words[kusa_words.len() - 2], kusa.proxy_mm_addr);
-        assert_eq!(kusa_words[kusa_words.len() - 1], 99999.0f32.to_bits());
+        assert_eq!(kusa_words[kusa_words.len() - 4], kusa.kusa_mb_addr);
+        assert_eq!(kusa_words[kusa_words.len() - 3], kusa.proxy_mm_addr);
+        assert_eq!(kusa_words[kusa_words.len() - 2], 99999.0f32.to_bits());
+        assert_eq!(kusa_words[kusa_words.len() - 1], 18.0f32.to_bits());
         let kusa_bls: Vec<u32> = kusa_words
             .iter()
             .enumerate()
             .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
             .map(|(i, &w)| decode_arm_branch_target(k_entry + (i as u32) * 4, w))
             .collect();
+        let write_pos_addr = kusa_bls[0];
+        let kusa_end = k_entry + (kusa_words.len() * 4) as u32;
+        assert!(write_pos_addr > k_slot && write_pos_addr < kusa_end);
+        assert_eq!(kusa_bls[kusa_bls.len() - 1], write_pos_addr);
+        let write_pos_idx = ((write_pos_addr - k_entry) / 4) as usize;
+        assert_eq!(kusa_words[write_pos_idx], 0xED2D_0B04); // vpush {d0, d1}
+        assert_eq!(kusa_words[kusa_words.len() - 5], 0xE12F_FF1E); // bx lr
+        let vldr_idx = write_pos_idx + 4;
+        let vldr_word = kusa_words[vldr_idx];
+        assert_eq!(vldr_word & 0xFFFF_FF00, 0xEDDF_1A00);
+        let lit_18_addr = k_entry + (vldr_idx as u32) * 4 + 8 + (vldr_word & 0xFF) * 4;
+        assert_eq!(
+            lit_18_addr,
+            k_entry + ((kusa_words.len() - 1) * 4) as u32
+        );
         assert_eq!(
             kusa_bls,
             vec![
+                write_pos_addr,
                 kusa.get_map_attr_addr,
                 kusa.is_enc_grass_addr,
                 kusa.remove_effect_addr,
                 kusa.add_effect_addr,
+                write_pos_addr,
             ]
         );
         let kusa_tail_bs: Vec<u32> = kusa_words
