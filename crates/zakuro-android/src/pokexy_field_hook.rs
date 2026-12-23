@@ -1277,6 +1277,7 @@ pub struct FieldHook {
     last_ack_seq: u32,
     pending_cmd_frames: u16,
     kusa_installed: bool,
+    kusa_diag_stage: &'static str,
     kusa_last_eff_mgr: u32,
     kusa_ready: bool,
     kusa_eff_hb: u32,
@@ -1307,6 +1308,7 @@ impl Default for FieldHook {
             last_ack_seq: 0,
             pending_cmd_frames: 0,
             kusa_installed: false,
+            kusa_diag_stage: "init",
             kusa_last_eff_mgr: 0,
             kusa_ready: false,
             kusa_eff_hb: 0,
@@ -1382,6 +1384,7 @@ impl FieldHook {
         self.last_ack_seq = 0;
         self.pending_cmd_frames = 0;
         self.kusa_installed = false;
+        self.kusa_diag_stage = "init";
         self.kusa_last_eff_mgr = 0;
         self.kusa_ready = false;
         self.kusa_eff_hb = 0;
@@ -1390,6 +1393,21 @@ impl FieldHook {
         self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
         self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
         reset_camera3d_state();
+    }
+
+    pub fn native_kusa_stage(&self) -> &'static str {
+        self.kusa_diag_stage
+    }
+
+    fn set_kusa_stage(&mut self, stage: &'static str) {
+        if self.kusa_diag_stage != stage {
+            self.kusa_diag_stage = stage;
+            log::info!(
+                "PokeZPatcher: native kusa stage -> {stage} (eff_hb={}, eff_mgr=0x{:08X})",
+                self.kusa_eff_hb,
+                self.kusa_last_eff_mgr
+            );
+        }
     }
 
     fn read_u32(mem: &mut Memory, addr: u32) -> Option<u32> {
@@ -1621,11 +1639,14 @@ impl FieldHook {
         self.installed = true;
         self.install_status = "installed";
         log::info!(
-            "PokeZPatcher: installed DllField FieldMenu hooks upd=0x{:08X} trig=0x{:08X} (req_tab=0x{:08X}, cave=0x{:08X})",
+            "PokeZPatcher: installed DllField FieldMenu hooks upd=0x{:08X} trig=0x{:08X} (cro_base=0x{:08X}, req_tab=0x{:08X}, cave=0x{:08X}, kusa_installed={}, kusa_mb=0x{:08X})",
             sites.hook_addr,
             sites.trigger_hook_addr,
+            cro_base,
             sites.req_change_tab_addr,
             sites.cave_addr,
+            self.kusa_installed,
+            sites.native_kusa.map_or(0, |k| k.kusa_mb_addr),
         );
         Some(("DllField".to_owned(), cro_base))
     }
@@ -2025,27 +2046,34 @@ impl FieldHook {
         wilds: &[(u32, [f32; 3], bool)],
     ) -> bool {
         let Some(sites) = self.sites else {
+            self.set_kusa_stage("no-sites");
             return false;
         };
         let Some(kusa) = sites.native_kusa else {
+            self.set_kusa_stage("no-kusa-sig");
             return false;
         };
-        if !self.kusa_installed || !mem.is_writable(kusa.kusa_mb_addr, KUSA_MB_SIZE as u32) {
+        if !self.kusa_installed {
+            self.set_kusa_stage("not-inst");
+            return false;
+        }
+        if !mem.is_writable(kusa.kusa_mb_addr, KUSA_MB_SIZE as u32) {
+            self.set_kusa_stage("mb-ro");
             return false;
         }
 
         let mb = kusa.kusa_mb_addr;
-        let is_ram_ptr = |p: u32| (0x0800_0000..0x1000_0000).contains(&p);
-        let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
-            if !is_ram_ptr(addr) || !m.is_readable(addr, 4) {
+        let is_heap_ptr = |p: u32| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0;
+        let rd32_heap = |m: &mut Memory, addr: u32| -> Option<u32> {
+            if !is_heap_ptr(addr) || !m.is_readable(addr, 4) {
                 return None;
             }
             let mut b = [0u8; 4];
             m.read_bytes(addr, &mut b);
             Some(u32::from_le_bytes(b))
         };
-        let rd16 = |m: &mut Memory, addr: u32| -> Option<u16> {
-            if !is_ram_ptr(addr) || !m.is_readable(addr, 2) {
+        let rd16_heap = |m: &mut Memory, addr: u32| -> Option<u16> {
+            if !is_heap_ptr(addr) || !m.is_readable(addr, 2) {
                 return None;
             }
             let mut b = [0u8; 2];
@@ -2053,11 +2081,11 @@ impl FieldHook {
             Some(u16::from_le_bytes(b))
         };
 
-        let eff_hb = rd32(mem, mb + KMB_EFF_HB).unwrap_or(0);
-        let eff_mgr = rd32(mem, mb + KMB_EFF_MGR).unwrap_or(0);
+        let eff_hb = Self::read_u32(mem, mb + KMB_EFF_HB).unwrap_or(0);
+        let eff_mgr = Self::read_u32(mem, mb + KMB_EFF_MGR).unwrap_or(0);
         self.kusa_eff_hb = eff_hb;
 
-        if in_battle || !overworld_ready || !is_ram_ptr(eff_mgr) {
+        if in_battle || !overworld_ready || !is_heap_ptr(eff_mgr) {
             let _ = mem.write32_privileged(mb + KMB_READY, 0);
             for i in 0..MAX_KUSA_ACTORS {
                 let a_off = mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
@@ -2067,39 +2095,48 @@ impl FieldHook {
             self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
             self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
             self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
+            self.set_kusa_stage(if in_battle || !overworld_ready {
+                "paused"
+            } else {
+                "no-eff-mgr"
+            });
             return false;
         }
 
         if eff_mgr != self.kusa_last_eff_mgr || !self.kusa_ready {
             let mut initialized = false;
-            if let Some(fsys) = rd32(mem, eff_mgr.wrapping_add(0x10)).filter(|&p| is_ram_ptr(p)) {
-                let field_map = rd32(mem, fsys.wrapping_add(0x50))
-                    .filter(|&p| is_ram_ptr(p))
-                    .and_then(|p| rd32(mem, p.wrapping_add(0x1C)))
-                    .filter(|&p| is_ram_ptr(p))
-                    .and_then(|p| rd32(mem, p.wrapping_add(0x20)))
-                    .filter(|&p| is_ram_ptr(p))
-                    .or_else(|| rd32(mem, fsys.wrapping_add(0x8AC)).filter(|&p| is_ram_ptr(p)));
+            let mut fail_stage = "no-fsys";
+            if let Some(fsys) = rd32_heap(mem, eff_mgr.wrapping_add(0x10)).filter(|&p| is_heap_ptr(p)) {
+                fail_stage = "no-fmap";
+                let field_map = rd32_heap(mem, fsys.wrapping_add(0x50))
+                    .filter(|&p| is_heap_ptr(p))
+                    .and_then(|p| rd32_heap(mem, p.wrapping_add(0x1C)))
+                    .filter(|&p| is_heap_ptr(p))
+                    .and_then(|p| rd32_heap(mem, p.wrapping_add(0x20)))
+                    .filter(|&p| is_heap_ptr(p))
+                    .or_else(|| rd32_heap(mem, fsys.wrapping_add(0x8AC)).filter(|&p| is_heap_ptr(p)));
 
                 if let Some(field_map) = field_map {
-                    let kusa_mgr_opt = rd32(mem, field_map.wrapping_add(0x14))
-                        .filter(|&p| is_ram_ptr(p))
-                        .and_then(|env| rd32(mem, env.wrapping_add(0xFC)))
-                        .filter(|&p| is_ram_ptr(p));
+                    fail_stage = "no-kmgr";
+                    let kusa_mgr_opt = rd32_heap(mem, field_map.wrapping_add(0x14))
+                        .filter(|&p| is_heap_ptr(p))
+                        .and_then(|env| rd32_heap(mem, env.wrapping_add(0xFC)))
+                        .filter(|&p| is_heap_ptr(p));
                     if let Some(kusa_mgr) = kusa_mgr_opt {
-                        let kusa_mgr_7c = rd32(mem, kusa_mgr.wrapping_add(0x7C)).unwrap_or(0);
+                        fail_stage = "no-csys";
+                        let kusa_mgr_7c = rd32_heap(mem, kusa_mgr.wrapping_add(0x7C)).unwrap_or(0);
                         let mut collision_sys = 0u32;
 
                         // 1. Live FieldMoveModel array at [FieldMap + 0x1490], stride 0xAA8
                         if let (Some(mm_arr), Some(mm_cnt)) = (
-                            rd32(mem, field_map.wrapping_add(0x1490)).filter(|&p| is_ram_ptr(p)),
-                            rd16(mem, field_map.wrapping_add(0x1494)),
+                            rd32_heap(mem, field_map.wrapping_add(0x1490)).filter(|&p| is_heap_ptr(p)),
+                            rd16_heap(mem, field_map.wrapping_add(0x1494)),
                         ) {
                             for idx in 0..mm_cnt.min(64) as u32 {
                                 let mm = mm_arr.wrapping_add(idx * 0xAA8);
-                                if rd32(mem, mm.wrapping_add(0x8AC)) == Some(field_map) {
+                                if rd32_heap(mem, mm.wrapping_add(0x8AC)) == Some(field_map) {
                                     if let Some(cs) =
-                                        rd32(mem, mm.wrapping_add(0x898)).filter(|&p| is_ram_ptr(p))
+                                        rd32_heap(mem, mm.wrapping_add(0x898)).filter(|&p| is_heap_ptr(p))
                                     {
                                         collision_sys = cs;
                                         break;
@@ -2111,18 +2148,18 @@ impl FieldHook {
                         // 2. Fallback: scan active EffectManager slots for a valid native FieldMoveModel
                         if collision_sys == 0 {
                             if let (Some(slots), Some(cap)) = (
-                                rd32(mem, eff_mgr.wrapping_add(0xE0)).filter(|&p| is_ram_ptr(p)),
-                                rd32(mem, eff_mgr.wrapping_add(0xE4)),
+                                rd32_heap(mem, eff_mgr.wrapping_add(0xE0)).filter(|&p| is_heap_ptr(p)),
+                                rd32_heap(mem, eff_mgr.wrapping_add(0xE4)),
                             ) {
                                 for s in 0..cap.min(64) {
                                     let slot = slots.wrapping_add(s * 348);
-                                    if rd32(mem, slot).unwrap_or(0) != 0 {
-                                        if let Some(mm) = rd32(mem, slot.wrapping_add(0x14))
-                                            .filter(|&p| is_ram_ptr(p) && p != kusa.proxy_mm_addr)
+                                    if rd32_heap(mem, slot).unwrap_or(0) != 0 {
+                                        if let Some(mm) = rd32_heap(mem, slot.wrapping_add(0x14))
+                                            .filter(|&p| is_heap_ptr(p) && p != kusa.proxy_mm_addr)
                                         {
-                                            if rd32(mem, mm.wrapping_add(0x8AC)) == Some(field_map) {
-                                                if let Some(cs) = rd32(mem, mm.wrapping_add(0x898))
-                                                    .filter(|&p| is_ram_ptr(p))
+                                            if rd32_heap(mem, mm.wrapping_add(0x8AC)) == Some(field_map) {
+                                                if let Some(cs) = rd32_heap(mem, mm.wrapping_add(0x898))
+                                                    .filter(|&p| is_heap_ptr(p))
                                                 {
                                                     collision_sys = cs;
                                                     break;
@@ -2134,35 +2171,36 @@ impl FieldHook {
                             }
                         }
 
-                        if is_ram_ptr(collision_sys)
-                            && mem.is_writable(kusa.proxy_mm_addr, PROXY_MM_SIZE as u32)
-                        {
-                            let p = kusa.proxy_mm_addr;
-                            for i in 0..(PROXY_MM_SIZE / 4) {
-                                let _ = mem.write32_privileged(p.wrapping_add((i * 4) as u32), 0);
-                            }
-                            let ok = mem.write32_privileged(p + 0x058, 1)
-                                && mem.write32_privileged(p + 0x0B4, kusa_mgr_7c)
-                                && mem.write32_privileged(p + 0x0B8, kusa_mgr)
-                                && mem.write32_privileged(p + 0x0D8, 1.0f32.to_bits())
-                                && mem.write32_privileged(p + 0x0E0, 1.0f32.to_bits())
-                                && mem.write32_privileged(p + 0x898, collision_sys)
-                                && mem.write32_privileged(p + 0x8AC, field_map);
-                            if ok {
-                                self.kusa_last_eff_mgr = eff_mgr;
-                                self.kusa_ready = true;
-                                self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
-                                self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
-                                self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
-                                self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
-                                for i in 0..MAX_KUSA_ACTORS {
-                                    let a_off =
-                                        mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
-                                    let _ = mem.write32_privileged(a_off + KA_ACTIVE, 0xFF00_0000);
-                                    let _ = mem.write32_privileged(a_off + KA_LIVE_ATTR, 0);
+                        if is_heap_ptr(collision_sys) {
+                            fail_stage = "proxy-ro";
+                            if mem.is_writable(kusa.proxy_mm_addr, PROXY_MM_SIZE as u32) {
+                                let p = kusa.proxy_mm_addr;
+                                for i in 0..(PROXY_MM_SIZE / 4) {
+                                    let _ = mem.write32_privileged(p.wrapping_add((i * 4) as u32), 0);
                                 }
-                                let _ = mem.write32_privileged(mb + KMB_READY, 1);
-                                initialized = true;
+                                let ok = mem.write32_privileged(p + 0x058, 3)
+                                    && mem.write32_privileged(p + 0x0B4, kusa_mgr_7c)
+                                    && mem.write32_privileged(p + 0x0B8, kusa_mgr)
+                                    && mem.write32_privileged(p + 0x0D8, 1.0f32.to_bits())
+                                    && mem.write32_privileged(p + 0x0E0, 1.0f32.to_bits())
+                                    && mem.write32_privileged(p + 0x898, collision_sys)
+                                    && mem.write32_privileged(p + 0x8AC, field_map);
+                                if ok {
+                                    self.kusa_last_eff_mgr = eff_mgr;
+                                    self.kusa_ready = true;
+                                    self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
+                                    self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
+                                    self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
+                                    self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
+                                    for i in 0..MAX_KUSA_ACTORS {
+                                        let a_off =
+                                            mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
+                                        let _ = mem.write32_privileged(a_off + KA_ACTIVE, 0xFF00_0000);
+                                        let _ = mem.write32_privileged(a_off + KA_LIVE_ATTR, 0);
+                                    }
+                                    let _ = mem.write32_privileged(mb + KMB_READY, 1);
+                                    initialized = true;
+                                }
                             }
                         }
                     }
@@ -2171,6 +2209,7 @@ impl FieldHook {
             if !initialized {
                 let _ = mem.write32_privileged(mb + KMB_READY, 0);
                 self.kusa_ready = false;
+                self.set_kusa_stage(fail_stage);
                 return false;
             }
         }
@@ -2182,24 +2221,24 @@ impl FieldHook {
         let mut oldest_slot = [0xFFu8; MAX_KUSA_ACTORS];
         let mut oldest_age = [0u32; MAX_KUSA_ACTORS];
         if let (Some(slots), Some(cap)) = (
-            rd32(mem, eff_mgr.wrapping_add(0xE0)).filter(|&p| is_ram_ptr(p)),
-            rd32(mem, eff_mgr.wrapping_add(0xE4)),
+            rd32_heap(mem, eff_mgr.wrapping_add(0xE0)).filter(|&p| is_heap_ptr(p)),
+            rd32_heap(mem, eff_mgr.wrapping_add(0xE4)),
         ) {
             for idx in 0..cap.min(64) {
                 let slot = slots.wrapping_add(idx * 348);
-                let active = rd32(mem, slot).unwrap_or(0);
+                let active = rd32_heap(mem, slot).unwrap_or(0);
                 if active == 0 {
                     free_slots += 1;
                     continue;
                 }
-                if rd32(mem, slot.wrapping_add(0x14)) == Some(kusa.proxy_mm_addr)
-                    && rd32(mem, slot.wrapping_add(0x04)).unwrap_or(0) != 2
+                if rd32_heap(mem, slot.wrapping_add(0x14)) == Some(kusa.proxy_mm_addr)
+                    && rd32_heap(mem, slot.wrapping_add(0x04)).unwrap_or(0) != 2
                 {
-                    let tag = rd32(mem, slot.wrapping_add(0x18)).unwrap_or(0);
+                    let tag = rd32_heap(mem, slot.wrapping_add(0x18)).unwrap_or(0);
                     if (1..=MAX_KUSA_ACTORS as u32).contains(&tag) {
                         let ai = (tag - 1) as usize;
                         active_counts[ai] = active_counts[ai].saturating_add(1);
-                        let age = rd32(mem, slot.wrapping_add(0x08)).unwrap_or(0);
+                        let age = rd32_heap(mem, slot.wrapping_add(0x08)).unwrap_or(0);
                         if oldest_slot[ai] == 0xFF || age >= oldest_age[ai] {
                             oldest_slot[ai] = idx as u8;
                             oldest_age[ai] = age;
@@ -2264,9 +2303,9 @@ impl FieldHook {
             let _ = mem.write32_privileged(a_off + KA_POS_X + 4, pos[1].to_bits());
             let _ = mem.write32_privileged(a_off + KA_POS_X + 8, pos[2].to_bits());
 
-            let cur_word = rd32(mem, a_off + KA_ACTIVE).unwrap_or(0);
+            let cur_word = Self::read_u32(mem, a_off + KA_ACTIVE).unwrap_or(0);
             let req_pending = ((cur_word >> 16) & 0xFF) != 0;
-            let live_attr = rd32(mem, a_off + KA_LIVE_ATTR).unwrap_or(0);
+            let live_attr = Self::read_u32(mem, a_off + KA_LIVE_ATTR).unwrap_or(0);
             let is_live_grass =
                 matches!((live_attr >> 24) as u8, 32 | 33 | 34 | 35 | 39);
             if live_attr != 0 && !is_live_grass && self.kusa_last_tile[i] == Some((tx, tz)) {
@@ -2277,11 +2316,13 @@ impl FieldHook {
             let need_recheck = active_counts[i] == 0
                 && self.kusa_tile_non_grass[i] != Some((tx, tz))
                 && self.kusa_recheck_cd[i] == 0;
-            let want_spawn = !req_pending && (tile_changed || need_recheck) && free_rem >= 6;
+            let has_headroom = free_rem >= 4 || (active_counts[i] >= 2 && free_rem >= 1);
+            let want_spawn = !req_pending && (tile_changed || need_recheck) && has_headroom;
 
-            let move_state = u32::from(is_moving);
+            let move_state = if is_moving { 3u32 } else { 0u32 };
             let (spawn_req, evict_slot) = if want_spawn {
                 let evict = if active_counts[i] >= 2 {
+                    free_rem = free_rem.saturating_sub(1);
                     oldest_slot[i]
                 } else {
                     free_rem = free_rem.saturating_sub(1);
@@ -2293,7 +2334,12 @@ impl FieldHook {
                 let _ = mem.write32_privileged(a_off + KA_LIVE_ATTR, 0);
                 (1u32, evict)
             } else {
-                (u32::from(req_pending), 0xFFu8)
+                let pending_evict = if req_pending {
+                    ((cur_word >> 24) & 0xFF) as u8
+                } else {
+                    0xFFu8
+                };
+                (u32::from(req_pending), pending_evict)
             };
 
             let packed = 1u32
@@ -2303,7 +2349,9 @@ impl FieldHook {
             let _ = mem.write32_privileged(a_off + KA_ACTIVE, packed);
         }
 
-        self.is_native_kusa_live()
+        let live = self.is_native_kusa_live();
+        self.set_kusa_stage(if live { "live" } else { "no-hb" });
+        live
     }
 }
 
@@ -3270,7 +3318,19 @@ mod tests {
             zakuro_core::memory::MemoryState::Private,
         );
 
-        let cave = 0x08D0_0000u32;
+        let cro_blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x2_000)
+            .unwrap();
+        mem.map(
+            0x006E_D000,
+            cro_blk.addr,
+            0x2_000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let cave = 0x006E_D000u32;
         let kusa_mb = cave + KUSA_MB_OFFSET;
         let proxy = cave + PROXY_MM_OFFSET;
         let eff_mgr = 0x08D0_4000u32;
@@ -3316,24 +3376,24 @@ mod tests {
         hook.installed = true;
         hook.kusa_installed = true;
         hook.sites = Some(FieldHookSites {
-            hook_addr: 0x08D1_0000,
-            resume_addr: 0x08D1_0004,
-            trigger_hook_addr: 0x08D1_0010,
-            trigger_resume_addr: 0x08D1_0014,
-            trigger_ret1_addr: 0x08D1_0020,
-            req_change_tab_addr: 0x08D1_0030,
+            hook_addr: 0x0060_0000,
+            resume_addr: 0x0060_0004,
+            trigger_hook_addr: 0x0060_0010,
+            trigger_resume_addr: 0x0060_0014,
+            trigger_ret1_addr: 0x0060_0020,
+            req_change_tab_addr: 0x0060_0030,
             pss_config_menu_addr: None,
             cam3d_hook_addr: None,
             shoot_hook_addr: None,
             kusa_hide_addr: None,
             kusa_show_addr: None,
             native_kusa: Some(NativeKusaSites {
-                eff_entry_hook_addr: 0x08D1_0100,
-                eff_slot_hook_addr: 0x08D1_0148,
-                add_effect_addr: 0x08D1_0200,
-                remove_effect_addr: 0x08D1_0300,
-                get_map_attr_addr: 0x08D1_0400,
-                is_enc_grass_addr: 0x08D1_0500,
+                eff_entry_hook_addr: 0x0060_0100,
+                eff_slot_hook_addr: 0x0060_0148,
+                add_effect_addr: 0x0060_0200,
+                remove_effect_addr: 0x0060_0300,
+                get_map_attr_addr: 0x0060_0400,
+                is_enc_grass_addr: 0x0060_0500,
                 kusa_mb_addr: kusa_mb,
                 proxy_mm_addr: proxy,
             }),
@@ -3349,7 +3409,9 @@ mod tests {
             &[(42, [351.0, 0.0, 333.0], false)],
         );
         assert!(live);
+        assert_eq!(hook.native_kusa_stage(), "live");
         assert_eq!(FieldHook::read_u32(&mut mem, kusa_mb + KMB_READY), Some(1));
+        assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x058), Some(3));
         assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x0B4), Some(0x1234_5678));
         assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x0B8), Some(kusa_mgr));
         assert_eq!(
@@ -3363,9 +3425,9 @@ mod tests {
         assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x898), Some(collision_sys));
         assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x8AC), Some(field_map));
 
-        // Slot 0 = Follower (active=1, move_state=1, spawn_req=1, evict=0xFF)
+        // Slot 0 = Follower (active=1, move_state=3, spawn_req=1, evict=0xFF)
         let a0 = kusa_mb + KMB_ACTORS_BASE;
-        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0xFF01_0101));
+        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0xFF01_0301));
         assert_eq!(
             FieldHook::read_u32(&mut mem, a0 + KA_POS_X),
             Some(297.0f32.to_bits())
@@ -3375,7 +3437,7 @@ mod tests {
         assert_eq!(FieldHook::read_u32(&mut mem, a1 + KA_ACTIVE), Some(0xFF01_0001));
 
         // Simulate 2 active EffectEncKusa slots for Follower (slot index 3 age=5, slot index 7 age=12)
-        // plus >=6 free slots, and move Follower to next tile -> must pick oldest slot 7 for eviction.
+        // plus >=4 free slots, and move Follower to next tile -> must pick oldest slot 7 for eviction.
         let s3 = slots + 3 * 348;
         let s7 = slots + 7 * 348;
         mem.write32_privileged(s3, 1);
@@ -3389,7 +3451,7 @@ mod tests {
         mem.write32_privileged(s7 + 0x14, proxy);
         mem.write32_privileged(s7 + 0x18, 1);
         // Clear pending spawn_req (simulating ARM consumption) and move follower one tile over
-        mem.write32_privileged(a0 + KA_ACTIVE, 0xFF00_0101);
+        mem.write32_privileged(a0 + KA_ACTIVE, 0xFF00_0301);
         assert!(hook.sync_native_kusa_actors(
             &mut mem,
             false,
@@ -3397,10 +3459,11 @@ mod tests {
             Some(([315.0, 0.0, 315.0], true)),
             &[(42, [351.0, 0.0, 333.0], false)],
         ));
-        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0x0701_0101));
+        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0x0701_0301));
 
         // Entering battle disarms cleanly and zeroes KMB_READY + active flags
         assert!(!hook.sync_native_kusa_actors(&mut mem, true, false, None, &[]));
+        assert_eq!(hook.native_kusa_stage(), "paused");
         assert_eq!(FieldHook::read_u32(&mut mem, kusa_mb + KMB_READY), Some(0));
         assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0xFF00_0000));
     }
