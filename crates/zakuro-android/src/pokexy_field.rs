@@ -1222,6 +1222,46 @@ impl FieldAndBattleController {
                         }
                     }
                 }
+                85..=88 if in_battle => {
+                    let slot = (ui_act - 85) as u8;
+                    match battle_hook.try_waza_forget(mem, Some(slot)) {
+                        DirectResult::Handled(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            crate::one_screen::request_raw_bottom(true);
+                            toast = Some(format!(
+                                "[MACRO: {}] Opening 3DS Move Forget…",
+                                battle_hook.last_fallback_reason()
+                            ));
+                        }
+                    }
+                }
+                89 if in_battle => {
+                    match battle_hook.try_waza_forget(mem, None) {
+                        DirectResult::Handled(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = msg.map(str::to_owned);
+                        }
+                        DirectResult::HandledMsg(msg) => {
+                            self.battle_needs_b_reset = false;
+                            toast = Some(msg);
+                        }
+                        DirectResult::Fallback => {
+                            self.macro_queue.clear();
+                            self.macro_queue.extend(build_button_tap_macro(PadState::B));
+                            toast = Some(format!(
+                                "[MACRO: {}] Cancel Move Learn…",
+                                battle_hook.last_fallback_reason()
+                            ));
+                        }
+                    }
+                }
                 30 => {
                     self.macro_queue.clear();
                     self.macro_queue.extend(build_button_tap_macro(PadState::A));

@@ -1936,6 +1936,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             pss_subscreen,
             overworld_ready,
             battle_prompt_state,
+            battle_hook_ro.is_waza_forget_live(),
         );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,

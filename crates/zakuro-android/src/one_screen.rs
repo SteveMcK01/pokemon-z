@@ -483,6 +483,7 @@ pub fn publish_ui_state(
     pss_subscreen: bool,
     overworld_ready: bool,
     battle_prompt_state: u8,
+    waza_forget_live: bool,
 ) {
     let bits = ((in_battle as u32) << 0)
         | ((x_menu_open as u32) << 1)
@@ -499,7 +500,8 @@ pub fn publish_ui_state(
         | ((overworld_ready as u32) << 15)
         | (((battle_prompt_state as u32) & 0x7) << 16)
         | (((crate::pokexy_facility_hook::active_facility_kind() as u32) & 0x3) << 19)
-        | (((scene.code() >> 4) & 0x3) << 21);
+        | (((scene.code() >> 4) & 0x3) << 21)
+        | ((waza_forget_live as u32) << 23);
     LIVE_UI_STATE_BITS.store(bits, Ordering::Release);
 }
 
@@ -1802,27 +1804,30 @@ mod tests {
         assert!(st.effective_touch_visible(&cfg));
 
         // publish_ui_state encodes raw_overworld (bit 11), amie_switch_screen (bit 12),
-        // pss_subscreen (bit 13), overworld_ready (bit 15), and battle_prompt_state (bits 16..=18)
-        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true, false, false, true, 0);
+        // pss_subscreen (bit 13), overworld_ready (bit 15), battle_prompt_state (bits 16..=18),
+        // and waza_forget_live (bit 23)
+        publish_ui_state(false, false, true, false, SceneKind::SuperTrainingHub, false, true, false, false, true, 0, false);
         assert_ne!(ui_state_bits() & (1 << 11), 0);
         assert_eq!(ui_state_bits() & (1 << 12), 0);
         assert_eq!(ui_state_bits() & (1 << 13), 0);
         assert_ne!(ui_state_bits() & (1 << 15), 0);
         assert_eq!((ui_state_bits() >> 16) & 0x7, 0);
-        publish_ui_state(false, false, true, false, SceneKind::Amie, false, true, true, false, true, 0);
+        assert_eq!(ui_state_bits() & (1 << 23), 0);
+        publish_ui_state(false, false, true, false, SceneKind::Amie, false, true, true, false, true, 0, false);
         assert_ne!(ui_state_bits() & (1 << 12), 0);
-        publish_ui_state(false, false, true, false, SceneKind::PssOffline, false, true, false, true, true, 0);
+        publish_ui_state(false, false, true, false, SceneKind::PssOffline, false, true, false, true, true, 0, false);
         assert_ne!(ui_state_bits() & (1 << 13), 0);
         DUAL_PREVIEW_EXPANDED.store(true, Ordering::Release);
-        publish_ui_state(false, false, true, false, SceneKind::Wardrobe, false, false, false, false, false, 0);
+        publish_ui_state(false, false, true, false, SceneKind::Wardrobe, false, false, false, false, false, 0, false);
         assert_ne!(ui_state_bits() & (1 << 14), 0);
         DUAL_PREVIEW_EXPANDED.store(false, Ordering::Release);
-        publish_ui_state(true, false, false, false, SceneKind::Battle, false, false, false, false, false, 4);
+        publish_ui_state(true, false, false, false, SceneKind::Battle, false, false, false, false, false, 4, true);
         assert_eq!(ui_state_bits() & (1 << 11), 0);
         assert_eq!(ui_state_bits() & (1 << 13), 0);
         assert_eq!(ui_state_bits() & (1 << 14), 0);
         assert_eq!(ui_state_bits() & (1 << 15), 0);
         assert_eq!((ui_state_bits() >> 16) & 0x7, 4);
+        assert_ne!(ui_state_bits() & (1 << 23), 0);
 
         // ShopSell & Wardrobe enlarged dual split + expanded TopOnly + zero touch controls
         for scene in [SceneKind::ShopSell, SceneKind::Wardrobe] {
@@ -2424,6 +2429,7 @@ mod tests {
             false,
             false,
             0,
+            false,
         );
         let bits = ui_state_bits();
         let decoded = ((bits >> 4) & 0xF) | (((bits >> 21) & 0x3) << 4);

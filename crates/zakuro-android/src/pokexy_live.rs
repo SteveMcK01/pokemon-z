@@ -180,6 +180,8 @@ pub struct LiveHudSnapshot {
     pub play_hours: Option<u16>,
     pub play_minutes: Option<u8>,
     pub pending_learn_move_id: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_learn_slot: Option<u8>,
     pub caught_ids: Vec<u16>,
     pub seen_ids: Vec<u16>,
 }
@@ -2773,6 +2775,7 @@ impl LiveZoneTracker {
             play_hours,
             play_minutes,
             pending_learn_move_id: crate::pokexy_battle_hook::pending_learn_move_id(),
+            pending_learn_slot: crate::pokexy_battle_hook::pending_learn_slot(),
             caught_ids,
             seen_ids,
         };

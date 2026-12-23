@@ -17,15 +17,23 @@ use crate::pokexy_live::{
 };
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use crate::pokexy_save::{parse_live_ram_party_slot, LIVE_PARTY_SLOT_LEN};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 static PENDING_LEARN_MOVE_ID: AtomicU16 = AtomicU16::new(0);
+static PENDING_LEARN_SLOT: AtomicU8 = AtomicU8::new(0xFF);
 
-/// Live pending move ID when `DllBattle` is asking a Move Learn / Give Up Yes/No prompt (`0` otherwise).
+/// Live pending move ID when `DllBattle` is asking a Move Learn / Give Up Yes/No prompt or
+/// Move Forget selector (`0` otherwise).
 pub fn pending_learn_move_id() -> u16 {
     PENDING_LEARN_MOVE_ID.load(Ordering::Acquire)
+}
+
+/// Live learning Pokémon party slot (`0..=5`) while Move Forget (`PollWazaSelect`) is active.
+pub fn pending_learn_slot() -> Option<u8> {
+    let s = PENDING_LEARN_SLOT.load(Ordering::Acquire);
+    (s < 6).then_some(s)
 }
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
@@ -37,9 +45,11 @@ const CAVE_YESNO_OFF: usize = CAVE_ROOT_OFF + CAVE_ROOT_SIZE;
 const CAVE_YESNO_SIZE: usize = 0x080;
 const CAVE_POKELIST_OFF: usize = CAVE_YESNO_OFF + CAVE_YESNO_SIZE;
 const CAVE_POKELIST_SIZE: usize = 0x0A0;
-const MAILBOX_OFF: usize = CAVE_POKELIST_OFF + CAVE_POKELIST_SIZE;
-const MAILBOX_SIZE: usize = 0x050;
-const TOTAL_CAVE_BYTES: usize = MAILBOX_OFF + MAILBOX_SIZE; // 0x430
+const CAVE_WAZASEL_OFF: usize = CAVE_POKELIST_OFF + CAVE_POKELIST_SIZE;
+const CAVE_WAZASEL_SIZE: usize = 0x080;
+const MAILBOX_OFF: usize = CAVE_WAZASEL_OFF + CAVE_WAZASEL_SIZE;
+const MAILBOX_SIZE: usize = 0x060;
+const TOTAL_CAVE_BYTES: usize = MAILBOX_OFF + MAILBOX_SIZE; // 0x4C0
 
 // Masked ARM32 instruction signatures `(word, mask)` inside `DllBattle.cro` `.text`:
 const BTL_WAIT_ACT_SIG: [(u32, u32); 10] = [
@@ -192,6 +202,18 @@ const BTL_SHIFT_POKELIST_CALL_SIG: [(u32, u32); 9] = [
     (0xE5D4_1265, 0xFFFF_FFFF),
 ];
 
+const BTL_POLL_WAZASEL_SIG: [(u32, u32); 9] = [
+    (0xE284_0F93, 0xFFFF_FFFF), // add   r0, r4, #588
+    (0xEB00_0000, 0xFF00_0000), // bl    PollWazaSelect_TickUI
+    (0xE5D5_0064, 0xFFFF_FFFF), // ldrb  r0, [r5, #0x64]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp   r0, #0          <-- hook (+0x0C)
+    (0x0A00_0000, 0xFF00_0000), // beq   <wait>          <-- resume (+0x10)
+    (0xE5D4_0265, 0xFFFF_FFFF), // ldrb  r0, [r4, #0x265]
+    (0xE350_0006, 0xFFFF_FFFF), // cmp   r0, #6
+    (0x379F_F100, 0xFFFF_FFFF), // ldrlo pc, [pc, r0, lsl #2]
+    (0xEA00_0000, 0xFF00_0000), // b     <default>
+];
+
 // Mailbox word offsets (bytes relative to `mailbox_addr`):
 const MB_HEARTBEAT: u32 = 0x00;
 const MB_CLIENT_PTR: u32 = 0x04;
@@ -210,6 +232,9 @@ const MB_POKELIST_OUT: u32 = 0x38;
 const MB_POKELIST_LR: u32 = 0x3C;
 const MB_POKELIST_CMD: u32 = 0x40;
 const MB_POKELIST_WORD: u32 = 0x44;
+const MB_WAZA_HB: u32 = 0x48;
+const MB_WAZA_UIMGR: u32 = 0x4C;
+const MB_WAZA_CMD: u32 = 0x50;
 
 const CMD_NONE: u32 = 0;
 const CMD_ACTION: u32 = 1;
@@ -220,6 +245,7 @@ const FLAG_SUB_ITEM: u32 = 1 << 3;
 
 const YESNO_REPLACED_WORD: u32 = 0xE1B0_6000; // movs r6, r0
 const POKELIST_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
+const WAZASEL_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
 
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
@@ -337,6 +363,8 @@ pub struct BattleHookSites {
     pub wait_end_pokelist_addr: Option<u32>,
     pub forced_switch_ret_addr: Option<u32>,
     pub shift_pokelist_ret_addr: Option<u32>,
+    pub wazasel_hook_addr: Option<u32>,
+    pub wazasel_resume_addr: Option<u32>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
 }
@@ -348,6 +376,10 @@ impl BattleHookSites {
 
     pub fn pokelist_cave_addr(&self) -> u32 {
         self.cave_addr.wrapping_add(CAVE_POKELIST_OFF as u32)
+    }
+
+    pub fn wazasel_cave_addr(&self) -> u32 {
+        self.cave_addr.wrapping_add(CAVE_WAZASEL_OFF as u32)
     }
 }
 
@@ -560,6 +592,22 @@ pub fn scan_dllbattle_hook_diag(
         find_masked_sig(cro_buf, code_rel, text_limit, &BTL_SHIFT_POKELIST_CALL_SIG)
             .map(|rel| cro_base.wrapping_add((rel + 0x08) as u32));
 
+    let (wazasel_hook_addr, wazasel_resume_addr) =
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_POLL_WAZASEL_SIG)
+            .and_then(|rel| {
+                let h = cro_base.wrapping_add((rel + 0x0C) as u32);
+                let r = h.wrapping_add(4);
+                let ws_cave = cave_addr.wrapping_add(CAVE_WAZASEL_OFF as u32);
+                if encode_arm_branch(h, ws_cave, false).is_some()
+                    && encode_arm_branch(ws_cave, r, false).is_some()
+                {
+                    Some((Some(h), Some(r)))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((None, None));
+
     Ok(BattleHookSites {
         hook_addr,
         resume_addr,
@@ -578,6 +626,8 @@ pub fn scan_dllbattle_hook_diag(
         wait_end_pokelist_addr,
         forced_switch_ret_addr,
         shift_pokelist_ret_addr,
+        wazasel_hook_addr,
+        wazasel_resume_addr,
         cave_addr,
         mailbox_addr,
     })
@@ -991,6 +1041,59 @@ pub fn build_pokelist_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     finalize_trampoline(base, CAVE_POKELIST_SIZE, insns, &labels, fixups)
 }
 
+/// Assembles the `PollWazaSelect` ARM32 trampoline placed at `sites.wazasel_cave_addr()`.
+pub fn build_wazasel_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
+    let resume_addr = sites.wazasel_resume_addr?;
+    let base = sites.wazasel_cave_addr();
+
+    const L_PASS: usize = 0;
+    const L_LIT_MAILBOX: usize = 1;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(24);
+    let mut labels = [0usize; 2];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(6);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+
+    fixups.push((insns.len(), FixupKind::LdrLiteral(1, L_LIT_MAILBOX)));
+    insns.push(0); // ldr r1, [pc, #lit_mb]
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASS); // bne L_PASS (native 3DS touch passthrough)
+    // wazasel_hb++ and capture ui_mgr (r4)
+    insns.push(0xE591_2048); // ldr r2, [r1, #0x48]
+    insns.push(0xE282_2001); // add r2, r2, #1
+    insns.push(0xE581_2048); // str r2, [r1, #0x48]
+    insns.push(0xE581_404C); // str r4, [r1, #0x4c]
+    // Check MB_WAZA_CMD ([r1, #0x50]): 1..=4 = forget slot 0..3, 5 = cancel (choice=4)
+    insns.push(0xE591_2050); // ldr r2, [r1, #0x50]
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE3A0_3000); // mov r3, #0
+    insns.push(0xE581_3050); // str r3, [r1, #0x50]
+    insns.push(0xE591_3018); // ldr r3, [r1, #0x18] (MB_ACK_SEQ)
+    insns.push(0xE283_3001); // add r3, r3, #1
+    insns.push(0xE581_3018); // str r3, [r1, #0x18]
+    insns.push(0xE242_2001); // sub r2, r2, #1
+    insns.push(0xE352_0004); // cmp r2, #4
+    insns.push(0x83A0_2004); // movhi r2, #4
+    insns.push(0xE5C4_2265); // strb r2, [r4, #0x265]
+    insns.push(0xE3A0_0001); // mov r0, #1
+    insns.push(0xE5C5_0064); // strb r0, [r5, #0x64]
+
+    labels[L_PASS] = insns.len();
+    insns.push(WAZASEL_REPLACED_WORD); // cmp r0, #0
+    fixups.push((insns.len(), FixupKind::AbsBranch(resume_addr, false)));
+    insns.push(0);
+
+    labels[L_LIT_MAILBOX] = insns.len();
+    insns.push(sites.mailbox_addr);
+
+    finalize_trampoline(base, CAVE_WAZASEL_SIZE, insns, &labels, fixups)
+}
+
 pub struct BattleHook {
     dllbattle_base: Option<u32>,
     sites: Option<BattleHookSites>,
@@ -1009,6 +1112,9 @@ pub struct BattleHook {
     last_pokelist_out_ptr: u32,
     last_pokelist_lr: u32,
     last_pokelist_is_forced: bool,
+    last_wazasel_hb: u32,
+    frames_since_wazasel_hb: u8,
+    last_wazasel_uimgr: u32,
     mega_used_in_battle: bool,
     last_move_was_multi_target: bool,
 }
@@ -1033,6 +1139,9 @@ impl Default for BattleHook {
             last_pokelist_out_ptr: 0,
             last_pokelist_lr: 0,
             last_pokelist_is_forced: false,
+            last_wazasel_hb: 0,
+            frames_since_wazasel_hb: 255,
+            last_wazasel_uimgr: 0,
             mega_used_in_battle: false,
             last_move_was_multi_target: false,
         }
@@ -1042,6 +1151,7 @@ impl Default for BattleHook {
 impl BattleHook {
     pub fn reset(&mut self) {
         PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
+        PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
         *self = Self::default();
     }
 
@@ -1069,9 +1179,11 @@ impl BattleHook {
         self.last_client_ptr = 0;
         self.last_pokelist_out_ptr = 0;
         self.last_pokelist_is_forced = false;
+        self.last_wazasel_uimgr = 0;
         self.frames_since_heartbeat = 255;
         self.frames_since_yesno_hb = 255;
         self.frames_since_pokelist_hb = 255;
+        self.frames_since_wazasel_hb = 255;
     }
 
     /// Maps `BtlPoke + 0x19` (`btl_poke_id`) to its owning `client_id`, matching `DllBattle.cro` (`0x740DC`):
@@ -1265,6 +1377,13 @@ impl BattleHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_pokelist_out_ptr)
     }
 
+    pub fn is_waza_forget_live(&self) -> bool {
+        self.installed
+            && self.sites.and_then(|s| s.wazasel_hook_addr).is_some()
+            && self.frames_since_wazasel_hb <= 24
+            && (0x0010_0000..0x4000_0000).contains(&self.last_wazasel_uimgr)
+    }
+
     /// Current live sub-prompt state exposed in `ui_state_bits` bits `16..=18`:
     /// `0=none, 1=Shift Yes/No, 2=Other Yes/No, 3=Forced Switch, 4=Shift Switch, 5=Voluntary PokeList, 6=Move Learn Yes/No, 7=Give Up Learn Yes/No`.
     pub fn prompt_state_code(&self) -> u8 {
@@ -1301,6 +1420,7 @@ impl BattleHook {
 
     fn clear_module(&mut self) {
         PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
+        PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
         self.dllbattle_base = None;
         self.sites = None;
         self.installed = false;
@@ -1317,6 +1437,9 @@ impl BattleHook {
         self.last_pokelist_out_ptr = 0;
         self.last_pokelist_lr = 0;
         self.last_pokelist_is_forced = false;
+        self.last_wazasel_hb = 0;
+        self.frames_since_wazasel_hb = 255;
+        self.last_wazasel_uimgr = 0;
         self.mega_used_in_battle = false;
     }
 
@@ -1520,6 +1643,19 @@ impl BattleHook {
             sites.pokelist_resume_addr = None;
         }
 
+        let wazasel_patch = sites.wazasel_hook_addr.and_then(|hook| {
+            if Self::read_u32(&mut system.memory, hook) != Some(WAZASEL_REPLACED_WORD) {
+                return None;
+            }
+            let words = build_wazasel_trampoline(&sites)?;
+            let branch = encode_arm_branch(hook, sites.wazasel_cave_addr(), false)?;
+            Some((hook, words, branch))
+        });
+        if wazasel_patch.is_none() {
+            sites.wazasel_hook_addr = None;
+            sites.wazasel_resume_addr = None;
+        }
+
         let mut ok = true;
         for (i, &w) in trampoline.iter().enumerate() {
             ok &= system
@@ -1544,6 +1680,15 @@ impl BattleHook {
             }
             ok &= system.memory.write32_privileged(hook, branch);
         }
+        if let Some((hook, ref words, branch)) = wazasel_patch {
+            let cave = sites.wazasel_cave_addr();
+            for (i, &w) in words.iter().enumerate() {
+                ok &= system
+                    .memory
+                    .write32_privileged(cave.wrapping_add((i * 4) as u32), w);
+            }
+            ok &= system.memory.write32_privileged(hook, branch);
+        }
         for i in 0..(MAILBOX_SIZE / 4) {
             ok &= system
                 .memory
@@ -1561,10 +1706,11 @@ impl BattleHook {
         self.installed = true;
         self.install_status = "installed";
         log::info!(
-            "PokeZPatcher: installed DllBattle hooks at root=0x{:08X}, yesno={:?}, pokelist={:?}, subitem={:?} (cave=0x{:08X}, mb=0x{:08X})",
+            "PokeZPatcher: installed DllBattle hooks at root=0x{:08X}, yesno={:?}, pokelist={:?}, wazasel={:?}, subitem={:?} (cave=0x{:08X}, mb=0x{:08X})",
             sites.hook_addr,
             sites.yesno_hook_addr,
             sites.pokelist_hook_addr,
+            sites.wazasel_hook_addr,
             sites.bag_sub_item_addr,
             sites.cave_addr,
             sites.mailbox_addr
@@ -1611,6 +1757,7 @@ impl BattleHook {
             self.frames_since_yesno_hb = 0;
             self.last_yesno_lr = rd(MB_YESNO_LR);
             self.frames_since_pokelist_hb = 255;
+            self.frames_since_wazasel_hb = 255;
             self.last_pokelist_is_forced = false;
         } else {
             self.frames_since_yesno_hb = self.frames_since_yesno_hb.saturating_add(1);
@@ -1621,6 +1768,7 @@ impl BattleHook {
             self.last_pokelist_hb = pl_hb;
             self.frames_since_pokelist_hb = 0;
             self.frames_since_yesno_hb = 255;
+            self.frames_since_wazasel_hb = 255;
             self.last_pokelist_out_ptr = rd(MB_POKELIST_OUT);
             self.last_pokelist_lr = rd(MB_POKELIST_LR);
             let cand_client = self.last_pokelist_out_ptr.wrapping_sub(0x24C);
@@ -1637,20 +1785,49 @@ impl BattleHook {
             }
         }
 
+        let ws_hb = rd(MB_WAZA_HB);
+        if ws_hb != self.last_wazasel_hb {
+            self.last_wazasel_hb = ws_hb;
+            self.frames_since_wazasel_hb = 0;
+            self.last_wazasel_uimgr = rd(MB_WAZA_UIMGR);
+            self.frames_since_yesno_hb = 255;
+            self.frames_since_pokelist_hb = 255;
+        } else {
+            self.frames_since_wazasel_hb = self.frames_since_wazasel_hb.saturating_add(1);
+        }
+
         let is_learn_yn = self.is_yesno_live()
             && (Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr
                 || Some(self.last_yesno_lr) == sites.giveup_yesno_ret_addr);
-        let live_learn_mv = if is_learn_yn {
-            sites
+        let (live_learn_mv, live_learn_slot) = if self.is_waza_forget_live() {
+            let mv = Self::read_u16(mem, self.last_wazasel_uimgr.wrapping_add(0x27C))
+                .filter(|&m| m > 0 && m <= 621)
+                .or_else(|| {
+                    sites
+                        .learn_rec_lit_addr
+                        .and_then(|lit| Self::read_u32(mem, lit))
+                        .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
+                        .filter(|&m| m > 0 && m <= 621)
+                })
+                .unwrap_or(0);
+            let slot = Self::read_u32(mem, self.last_wazasel_uimgr.wrapping_add(0x278))
+                .and_then(|bpp| Self::read_u8(mem, bpp.wrapping_add(0x19)))
+                .filter(|&s| s < 6)
+                .unwrap_or(0xFF);
+            (mv, slot)
+        } else if is_learn_yn {
+            let mv = sites
                 .learn_rec_lit_addr
                 .and_then(|lit| Self::read_u32(mem, lit))
                 .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
                 .filter(|&mv| mv <= 621)
-                .unwrap_or(0)
+                .unwrap_or(0);
+            (mv, 0xFF)
         } else {
-            0
+            (0, 0xFF)
         };
         PENDING_LEARN_MOVE_ID.store(live_learn_mv, Ordering::Release);
+        PENDING_LEARN_SLOT.store(live_learn_slot, Ordering::Release);
 
         if ack_seq != self.last_ack_seq {
             self.last_ack_seq = ack_seq;
@@ -2019,6 +2196,45 @@ impl BattleHook {
         }
     }
 
+    pub fn try_waza_forget(&mut self, mem: &mut Memory, forget_slot: Option<u8>) -> DirectResult {
+        let cmd = match forget_slot {
+            Some(s) if s < 4 => (s as u32) + 1,
+            Some(_) => {
+                self.last_fallback_reason = "slot-oob";
+                return DirectResult::Fallback;
+            }
+            None => 5,
+        };
+        if !self.is_waza_forget_live() {
+            self.last_fallback_reason = "waza-idle";
+            return DirectResult::Fallback;
+        }
+        let Some(sites) = self.sites else {
+            self.last_fallback_reason = "no-cro";
+            return DirectResult::Fallback;
+        };
+        if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
+            self.last_fallback_reason = "mb-read";
+            return DirectResult::Fallback;
+        }
+        let mut cmd_b = [0u8; 4];
+        mem.read_bytes(sites.mailbox_addr + MB_WAZA_CMD, &mut cmd_b);
+        if u32::from_le_bytes(cmd_b) != 0 {
+            self.last_fallback_reason = "cmd-busy";
+            return DirectResult::Fallback;
+        }
+        if mem.write32_privileged(sites.mailbox_addr + MB_WAZA_CMD, cmd) {
+            self.frames_since_wazasel_hb = 255;
+            match forget_slot {
+                Some(s) => DirectResult::HandledMsg(format!("[HOOK] Forget Move Slot #{}", s + 1)),
+                None => DirectResult::Handled(Some("[HOOK] Cancel Move Learn")),
+            }
+        } else {
+            self.last_fallback_reason = "mb-write";
+            DirectResult::Fallback
+        }
+    }
+
     pub fn try_battle_switch(&mut self, mem: &mut Memory, target_orig_slot: u8) -> DirectResult {
         if target_orig_slot >= 6 {
             self.last_fallback_reason = "slot-oob";
@@ -2147,6 +2363,7 @@ mod tests {
         wait_end_pokelist: u32,
         forced_switch_ret: u32,
         shift_pokelist_ret: u32,
+        wazasel_hook: u32,
     }
 
     fn write_sig(buf: &mut [u8], off: usize, sig: &[(u32, u32)]) {
@@ -2182,6 +2399,7 @@ mod tests {
         let wait_end_pl_off = code_rel + 0x0439C0;
         let forced_sw_off = code_rel + 0x06F334;
         let shift_pl_off = code_rel + 0x00E2D4;
+        let wazasel_sig_off = code_rel + 0x0A30B0;
 
         if with_sigs {
             write_u32_le(&mut buf, hook_off - 0x18, 0xE594_00C8);
@@ -2211,6 +2429,7 @@ mod tests {
             write_sig(&mut buf, wait_end_pl_off, &BTL_WAIT_END_POKELIST_SIG);
             write_sig(&mut buf, forced_sw_off, &BTL_FORCED_SWITCH_CALL_SIG);
             write_sig(&mut buf, shift_pl_off, &BTL_SHIFT_POKELIST_CALL_SIG);
+            write_sig(&mut buf, wazasel_sig_off, &BTL_POLL_WAZASEL_SIG);
         }
 
         SyntheticCroInfo {
@@ -2229,6 +2448,7 @@ mod tests {
             wait_end_pokelist: base + wait_end_pl_off as u32,
             forced_switch_ret: base + (forced_sw_off + 0x08) as u32,
             shift_pokelist_ret: base + (shift_pl_off + 0x08) as u32,
+            wazasel_hook: base + (wazasel_sig_off + 0x0C) as u32,
         }
     }
 
@@ -2280,6 +2500,8 @@ mod tests {
         assert_eq!(sites.wait_end_pokelist_addr, Some(info.wait_end_pokelist));
         assert_eq!(sites.forced_switch_ret_addr, Some(info.forced_switch_ret));
         assert_eq!(sites.shift_pokelist_ret_addr, Some(info.shift_pokelist_ret));
+        assert_eq!(sites.wazasel_hook_addr, Some(info.wazasel_hook));
+        assert_eq!(sites.wazasel_resume_addr, Some(info.wazasel_hook + 4));
         assert_eq!(sites.cave_addr, base + 0x000C_D380);
         assert_eq!(sites.mailbox_addr, base + 0x000C_D380 + MAILBOX_OFF as u32);
 
@@ -2343,6 +2565,19 @@ mod tests {
             .map(|(i, &w)| decode_arm_branch_target(sites.pokelist_cave_addr() + (i as u32) * 4, w))
             .collect();
         assert_eq!(pl_bls, vec![info.wait_end_pokelist]);
+
+        let ws = build_wazasel_trampoline(&sites).expect("wazasel trampoline builds cleanly");
+        assert!(ws.len() * 4 <= CAVE_WAZASEL_SIZE);
+        assert!(!contains_armv7_only(&ws));
+        assert_eq!(ws[ws.len() - 3], WAZASEL_REPLACED_WORD);
+        assert_eq!(ws[ws.len() - 1], sites.mailbox_addr);
+        assert_eq!(
+            decode_arm_branch_target(
+                sites.wazasel_cave_addr() + ((ws.len() - 2) as u32) * 4,
+                ws[ws.len() - 2]
+            ),
+            sites.wazasel_resume_addr.unwrap()
+        );
     }
 
     #[test]
@@ -2547,6 +2782,41 @@ mod tests {
             BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_POKELIST_WORD),
             Some(1u32 << 24)
         );
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
+
+        // 6. PollWazaSelect (Move Forget) heartbeat, Exp. Share bench learner slot, and forget/cancel dispatch
+        let ui_mgr = 0x08E0_8000u32;
+        let bench_bpp = 0x08E0_9000u32;
+        mem.write_bytes(bench_bpp + 0x19, &[3]); // benched slot 3 learning a move via Exp. Share
+        mem.write32_privileged(ui_mgr + 0x278, bench_bpp);
+        mem.write32_privileged(ui_mgr + 0x27C, 122); // Lick (122)
+        mem.write32_privileged(sites.mailbox_addr + MB_WAZA_HB, 1);
+        mem.write32_privileged(sites.mailbox_addr + MB_WAZA_UIMGR, ui_mgr);
+        hook.sync_after_frame(&mut mem);
+        assert!(hook.is_waza_forget_live());
+        assert!(!hook.is_yesno_live());
+        assert!(!hook.is_pokelist_live());
+        assert_eq!(pending_learn_move_id(), 122);
+        assert_eq!(pending_learn_slot(), Some(3));
+
+        assert_eq!(hook.try_waza_forget(&mut mem, Some(4)), DirectResult::Fallback);
+        assert!(matches!(hook.try_waza_forget(&mut mem, Some(2)), DirectResult::HandledMsg(_)));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_WAZA_CMD),
+            Some(3)
+        );
+        assert!(!hook.is_waza_forget_live());
+
+        // Cancel Move Learn writes cmd=5 (WaitWazaSelect out_slot = 4)
+        mem.write32_privileged(sites.mailbox_addr + MB_WAZA_CMD, 0);
+        mem.write32_privileged(sites.mailbox_addr + MB_WAZA_HB, 2);
+        hook.sync_after_frame(&mut mem);
+        assert!(hook.is_waza_forget_live());
+        assert!(matches!(hook.try_waza_forget(&mut mem, None), DirectResult::Handled(_)));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_WAZA_CMD),
+            Some(5)
+        );
     }
 
     #[test]
@@ -2663,6 +2933,8 @@ mod tests {
             wait_end_pokelist_addr: Some(0x0800_6000),
             forced_switch_ret_addr: Some(0x0800_7000),
             shift_pokelist_ret_addr: Some(0x0800_8000),
+            wazasel_hook_addr: None,
+            wazasel_resume_addr: None,
             cave_addr: 0x08E0_6A00,
             mailbox_addr: mb,
         };
@@ -2773,11 +3045,18 @@ mod tests {
         write_u32_le(&mut mapped, 0xB0, base.wrapping_add(s0_off));
         write_u32_le(&mut mapped, 0xB4, s0_sz);
         let sites = scan_dllbattle_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
-            .expect("real DllBattle.cro must scan cleanly with 0x430 cave");
+            .expect("real DllBattle.cro must scan cleanly with 0x4C0 cave");
         let root = build_battle_trampoline(&sites).expect("real DllBattle root trampoline");
         assert!(root.len() * 4 <= CAVE_ROOT_SIZE);
         assert!(!contains_armv7_only(&root));
         assert!(build_yesno_trampoline(&sites).is_some());
         assert!(build_pokelist_trampoline(&sites).is_some());
+        let ws = build_wazasel_trampoline(&sites).expect("real DllBattle wazasel trampoline");
+        assert!(ws.len() * 4 <= CAVE_WAZASEL_SIZE);
+        assert!(!contains_armv7_only(&ws));
+        assert_eq!(
+            sites.wazasel_hook_addr,
+            Some(base.wrapping_add(s0_off).wrapping_add(0x000A_30BC))
+        );
     }
 }
