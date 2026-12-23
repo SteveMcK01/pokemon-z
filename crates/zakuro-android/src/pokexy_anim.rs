@@ -903,6 +903,11 @@ pub struct PokemonAnimator {
     cheer_clip: Option<ResolvedMotion>,
     pub clip_count: usize,
     has_sm_walk: bool,
+    idle_airborne: bool,
+    walk_airborne: bool,
+    run_airborne: bool,
+    walk_min_y: f32,
+    run_min_y: f32,
     sm_pm_id: u16,
     sm_walk_tracks: usize,
     sm_walk_frames: u32,
@@ -1073,10 +1078,12 @@ impl PokemonAnimator {
         cheer_clip: Option<ResolvedMotion>,
         clip_count: usize,
         sm_pm_id: u16,
+        has_sm_idle: bool,
     ) -> Option<Self> {
         let mut bone_metas = Vec::with_capacity(skinned.bones.len());
         let mut rest_eulers = Vec::with_capacity(skinned.bones.len());
         let mut rest_poses = Vec::with_capacity(skinned.bones.len());
+        let mut wing_sides = Vec::with_capacity(skinned.bones.len());
         for b in &skinned.bones {
             let pose = BonePose {
                 trans: b.translation,
@@ -1089,6 +1096,7 @@ impl PokemonAnimator {
                 rest_euler: b.rotation,
                 inv_bind: b.inv_bind,
             });
+            wing_sides.push(wing_bone_side(&b.name));
             rest_eulers.push(b.rotation);
             rest_poses.push(pose);
         }
@@ -1231,6 +1239,11 @@ impl PokemonAnimator {
             cheer_clip,
             clip_count,
             has_sm_walk,
+            idle_airborne: false,
+            walk_airborne: false,
+            run_airborne: false,
+            walk_min_y: 0.0,
+            run_min_y: 0.0,
             sm_pm_id,
             sm_walk_tracks,
             sm_walk_frames,
@@ -1255,10 +1268,45 @@ impl PokemonAnimator {
         };
 
         anim.skin_current_pose();
-        let (min_y, max_y, max_r) = compute_bounds(&anim.working_model.submeshes);
+        let (min_y, max_y, max_r, frame0_x_span) =
+            compute_bounds_with_x_span(&anim.working_model.submeshes);
         anim.working_model.min_y = min_y;
         anim.working_model.height = (max_y - min_y).max(0.01);
         anim.working_model.max_radius = max_r.max(0.01);
+
+        let idle_taken = anim.idle_clip.take();
+        let (idle_airborne, _, idle_x_span) = if let Some(ref ic) = idle_taken {
+            anim.profile_clip_airborne(ic, &wing_sides, has_sm_idle, None)
+        } else {
+            (anim.working_model.min_y > 1.0, anim.working_model.min_y, frame0_x_span)
+        };
+        anim.idle_clip = idle_taken;
+
+        let walk_taken = anim.sm_walk_clip.take();
+        let (walk_airborne, walk_min_y) = if let Some(ref wc) = walk_taken {
+            let (ab, my, _) = anim.profile_clip_airborne(wc, &wing_sides, true, Some(idle_x_span));
+            (ab, my)
+        } else {
+            (idle_airborne, anim.working_model.min_y)
+        };
+        anim.sm_walk_clip = walk_taken;
+
+        let run_taken = anim.sm_run_clip.take();
+        let (run_airborne, run_min_y) = if let Some(ref rc) = run_taken {
+            let (ab, my, _) = anim.profile_clip_airborne(rc, &wing_sides, true, Some(idle_x_span));
+            (ab, my)
+        } else {
+            (walk_airborne, walk_min_y)
+        };
+        anim.sm_run_clip = run_taken;
+
+        anim.idle_airborne = idle_airborne;
+        anim.walk_airborne = walk_airborne;
+        anim.run_airborne = run_airborne;
+        anim.walk_min_y = walk_min_y;
+        anim.run_min_y = run_min_y;
+
+        anim.skin_current_pose();
         anim.last_snapshot = Arc::new(anim.working_model.clone());
 
         Some(anim)
@@ -1311,6 +1359,7 @@ impl PokemonAnimator {
         } else {
             0
         };
+        let has_sm_idle = sm_idle_clip.is_some();
         let idle_clip = sm_idle_clip.or_else(|| {
             idle_raw
                 .filter(|_| has_bones)
@@ -1339,6 +1388,7 @@ impl PokemonAnimator {
             cheer_clip,
             clip_count,
             sm_pm_id,
+            has_sm_idle,
         )
     }
 
@@ -1359,6 +1409,117 @@ impl PokemonAnimator {
 
     pub fn has_sm_walk_clips(&self) -> bool {
         self.has_sm_walk
+    }
+
+    pub fn is_idle_airborne(&self) -> bool {
+        self.idle_airborne
+    }
+
+    pub fn is_walk_airborne(&self) -> bool {
+        self.walk_airborne
+    }
+
+    pub fn is_run_airborne(&self) -> bool {
+        self.run_airborne
+    }
+
+    /// Computes `(airborne_blend, anim_extra_lift)` dynamically across the current Idle / Walk / Run blend
+    /// so flightless species stay planted while flight-capable birds lift off whenever their active clip flies.
+    pub fn airborne_hover_state(&self, is_flying: bool, species: u16, scale: f32) -> (f32, f32) {
+        if !is_flying || crate::pokexy_models::is_flightless_flying_species(species) {
+            return (0.0, 0.0);
+        }
+        let w_walk = if self.sm_walk_clip.is_some() {
+            self.walk_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let w_run = if self.sm_run_clip.is_some() {
+            self.run_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let run_w = w_run;
+        let walk_w = w_walk * (1.0 - run_w);
+        let idle_w = (1.0 - w_walk) * (1.0 - run_w);
+        let blend = idle_w * (self.idle_airborne as u8 as f32)
+            + walk_w * (self.walk_airborne as u8 as f32)
+            + run_w * (self.run_airborne as u8 as f32);
+        let blended_min_y =
+            idle_w * self.working_model.min_y + walk_w * self.walk_min_y + run_w * self.run_min_y;
+        let anim_extra_lift = (blended_min_y - self.working_model.min_y).max(0.0) * scale;
+        (blend.clamp(0.0, 1.0), anim_extra_lift)
+    }
+
+    fn profile_clip_airborne(
+        &mut self,
+        clip: &ResolvedMotion,
+        wing_sides: &[Option<u8>],
+        is_sm_clip: bool,
+        idle_x_span: Option<f32>,
+    ) -> (bool, f32, f32) {
+        let mut min_y_lowest = f32::INFINITY;
+        let mut min_y_sum = 0.0f32;
+        let mut x_span_sum = 0.0f32;
+        let mut wing_samples: Vec<(u8, Vec<[f32; 4]>)> = wing_sides
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, s)| s.map(|side| (bi, side)))
+            .map(|(_, side)| (side, Vec::with_capacity(4)))
+            .collect();
+        let wing_bone_indices: Vec<usize> = wing_sides
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, s)| s.map(|_| bi))
+            .collect();
+
+        for k in 0..4 {
+            let f = clip.frames_count * (k as f32) * 0.25;
+            self.blend_poses.copy_from_slice(&self.rest_poses);
+            clip.apply_at(f, &self.rest_eulers, &self.rest_poses, &mut self.blend_poses);
+            for (slot, &bi) in wing_bone_indices.iter().enumerate() {
+                wing_samples[slot].1.push(self.blend_poses[bi].rot);
+            }
+            self.skin_from_blend_poses(Some(&clip.world_space_flags));
+            let (my, _, _, xs) = compute_bounds_with_x_span(&self.working_model.submeshes);
+            min_y_lowest = min_y_lowest.min(my);
+            min_y_sum += my;
+            x_span_sum += xs;
+        }
+
+        if !min_y_lowest.is_finite() {
+            min_y_lowest = 0.0;
+        }
+        let min_y_mean = min_y_sum * 0.25;
+        let mean_x_span = x_span_sum * 0.25;
+
+        let mut max_l_rot = 0.0f32;
+        let mut max_r_rot = 0.0f32;
+        for (side, rots) in &wing_samples {
+            for i in 0..rots.len() {
+                for j in (i + 1)..rots.len() {
+                    let dot = (rots[i][0] * rots[j][0]
+                        + rots[i][1] * rots[j][1]
+                        + rots[i][2] * rots[j][2]
+                        + rots[i][3] * rots[j][3])
+                        .abs()
+                        .clamp(0.0, 1.0);
+                    let ang = 2.0 * dot.acos();
+                    if *side == 0 {
+                        max_l_rot = max_l_rot.max(ang);
+                    } else {
+                        max_r_rot = max_r_rot.max(ang);
+                    }
+                }
+            }
+        }
+
+        let elevated = min_y_lowest > 0.8 && min_y_mean > 1.0;
+        let sym_wing_flap = is_sm_clip && max_l_rot >= 0.55 && max_r_rot >= 0.55;
+        let wings_spread =
+            is_sm_clip && idle_x_span.is_some_and(|ix| ix > 1.0 && mean_x_span >= ix * 1.35);
+        let airborne = elevated || sym_wing_flap || wings_spread;
+        (airborne, min_y_lowest, mean_x_span)
     }
 
     pub fn sm_diag_tag(&self) -> Option<String> {
@@ -1723,6 +1884,7 @@ impl NativeGrassAnimator {
             None,
             1,
             0,
+            false,
         )?;
 
         let span_xz = (anim.working_model.max_radius * 2.0).max(1.0);
@@ -2127,7 +2289,24 @@ impl NativeGrassAnimator {
     }
 }
 
-fn compute_bounds(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32) {
+fn wing_bone_side(name: &str) -> Option<u8> {
+    let nl = name.to_ascii_lowercase();
+    let is_wing = ["wing", "arm", "hand", "feather", "shld", "shoulder", "hane", "fin"]
+        .iter()
+        .any(|kw| nl.contains(kw));
+    if !is_wing {
+        return None;
+    }
+    if nl.starts_with('l') || nl.ends_with('l') {
+        Some(0)
+    } else if nl.starts_with('r') || nl.ends_with('r') {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn compute_bounds_with_x_span(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32, f32) {
     let mut raw_min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -2149,7 +2328,7 @@ fn compute_bounds(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32) {
         }
     }
     if !raw_min_y.is_finite() || !max_y.is_finite() || ref_ys.is_empty() {
-        return (0.0, 1.0, 1.0);
+        return (0.0, 1.0, 1.0, 0.0);
     }
     let min_y = if ref_ys.len() >= 32 {
         ref_ys.sort_by(|a, b| a.total_cmp(b));
@@ -2162,8 +2341,9 @@ fn compute_bounds(submeshes: &[Scene3DSubMesh]) -> (f32, f32, f32) {
     } else {
         raw_min_y
     };
-    let half_span = 0.5 * (max_x - min_x).max(max_z - min_z).max(0.0);
-    (min_y, max_y, half_span.max(0.01))
+    let x_span = (max_x - min_x).max(0.0);
+    let half_span = 0.5 * x_span.max(max_z - min_z).max(0.0);
+    (min_y, max_y, half_span.max(0.01), x_span)
 }
 
 #[cfg(test)]
@@ -2733,5 +2913,212 @@ mod tests {
         let f0 = anim.rest_snapshot();
         assert!((f0.submeshes[0].positions[0][1] - 5.0).abs() < 1e-4);
         assert!((f0.submeshes[0].positions[0][2] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn airborne_hover_state_detects_sm_wing_flap_and_elevated_clips_for_pidgey_only() {
+        let mk_bone = |name: &str, parent: i16| BchBone {
+            name: name.to_owned(),
+            flags: 0,
+            parent,
+            scale: [1.0, 1.0, 1.0],
+            rotation: [0.0; 3],
+            translation: [0.0; 3],
+            inv_bind: identity_3x4(),
+        };
+        let bones = vec![
+            mk_bone("Origin", -1),
+            mk_bone("LArm", 0),
+            mk_bone("RArm", 0),
+        ];
+        let skinned = ExtractedBchSkinnedModel {
+            bones,
+            meshes: vec![ExtractedSkinnedMesh {
+                material_tex_name: String::new(),
+                bind_positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                bind_normals: vec![[0.0, 1.0, 0.0]; 3],
+                uvs: vec![[0.0, 0.0]; 3],
+                bone_indices: vec![[0, 1, 2, 0]; 3],
+                bone_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                weight_elements: 1,
+                submeshes: vec![ExtractedSkinnedSubMesh {
+                    skinning: 2,
+                    bone_palette: vec![0, 1, 2],
+                    indices: vec![0, 1, 2],
+                }],
+                wrap_s: 2,
+                wrap_t: 2,
+                alpha_blend: false,
+                alpha_mask_tex_name: String::new(),
+                alpha_mask_uvs: Vec::new(),
+                alpha_mask_wrap_s: 2,
+                alpha_mask_wrap_t: 2,
+            }],
+        };
+
+        // Case A: Grounded SM idle + SM walk clip with symmetric LArm/RArm wing flapping
+        let grounded_idle = Gfl2Motion {
+            frames_count: 10,
+            bones: vec![
+                Gfl2BoneTrack {
+                    name: "Origin".to_owned(),
+                    is_axis_angle: true,
+                    channels: [None, None, None, None, None, None, None, None, None],
+                },
+                Gfl2BoneTrack {
+                    name: "LArm".to_owned(),
+                    is_axis_angle: true,
+                    channels: [None, None, None, None, None, None, None, None, None],
+                },
+            ],
+        };
+        let wing_flap_curve = || MotCurve::Linear(vec![(0.0, 0.0), (5.0, 0.8), (10.0, 0.0)]);
+        let flapping_walk = Gfl2Motion {
+            frames_count: 10,
+            bones: vec![
+                Gfl2BoneTrack {
+                    name: "LArm".to_owned(),
+                    is_axis_angle: true,
+                    channels: [
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(wing_flap_curve()),
+                        None,
+                        None,
+                        None,
+                    ],
+                },
+                Gfl2BoneTrack {
+                    name: "RArm".to_owned(),
+                    is_axis_angle: true,
+                    channels: [
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(wing_flap_curve()),
+                        None,
+                        None,
+                        None,
+                    ],
+                },
+            ],
+        };
+        let sm_flap = SmMotionSet {
+            matched_pm_id: 16,
+            idle: Some(grounded_idle.clone()),
+            walk: Some(flapping_walk),
+            run: None,
+        };
+        let mut anim_flap =
+            PokemonAnimator::build(&skinned, &[None], &[false], &[None], None, None, Some(&sm_flap))
+                .expect("animator");
+        assert!(!anim_flap.is_idle_airborne());
+        assert!(anim_flap.is_walk_airborne());
+        assert_eq!(anim_flap.airborne_hover_state(true, 16, 1.0), (0.0, 0.0));
+        for _ in 0..20 {
+            anim_flap.step(true, 0.6);
+        }
+        let (blend_pidgey, _) = anim_flap.airborne_hover_state(true, 16, 1.0);
+        assert!(blend_pidgey > 0.85, "Pidgey should become airborne while wing-flapping, got {blend_pidgey}");
+        assert_eq!(anim_flap.airborne_hover_state(true, 83, 1.0), (0.0, 0.0));
+
+        // Case B: Elevated SM idle clip -> Pidgey hovers even at idle
+        let elevated_idle = Gfl2Motion {
+            frames_count: 10,
+            bones: vec![
+                Gfl2BoneTrack {
+                    name: "Origin".to_owned(),
+                    is_axis_angle: true,
+                    channels: [
+                        None,
+                        Some(MotCurve::Const(5.0)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                },
+                Gfl2BoneTrack {
+                    name: "LArm".to_owned(),
+                    is_axis_angle: true,
+                    channels: [None, None, None, None, None, None, None, None, None],
+                },
+            ],
+        };
+        let sm_elev_idle = SmMotionSet {
+            matched_pm_id: 16,
+            idle: Some(elevated_idle),
+            walk: Some(grounded_idle.clone()),
+            run: None,
+        };
+        let anim_elev_idle = PokemonAnimator::build(
+            &skinned,
+            &[None],
+            &[false],
+            &[None],
+            None,
+            None,
+            Some(&sm_elev_idle),
+        )
+        .expect("animator");
+        assert!(anim_elev_idle.is_idle_airborne());
+        let (idle_blend, _) = anim_elev_idle.airborne_hover_state(true, 16, 1.0);
+        assert!((idle_blend - 1.0).abs() < 1e-4);
+
+        // Case C: Grounded SM idle + elevated SM walk clip (walk_min_y = 20.0) -> extra_lift > 0
+        let lifted_walk = Gfl2Motion {
+            frames_count: 10,
+            bones: vec![
+                Gfl2BoneTrack {
+                    name: "Origin".to_owned(),
+                    is_axis_angle: true,
+                    channels: [
+                        None,
+                        Some(MotCurve::Const(20.0)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                },
+                Gfl2BoneTrack {
+                    name: "LArm".to_owned(),
+                    is_axis_angle: true,
+                    channels: [None, None, None, None, None, None, None, None, None],
+                },
+            ],
+        };
+        let sm_lifted_walk = SmMotionSet {
+            matched_pm_id: 16,
+            idle: Some(grounded_idle),
+            walk: Some(lifted_walk),
+            run: None,
+        };
+        let mut anim_lifted = PokemonAnimator::build(
+            &skinned,
+            &[None],
+            &[false],
+            &[None],
+            None,
+            None,
+            Some(&sm_lifted_walk),
+        )
+        .expect("animator");
+        for _ in 0..20 {
+            anim_lifted.step(true, 0.6);
+        }
+        let (lift_blend, extra_lift) = anim_lifted.airborne_hover_state(true, 16, 1.0);
+        assert!(lift_blend > 0.5 && extra_lift > 10.0, "got blend={lift_blend}, extra_lift={extra_lift}");
     }
 }

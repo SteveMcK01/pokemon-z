@@ -179,6 +179,29 @@ impl ZoneMapSnapshot {
             center_y
         }
     }
+
+    /// Returns `true` only for indoor/dungeon snapshots (`is_indoor || map_matrix > 7`) that contain
+    /// zero explicit wild-habitat tiles (`3..=7 | 14`) anywhere in their loaded grid, so outdoor
+    /// overworld routes (like Route 22 dirt paths) never fall back to spawning on generic `tile == 1`.
+    pub fn allows_cave_floor_wilds(&self) -> bool {
+        if !self.is_indoor && self.map_matrix <= 7 {
+            return false;
+        }
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        for pair in self.tiles_hex.as_bytes().chunks_exact(2) {
+            if let (Some(h), Some(l)) = (nibble(pair[0]), nibble(pair[1])) {
+                if matches!((h << 4) | l, 3..=7 | 14) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 pub fn with_live_zone_map<R>(f: impl FnOnce(&ZoneMapSnapshot) -> R) -> Option<R> {
@@ -4217,5 +4240,47 @@ mod tests {
             }
         }
         assert!(found_cutout, "expected alpha-cutout grass texture from a/0/1/3");
+    }
+
+    #[test]
+    fn allows_cave_floor_wilds_blocks_outdoor_routes_and_keeps_true_caves() {
+        let mk = |is_indoor: bool, map_matrix: u16, tiles: &[u8]| ZoneMapSnapshot {
+            zone_id: 285,
+            name: String::new(),
+            is_indoor,
+            map_matrix,
+            origin_x: 0,
+            origin_y: 0,
+            width: tiles.len() as u16,
+            height: 1,
+            tiles_hex: tiles.iter().map(|t| format!("{t:02X}")).collect(),
+            render_seq: 1,
+            warps: Vec::new(),
+            trainers: Vec::new(),
+            items: Vec::new(),
+            npcs: Vec::new(),
+            tile_y: Vec::new(),
+        };
+
+        assert!(!mk(false, 1, &[1, 1, 1, 1]).allows_cave_floor_wilds());
+        assert!(mk(false, 70, &[1, 1, 0, 1]).allows_cave_floor_wilds());
+        assert!(!mk(true, 76, &[1, 14, 1, 1]).allows_cave_floor_wilds());
+        assert!(mk(true, 76, &[1, 1, 1, 1]).allows_cave_floor_wilds());
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if std::path::Path::new(rom_path).exists() {
+            let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+            let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+            let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+            let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+            // Route 22 entrance chunk (12, 14) -> tile (500, 580) has zero local grass
+            let r22 = extract_zone_map_from_garcs_centered(285, enc, mm, gr, &[], Some((500.0, 580.0)))
+                .expect("extract Route 22");
+            assert!(!r22.allows_cave_floor_wilds(), "Route 22 must never allow cave-floor fallback");
+            // Glittering Cave (zone 303, matrix 70) -> cave without 0x24 floor tags
+            let cave = extract_zone_map_from_garcs_centered(303, enc, mm, gr, &[], None)
+                .expect("extract Glittering Cave");
+            assert!(cave.allows_cave_floor_wilds(), "Glittering Cave must allow cave-floor fallback");
+        }
     }
 }

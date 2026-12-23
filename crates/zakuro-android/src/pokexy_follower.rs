@@ -289,11 +289,21 @@ impl FollowerController {
         } else {
             self.walk_phase.sin().abs() * 0.65 * self.walk_bob_blend
         };
-        let is_airborne =
-            crate::pokexy_dex::species_is_flying(species) && !(has_sm_walk && model.min_y <= 1.5);
-        let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset(
-            is_airborne,
-            species,
+        let is_fly = crate::pokexy_dex::species_is_flying(species);
+        let (airborne_blend, anim_extra_lift) = self.active_animator.as_ref().map_or_else(
+            || {
+                let b = if is_fly && !crate::pokexy_models::is_grounded_flying_species(species) {
+                    1.0
+                } else {
+                    0.0
+                };
+                (b, 0.0)
+            },
+            |a| a.airborne_hover_state(is_fly, species, scale),
+        );
+        let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset_blended(
+            airborne_blend,
+            anim_extra_lift,
             false,
             self.walk_phase,
         );

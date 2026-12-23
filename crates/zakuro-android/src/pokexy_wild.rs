@@ -85,7 +85,8 @@ pub fn tile_to_methods(tile: u8) -> &'static [&'static str] {
         5 => &["Yellow Flowers", "Grass"],
         6 => &["Purple Flowers", "Grass"],
         7 => &["Red Flowers", "Grass"],
-        14 | 15 => &["Rough Terrain", "Grass"],
+        14 => &["Rough Terrain", "Grass"],
+        15 => &["Rough Terrain"],
         8 => &["Surf"],
         _ => &[],
     }
@@ -247,6 +248,9 @@ pub(crate) trait WildDataProvider {
         None
     }
     fn has_map_data(&self) -> bool;
+    fn allows_cave_floor_spawns(&self) -> bool {
+        false
+    }
     fn species_is_flying(&self, species: u16) -> bool;
     fn species_height_cm(&self, _species: u16) -> u16 {
         0
@@ -274,6 +278,10 @@ impl WildDataProvider for LiveWildProvider<'_> {
 
     fn has_map_data(&self) -> bool {
         pokexy_map::with_live_zone_map(|_| ()).is_some()
+    }
+
+    fn allows_cave_floor_spawns(&self) -> bool {
+        pokexy_map::with_live_zone_map(|m| m.allows_cave_floor_wilds()).unwrap_or(false)
     }
 
     fn species_is_flying(&self, species: u16) -> bool {
@@ -975,15 +983,17 @@ impl WildOverworldController {
 
         // Detect nearby habitat footprint (cached per player tile) so effective spawn cap scales
         // smoothly with available grass/flower/water/terrain space.
+        let cave_fallback_ok = provider.allows_cave_floor_spawns();
         if has_map {
             let scan_key = (ptx, pty, pose.zone_id);
             if self.last_scan_tile != Some(scan_key) {
                 let mut has_explicit = false;
                 let mut explicit_matching_tiles = 0usize;
                 let mut cave_floor_tiles = 0usize;
-                let cave_has_slot = slots
-                    .iter()
-                    .any(|s| s.method == "Grass" || s.method == "Rough Terrain");
+                let cave_has_slot = cave_fallback_ok
+                    && slots
+                        .iter()
+                        .any(|s| s.method == "Grass" || s.method == "Rough Terrain");
 
                 for dy in -10..=10 {
                     for dx in -10..=10 {
@@ -994,7 +1004,7 @@ impl WildOverworldController {
                             if slots.iter().any(|s| methods.contains(&s.method.as_str())) {
                                 explicit_matching_tiles += 1;
                             }
-                        } else if t == 1 {
+                        } else if cave_fallback_ok && t == 1 {
                             cave_floor_tiles += 1;
                         }
                     }
@@ -1015,7 +1025,7 @@ impl WildOverworldController {
             self.cached_nearby_tiles = 0;
         }
 
-        let has_explicit_habitat_nearby = self.cached_has_explicit;
+        let allow_cave_fallback = !self.cached_has_explicit && cave_fallback_ok;
         let nearby_habitat_tiles = self.cached_nearby_tiles;
         let effective_cap = space_scaled_spawn_limit(nearby_habitat_tiles, density);
 
@@ -1036,7 +1046,7 @@ impl WildOverworldController {
                 &slots,
                 density,
                 cfg.shiny_odds_mode,
-                has_explicit_habitat_nearby,
+                allow_cave_fallback,
             ) {
                 self.wilds.push(w);
                 if spawn_toast.is_some() {
@@ -1150,7 +1160,11 @@ impl WildOverworldController {
             let target_base_y = resolve_ground_y(provider, w_wx, w_wz, p_pos, self.ground_ref_y)
                 + wild_water_offset(
                     self.wilds[i].is_water,
-                    is_airborne_flyer(self.wilds[i].is_flying, self.wilds[i].species),
+                    wild_is_airborne(
+                        self.wilds[i].animator.as_ref(),
+                        self.wilds[i].is_flying,
+                        self.wilds[i].species,
+                    ),
                 );
             if (target_base_y - p_pos[1]).abs() > 72.0 {
                 if self.engaged_id == Some(self.wilds[i].id) {
@@ -1606,16 +1620,24 @@ impl WildOverworldController {
             let model = Arc::clone(&w.model);
             let (scale, base_shadow) =
                 crate::pokexy_models::overworld_pokemon_scale(&model, w.dex_height_cm);
-            let sm_grounded =
-                w.animator.as_ref().is_some_and(|a| a.has_sm_walk_clips()) && model.min_y <= 1.5;
-            let airborne = is_airborne_flyer(w.is_flying, w.species) && !sm_grounded;
-            let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset(
-                airborne,
-                w.species,
+            let (airborne_blend, anim_extra_lift) = w.animator.as_ref().map_or_else(
+                || {
+                    let b = if is_airborne_flyer(w.is_flying, w.species) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    (b, 0.0)
+                },
+                |a| a.airborne_hover_state(w.is_flying, w.species, scale),
+            );
+            let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset_blended(
+                airborne_blend,
+                anim_extra_lift,
                 w.is_water,
                 w.hop_phase,
             );
-            let shadow_radius = if w.is_water && !airborne {
+            let shadow_radius = if w.is_water && airborne_blend <= 0.05 {
                 0.0
             } else {
                 base_shadow * shadow_scale
@@ -1679,7 +1701,7 @@ impl WildOverworldController {
         slots: &[DexZoneSlot],
         max_density: usize,
         shiny_odds_mode: u8,
-        has_explicit_habitat_nearby: bool,
+        allow_cave_fallback: bool,
     ) -> Option<(ActiveWild, Option<String>)> {
         let mut chosen: Option<(i32, i32, u8, Vec<&DexZoneSlot>, f32)> = None;
 
@@ -1695,7 +1717,7 @@ impl WildOverworldController {
             let tile = provider.tile_at(tx, ty);
             let methods: &[&str] = if !tile_to_methods(tile).is_empty() {
                 tile_to_methods(tile)
-            } else if !has_explicit_habitat_nearby && tile == 1 {
+            } else if allow_cave_fallback && tile == 1 {
                 &["Rough Terrain", "Grass"]
             } else {
                 continue;
@@ -1753,7 +1775,11 @@ impl WildOverworldController {
         let is_water = tile == 8;
         let is_flying = provider.species_is_flying(slot.sp);
         let dex_height_cm = provider.species_height_cm(slot.sp);
-        let base_y = ground_y + wild_water_offset(is_water, is_airborne_flyer(is_flying, slot.sp));
+        let base_y = ground_y
+            + wild_water_offset(
+                is_water,
+                wild_is_airborne(animator.as_ref(), is_flying, slot.sp),
+            );
         let (wx, wz) = tile_to_world_xz(tx, ty);
         let yaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
         let id = self.next_id;
@@ -1810,6 +1836,18 @@ fn is_airborne_flyer(is_flying: bool, species: u16) -> bool {
 }
 
 #[inline]
+fn wild_is_airborne(animator: Option<&PokemonAnimator>, is_flying: bool, species: u16) -> bool {
+    animator.map_or_else(
+        || is_airborne_flyer(is_flying, species),
+        |a| {
+            is_flying
+                && !crate::pokexy_models::is_flightless_flying_species(species)
+                && (a.is_idle_airborne() || a.is_walk_airborne() || a.is_run_airborne())
+        },
+    )
+}
+
+#[inline]
 fn wild_water_offset(is_water: bool, is_flying: bool) -> f32 {
     if is_water {
         if is_flying {
@@ -1855,6 +1893,7 @@ mod tests {
         water_rect: Option<(i32, i32, i32, i32)>,
         flying_species: Vec<u16>,
         has_map: bool,
+        allows_cave_floor: bool,
         ground_y_fn: Option<fn(f32, f32) -> Option<f32>>,
         species_heights: Vec<(u16, u16)>,
         model_dims: (f32, f32),
@@ -1884,6 +1923,7 @@ mod tests {
                 water_rect: None,
                 flying_species: vec![17],
                 has_map: true,
+                allows_cave_floor: false,
                 ground_y_fn: None,
                 species_heights: Vec::new(),
                 model_dims: (16.0, 8.0),
@@ -1916,6 +1956,10 @@ mod tests {
 
         fn has_map_data(&self) -> bool {
             self.has_map
+        }
+
+        fn allows_cave_floor_spawns(&self) -> bool {
+            self.allows_cave_floor
         }
 
         fn species_is_flying(&self, species: u16) -> bool {
@@ -3032,6 +3076,49 @@ mod tests {
             farfetchd.bob_y.abs() < 1e-4,
             "Farfetch'd must stay grounded at bob_y=0, got {}",
             farfetchd.bob_y
+        );
+    }
+
+    #[test]
+    fn outdoor_route_without_nearby_grass_never_spawns_on_dirt_path() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            grass_rects: Vec::new(),
+            allows_cave_floor: false,
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 4;
+
+        let pose = pose_at_tile(260, 15.0, 15.0, 0.0);
+        for _ in 0..120 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            ctrl.wilds.is_empty(),
+            "outdoor route corner without grass must never fall back to spawning on dirt path tiles"
+        );
+        assert_eq!(tile_to_methods(15), &["Rough Terrain"]);
+    }
+
+    #[test]
+    fn cave_without_explicit_grass_spawns_on_cave_floor() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            grass_rects: Vec::new(),
+            allows_cave_floor: true,
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 2;
+
+        let pose = pose_at_tile(260, 15.0, 15.0, 0.0);
+        for _ in 0..120 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            !ctrl.wilds.is_empty(),
+            "cave zone without explicit grass tiles should spawn on walkable cave floor (tile == 1)"
         );
     }
 }

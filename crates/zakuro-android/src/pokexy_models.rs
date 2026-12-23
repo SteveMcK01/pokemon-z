@@ -785,19 +785,43 @@ pub fn is_grounded_flying_species(species: u16) -> bool {
     )
 }
 
+/// Strictly ground-walking / flightless Gen 1–6 Flying-type Pokémon whose overworld models
+/// always walk, waddle, hop, or run on the ground even when using Sun/Moon Walk/Run clips.
+pub fn is_flightless_flying_species(species: u16) -> bool {
+    matches!(species, 83 | 84 | 85 | 177 | 225 | 566 | 580 | 629 | 701)
+}
+
+/// Computes `(hover_bob_y, shadow_radius_scale)` smoothly from `airborne_blend` (`0..=1`),
+/// subtracting any `anim_extra_lift` already baked into an animated walk/run clip so Flyers
+/// cleanly target player head level without double-lifting.
+pub fn flying_hover_offset_blended(
+    airborne_blend: f32,
+    anim_extra_lift: f32,
+    is_water: bool,
+    phase: f32,
+) -> (f32, f32) {
+    let blend = airborne_blend.clamp(0.0, 1.0);
+    if blend <= 0.001 {
+        return (0.0, 1.0);
+    }
+    let (target_y, min_shadow) = if is_water {
+        (14.5 + phase.sin() * 1.4, 0.58)
+    } else {
+        (17.0 + phase.sin() * 1.6, 0.66)
+    };
+    let hover_y = (target_y - anim_extra_lift.max(0.0)).max(0.0) * blend;
+    let shadow_scale = 1.0 - (1.0 - min_shadow) * blend;
+    (hover_y, shadow_scale)
+}
+
 /// Returns `(hover_bob_y, shadow_radius_scale)` for airborne Flying-type Pokémon.
-/// Grounded walkers/standers (e.g. Pidgey, Spearow, Farfetch'd, Doduo/Dodrio, Fletchling,
-/// Hawlucha) stay planted at `y = 0`, while airborne flyers hover smoothly off the ground (`bob_y`)
-/// with their contact shadow planted at `world_pos[1]`.
+/// Grounded walkers/standers stay planted at `y = 0`, while airborne flyers hover smoothly
+/// off the ground (`bob_y`) with their contact shadow planted at `world_pos[1]`.
 pub fn flying_hover_offset(is_flying: bool, species: u16, is_water: bool, phase: f32) -> (f32, f32) {
     if !is_flying || is_grounded_flying_species(species) {
         return (0.0, 1.0);
     }
-    if is_water {
-        (14.5 + phase.sin() * 1.4, 0.58)
-    } else {
-        (17.0 + phase.sin() * 1.6, 0.66)
-    }
+    flying_hover_offset_blended(1.0, 0.0, is_water, phase)
 }
 
 fn is_helper_mesh(mat_name: &str) -> bool {
@@ -1157,6 +1181,16 @@ mod tests {
                 "species #{grounded_sp} should remain grounded"
             );
         }
+
+        // Blended hover subtracts baked animation lift to avoid double-lifting and interpolates shadow
+        let (hy_lifted, sh_lifted) = flying_hover_offset_blended(1.0, 10.0, false, 0.0);
+        assert!((hy_lifted - 7.0).abs() < 1e-4);
+        assert!((sh_lifted - 0.66).abs() < 1e-4);
+        let (hy_half, sh_half) = flying_hover_offset_blended(0.5, 0.0, false, 0.0);
+        assert!((hy_half - 8.5).abs() < 1e-4);
+        assert!((sh_half - 0.83).abs() < 1e-4);
+        assert_eq!(flying_hover_offset_blended(0.0, 10.0, false, 0.0), (0.0, 1.0));
+        assert!(is_flightless_flying_species(83) && !is_flightless_flying_species(16));
     }
 
     #[test]
@@ -1191,6 +1225,12 @@ mod tests {
                 is_grounded_flying_species(sp),
                 f0_y <= 1.0,
                 "species #{sp:03} ({}) mismatch: f0_y={f0_y:.2}",
+                crate::pokexy_dex::species_name(sp)
+            );
+            assert_eq!(
+                anim.is_idle_airborne(),
+                !is_grounded_flying_species(sp),
+                "species #{sp:03} ({}) idle_airborne mismatch: f0_y={f0_y:.2}",
                 crate::pokexy_dex::species_name(sp)
             );
         }
