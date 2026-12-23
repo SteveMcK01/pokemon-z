@@ -70,6 +70,33 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeMoveEf
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeMoveEffectivenessEx(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    move_type: jint,
+    move_id: jint,
+    atk_ability: jint,
+    def_type1: jint,
+    def_type2: jint,
+    def_type3: jint,
+    def_ability: jint,
+    inverse: jboolean,
+) -> jfloat {
+    let atk = u8::try_from(move_type).unwrap_or(0);
+    let mid = u16::try_from(move_id).unwrap_or(0);
+    let a_abl = u16::try_from(atk_ability).unwrap_or(0);
+    let d1 = u8::try_from(def_type1).unwrap_or(0);
+    let d2 = u8::try_from(def_type2)
+        .ok()
+        .filter(|&v| (v as usize) < pokexy_types::TYPE_COUNT);
+    let d3 = u8::try_from(def_type3)
+        .ok()
+        .filter(|&v| (v as usize) < pokexy_types::TYPE_COUNT);
+    let d_abl = u16::try_from(def_ability).unwrap_or(0);
+    pokexy_types::defensive_multiplier_ex(atk, mid, a_abl, d1, d2, d3, d_abl, inverse != 0)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeTypeMatchupJson(
     env: JNIEnv<'_>,
     _: JObject<'_>,

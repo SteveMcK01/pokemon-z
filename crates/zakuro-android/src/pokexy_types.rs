@@ -56,6 +56,73 @@ pub fn effectiveness_single(atk: u8, def: u8, inverse: bool) -> f32 {
     }
 }
 
+/// Computes defensive multiplier for an attack `(atk, move_id)` with attacker `atk_ability`
+/// against a Pokémon with `(def1, def2, def3)` and defender `def_ability`.
+/// Handles 3rd types (`Forest's Curse` / `Trick-or-Treat`), `Freeze-Dry` (`573`), `Flying Press`
+/// (`560`), `Scrappy` (`113`), and `Mold Breaker` (`104`) / `Turboblaze` (`163`) / `Teravolt` (`164`).
+pub fn defensive_multiplier_ex(
+    atk: u8,
+    move_id: u16,
+    atk_ability: u16,
+    def1: u8,
+    def2: Option<u8>,
+    def3: Option<u8>,
+    def_ability: u16,
+    inverse: bool,
+) -> f32 {
+    let eff_one = |a: u8, d: u8| -> f32 {
+        if move_id == 573 && a == 14 && d == 10 {
+            return if inverse { 0.5 } else { 2.0 };
+        }
+        if atk_ability == 113 && (a == 0 || a == 1) && d == 7 && !inverse {
+            return 1.0;
+        }
+        effectiveness_single(a, d, inverse)
+    };
+
+    let mut defs = [u8::MAX; 3];
+    let mut n = 0usize;
+    for candidate in [Some(def1), def2, def3].into_iter().flatten() {
+        if (candidate as usize) < TYPE_COUNT && !defs[..n].contains(&candidate) {
+            defs[n] = candidate;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        defs[0] = 0;
+        n = 1;
+    }
+
+    let mut mult = 1.0f32;
+    for &d in &defs[..n] {
+        mult *= eff_one(atk, d);
+    }
+    if move_id == 560 {
+        // Flying Press is dual Fighting + Flying effectiveness in Gen 6.
+        for &d in &defs[..n] {
+            mult *= eff_one(2, d);
+        }
+    }
+
+    if !matches!(atk_ability, 104 | 163 | 164) {
+        match def_ability {
+            10 | 31 | 78 if atk == 12 => return 0.0,
+            11 | 114 if atk == 10 => return 0.0,
+            87 if atk == 10 => return 0.0,
+            87 if atk == 9 => mult *= 1.25,
+            18 if atk == 9 => return 0.0,
+            26 if atk == 4 => return 0.0,
+            157 if atk == 11 => return 0.0,
+            47 if atk == 9 || atk == 14 => mult *= 0.5,
+            85 if atk == 9 => mult *= 0.5,
+            25 if mult <= 1.0 => return 0.0,
+            111 | 116 if mult > 1.0 => mult *= 0.75,
+            _ => {}
+        }
+    }
+    mult
+}
+
 /// Computes defensive multiplier for a Pokémon with `(def1, def2)` + `ability_id`.
 /// Known defensive abilities match PKHeX Gen 6 Ability IDs:
 /// - 10 Volt Absorb / 31 Lightning Rod / 78 Motor Drive -> Electric 0x
@@ -75,28 +142,7 @@ pub fn defensive_multiplier(
     ability_id: u16,
     inverse: bool,
 ) -> f32 {
-    let mut mult = effectiveness_single(atk, def1, inverse);
-    if let Some(d2) = def2 {
-        if d2 != def1 && (d2 as usize) < TYPE_COUNT {
-            mult *= effectiveness_single(atk, d2, inverse);
-        }
-    }
-
-    match ability_id {
-        10 | 31 | 78 if atk == 12 => return 0.0,
-        11 | 114 if atk == 10 => return 0.0,
-        87 if atk == 10 => return 0.0,
-        87 if atk == 9 => mult *= 1.25,
-        18 if atk == 9 => return 0.0,
-        26 if atk == 4 => return 0.0,
-        157 if atk == 11 => return 0.0,
-        47 if atk == 9 || atk == 14 => mult *= 0.5,
-        85 if atk == 9 => mult *= 0.5,
-        25 if mult <= 1.0 => return 0.0,
-        111 | 116 if mult > 1.0 => mult *= 0.75,
-        _ => {}
-    }
-    mult
+    defensive_multiplier_ex(atk, 0, 0, def1, def2, None, ability_id, inverse)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,5 +251,96 @@ mod tests {
         assert_eq!(defensive_multiplier(15, 17, None, 0, true), 2.0);
         // Thick Fat (47) halves Ice (14) and Fire (9)
         assert_eq!(defensive_multiplier(14, 11, None, 47, false), 1.0);
+    }
+
+    #[test]
+    fn extended_effectiveness_handles_litleo_third_type_special_moves_and_breakers() {
+        // Bubble (Water=10) vs Litleo (Fire=9, Normal=0) = 2x
+        assert_eq!(
+            defensive_multiplier_ex(10, 145, 67, 9, Some(0), None, 79, false),
+            2.0
+        );
+        // Bubble (Water=10) vs Psyduck (Water=10) = 0.5x
+        assert_eq!(
+            defensive_multiplier_ex(10, 145, 67, 10, None, None, 6, false),
+            0.5
+        );
+        // Forest's Curse adds Grass (11) as type3 onto Litleo (Fire=9, Normal=0) -> Bubble is 1.0x
+        assert_eq!(
+            defensive_multiplier_ex(10, 145, 67, 9, Some(0), Some(11), 0, false),
+            1.0
+        );
+        // Freeze-Dry (#573, Ice=14) vs Water/Flying (Gyarados) = 4.0x
+        assert_eq!(
+            defensive_multiplier_ex(14, 573, 0, 10, Some(2), None, 0, false),
+            4.0
+        );
+        // Flying Press (#560, Fighting=1) vs Grass (11) = 1x (Fighting) * 2x (Flying) = 2.0x;
+        // vs Normal (0) = 2x (Fighting) * 1x (Flying) = 2.0x
+        assert_eq!(
+            defensive_multiplier_ex(1, 560, 0, 11, None, None, 0, false),
+            2.0
+        );
+        assert_eq!(
+            defensive_multiplier_ex(1, 560, 0, 0, None, None, 0, false),
+            2.0
+        );
+        // Scrappy (113) lets Normal/Fighting hit Ghost (7) cleanly (1.0x)
+        assert_eq!(
+            defensive_multiplier_ex(0, 33, 113, 7, None, None, 0, false),
+            1.0
+        );
+        // Mold Breaker (104) / Turboblaze (163) / Teravolt (164) ignore Levitate (26)
+        assert_eq!(
+            defensive_multiplier_ex(4, 89, 104, 13, Some(8), None, 26, false),
+            2.0
+        );
+    }
+
+    #[test]
+    fn real_rom_bubble_and_litleo_types_yield_two_x() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let gametext = title.read_romfs_file("a/0/7/4").expect("English gametext");
+        let personal = title.read_romfs_file("a/2/1/8").expect("personal GARC");
+        let evolution = title.read_romfs_file("a/2/1/5").expect("evolution GARC");
+        let levelup = title.read_romfs_file("a/2/1/4").expect("levelup GARC");
+        let moves = title.read_romfs_file("a/2/1/2").expect("moves GARC");
+        let raw = crate::pokexy_dex::RawRomGarcs {
+            gametext: &gametext,
+            personal: &personal,
+            evolution: &evolution,
+            levelup: &levelup,
+            moves: &moves,
+            encdata: None,
+        };
+        let dex = crate::pokexy_dex::extract_dex_cache_from_buffers(
+            title.program_id(),
+            1,
+            &crate::pokexy_config::PokeZConfig::default(),
+            &raw,
+        )
+        .expect("extract dex cache");
+
+        let bubble = dex.moves.iter().find(|m| m.id == 145).expect("Bubble (#145)");
+        assert_eq!(bubble.t, 10, "Bubble must be Water (10)");
+        let litleo = dex.species.iter().find(|s| s.id == 667).expect("Litleo (#667)");
+        assert_eq!((litleo.t1, litleo.t2), (9, 0), "Litleo must be Fire (9) / Normal (0)");
+        assert_eq!(
+            defensive_multiplier_ex(
+                bubble.t,
+                bubble.id,
+                67,
+                litleo.t1,
+                (litleo.t2 < 18).then_some(litleo.t2),
+                None,
+                79,
+                false,
+            ),
+            2.0
+        );
     }
 }

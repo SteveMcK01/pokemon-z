@@ -1919,6 +1919,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             None
         };
+        let active_enemy_bpp = if in_battle {
+            battle_hook_ro.active_enemy_btlpoke_ptr(&mut system.memory)
+        } else {
+            None
+        };
         let battle_party_overlay = if in_battle {
             battle_hook_ro.live_battle_party_overlay(&mut system.memory)
         } else {
@@ -1943,6 +1948,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             in_battle_scene,
             allow_battle_flag,
             active_player_bpp,
+            active_enemy_bpp,
             battle_party_overlay,
             &pz_cfg,
             active_aspect.unwrap_or(5.0 / 3.0),

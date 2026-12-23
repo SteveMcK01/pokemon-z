@@ -111,7 +111,43 @@ pub struct LivePlayerBattler {
     pub species: u16,
     pub hp: u16,
     pub hp_max: u16,
+    #[serde(default)]
+    pub ability: u16,
     pub moves: Vec<LiveBattleMove>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LiveEnemyBattler {
+    pub species: u16,
+    pub form: u8,
+    pub level: u8,
+    pub hp: u16,
+    pub hp_max: u16,
+    pub ability: u16,
+    pub is_shiny: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type1: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type2: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type3: Option<u8>,
+}
+
+impl From<PartyMonSummary> for LiveEnemyBattler {
+    fn from(m: PartyMonSummary) -> Self {
+        Self {
+            species: m.species,
+            form: m.form,
+            level: m.level,
+            hp: m.hp,
+            hp_max: m.hp_max,
+            ability: m.ability as u16,
+            is_shiny: m.is_shiny,
+            type1: None,
+            type2: None,
+            type3: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -156,7 +192,7 @@ pub struct LiveHudSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_party_slot: Option<u8>,
     pub player_battler: Option<LivePlayerBattler>,
-    pub enemy_battler: Option<PartyMonSummary>,
+    pub enemy_battler: Option<LiveEnemyBattler>,
     pub party: Vec<PartyMonSummary>,
     pub daycare: [DaycareSlotSummary; 2],
     pub egg_available: bool,
@@ -1188,6 +1224,7 @@ pub fn synthesize_player_battler_from_party(party: &[PartyMonSummary]) -> Option
         species: lead.species,
         hp: lead.hp,
         hp_max: lead.hp_max.max(1),
+        ability: lead.ability as u16,
         moves,
     })
 }
@@ -1204,6 +1241,15 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
     if species == 0 || species > 721 || hp_max == 0 || hp_max > 999 || hp > hp_max {
         return None;
     }
+    let live_abl = u16::from_le_bytes([buf[0x14E], buf[0x14F]]);
+    let base_abl = u16::from_le_bytes([buf[0x16], buf[0x17]]);
+    let ability = if (1..=191).contains(&live_abl) {
+        live_abl
+    } else if (1..=191).contains(&base_abl) {
+        base_abl
+    } else {
+        0
+    };
     let move_count = buf[0x152];
     let max_slots = if (1..=4).contains(&move_count) {
         move_count as usize
@@ -1227,7 +1273,60 @@ pub fn parse_btlpoke_slice(buf: &[u8]) -> Option<LivePlayerBattler> {
         species,
         hp,
         hp_max,
+        ability,
         moves,
+    })
+}
+
+/// Parses an active Gen 6 enemy `BtlPoke` slice (`0x160` bytes), including live in-battle
+/// types (`+0x100/+0x101/+0x102`), live ability (`+0x14E` / `+0x16`), level (`+0x18`),
+/// and form (`+0x153 & 0x1F`), with optional PK6 fallback for shiny/level/ability.
+pub fn parse_enemy_btlpoke_slice(
+    buf: &[u8],
+    pk6_fallback: Option<&PartyMonSummary>,
+) -> Option<LiveEnemyBattler> {
+    if buf.len() < BTL_POKE_SIZE {
+        return None;
+    }
+    let species = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
+    let hp_max = u16::from_le_bytes([buf[0x0E], buf[0x0F]]);
+    let hp = u16::from_le_bytes([buf[0x10], buf[0x11]]);
+    if species == 0 || species > 721 || hp_max == 0 || hp_max > 999 || hp > hp_max {
+        return None;
+    }
+    let form = buf[0x153] & 0x1F;
+    let raw_lv = buf[0x18];
+    let level = if (1..=100).contains(&raw_lv) {
+        raw_lv
+    } else {
+        pk6_fallback.map(|m| m.level).unwrap_or(1)
+    };
+    let live_abl = u16::from_le_bytes([buf[0x14E], buf[0x14F]]);
+    let base_abl = u16::from_le_bytes([buf[0x16], buf[0x17]]);
+    let ability = if (1..=191).contains(&live_abl) {
+        live_abl
+    } else if (1..=191).contains(&base_abl) {
+        base_abl
+    } else {
+        pk6_fallback.map(|m| m.ability as u16).unwrap_or(0)
+    };
+    let is_shiny = pk6_fallback.map(|m| m.is_shiny).unwrap_or(false);
+    let type1 = (buf[0x100] < 18).then_some(buf[0x100]);
+    let type2 = (buf[0x101] < 18 && Some(buf[0x101]) != type1).then_some(buf[0x101]);
+    let type3 =
+        (buf[0x102] < 18 && Some(buf[0x102]) != type1 && Some(buf[0x102]) != type2)
+            .then_some(buf[0x102]);
+    Some(LiveEnemyBattler {
+        species,
+        form,
+        level,
+        hp,
+        hp_max,
+        ability,
+        is_shiny,
+        type1,
+        type2,
+        type3,
     })
 }
 
@@ -2301,6 +2400,7 @@ impl LiveZoneTracker {
         in_battle_scene: bool,
         allow_battle_flag: bool,
         active_player_bpp: Option<u32>,
+        active_enemy_bpp: Option<u32>,
         battle_party_overlay: Option<([Option<(u16, u16)>; 6], Option<u8>)>,
         cfg: &PokeZConfig,
         expected_aspect: f32,
@@ -2604,20 +2704,44 @@ impl LiveZoneTracker {
             player_battler =
                 select_best_player_battler(direct_hook_btl, &candidates, battle_party);
 
-            for enemy_addr in [
-                BATTLE_ENEMY_BASE_ADDR,
-                addr_with_delta(BATTLE_ENEMY_BASE_ADDR, delta),
-                0x081F_F734,
-                0x081F_F754,
-            ] {
-                let enemies = read_party_array(mem, enemy_addr);
-                if !enemies.is_empty() {
-                    enemy_battler = enemies
-                        .iter()
-                        .find(|m| m.hp > 0)
-                        .cloned()
-                        .or_else(|| enemies.into_iter().next());
-                    break;
+            enemy_battler = active_enemy_bpp.and_then(|bpp| {
+                if (0x0010_0000..0x4000_0000).contains(&bpp)
+                    && mem.is_readable(bpp, BTL_POKE_SIZE as u32)
+                {
+                    let mut buf = [0u8; BTL_POKE_SIZE];
+                    mem.read_bytes(bpp, &mut buf);
+                    let pk_ptr = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let pk6 = if (0x0010_0000..0x4000_0000).contains(&pk_ptr)
+                        && mem.is_readable(pk_ptr, SIZE_6STORED as u32)
+                    {
+                        let mut pk_buf = [0u8; SIZE_6STORED];
+                        mem.read_bytes(pk_ptr, &mut pk_buf);
+                        pokexy_save::parse_pk6_summary(1, &pk_buf, false)
+                    } else {
+                        None
+                    };
+                    parse_enemy_btlpoke_slice(&buf, pk6.as_ref())
+                } else {
+                    None
+                }
+            });
+            if enemy_battler.is_none() {
+                for enemy_addr in [
+                    BATTLE_ENEMY_BASE_ADDR,
+                    addr_with_delta(BATTLE_ENEMY_BASE_ADDR, delta),
+                    0x081F_F734,
+                    0x081F_F754,
+                ] {
+                    let enemies = read_party_array(mem, enemy_addr);
+                    if !enemies.is_empty() {
+                        enemy_battler = enemies
+                            .iter()
+                            .find(|m| m.hp > 0)
+                            .cloned()
+                            .or_else(|| enemies.into_iter().next())
+                            .map(LiveEnemyBattler::from);
+                        break;
+                    }
                 }
             }
         }
@@ -3506,6 +3630,7 @@ mod tests {
             species: 263,
             hp: 20,
             hp_max: 20,
+            ability: 53,
             moves: vec![
                 LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
                 LiveBattleMove { id: 45, pp: 40, pp_max: 40 },
@@ -4019,6 +4144,7 @@ mod tests {
             species: 664,
             hp: 15,
             hp_max: 15,
+            ability: 19,
             moves: vec![
                 LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
                 LiveBattleMove { id: 81, pp: 40, pp_max: 40 },
@@ -4028,6 +4154,7 @@ mod tests {
             species: 664,
             hp: 18,
             hp_max: 18,
+            ability: 19,
             moves: vec![
                 LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
                 LiveBattleMove { id: 81, pp: 40, pp_max: 40 },
@@ -4037,6 +4164,7 @@ mod tests {
             species: 656,
             hp: 8,
             hp_max: 24,
+            ability: 67,
             moves: vec![
                 LiveBattleMove { id: 1, pp: 35, pp_max: 35 },
                 LiveBattleMove { id: 45, pp: 40, pp_max: 40 },
@@ -4066,6 +4194,7 @@ mod tests {
             species: 263,
             hp: 16,
             hp_max: 24, // intentionally collides with Froakie's hp_max=24!
+            ability: 53,
             moves: vec![
                 LiveBattleMove { id: 33, pp: 35, pp_max: 35 }, // Tackle
                 LiveBattleMove { id: 45, pp: 40, pp_max: 40 }, // Growl
@@ -4241,5 +4370,61 @@ mod tests {
         let (caught, seen) = parse_zukan_sets_slice(&zukan);
         assert_eq!(caught, vec![1, 497, 653]);
         assert_eq!(seen, vec![1, 16, 497, 653]);
+    }
+
+    #[test]
+    fn parse_enemy_btlpoke_slice_extracts_live_types_ability_and_form() {
+        let mut buf = [0u8; BTL_POKE_SIZE];
+        buf[0x0C..0x0E].copy_from_slice(&667u16.to_le_bytes()); // Litleo (#667)
+        buf[0x0E..0x10].copy_from_slice(&28u16.to_le_bytes());
+        buf[0x10..0x12].copy_from_slice(&14u16.to_le_bytes());
+        buf[0x16..0x18].copy_from_slice(&79u16.to_le_bytes()); // Rivalry
+        buf[0x18] = 7;
+        buf[0x19] = 12;
+        buf[0x100] = 9; // Fire
+        buf[0x101] = 0; // Normal
+        buf[0x102] = 18; // NULL
+        buf[0x14E..0x150].copy_from_slice(&153u16.to_le_bytes()); // Moxie (live ability)
+        buf[0x153] = 0x42; // form 2 + bits
+
+        let enemy = parse_enemy_btlpoke_slice(&buf, None).expect("valid enemy BtlPoke");
+        assert_eq!(enemy.species, 667);
+        assert_eq!(enemy.form, 2);
+        assert_eq!(enemy.level, 7);
+        assert_eq!((enemy.hp, enemy.hp_max), (14, 28));
+        assert_eq!(enemy.ability, 153);
+        assert_eq!((enemy.type1, enemy.type2, enemy.type3), (Some(9), Some(0), None));
+        assert!(!enemy.is_shiny);
+        assert_eq!(
+            crate::pokexy_types::defensive_multiplier_ex(
+                10,
+                145,
+                67,
+                enemy.type1.unwrap(),
+                enemy.type2,
+                enemy.type3,
+                enemy.ability,
+                false,
+            ),
+            2.0
+        );
+
+        // Forest's Curse adds Grass (11) as live type3 -> Water Bubble becomes 1.0x
+        buf[0x102] = 11;
+        let cursed = parse_enemy_btlpoke_slice(&buf, None).expect("enemy with type3");
+        assert_eq!(cursed.type3, Some(11));
+        assert_eq!(
+            crate::pokexy_types::defensive_multiplier_ex(
+                10,
+                145,
+                67,
+                cursed.type1.unwrap(),
+                cursed.type2,
+                cursed.type3,
+                cursed.ability,
+                false,
+            ),
+            1.0
+        );
     }
 }

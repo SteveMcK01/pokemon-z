@@ -1591,13 +1591,16 @@ final class PokeZHudOverlay {
                 int eSp = eBtl.optInt("species");
                 JSONObject eObj = speciesById.get(eSp);
                 if (eObj != null) {
-                    int eT1 = eObj.optInt("t1", 0);
-                    int eT2 = eObj.optInt("t2", 255);
+                    int[] eTypes = resolveEnemyTypes(eBtl, eObj);
+                    int eT1 = eTypes[0];
+                    int eT2 = eTypes[1];
+                    int eT3 = eTypes[2];
                     String eName = (eBtl.optBoolean("is_shiny") ? "★ " : "")
                             + eObj.optString("name", "#" + eSp) + " Lv" + eBtl.optInt("level");
                     strip.addView(txt("vs " + eName + " ", 10, 0xfff8fafc, true));
                     if (eT1 >= 0 && eT1 < TYPE_SHORT.length) strip.addView(badge(TYPE_SHORT[eT1], TYPE_COLORS[eT1]));
                     if (eT2 >= 0 && eT2 < TYPE_SHORT.length && eT2 != eT1) strip.addView(badge(TYPE_SHORT[eT2], TYPE_COLORS[eT2]));
+                    if (eT3 >= 0 && eT3 < TYPE_SHORT.length && eT3 != eT1 && eT3 != eT2) strip.addView(badge(TYPE_SHORT[eT3], TYPE_COLORS[eT3]));
                 }
             } else {
                 strip.addView(txt("3DS Touch View ", 10, 0xffcbd5e1, true));
@@ -1638,9 +1641,12 @@ final class PokeZHudOverlay {
         JSONArray balls = lastLiveObj != null ? lastLiveObj.optJSONArray("pokeballs") : null;
         int eSp = eBtl != null ? eBtl.optInt("species") : 0;
         JSONObject eObj = (dexReady && eSp > 0) ? speciesById.get(eSp) : null;
-        int eT1 = eObj != null ? eObj.optInt("t1", 0) : -1;
-        int eT2 = eObj != null ? eObj.optInt("t2", 255) : 255;
+        int[] eTypes = resolveEnemyTypes(eBtl, eObj);
+        int eT1 = eTypes[0];
+        int eT2 = eTypes[1];
+        int eT3 = eTypes[2];
         int eAbl = eBtl != null ? eBtl.optInt("ability", 0) : 0;
+        int pAbl = pBtl != null ? pBtl.optInt("ability", 0) : 0;
 
         // Persistent edge-to-edge lower combat command deck sitting cleanly inside the consolidated bottom band
         LinearLayout dock = new LinearLayout(activity);
@@ -1708,6 +1714,7 @@ final class PokeZHudOverlay {
                 }
                 if (eT1 >= 0 && eT1 < TYPE_SHORT.length) megaBar.addView(badge(TYPE_SHORT[eT1], TYPE_COLORS[eT1]));
                 if (eT2 >= 0 && eT2 < TYPE_SHORT.length && eT2 != eT1) megaBar.addView(badge(TYPE_SHORT[eT2], TYPE_COLORS[eT2]));
+                if (eT3 >= 0 && eT3 < TYPE_SHORT.length && eT3 != eT1 && eT3 != eT2) megaBar.addView(badge(TYPE_SHORT[eT3], TYPE_COLORS[eT3]));
             }
             if (!hasBalls) {
                 TextView hideBtn = actionPill("▾", 0xc812223d, 0xaa7dd3fc, () -> {
@@ -1719,7 +1726,7 @@ final class PokeZHudOverlay {
             }
             leftCol.addView(megaBar);
 
-            LinearLayout movesGrid = buildBattleMovesGrid(moves, eObj, eT1, eT2, eAbl);
+            LinearLayout movesGrid = buildBattleMovesGrid(moves, pAbl, eT1, eT2, eT3, eAbl);
             LinearLayout.LayoutParams mglp = new LinearLayout.LayoutParams(-1, -2);
             mglp.topMargin = dp(2);
             leftCol.addView(movesGrid, mglp);
@@ -1784,7 +1791,23 @@ final class PokeZHudOverlay {
         syncTouchable(battleRoot, true);
     }
 
-    private LinearLayout buildBattleMovesGrid(JSONArray moves, JSONObject eObj, int eT1, int eT2, int eAbl) {
+    private static int[] resolveEnemyTypes(JSONObject eBtl, JSONObject eObj) {
+        if (eBtl != null && eBtl.has("type1") && !eBtl.isNull("type1")) {
+            int t1 = eBtl.optInt("type1", -1);
+            int t2 = eBtl.isNull("type2") ? -1 : eBtl.optInt("type2", -1);
+            int t3 = eBtl.isNull("type3") ? -1 : eBtl.optInt("type3", -1);
+            return new int[]{t1, t2, t3};
+        }
+        if (eObj != null) {
+            int t1 = eObj.optInt("t1", -1);
+            int rawT2 = eObj.optInt("t2", 255);
+            int t2 = (rawT2 == 255 || rawT2 == t1) ? -1 : rawT2;
+            return new int[]{t1, t2, -1};
+        }
+        return new int[]{-1, -1, -1};
+    }
+
+    private LinearLayout buildBattleMovesGrid(JSONArray moves, int pAbl, int eT1, int eT2, int eT3, int eAbl) {
         int moveCount = moves != null ? Math.min(4, moves.length()) : 0;
         int cardsCount = moveCount > 0 ? moveCount : 4;
         LinearLayout movesGrid = new LinearLayout(activity);
@@ -1850,8 +1873,8 @@ final class PokeZHudOverlay {
                 meta.addView(badge(catTag, 0x88081224));
                 if (mvCat == 0) {
                     meta.addView(badge("STAT", 0x881e293b));
-                } else if (eObj != null) {
-                    float mult = PokeZCompanion.nativeMoveEffectiveness(mvType, eT1, eT2 == 255 ? -1 : eT2, eAbl, false);
+                } else if (eT1 >= 0 && eT1 < TYPE_SHORT.length) {
+                    float mult = PokeZCompanion.nativeMoveEffectivenessEx(mvType, mvId, pAbl, eT1, eT2, eT3, eAbl, false);
                     meta.addView(effectBadge(mult));
                 }
             }
@@ -2127,9 +2150,12 @@ final class PokeZHudOverlay {
             syncTouchable(battleRoot, false);
             return;
         }
-        int eT1 = eObj.optInt("t1", 0);
-        int eT2 = eObj.optInt("t2", 255);
+        int[] eTypes = resolveEnemyTypes(eBtl, eObj);
+        int eT1 = eTypes[0];
+        int eT2 = eTypes[1];
+        int eT3 = eTypes[2];
         int eAbl = eBtl.optInt("ability", 0);
+        int pAbl = pBtl.optInt("ability", 0);
         String eName = (eBtl.optBoolean("is_shiny") ? "★ " : "") + eObj.optString("name", "#" + eSp) + " Lv" + eBtl.optInt("level");
 
         LinearLayout dock = new LinearLayout(activity);
@@ -2147,6 +2173,7 @@ final class PokeZHudOverlay {
         foeRow.addView(txt("vs " + eName + "  ", 11, 0xffffffff, true));
         if (eT1 >= 0 && eT1 < TYPE_SHORT.length) foeRow.addView(badge(TYPE_SHORT[eT1], TYPE_COLORS[eT1]));
         if (eT2 >= 0 && eT2 < TYPE_SHORT.length && eT2 != eT1) foeRow.addView(badge(TYPE_SHORT[eT2], TYPE_COLORS[eT2]));
+        if (eT3 >= 0 && eT3 < TYPE_SHORT.length && eT3 != eT1 && eT3 != eT2) foeRow.addView(badge(TYPE_SHORT[eT3], TYPE_COLORS[eT3]));
         if (lastLiveObj.optBoolean("hard_level_cap")) {
             View sp = new View(activity);
             foeRow.addView(sp, new LinearLayout.LayoutParams(dp(8), 1, 1f));
@@ -2183,7 +2210,7 @@ final class PokeZHudOverlay {
             if (mvCat == 0) {
                 meta.addView(badge("STAT", 0xff475569));
             } else {
-                float mult = PokeZCompanion.nativeMoveEffectiveness(mvType, eT1, eT2 == 255 ? -1 : eT2, eAbl, false);
+                float mult = PokeZCompanion.nativeMoveEffectivenessEx(mvType, mvId, pAbl, eT1, eT2, eT3, eAbl, false);
                 meta.addView(effectBadge(mult));
             }
             meta.addView(txt(String.format(Locale.ROOT, " %d/%d", mvState.optInt("pp"), mvState.optInt("pp_max")),

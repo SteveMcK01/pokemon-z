@@ -1313,6 +1313,59 @@ impl BattleHook {
         client_active_owned
     }
 
+    /// Returns the live active enemy `BtlPoke*` from `PokeCon` (`[BtlClient + 0x08]`),
+    /// scanning enemy `BtlParty` slots `enemy_cid0 = (my_id & 1) ^ 1` and multi-battle partner
+    /// `enemy_cid1 = enemy_cid0 | 2` (`poke_con + 4 + cid * 0x1C` per `DllBattle.cro:0x70F8`).
+    pub fn active_enemy_btlpoke_ptr(&self, mem: &mut Memory) -> Option<u32> {
+        if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
+            return None;
+        }
+        let my_id = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0x90))?;
+        let poke_con = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0x08))?;
+        if !(0x0010_0000..0x4000_0000).contains(&poke_con) {
+            return None;
+        }
+        let enemy_cid0 = (my_id & 1) ^ 1;
+        let enemy_cid1 = enemy_cid0 | 2;
+        let mut first_valid: Option<u32> = None;
+
+        for cid in [enemy_cid0, enemy_cid1] {
+            let party_ptr = poke_con.wrapping_add(4 + (cid as u32) * 0x1C);
+            if !mem.is_readable(party_ptr, 0x1C) {
+                continue;
+            }
+            let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))
+                .unwrap_or(0)
+                .min(6);
+            for i in 0..(count as u32) {
+                let Some(bpp) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
+                    continue;
+                };
+                if !(0x0010_0000..0x4000_0000).contains(&bpp) || !mem.is_readable(bpp, 0x160) {
+                    continue;
+                }
+                if Self::read_u8(mem, bpp.wrapping_add(0x19)).and_then(Self::btl_poke_id_to_client)
+                    != Some(cid)
+                {
+                    continue;
+                }
+                let species = Self::read_u16(mem, bpp.wrapping_add(0x0C)).unwrap_or(0);
+                let hp_max = Self::read_u16(mem, bpp.wrapping_add(0x0E)).unwrap_or(0);
+                let hp = Self::read_u16(mem, bpp.wrapping_add(0x10)).unwrap_or(u16::MAX);
+                if !(1..=721).contains(&species) || !(1..=999).contains(&hp_max) || hp > hp_max {
+                    continue;
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(bpp);
+                }
+                if hp > 0 {
+                    return Some(bpp);
+                }
+            }
+        }
+        first_valid
+    }
+
     /// Reads live in-battle `(hp, hp_max)` per original 0..5 party slot plus the active battler's
     /// original party slot from `BtlParty` (`[BtlClient + 0xB8]`).
     pub fn live_battle_party_overlay(
@@ -3012,6 +3065,85 @@ mod tests {
         hook.frames_since_pokelist_hb = 20;
         assert!(hook.is_pokelist_live());
         assert_eq!(hook.prompt_state_code(), 3);
+    }
+
+    #[test]
+    fn active_enemy_btlpoke_ptr_follows_poke_con_switches_and_multibattle() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem.phys.allocate(MemoryRegion::Application, 0x10_000).unwrap();
+        mem.map(
+            0x08E0_0000,
+            heap.addr,
+            0x10_000,
+            Permission::RW,
+            MemoryState::Static,
+        );
+        let btl_main = 0x08E0_1000u32;
+        let client = 0x08E0_2000u32;
+        let btlv = 0x08E0_3000u32;
+        let poke_con = 0x08E0_4000u32;
+        let bpp_psyduck = 0x08E0_5000u32;
+        let bpp_litleo = 0x08E0_5200u32;
+        let bpp_partner = 0x08E0_5400u32;
+        let bpp_imposter_player = 0x08E0_5600u32;
+
+        mem.write32_privileged(client, btl_main);
+        mem.write_bytes(btl_main + 0x815, &[0]);
+        mem.write_bytes(client + 0x90, &[0]); // my_id = 0
+        mem.write_bytes(client + 0x94, &[0]);
+        mem.write32_privileged(client + 0xC8, btlv);
+        mem.write32_privileged(client + 0x08, poke_con);
+
+        let write_mon = |mem: &mut Memory, bpp: u32, sp: u16, hp_max: u16, hp: u16, id: u8| {
+            mem.write_bytes(bpp + 0x0C, &sp.to_le_bytes());
+            mem.write_bytes(bpp + 0x0E, &hp_max.to_le_bytes());
+            mem.write_bytes(bpp + 0x10, &hp.to_le_bytes());
+            mem.write_bytes(bpp + 0x19, &[id]);
+        };
+
+        // Enemy cid=1 at poke_con + 4 + 1*0x1C = poke_con + 0x20
+        let enemy_party = poke_con + 0x20;
+        // Enemy partner cid=3 at poke_con + 4 + 3*0x1C = poke_con + 0x58
+        let partner_party = poke_con + 0x58;
+
+        write_mon(&mut mem, bpp_psyduck, 54, 30, 30, 12);
+        write_mon(&mut mem, bpp_litleo, 667, 28, 28, 13);
+        write_mon(&mut mem, bpp_partner, 650, 26, 26, 18);
+        write_mon(&mut mem, bpp_imposter_player, 656, 24, 24, 0);
+
+        mem.write32_privileged(enemy_party, bpp_litleo);
+        mem.write32_privileged(enemy_party + 4, bpp_psyduck);
+        mem.write_bytes(enemy_party + 0x18, &[2]);
+
+        let hook = BattleHook {
+            installed: true,
+            frames_since_heartbeat: 0,
+            last_client_ptr: client,
+            ..BattleHook::default()
+        };
+
+        // After trainer switches Psyduck -> Litleo, enemy_party[0] is Litleo (even while Psyduck is still alive on bench!)
+        assert_eq!(hook.active_enemy_btlpoke_ptr(&mut mem), Some(bpp_litleo));
+
+        // Double / Horde battle: enemy_party[0] is fainted (hp=0), enemy_party[1] is alive -> picks alive slot 1
+        write_mon(&mut mem, bpp_litleo, 667, 28, 0, 13);
+        assert_eq!(hook.active_enemy_btlpoke_ptr(&mut mem), Some(bpp_psyduck));
+
+        // Multi-battle: client 1 completely fainted -> falls through to partner enemy client 3
+        write_mon(&mut mem, bpp_psyduck, 54, 30, 0, 12);
+        mem.write32_privileged(partner_party, bpp_partner);
+        mem.write_bytes(partner_party + 0x18, &[1]);
+        assert_eq!(hook.active_enemy_btlpoke_ptr(&mut mem), Some(bpp_partner));
+
+        // If client 3 also fainted, falls back to first valid BtlPoke (even at 0 HP) so HUD still displays last foe
+        write_mon(&mut mem, bpp_partner, 650, 26, 0, 18);
+        assert_eq!(hook.active_enemy_btlpoke_ptr(&mut mem), Some(bpp_litleo));
+
+        // Player-owned btl_poke_id (0..=5) masquerading in enemy_party is rejected
+        mem.write32_privileged(enemy_party, bpp_imposter_player);
+        mem.write_bytes(enemy_party + 0x18, &[1]);
+        mem.write_bytes(partner_party + 0x18, &[0]);
+        assert_eq!(hook.active_enemy_btlpoke_ptr(&mut mem), None);
     }
 
     #[test]
