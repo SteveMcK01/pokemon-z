@@ -689,6 +689,7 @@ pub struct WildOverworldController {
     hidden_grass_tiles: HashMap<(i32, i32), [f32; 3]>,
     kusa_ops: VecDeque<(bool, [f32; 3])>,
     grass_lib: Option<NativeGrassLibrary>,
+    native_kusa_active: bool,
     active_zone: i32,
     ground_ref_y: f32,
     has_ground_ref: bool,
@@ -726,6 +727,7 @@ impl WildOverworldController {
             hidden_grass_tiles: HashMap::with_capacity(MAX_DISTURBED_GRASS_TILES),
             kusa_ops: VecDeque::with_capacity(16),
             grass_lib: None,
+            native_kusa_active: false,
             active_zone: -1,
             ground_ref_y: 0.0,
             has_ground_ref: false,
@@ -790,6 +792,39 @@ impl WildOverworldController {
 
     pub fn push_front_kusa_op(&mut self, op: (bool, [f32; 3])) {
         self.kusa_ops.push_front(op);
+    }
+
+    pub fn set_native_kusa_active(&mut self, active: bool) {
+        self.native_kusa_active = active;
+        if active {
+            self.disturbed_grass.clear();
+            for (_, wpos) in self.hidden_grass_tiles.drain() {
+                self.kusa_ops.push_back((false, wpos));
+            }
+        }
+    }
+
+    /// Appends `(wild_id, world_pos, is_walking)` for all non-water roaming wilds sorted closest-first.
+    pub fn collect_ground_grass_actors(
+        &self,
+        player_pos: [f32; 3],
+        out: &mut Vec<(u32, [f32; 3], bool)>,
+    ) {
+        out.clear();
+        for w in &self.wilds {
+            if !w.is_water {
+                out.push((
+                    w.id,
+                    [w.world_pos[0], w.base_y, w.world_pos[2]],
+                    w.is_walking,
+                ));
+            }
+        }
+        out.sort_by(|a, b| {
+            let da = (a.1[0] - player_pos[0]).powi(2) + (a.1[2] - player_pos[2]).powi(2);
+            let db = (b.1[0] - player_pos[0]).powi(2) + (b.1[2] - player_pos[2]).powi(2);
+            da.total_cmp(&db)
+        });
     }
 
     pub fn step_frame(
@@ -1155,155 +1190,157 @@ impl WildOverworldController {
             i += 1;
         }
 
-        // Exact `DllField.cro:0x49ACC` EffectEncKusa 4-quadrant state machine driven by roaming wilds.
-        let mut candidate_tiles: Vec<(i32, i32, u8)> = Vec::new();
-        for w in &self.wilds {
-            if w.is_water {
-                continue;
-            }
-            let (wtx, wtz) = world_to_tile(w.world_pos[0], w.world_pos[2]);
-            for dz_t in -1..=1 {
-                for dx_t in -1..=1 {
-                    let tx = wtx + dx_t;
-                    let tz = wtz + dz_t;
-                    let t_cls = provider.tile_at(tx, tz);
-                    if matches!(t_cls, 3..=7)
-                        && !candidate_tiles.iter().any(|&(cx, cz, _)| cx == tx && cz == tz)
-                    {
-                        candidate_tiles.push((tx, tz, t_cls));
+        // Exact `DllField.cro:0x49ACC` EffectEncKusa 4-quadrant state machine (skipped when native hook is live).
+        if !self.native_kusa_active {
+            let mut candidate_tiles: Vec<(i32, i32, u8)> = Vec::new();
+            for w in &self.wilds {
+                if w.is_water {
+                    continue;
+                }
+                let (wtx, wtz) = world_to_tile(w.world_pos[0], w.world_pos[2]);
+                for dz_t in -1..=1 {
+                    for dx_t in -1..=1 {
+                        let tx = wtx + dx_t;
+                        let tz = wtz + dz_t;
+                        let t_cls = provider.tile_at(tx, tz);
+                        if matches!(t_cls, 3..=7)
+                            && !candidate_tiles.iter().any(|&(cx, cz, _)| cx == tx && cz == tz)
+                        {
+                            candidate_tiles.push((tx, tz, t_cls));
+                        }
                     }
                 }
             }
-        }
-        for (tx, tz, t_cls) in candidate_tiles {
-            let (tile_wx, tile_wz) = tile_to_world_xz(tx, tz);
-            let centers = self
-                .grass_lib
-                .as_ref()
-                .map(|lib| lib.quad_centers_for_tile(t_cls))
-                .unwrap_or(KUSA_QUAD_CENTERS);
-            let mut desired = [3u8; 4];
-            for q in 0..4 {
-                let qx = tile_wx + centers[q][0];
-                let qz = tile_wz + centers[q][1];
-                let mut min_d = f32::INFINITY;
-                for w in &self.wilds {
-                    if !w.is_water {
-                        let dq = ((w.world_pos[0] - qx).powi(2) + (w.world_pos[2] - qz).powi(2)).sqrt();
-                        min_d = min_d.min(dq);
-                    }
-                }
-                desired[q] = if min_d <= KUSA_RADIUS_STEP_IN {
-                    0
-                } else if min_d <= KUSA_RADIUS_BRUSH {
-                    2
-                } else {
-                    3
-                };
-            }
-            if desired.iter().any(|&s| s != 3)
-                && !self
-                    .disturbed_grass
-                    .iter()
-                    .any(|d| d.tx == tx && d.tz == tz)
-            {
-                if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
-                    if let Some((evict_idx, _)) = self
-                        .disturbed_grass
-                        .iter()
-                        .enumerate()
-                        .find(|(_, d)| d.quad_state.iter().all(|&s| s == 3))
-                    {
-                        self.disturbed_grass.swap_remove(evict_idx);
-                    } else {
-                        self.disturbed_grass.swap_remove(0);
-                    }
-                }
-                let tile_wy = resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
-                self.disturbed_grass.push(ActiveGrassDisturbance {
-                    tx,
-                    tz,
-                    tile_wx,
-                    tile_wy,
-                    tile_wz,
-                    tile_class: t_cls,
-                    quad_state: [3; 4],
-                    quad_frame: [0.0; 4],
-                });
-            }
-        }
-
-        for d in &mut self.disturbed_grass {
-            let t_cls = provider.tile_at(d.tx, d.tz);
-            if matches!(t_cls, 3..=7) {
-                d.tile_class = t_cls;
-            }
-            d.tile_wy = resolve_ground_y(provider, d.tile_wx, d.tile_wz, p_pos, self.ground_ref_y);
-            let centers = self
-                .grass_lib
-                .as_ref()
-                .map(|lib| lib.quad_centers_for_tile(d.tile_class))
-                .unwrap_or(KUSA_QUAD_CENTERS);
-            for q in 0..4 {
-                let qx = d.tile_wx + centers[q][0];
-                let qz = d.tile_wz + centers[q][1];
-                let mut min_d = f32::INFINITY;
-                for w in &self.wilds {
-                    if !w.is_water {
-                        let dq = ((w.world_pos[0] - qx).powi(2) + (w.world_pos[2] - qz).powi(2)).sqrt();
-                        min_d = min_d.min(dq);
-                    }
-                }
-                let desired = if min_d <= KUSA_RADIUS_STEP_IN {
-                    0u8
-                } else if min_d <= KUSA_RADIUS_BRUSH {
-                    2u8
-                } else {
-                    3u8
-                };
-                let prev = d.quad_state[q];
-                let clip_dur = self
+            for (tx, tz, t_cls) in candidate_tiles {
+                let (tile_wx, tile_wz) = tile_to_world_xz(tx, tz);
+                let centers = self
                     .grass_lib
                     .as_ref()
-                    .map_or_else(
-                        || match prev {
-                            0 => 3.0,
-                            1 => 4.0,
-                            _ => 10.0,
-                        },
-                        |lib| lib.kusa_clip_frames(d.tile_class, prev, q),
-                    );
-                if prev != 3 {
-                    d.quad_frame[q] = (d.quad_frame[q] + KUSA_ANIM_STEP).min(clip_dur);
+                    .map(|lib| lib.quad_centers_for_tile(t_cls))
+                    .unwrap_or(KUSA_QUAD_CENTERS);
+                let mut desired = [3u8; 4];
+                for q in 0..4 {
+                    let qx = tile_wx + centers[q][0];
+                    let qz = tile_wz + centers[q][1];
+                    let mut min_d = f32::INFINITY;
+                    for w in &self.wilds {
+                        if !w.is_water {
+                            let dq = ((w.world_pos[0] - qx).powi(2) + (w.world_pos[2] - qz).powi(2)).sqrt();
+                            min_d = min_d.min(dq);
+                        }
+                    }
+                    desired[q] = if min_d <= KUSA_RADIUS_STEP_IN {
+                        0
+                    } else if min_d <= KUSA_RADIUS_BRUSH {
+                        2
+                    } else {
+                        3
+                    };
                 }
-                let done = d.quad_frame[q] >= clip_dur - 1e-3;
-                if desired == prev {
-                    if prev == 1 && done {
+                if desired.iter().any(|&s| s != 3)
+                    && !self
+                        .disturbed_grass
+                        .iter()
+                        .any(|d| d.tx == tx && d.tz == tz)
+                {
+                    if self.disturbed_grass.len() >= MAX_DISTURBED_GRASS_TILES {
+                        if let Some((evict_idx, _)) = self
+                            .disturbed_grass
+                            .iter()
+                            .enumerate()
+                            .find(|(_, d)| d.quad_state.iter().all(|&s| s == 3))
+                        {
+                            self.disturbed_grass.swap_remove(evict_idx);
+                        } else {
+                            self.disturbed_grass.swap_remove(0);
+                        }
+                    }
+                    let tile_wy = resolve_ground_y(provider, tile_wx, tile_wz, p_pos, self.ground_ref_y);
+                    self.disturbed_grass.push(ActiveGrassDisturbance {
+                        tx,
+                        tz,
+                        tile_wx,
+                        tile_wy,
+                        tile_wz,
+                        tile_class: t_cls,
+                        quad_state: [3; 4],
+                        quad_frame: [0.0; 4],
+                    });
+                }
+            }
+
+            for d in &mut self.disturbed_grass {
+                let t_cls = provider.tile_at(d.tx, d.tz);
+                if matches!(t_cls, 3..=7) {
+                    d.tile_class = t_cls;
+                }
+                d.tile_wy = resolve_ground_y(provider, d.tile_wx, d.tile_wz, p_pos, self.ground_ref_y);
+                let centers = self
+                    .grass_lib
+                    .as_ref()
+                    .map(|lib| lib.quad_centers_for_tile(d.tile_class))
+                    .unwrap_or(KUSA_QUAD_CENTERS);
+                for q in 0..4 {
+                    let qx = d.tile_wx + centers[q][0];
+                    let qz = d.tile_wz + centers[q][1];
+                    let mut min_d = f32::INFINITY;
+                    for w in &self.wilds {
+                        if !w.is_water {
+                            let dq = ((w.world_pos[0] - qx).powi(2) + (w.world_pos[2] - qz).powi(2)).sqrt();
+                            min_d = min_d.min(dq);
+                        }
+                    }
+                    let desired = if min_d <= KUSA_RADIUS_STEP_IN {
+                        0u8
+                    } else if min_d <= KUSA_RADIUS_BRUSH {
+                        2u8
+                    } else {
+                        3u8
+                    };
+                    let prev = d.quad_state[q];
+                    let clip_dur = self
+                        .grass_lib
+                        .as_ref()
+                        .map_or_else(
+                            || match prev {
+                                0 => 3.0,
+                                1 => 4.0,
+                                _ => 10.0,
+                            },
+                            |lib| lib.kusa_clip_frames(d.tile_class, prev, q),
+                        );
+                    if prev != 3 {
+                        d.quad_frame[q] = (d.quad_frame[q] + KUSA_ANIM_STEP).min(clip_dur);
+                    }
+                    let done = d.quad_frame[q] >= clip_dur - 1e-3;
+                    if desired == prev {
+                        if prev == 1 && done {
+                            d.quad_state[q] = 3;
+                            d.quad_frame[q] = 0.0;
+                        }
+                    } else if desired == 0 {
+                        d.quad_state[q] = 0;
+                        d.quad_frame[q] = 0.0;
+                    } else if prev == 0 {
+                        d.quad_state[q] = 1;
+                        d.quad_frame[q] = 0.0;
+                    } else if prev == 1 {
+                        if done {
+                            d.quad_state[q] = if desired == 2 { 2 } else { 3 };
+                            d.quad_frame[q] = 0.0;
+                        }
+                    } else if desired == 2 {
+                        d.quad_state[q] = 2;
+                        d.quad_frame[q] = 0.0;
+                    } else if prev == 2 && done {
                         d.quad_state[q] = 3;
                         d.quad_frame[q] = 0.0;
                     }
-                } else if desired == 0 {
-                    d.quad_state[q] = 0;
-                    d.quad_frame[q] = 0.0;
-                } else if prev == 0 {
-                    d.quad_state[q] = 1;
-                    d.quad_frame[q] = 0.0;
-                } else if prev == 1 {
-                    if done {
-                        d.quad_state[q] = if desired == 2 { 2 } else { 3 };
-                        d.quad_frame[q] = 0.0;
-                    }
-                } else if desired == 2 {
-                    d.quad_state[q] = 2;
-                    d.quad_frame[q] = 0.0;
-                } else if prev == 2 && done {
-                    d.quad_state[q] = 3;
-                    d.quad_frame[q] = 0.0;
                 }
             }
+            self.disturbed_grass
+                .retain(|d| d.quad_state.iter().any(|&s| s != 3));
         }
-        self.disturbed_grass
-            .retain(|d| d.quad_state.iter().any(|&s| s != 3));
 
         // 3. Evaluate physical-contact & predictive-approach wild battle initiation
         // Invisible random encounters are suppressed; 3D overworld wild Pokémon still engage on contact
@@ -1488,8 +1525,15 @@ impl WildOverworldController {
         let in_player_kusa_zone =
             |tx: i32, tz: i32| (tx - ptx).abs() <= 1 && (tz - pty).abs() <= 1;
 
-        let mut instances = Vec::with_capacity(self.wilds.len() + self.disturbed_grass.len());
-        if !self.disturbed_grass.is_empty() {
+        let mut instances = Vec::with_capacity(
+            self.wilds.len()
+                + if self.native_kusa_active {
+                    0
+                } else {
+                    self.disturbed_grass.len()
+                },
+        );
+        if !self.native_kusa_active && !self.disturbed_grass.is_empty() {
             let (grass_tex, flower_tex) = pokexy_map::live_grass_textures();
             for d in &self.disturbed_grass {
                 // Player's own 3x3 grass neighborhood is already animated natively by EffectEncKusa.

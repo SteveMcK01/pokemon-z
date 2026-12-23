@@ -12,11 +12,32 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x4E0;
+const CAVE_SIZE: usize = 0x5C4;
 const MAILBOX_SIZE: usize = 0x50;
-const TOTAL_CAVE_BYTES: usize = CAVE_SIZE + MAILBOX_SIZE; // 0x530
-const CAM3D_TRAMP_OFFSET: u32 = 0x440;
-const SHOOT_TRAMP_OFFSET: u32 = 0x480;
+const KUSA_MB_OFFSET: u32 = 0x614;
+const KUSA_MB_SIZE: usize = 0xC0;
+const PROXY_MM_OFFSET: u32 = 0x6D8;
+const PROXY_MM_SIZE: usize = 0x8B0;
+const TOTAL_CAVE_BYTES: usize = 0xF88;
+const CAM3D_TRAMP_OFFSET: u32 = 0x370;
+const SHOOT_TRAMP_OFFSET: u32 = 0x398;
+const EFF_TRAMP_OFFSET: u32 = 0x3C4;
+const EFF_TRAMP_SIZE: usize = 0x200;
+
+pub const MAX_KUSA_ACTORS: usize = 8;
+const KMB_EFF_HB: u32 = 0x00;
+const KMB_EFF_MGR: u32 = 0x04;
+const KMB_READY: u32 = 0x08;
+const KMB_SPAWN_COUNT: u32 = 0x10;
+const KMB_ATTR_COUNT: u32 = 0x14;
+const KMB_ACTORS_BASE: u32 = 0x20;
+const KMB_ACTOR_STRIDE: u32 = 20;
+const KA_ACTIVE: u32 = 0x00;
+const KA_MOVE_STATE: u32 = 0x01;
+const KA_SPAWN_REQ: u32 = 0x02;
+const KA_EVICT_SLOT: u32 = 0x03;
+const KA_POS_X: u32 = 0x04;
+const KA_LIVE_ATTR: u32 = 0x10;
 
 static CAMERA3D_STATE: AtomicU8 = AtomicU8::new(0);
 
@@ -172,6 +193,57 @@ const KUSA_TILE_VIS_PROLOGUE_SIG: [(u32, u32); 8] = [
     (0xEEC1_0A80, 0xFFFF_FFFF), // vsub.f32 s1, s3, s0
     (0xEEFD_0AE0, 0xFFFF_FFFF), // ...
 ];
+
+const EFF_MGR_UPDATE_ENTRY_OFFSET: usize = 0x14;
+const EFF_MGR_UPDATE_SLOT_OFFSET: usize = 0x5C;
+const EFF_ENTRY_DISPLACED_INSN: u32 = 0xE590_00E4; // ldr r0, [r0, #0xe4]
+const EFF_SLOT_DISPLACED_INSN: u32 = 0xE594_0004; // ldr r0, [r4, #0x4]
+const EFF_MGR_UPDATE_SIG: [(u32, u32); 8] = [
+    (0xE92D_43F0, 0xFFFF_FFFF), // push {r4..r9, lr}
+    (0xE1A0_6000, 0xFFFF_FFFF), // mov r6, r0
+    (0xE3A0_5000, 0xFFFF_FFFF), // mov r5, #0
+    (0xED2D_8B02, 0xFFFF_FFFF), // vpush {d8}
+    (0xE24D_D00C, 0xFFFF_FFFF), // sub sp, sp, #12
+    (EFF_ENTRY_DISPLACED_INSN, 0xFFFF_FFFF), // ldr r0, [r0, #0xe4]
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0x9A00_0000, 0xFF00_0000), // bls <any>
+];
+
+const ADD_EFFECT_SIG: [(u32, u32); 8] = [
+    (0xE92D_0070, 0xFFFF_FFFF), // push {r4, r5, r6}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (0xE590_50E4, 0xFFFF_FFFF), // ldr r5, [r0, #0xe4]
+    (0xE59F_6000, 0xFFFF_F000), // ldr r6, [pc, #imm]
+    (0xE3A0_0000, 0xFFFF_FFFF), // mov r0, #0
+    (0xE355_0000, 0xFFFF_FFFF), // cmp r5, #0
+    (0x8594_30E0, 0xFFFF_FFFF), // ldrhi r3, [r4, #0xe0]
+    (0x9A00_0000, 0xFF00_0000), // bls <any>
+];
+
+const REMOVE_EFFECT_SIG: [(u32, u32); 8] = [
+    (0xE590_20E4, 0xFFFF_FFFF), // ldr r2, [r0, #0xe4]
+    (0xE152_0001, 0xFFFF_FFFF), // cmp r2, r1
+    (0x9A00_0000, 0xFF00_0000), // bls <any>
+    (0xE3A0_2057, 0xFFFF_FFFF), // mov r2, #87
+    (0xE590_00E0, 0xFFFF_FFFF), // ldr r0, [r0, #0xe0]
+    (0xE001_0291, 0xFFFF_FFFF), // mul r1, r1, r2
+    (0xE790_2101, 0xFFFF_FFFF), // ldr r2, [r0, r1, lsl #2]
+    (0xE352_0000, 0xFFFF_FFFF), // cmp r2, #0
+];
+
+const KUSA_INIT_ATTR_SIG: [(u32, u32); 9] = [
+    (0xE59D_01C8, 0xFFFF_FFFF), // ldr r0, [sp, #0x1c8]
+    (0xE28D_2F49, 0xFFFF_FFFF), // add r2, sp, #292
+    (0xE28D_1008, 0xFFFF_FFFF), // add r1, sp, #8
+    (0xEB00_0000, 0xFF00_0000), // bl GetMapAttr (+0x0C)
+    (0xE350_0000, 0xFFFF_FFFF), // cmp r0, #0
+    (0xE320_F000, 0xFFFF_FFFF), // nop
+    (0x0A00_0000, 0xFF00_0000), // beq <any>
+    (0xE59D_0124, 0xFFFF_FFFF), // ldr r0, [sp, #0x124]
+    (0xEB00_0000, 0xFF00_0000), // bl IsEncGrass (+0x20)
+];
+const KUSA_INIT_GET_ATTR_BL_OFF: usize = 0x0C;
+const KUSA_INIT_IS_GRASS_BL_OFF: usize = 0x20;
 
 fn decode_arm_bl_target(bl_addr: u32, insn: u32) -> Option<u32> {
     if (insn & 0x0F00_0000) != 0x0B00_0000 {
@@ -344,6 +416,18 @@ fn cro_text_bounds(cro_base: u32, cro_buf: &[u8], seg1_addr: Option<u32>) -> Res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeKusaSites {
+    pub eff_entry_hook_addr: u32,
+    pub eff_slot_hook_addr: u32,
+    pub add_effect_addr: u32,
+    pub remove_effect_addr: u32,
+    pub get_map_attr_addr: u32,
+    pub is_enc_grass_addr: u32,
+    pub kusa_mb_addr: u32,
+    pub proxy_mm_addr: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldHookSites {
     pub hook_addr: u32,
     pub resume_addr: u32,
@@ -356,6 +440,7 @@ pub struct FieldHookSites {
     pub shoot_hook_addr: Option<u32>,
     pub kusa_hide_addr: Option<u32>,
     pub kusa_show_addr: Option<u32>,
+    pub native_kusa: Option<NativeKusaSites>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
 }
@@ -464,6 +549,49 @@ pub fn scan_dllfield_hook_diag(
         kusa_pos = rel + 4;
     }
 
+    let native_kusa = (|| {
+        let eff_rel = find_masked_sig(cro_buf, code_rel, text_limit, &EFF_MGR_UPDATE_SIG)?;
+        let slot_rel = eff_rel + EFF_MGR_UPDATE_SLOT_OFFSET;
+        if read_u32_le(cro_buf, slot_rel) != Some(EFF_SLOT_DISPLACED_INSN) {
+            return None;
+        }
+        let add_rel = find_masked_sig(cro_buf, code_rel, text_limit, &ADD_EFFECT_SIG)?;
+        let rem_rel = find_masked_sig(cro_buf, code_rel, text_limit, &REMOVE_EFFECT_SIG)?;
+        let kinit_rel = find_masked_sig(cro_buf, code_rel, text_limit, &KUSA_INIT_ATTR_SIG)?;
+        let attr_bl = cro_base.wrapping_add((kinit_rel + KUSA_INIT_GET_ATTR_BL_OFF) as u32);
+        let grass_bl = cro_base.wrapping_add((kinit_rel + KUSA_INIT_IS_GRASS_BL_OFF) as u32);
+        let get_map_attr_addr =
+            decode_arm_bl_target(attr_bl, read_u32_le(cro_buf, kinit_rel + KUSA_INIT_GET_ATTR_BL_OFF)?)?;
+        let is_enc_grass_addr =
+            decode_arm_bl_target(grass_bl, read_u32_le(cro_buf, kinit_rel + KUSA_INIT_IS_GRASS_BL_OFF)?)?;
+
+        let eff_entry_hook_addr = cro_base.wrapping_add((eff_rel + EFF_MGR_UPDATE_ENTRY_OFFSET) as u32);
+        let eff_slot_hook_addr = cro_base.wrapping_add(slot_rel as u32);
+        let add_effect_addr = cro_base.wrapping_add(add_rel as u32);
+        let remove_effect_addr = cro_base.wrapping_add(rem_rel as u32);
+        let eff_tramp = cave_addr.wrapping_add(EFF_TRAMP_OFFSET);
+
+        encode_arm_branch(eff_entry_hook_addr, eff_tramp, false)?;
+        encode_arm_branch(eff_slot_hook_addr, eff_tramp, false)?;
+        encode_arm_branch(eff_tramp, get_map_attr_addr, true)?;
+        encode_arm_branch(eff_tramp, is_enc_grass_addr, true)?;
+        encode_arm_branch(eff_tramp, add_effect_addr, true)?;
+        encode_arm_branch(eff_tramp, remove_effect_addr, true)?;
+        encode_arm_branch(eff_tramp, eff_entry_hook_addr.wrapping_add(4), false)?;
+        encode_arm_branch(eff_tramp, eff_slot_hook_addr.wrapping_add(4), false)?;
+
+        Some(NativeKusaSites {
+            eff_entry_hook_addr,
+            eff_slot_hook_addr,
+            add_effect_addr,
+            remove_effect_addr,
+            get_map_attr_addr,
+            is_enc_grass_addr,
+            kusa_mb_addr: cave_addr.wrapping_add(KUSA_MB_OFFSET),
+            proxy_mm_addr: cave_addr.wrapping_add(PROXY_MM_OFFSET),
+        })
+    })();
+
     Ok(FieldHookSites {
         hook_addr,
         resume_addr,
@@ -476,6 +604,7 @@ pub fn scan_dllfield_hook_diag(
         shoot_hook_addr,
         kusa_hide_addr,
         kusa_show_addr,
+        native_kusa,
         cave_addr,
         mailbox_addr,
     })
@@ -902,7 +1031,7 @@ pub fn build_camera3d_trampolines(sites: &FieldHookSites) -> (Option<Vec<u32>>, 
             b_back,
             sites.mailbox_addr,
         ];
-        if (SHOOT_TRAMP_OFFSET as usize) + words.len() * 4 <= CAVE_SIZE {
+        if (SHOOT_TRAMP_OFFSET as usize) + words.len() * 4 <= EFF_TRAMP_OFFSET as usize {
             Some(words)
         } else {
             None
@@ -910,6 +1039,223 @@ pub fn build_camera3d_trampolines(sites: &FieldHookSites) -> (Option<Vec<u32>>, 
     });
 
     (cam3d, shoot)
+}
+
+/// Assembles the native `FieldMoveModelEffectManager::Update` Entry & Per-Slot trampolines
+/// placed at `sites.cave_addr + EFF_TRAMP_OFFSET`, returning `(words, entry_addr, slot_addr)`.
+pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>, u32, u32)> {
+    let kusa = sites.native_kusa?;
+    let tramp_base = sites.cave_addr.wrapping_add(EFF_TRAMP_OFFSET);
+
+    const L_LOOP: usize = 0;
+    const L_SPAWN: usize = 1;
+    const L_NEXT: usize = 2;
+    const L_EXIT: usize = 3;
+    const L_SLOT_FAR: usize = 4;
+    const L_SLOT_ORIG: usize = 5;
+    const L_LIT_KUSA_MB: usize = 6;
+    const L_LIT_PROXY_MM: usize = 7;
+    const L_LIT_FAR: usize = 8;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(128);
+    let mut labels = [0usize; 9];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(24);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+    let emit_ldr_lit = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, rd, lbl| {
+        fixups.push((insns.len(), FixupKind::LdrLiteral(rd, lbl)));
+        insns.push(0);
+    };
+
+    // === Entry trampoline (hooked at eff_entry_hook_addr: r6 = eff_mgr) ===
+    let entry_addr = tramp_base;
+    insns.push(0xE92D_5FFF); // push {r0-r12, lr}
+    insns.push(0xED2D_0B10); // vpush {d0-d7}
+    insns.push(0xE24D_D008); // sub sp, sp, #8 (8-byte aligned; [sp] = attr_out)
+
+    emit_ldr_lit(&mut insns, &mut fixups, 7, L_LIT_KUSA_MB); // r7 = kusa_mb_addr
+    emit_ldr_lit(&mut insns, &mut fixups, 8, L_LIT_PROXY_MM); // r8 = proxy_mm_addr
+    insns.push(0xE597_0000); // ldr r0, [r7, #0] (KMB_EFF_HB)
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE587_0000); // str r0, [r7, #0]
+    insns.push(0xE587_6004); // str r6, [r7, #4] (KMB_EFF_MGR)
+    insns.push(0xE597_0008); // ldr r0, [r7, #8] (KMB_READY)
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_EXIT); // beq L_EXIT
+    insns.push(0xE596_90E0); // ldr r9, [r6, #0xe0] (slots ptr)
+    insns.push(0xE596_A0E4); // ldr r10, [r6, #0xe4] (cap)
+    insns.push(0xE359_0000); // cmp r9, #0
+    insns.push(0x135A_0000); // cmpne r10, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_EXIT); // beq L_EXIT
+
+    insns.push(0xE3A0_4000); // mov r4, #0 (actor index)
+    insns.push(0xE287_5020); // add r5, r7, #0x20 (&actors[0])
+    labels[L_LOOP] = insns.len();
+    insns.push(0xE5D5_0002); // ldrb r0, [r5, #2] (KA_SPAWN_REQ)
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_NEXT); // beq L_NEXT
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE5C5_0002); // strb r0, [r5, #2] (consume spawn_req)
+    insns.push(0xE5D5_0000); // ldrb r0, [r5, #0] (KA_ACTIVE)
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_NEXT); // beq L_NEXT
+
+    // Populate proxy_mm_addr position & move_state for GetMapAttr / AddEffect
+    insns.push(0xE285_3004); // add r3, r5, #4 (&wx)
+    insns.push(0xE893_0007); // ldm r3, {r0, r1, r2}
+    insns.push(0xE288_3F45); // add r3, r8, #0x114
+    insns.push(0xE883_0007); // stm r3, {r0, r1, r2}
+    insns.push(0xE288_30C0); // add r3, r8, #0xc0
+    insns.push(0xE883_0007); // stm r3, {r0, r1, r2}
+    insns.push(0xE5D5_0001); // ldrb r0, [r5, #1] (KA_MOVE_STATE)
+    insns.push(0xE5C8_0058); // strb r0, [r8, #0x58]
+
+    // attr_count++
+    insns.push(0xE597_0014); // ldr r0, [r7, #0x14]
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE587_0014); // str r0, [r7, #0x14]
+
+    // Call FieldMoveModel::GetMapAttr(proxy_mm, proxy_mm + 0xB4 FieldPosWrapper, &attr_out)
+    insns.push(0xE1A0_0008); // mov r0, r8
+    insns.push(0xE288_10B4); // add r1, r8, #0xb4
+    insns.push(0xE1A0_200D); // mov r2, sp
+    fixups.push((insns.len(), FixupKind::AbsBranch(kusa.get_map_attr_addr, true)));
+    insns.push(0);
+    insns.push(0xE350_0000); // cmp r0, #0
+    insns.push(0x03E0_0000); // mvneq r0, #0 (0xFFFF_FFFF on query failure)
+    insns.push(0x0585_0010); // streq r0, [r5, #0x10] (KA_LIVE_ATTR)
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_NEXT);
+    insns.push(0xE59D_0000); // ldr r0, [sp, #0]
+    insns.push(0xE585_0010); // str r0, [r5, #0x10] (KA_LIVE_ATTR)
+
+    // Call IsEncGrass(attr)
+    fixups.push((insns.len(), FixupKind::AbsBranch(kusa.is_enc_grass_addr, true)));
+    insns.push(0);
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_NEXT);
+
+    // Optional age-based eviction requested by Rust (evict_slot != 0xFF)
+    insns.push(0xE5D5_1003); // ldrb r1, [r5, #3] (KA_EVICT_SLOT)
+    insns.push(0xE351_00FF); // cmp r1, #0xff
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SPAWN); // beq L_SPAWN
+    insns.push(0xE1A0_0006); // mov r0, r6 (eff_mgr)
+    fixups.push((insns.len(), FixupKind::AbsBranch(kusa.remove_effect_addr, true)));
+    insns.push(0);
+
+    // Call AddEffect(eff_mgr, effect_id = 0 [EffectEncKusa], move_model = proxy_mm)
+    labels[L_SPAWN] = insns.len();
+    insns.push(0xE1A0_0006); // mov r0, r6
+    insns.push(0xE3A0_1000); // mov r1, #0
+    insns.push(0xE1A0_2008); // mov r2, r8
+    fixups.push((insns.len(), FixupKind::AbsBranch(kusa.add_effect_addr, true)));
+    insns.push(0);
+    insns.push(0xE150_000A); // cmp r0, r10 (slot_idx < cap?)
+    emit_b_lbl(&mut insns, &mut fixups, 0x2, L_NEXT); // bhs L_NEXT
+    insns.push(0xE3A0_1057); // mov r1, #87
+    insns.push(0xE001_0190); // mul r1, r0, r1
+    insns.push(0xE089_1101); // add r1, r9, r1, lsl #2 (&slots[slot_idx])
+    insns.push(0xE284_2001); // add r2, r4, #1 (actor_tag = 1..=8)
+    insns.push(0xE581_2018); // str r2, [r1, #0x18] (slot.user_param = actor_tag)
+    insns.push(0xE597_0010); // ldr r0, [r7, #0x10] (KMB_SPAWN_COUNT)
+    insns.push(0xE280_0001); // add r0, r0, #1
+    insns.push(0xE587_0010); // str r0, [r7, #0x10]
+
+    labels[L_NEXT] = insns.len();
+    insns.push(0xE284_4001); // add r4, r4, #1
+    insns.push(0xE285_5014); // add r5, r5, #20
+    insns.push(0xE354_0008); // cmp r4, #8
+    emit_b_lbl(&mut insns, &mut fixups, 0x3, L_LOOP); // blo L_LOOP
+
+    labels[L_EXIT] = insns.len();
+    insns.push(0xE28D_D008); // add sp, sp, #8
+    insns.push(0xECBD_0B10); // vpop {d0-d7}
+    insns.push(0xE8BD_5FFF); // pop {r0-r12, lr}
+    insns.push(EFF_ENTRY_DISPLACED_INSN); // ldr r0, [r0, #0xe4]
+    fixups.push((
+        insns.len(),
+        FixupKind::AbsBranch(kusa.eff_entry_hook_addr.wrapping_add(4), false),
+    ));
+    insns.push(0);
+
+    // === Per-Slot trampoline (hooked at eff_slot_hook_addr: r4 = slot_ptr) ===
+    let slot_addr = tramp_base.wrapping_add((insns.len() * 4) as u32);
+    insns.push(0xE92D_500E); // push {r1, r2, r3, r12, lr}
+    emit_ldr_lit(&mut insns, &mut fixups, 12, L_LIT_PROXY_MM); // r12 = proxy_mm_addr
+    insns.push(0xE594_0014); // ldr r0, [r4, #0x14] (slot.move_model)
+    insns.push(0xE150_000C); // cmp r0, r12
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SLOT_ORIG); // bne L_SLOT_ORIG
+    insns.push(0xE594_1018); // ldr r1, [r4, #0x18] (actor_tag)
+    insns.push(0xE251_1001); // subs r1, r1, #1
+    insns.push(0xE351_0008); // cmp r1, #8
+    emit_b_lbl(&mut insns, &mut fixups, 0x2, L_SLOT_ORIG); // bhs L_SLOT_ORIG
+    emit_ldr_lit(&mut insns, &mut fixups, 2, L_LIT_KUSA_MB); // r2 = kusa_mb_addr
+    insns.push(0xE3A0_3014); // mov r3, #20
+    insns.push(0xE001_0193); // mul r1, r3, r1
+    insns.push(0xE282_2020); // add r2, r2, #0x20
+    insns.push(0xE082_2001); // add r2, r2, r1 (&actors[actor_idx])
+    insns.push(0xE5D2_0000); // ldrb r0, [r2, #0] (KA_ACTIVE)
+    insns.push(0xE350_0000); // cmp r0, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_SLOT_FAR); // beq L_SLOT_FAR
+    insns.push(0xE282_3004); // add r3, r2, #4
+    insns.push(0xE893_000B); // ldm r3, {r0, r1, r3}
+    insns.push(0xE28C_EF45); // add lr, r12, #0x114
+    insns.push(0xE88E_000B); // stm lr, {r0, r1, r3}
+    insns.push(0xE28C_E0C0); // add lr, r12, #0xc0
+    insns.push(0xE88E_000B); // stm lr, {r0, r1, r3}
+    insns.push(0xE5D2_0001); // ldrb r0, [r2, #1] (KA_MOVE_STATE)
+    insns.push(0xE5CC_0058); // strb r0, [r12, #0x58]
+    emit_b_lbl(&mut insns, &mut fixups, 0xE, L_SLOT_ORIG); // b L_SLOT_ORIG
+
+    labels[L_SLOT_FAR] = insns.len();
+    emit_ldr_lit(&mut insns, &mut fixups, 0, L_LIT_FAR);
+    insns.push(0xE58C_0114); // str r0, [r12, #0x114]
+    insns.push(0xE58C_00C0); // str r0, [r12, #0xc0]
+
+    labels[L_SLOT_ORIG] = insns.len();
+    insns.push(0xE8BD_500E); // pop {r1, r2, r3, r12, lr}
+    insns.push(EFF_SLOT_DISPLACED_INSN); // ldr r0, [r4, #0x4]
+    fixups.push((
+        insns.len(),
+        FixupKind::AbsBranch(kusa.eff_slot_hook_addr.wrapping_add(4), false),
+    ));
+    insns.push(0);
+
+    labels[L_LIT_KUSA_MB] = insns.len();
+    insns.push(kusa.kusa_mb_addr);
+    labels[L_LIT_PROXY_MM] = insns.len();
+    insns.push(kusa.proxy_mm_addr);
+    labels[L_LIT_FAR] = insns.len();
+    insns.push(99999.0f32.to_bits()); // 0x47C3_4F80
+
+    if insns.len() * 4 > EFF_TRAMP_SIZE {
+        return None;
+    }
+
+    for (idx, kind) in fixups {
+        let src = tramp_base.wrapping_add((idx * 4) as u32);
+        match kind {
+            FixupKind::CondBranch(cond, lbl) => {
+                let dst = tramp_base.wrapping_add((labels[lbl] * 4) as u32);
+                insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
+            }
+            FixupKind::AbsBranch(dst, link) => {
+                insns[idx] = encode_arm_branch(src, dst, link)?;
+            }
+            FixupKind::LdrLiteral(rd, lbl) => {
+                let dst = tramp_base.wrapping_add((labels[lbl] * 4) as u32);
+                let off = dst.checked_sub(src.wrapping_add(8))?;
+                if off >= 4096 || rd > 15 {
+                    return None;
+                }
+                insns[idx] = 0xE59F_0000 | (rd << 12) | off;
+            }
+        }
+    }
+
+    Some((insns, entry_addr, slot_addr))
 }
 
 pub struct FieldHook {
@@ -930,6 +1276,14 @@ pub struct FieldHook {
     last_unlocked_tabs: u8,
     last_ack_seq: u32,
     pending_cmd_frames: u16,
+    kusa_installed: bool,
+    kusa_last_eff_mgr: u32,
+    kusa_ready: bool,
+    kusa_eff_hb: u32,
+    kusa_slot_ids: [u32; MAX_KUSA_ACTORS],
+    kusa_last_tile: [Option<(i32, i32)>; MAX_KUSA_ACTORS],
+    kusa_recheck_cd: [u8; MAX_KUSA_ACTORS],
+    kusa_tile_non_grass: [Option<(i32, i32)>; MAX_KUSA_ACTORS],
 }
 
 impl Default for FieldHook {
@@ -952,6 +1306,14 @@ impl Default for FieldHook {
             last_unlocked_tabs: 0,
             last_ack_seq: 0,
             pending_cmd_frames: 0,
+            kusa_installed: false,
+            kusa_last_eff_mgr: 0,
+            kusa_ready: false,
+            kusa_eff_hb: 0,
+            kusa_slot_ids: [0; MAX_KUSA_ACTORS],
+            kusa_last_tile: [None; MAX_KUSA_ACTORS],
+            kusa_recheck_cd: [0; MAX_KUSA_ACTORS],
+            kusa_tile_non_grass: [None; MAX_KUSA_ACTORS],
         }
     }
 }
@@ -1019,6 +1381,14 @@ impl FieldHook {
         self.last_unlocked_tabs = 0;
         self.last_ack_seq = 0;
         self.pending_cmd_frames = 0;
+        self.kusa_installed = false;
+        self.kusa_last_eff_mgr = 0;
+        self.kusa_ready = false;
+        self.kusa_eff_hb = 0;
+        self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
+        self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
+        self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
+        self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
         reset_camera3d_state();
     }
 
@@ -1201,6 +1571,50 @@ impl FieldHook {
         if !ok {
             self.install_status = "write-fail";
             return None;
+        }
+
+        if let (Some(kusa), Some((kusa_words, k_entry, k_slot))) =
+            (sites.native_kusa, build_native_kusa_trampolines(&sites))
+        {
+            if system.memory.is_writable(kusa.kusa_mb_addr, KUSA_MB_SIZE as u32)
+                && system.memory.is_writable(kusa.proxy_mm_addr, PROXY_MM_SIZE as u32)
+                && Self::read_u32(&mut system.memory, kusa.eff_entry_hook_addr)
+                    == Some(EFF_ENTRY_DISPLACED_INSN)
+                && Self::read_u32(&mut system.memory, kusa.eff_slot_hook_addr)
+                    == Some(EFF_SLOT_DISPLACED_INSN)
+            {
+                if let (Some(b_entry), Some(b_slot)) = (
+                    encode_arm_branch(kusa.eff_entry_hook_addr, k_entry, false),
+                    encode_arm_branch(kusa.eff_slot_hook_addr, k_slot, false),
+                ) {
+                    let eff_tramp = sites.cave_addr.wrapping_add(EFF_TRAMP_OFFSET);
+                    let mut kok = true;
+                    for (i, &w) in kusa_words.iter().enumerate() {
+                        kok &= system
+                            .memory
+                            .write32_privileged(eff_tramp.wrapping_add((i * 4) as u32), w);
+                    }
+                    for i in 0..(KUSA_MB_SIZE / 4) {
+                        kok &= system
+                            .memory
+                            .write32_privileged(kusa.kusa_mb_addr.wrapping_add((i * 4) as u32), 0);
+                    }
+                    for i in 0..(PROXY_MM_SIZE / 4) {
+                        kok &= system
+                            .memory
+                            .write32_privileged(kusa.proxy_mm_addr.wrapping_add((i * 4) as u32), 0);
+                    }
+                    if kok {
+                        kok &= system
+                            .memory
+                            .write32_privileged(kusa.eff_entry_hook_addr, b_entry);
+                        kok &= system
+                            .memory
+                            .write32_privileged(kusa.eff_slot_hook_addr, b_slot);
+                    }
+                    self.kusa_installed = kok;
+                }
+            }
         }
 
         self.sites = Some(sites);
@@ -1594,6 +2008,303 @@ impl FieldHook {
             && mem.write32_privileged(mb + MB_KUSA_POS_Z, world_pos[2].to_bits())
             && mem.write32_privileged(mb + MB_KUSA_CMD, cmd)
     }
+
+    pub fn is_native_kusa_live(&self) -> bool {
+        self.kusa_installed && self.kusa_ready && self.kusa_eff_hb > 0
+    }
+
+    /// Drives the native 3DS `EffectEncKusa` engine inside `DllField.cro` for the Following
+    /// Pokémon (slot `0`) and up to `7` closest non-water roaming Wild Pokémon (slots `1..8`).
+    /// Returns `true` when the native 3DS hook is live and initialized for the active `FieldMap`.
+    pub fn sync_native_kusa_actors(
+        &mut self,
+        mem: &mut Memory,
+        in_battle: bool,
+        overworld_ready: bool,
+        follower: Option<([f32; 3], bool)>,
+        wilds: &[(u32, [f32; 3], bool)],
+    ) -> bool {
+        let Some(sites) = self.sites else {
+            return false;
+        };
+        let Some(kusa) = sites.native_kusa else {
+            return false;
+        };
+        if !self.kusa_installed || !mem.is_writable(kusa.kusa_mb_addr, KUSA_MB_SIZE as u32) {
+            return false;
+        }
+
+        let mb = kusa.kusa_mb_addr;
+        let is_ram_ptr = |p: u32| (0x0800_0000..0x1000_0000).contains(&p);
+        let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
+            if !is_ram_ptr(addr) || !m.is_readable(addr, 4) {
+                return None;
+            }
+            let mut b = [0u8; 4];
+            m.read_bytes(addr, &mut b);
+            Some(u32::from_le_bytes(b))
+        };
+        let rd16 = |m: &mut Memory, addr: u32| -> Option<u16> {
+            if !is_ram_ptr(addr) || !m.is_readable(addr, 2) {
+                return None;
+            }
+            let mut b = [0u8; 2];
+            m.read_bytes(addr, &mut b);
+            Some(u16::from_le_bytes(b))
+        };
+
+        let eff_hb = rd32(mem, mb + KMB_EFF_HB).unwrap_or(0);
+        let eff_mgr = rd32(mem, mb + KMB_EFF_MGR).unwrap_or(0);
+        self.kusa_eff_hb = eff_hb;
+
+        if in_battle || !overworld_ready || !is_ram_ptr(eff_mgr) {
+            let _ = mem.write32_privileged(mb + KMB_READY, 0);
+            for i in 0..MAX_KUSA_ACTORS {
+                let a_off = mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
+                let _ = mem.write32_privileged(a_off + KA_ACTIVE, 0xFF00_0000);
+            }
+            self.kusa_ready = false;
+            self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
+            self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
+            self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
+            return false;
+        }
+
+        if eff_mgr != self.kusa_last_eff_mgr || !self.kusa_ready {
+            let mut initialized = false;
+            if let Some(fsys) = rd32(mem, eff_mgr.wrapping_add(0x10)).filter(|&p| is_ram_ptr(p)) {
+                let field_map = rd32(mem, fsys.wrapping_add(0x50))
+                    .filter(|&p| is_ram_ptr(p))
+                    .and_then(|p| rd32(mem, p.wrapping_add(0x1C)))
+                    .filter(|&p| is_ram_ptr(p))
+                    .and_then(|p| rd32(mem, p.wrapping_add(0x20)))
+                    .filter(|&p| is_ram_ptr(p))
+                    .or_else(|| rd32(mem, fsys.wrapping_add(0x8AC)).filter(|&p| is_ram_ptr(p)));
+
+                if let Some(field_map) = field_map {
+                    let kusa_mgr_opt = rd32(mem, field_map.wrapping_add(0x14))
+                        .filter(|&p| is_ram_ptr(p))
+                        .and_then(|env| rd32(mem, env.wrapping_add(0xFC)))
+                        .filter(|&p| is_ram_ptr(p));
+                    if let Some(kusa_mgr) = kusa_mgr_opt {
+                        let kusa_mgr_7c = rd32(mem, kusa_mgr.wrapping_add(0x7C)).unwrap_or(0);
+                        let mut collision_sys = 0u32;
+
+                        // 1. Live FieldMoveModel array at [FieldMap + 0x1490], stride 0xAA8
+                        if let (Some(mm_arr), Some(mm_cnt)) = (
+                            rd32(mem, field_map.wrapping_add(0x1490)).filter(|&p| is_ram_ptr(p)),
+                            rd16(mem, field_map.wrapping_add(0x1494)),
+                        ) {
+                            for idx in 0..mm_cnt.min(64) as u32 {
+                                let mm = mm_arr.wrapping_add(idx * 0xAA8);
+                                if rd32(mem, mm.wrapping_add(0x8AC)) == Some(field_map) {
+                                    if let Some(cs) =
+                                        rd32(mem, mm.wrapping_add(0x898)).filter(|&p| is_ram_ptr(p))
+                                    {
+                                        collision_sys = cs;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Fallback: scan active EffectManager slots for a valid native FieldMoveModel
+                        if collision_sys == 0 {
+                            if let (Some(slots), Some(cap)) = (
+                                rd32(mem, eff_mgr.wrapping_add(0xE0)).filter(|&p| is_ram_ptr(p)),
+                                rd32(mem, eff_mgr.wrapping_add(0xE4)),
+                            ) {
+                                for s in 0..cap.min(64) {
+                                    let slot = slots.wrapping_add(s * 348);
+                                    if rd32(mem, slot).unwrap_or(0) != 0 {
+                                        if let Some(mm) = rd32(mem, slot.wrapping_add(0x14))
+                                            .filter(|&p| is_ram_ptr(p) && p != kusa.proxy_mm_addr)
+                                        {
+                                            if rd32(mem, mm.wrapping_add(0x8AC)) == Some(field_map) {
+                                                if let Some(cs) = rd32(mem, mm.wrapping_add(0x898))
+                                                    .filter(|&p| is_ram_ptr(p))
+                                                {
+                                                    collision_sys = cs;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if is_ram_ptr(collision_sys)
+                            && mem.is_writable(kusa.proxy_mm_addr, PROXY_MM_SIZE as u32)
+                        {
+                            let p = kusa.proxy_mm_addr;
+                            for i in 0..(PROXY_MM_SIZE / 4) {
+                                let _ = mem.write32_privileged(p.wrapping_add((i * 4) as u32), 0);
+                            }
+                            let ok = mem.write32_privileged(p + 0x058, 1)
+                                && mem.write32_privileged(p + 0x0B4, kusa_mgr_7c)
+                                && mem.write32_privileged(p + 0x0B8, kusa_mgr)
+                                && mem.write32_privileged(p + 0x0D8, 1.0f32.to_bits())
+                                && mem.write32_privileged(p + 0x0E0, 1.0f32.to_bits())
+                                && mem.write32_privileged(p + 0x898, collision_sys)
+                                && mem.write32_privileged(p + 0x8AC, field_map);
+                            if ok {
+                                self.kusa_last_eff_mgr = eff_mgr;
+                                self.kusa_ready = true;
+                                self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
+                                self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
+                                self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
+                                self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
+                                for i in 0..MAX_KUSA_ACTORS {
+                                    let a_off =
+                                        mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
+                                    let _ = mem.write32_privileged(a_off + KA_ACTIVE, 0xFF00_0000);
+                                    let _ = mem.write32_privileged(a_off + KA_LIVE_ATTR, 0);
+                                }
+                                let _ = mem.write32_privileged(mb + KMB_READY, 1);
+                                initialized = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !initialized {
+                let _ = mem.write32_privileged(mb + KMB_READY, 0);
+                self.kusa_ready = false;
+                return false;
+            }
+        }
+
+        // Scan EffectManager slots in Rust to count free slots, per-actor active slots,
+        // and age-based oldest slot index (`[slot + 0x08]`) for cap=2 eviction.
+        let mut free_slots: usize = 0;
+        let mut active_counts = [0u8; MAX_KUSA_ACTORS];
+        let mut oldest_slot = [0xFFu8; MAX_KUSA_ACTORS];
+        let mut oldest_age = [0u32; MAX_KUSA_ACTORS];
+        if let (Some(slots), Some(cap)) = (
+            rd32(mem, eff_mgr.wrapping_add(0xE0)).filter(|&p| is_ram_ptr(p)),
+            rd32(mem, eff_mgr.wrapping_add(0xE4)),
+        ) {
+            for idx in 0..cap.min(64) {
+                let slot = slots.wrapping_add(idx * 348);
+                let active = rd32(mem, slot).unwrap_or(0);
+                if active == 0 {
+                    free_slots += 1;
+                    continue;
+                }
+                if rd32(mem, slot.wrapping_add(0x14)) == Some(kusa.proxy_mm_addr)
+                    && rd32(mem, slot.wrapping_add(0x04)).unwrap_or(0) != 2
+                {
+                    let tag = rd32(mem, slot.wrapping_add(0x18)).unwrap_or(0);
+                    if (1..=MAX_KUSA_ACTORS as u32).contains(&tag) {
+                        let ai = (tag - 1) as usize;
+                        active_counts[ai] = active_counts[ai].saturating_add(1);
+                        let age = rd32(mem, slot.wrapping_add(0x08)).unwrap_or(0);
+                        if oldest_slot[ai] == 0xFF || age >= oldest_age[ai] {
+                            oldest_slot[ai] = idx as u8;
+                            oldest_age[ai] = age;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Assign Slot 0 to Follower, and Slots 1..8 stably to roaming wild Pokémon by ID.
+        let mut slot_actors: [Option<([f32; 3], bool)>; MAX_KUSA_ACTORS] = [None; MAX_KUSA_ACTORS];
+        if follower.is_some() {
+            self.kusa_slot_ids[0] = u32::MAX;
+            slot_actors[0] = follower;
+        } else {
+            self.kusa_slot_ids[0] = 0;
+        }
+
+        for s in 1..MAX_KUSA_ACTORS {
+            let wid = self.kusa_slot_ids[s];
+            if wid != 0 {
+                if let Some(&(_, pos, walking)) = wilds.iter().find(|&&(id, _, _)| id == wid) {
+                    slot_actors[s] = Some((pos, walking));
+                } else {
+                    self.kusa_slot_ids[s] = 0;
+                    self.kusa_last_tile[s] = None;
+                    self.kusa_tile_non_grass[s] = None;
+                    self.kusa_recheck_cd[s] = 0;
+                }
+            }
+        }
+        for &(id, pos, walking) in wilds {
+            if self.kusa_slot_ids[1..].contains(&id) {
+                continue;
+            }
+            if let Some(s) = (1..MAX_KUSA_ACTORS).find(|&s| self.kusa_slot_ids[s] == 0) {
+                self.kusa_slot_ids[s] = id;
+                self.kusa_last_tile[s] = None;
+                self.kusa_tile_non_grass[s] = None;
+                self.kusa_recheck_cd[s] = 0;
+                slot_actors[s] = Some((pos, walking));
+            } else {
+                break;
+            }
+        }
+
+        let mut free_rem = free_slots;
+        for (i, actor_opt) in slot_actors.iter().enumerate() {
+            let a_off = mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
+            self.kusa_recheck_cd[i] = self.kusa_recheck_cd[i].saturating_sub(1);
+            let Some((pos, is_moving)) = *actor_opt else {
+                let _ = mem.write32_privileged(a_off + KA_ACTIVE, 0xFF00_0000);
+                self.kusa_last_tile[i] = None;
+                self.kusa_tile_non_grass[i] = None;
+                self.kusa_recheck_cd[i] = 0;
+                continue;
+            };
+
+            let tx = ((pos[0] - 9.0) / 18.0).round() as i32;
+            let tz = ((pos[2] - 9.0) / 18.0).round() as i32;
+            let _ = mem.write32_privileged(a_off + KA_POS_X, pos[0].to_bits());
+            let _ = mem.write32_privileged(a_off + KA_POS_X + 4, pos[1].to_bits());
+            let _ = mem.write32_privileged(a_off + KA_POS_X + 8, pos[2].to_bits());
+
+            let cur_word = rd32(mem, a_off + KA_ACTIVE).unwrap_or(0);
+            let req_pending = ((cur_word >> 16) & 0xFF) != 0;
+            let live_attr = rd32(mem, a_off + KA_LIVE_ATTR).unwrap_or(0);
+            let is_live_grass =
+                matches!((live_attr >> 24) as u8, 32 | 33 | 34 | 35 | 39);
+            if live_attr != 0 && !is_live_grass && self.kusa_last_tile[i] == Some((tx, tz)) {
+                self.kusa_tile_non_grass[i] = Some((tx, tz));
+            }
+
+            let tile_changed = self.kusa_last_tile[i] != Some((tx, tz));
+            let need_recheck = active_counts[i] == 0
+                && self.kusa_tile_non_grass[i] != Some((tx, tz))
+                && self.kusa_recheck_cd[i] == 0;
+            let want_spawn = !req_pending && (tile_changed || need_recheck) && free_rem >= 6;
+
+            let move_state = u32::from(is_moving);
+            let (spawn_req, evict_slot) = if want_spawn {
+                let evict = if active_counts[i] >= 2 {
+                    oldest_slot[i]
+                } else {
+                    free_rem = free_rem.saturating_sub(1);
+                    0xFF
+                };
+                self.kusa_last_tile[i] = Some((tx, tz));
+                self.kusa_tile_non_grass[i] = None;
+                self.kusa_recheck_cd[i] = 8;
+                let _ = mem.write32_privileged(a_off + KA_LIVE_ATTR, 0);
+                (1u32, evict)
+            } else {
+                (u32::from(req_pending), 0xFFu8)
+            };
+
+            let packed = 1u32
+                | (move_state << 8)
+                | (spawn_req << 16)
+                | ((evict_slot as u32) << 24);
+            let _ = mem.write32_privileged(a_off + KA_ACTIVE, packed);
+        }
+
+        self.is_native_kusa_live()
+    }
 }
 
 /// Resolves the active `FieldMapKusaManager*` in Pokémon X/Y RAM via `DllField.cro`'s verified
@@ -1641,7 +2352,13 @@ pub fn read_kusa_mgr_with_menu(
         if !is_ram_ptr(fsys) {
             return None;
         }
-        let field_map = rd32(m, fsys.wrapping_add(0x8AC)).filter(|&p| is_ram_ptr(p))?;
+        let field_map = rd32(m, fsys.wrapping_add(0x50))
+            .filter(|&p| is_ram_ptr(p))
+            .and_then(|p| rd32(m, p.wrapping_add(0x1C)))
+            .filter(|&p| is_ram_ptr(p))
+            .and_then(|p| rd32(m, p.wrapping_add(0x20)))
+            .filter(|&p| is_ram_ptr(p))
+            .or_else(|| rd32(m, fsys.wrapping_add(0x8AC)).filter(|&p| is_ram_ptr(p)))?;
         let env = rd32(m, field_map.wrapping_add(0x14)).filter(|&p| is_ram_ptr(p))?;
         let km = rd32(m, env.wrapping_add(0xFC)).filter(|&p| is_ram_ptr(p))?;
         validate_km(m, km)
@@ -2060,11 +2777,12 @@ mod tests {
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D540);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D624);
         assert!(sites.cam3d_hook_addr.is_some());
         assert!(sites.shoot_hook_addr.is_some());
         assert_eq!(sites.kusa_hide_addr, None);
         assert_eq!(sites.kusa_show_addr, None);
+        assert_eq!(sites.native_kusa, None);
 
         let (words, trig_entry) =
             build_field_trampoline(&sites).expect("trampoline builds cleanly");
@@ -2250,6 +2968,7 @@ mod tests {
             shoot_hook_addr: None,
             kusa_hide_addr: None,
             kusa_show_addr: None,
+            native_kusa: None,
             cave_addr: 0x0800_0100,
             mailbox_addr: 0x0800_05E0,
         });
@@ -2387,7 +3106,52 @@ mod tests {
             .expect("real DllField.cro must scan cleanly with Kusa hooks");
         let hide = sites.kusa_hide_addr.expect("kusa_hide_addr");
         let show = sites.kusa_show_addr.expect("kusa_show_addr");
+        let kusa = sites.native_kusa.expect("native_kusa sites");
         assert_ne!(hide, show);
+        assert_eq!(kusa.eff_entry_hook_addr, base + 0x0005_636C);
+        assert_eq!(kusa.eff_slot_hook_addr, base + 0x0005_63B4);
+        assert_eq!(kusa.add_effect_addr, base + 0x0008_B434);
+        assert_eq!(kusa.remove_effect_addr, base + 0x0008_9C9C);
+        assert_eq!(kusa.get_map_attr_addr, base + 0x0000_3D38);
+        assert_eq!(kusa.is_enc_grass_addr, base + 0x0000_1640);
+
+        let (kusa_words, k_entry, k_slot) =
+            build_native_kusa_trampolines(&sites).expect("native kusa trampolines build cleanly");
+        assert!(
+            kusa_words.len() * 4 <= EFF_TRAMP_SIZE,
+            "native kusa trampolines ({}) exceeded EFF_TRAMP_SIZE ({})",
+            kusa_words.len() * 4,
+            EFF_TRAMP_SIZE
+        );
+        assert_eq!(k_entry, sites.cave_addr + EFF_TRAMP_OFFSET);
+        assert!(k_slot > k_entry);
+        assert_eq!(kusa_words[kusa_words.len() - 3], kusa.kusa_mb_addr);
+        assert_eq!(kusa_words[kusa_words.len() - 2], kusa.proxy_mm_addr);
+        assert_eq!(kusa_words[kusa_words.len() - 1], 99999.0f32.to_bits());
+        let kusa_bls: Vec<u32> = kusa_words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(k_entry + (i as u32) * 4, w))
+            .collect();
+        assert_eq!(
+            kusa_bls,
+            vec![
+                kusa.get_map_attr_addr,
+                kusa.is_enc_grass_addr,
+                kusa.remove_effect_addr,
+                kusa.add_effect_addr,
+            ]
+        );
+        let kusa_tail_bs: Vec<u32> = kusa_words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEA00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(k_entry + (i as u32) * 4, w))
+            .collect();
+        assert!(kusa_tail_bs.contains(&(kusa.eff_entry_hook_addr + 4)));
+        assert!(kusa_tail_bs.contains(&(kusa.eff_slot_hook_addr + 4)));
+
         let (words, _trig_entry) =
             build_field_trampoline(&sites).expect("real DllField trampoline must fit");
         assert!(
@@ -2460,6 +3224,7 @@ mod tests {
             shoot_hook_addr: None,
             kusa_hide_addr: Some(0x08C5_E100),
             kusa_show_addr: Some(0x08C5_E200),
+            native_kusa: None,
             cave_addr: 0x08C5_E500,
             mailbox_addr: mb,
         });
@@ -2476,6 +3241,168 @@ mod tests {
         );
         // Busy while previous cmd unconsumed
         assert!(!hook.try_dispatch_kusa_tile(&mut mem, kusa_mgr, false, [297.0, 12.0, 315.0]));
+    }
+
+    #[test]
+    fn sync_native_kusa_actors_initializes_proxy_and_manages_actors() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x20_000)
+            .unwrap();
+        mem.map(
+            0x08D0_0000,
+            heap.addr,
+            0x20_000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let root_blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x1_000)
+            .unwrap();
+        mem.map(
+            0x08C5_4000,
+            root_blk.addr,
+            0x1_000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let cave = 0x08D0_0000u32;
+        let kusa_mb = cave + KUSA_MB_OFFSET;
+        let proxy = cave + PROXY_MM_OFFSET;
+        let eff_mgr = 0x08D0_4000u32;
+        let fsys = 0x08D0_5000u32;
+        let ptr_50 = 0x08D0_5100u32;
+        let ptr_1c = 0x08D0_5200u32;
+        let field_map = 0x08D0_6000u32;
+        let env = 0x08D0_8000u32;
+        let kusa_mgr = 0x08D0_8200u32;
+        let mm_arr = 0x08D0_9000u32;
+        let collision_sys = 0x08D0_B000u32;
+        let slots = 0x08D0_C000u32;
+
+        // Wire FieldSys::GetFieldMap chain -> [+0x50] -> [+0x1C] -> [+0x20]
+        mem.write32_privileged(eff_mgr + 0x10, fsys);
+        mem.write32_privileged(eff_mgr + 0xE0, slots);
+        mem.write32_privileged(eff_mgr + 0xE4, 24);
+        mem.write32_privileged(fsys + 0x50, ptr_50);
+        mem.write32_privileged(ptr_50 + 0x1C, ptr_1c);
+        mem.write32_privileged(ptr_1c + 0x20, field_map);
+        mem.write32_privileged(field_map + 0x14, env);
+        mem.write32_privileged(env + 0xFC, kusa_mgr);
+        mem.write32_privileged(kusa_mgr + 0x30, 4);
+        mem.write32_privileged(kusa_mgr + 0x38, 12);
+        mem.write32_privileged(kusa_mgr + 0x78, 0x08D0_8400);
+        mem.write32_privileged(kusa_mgr + 0x7C, 0x1234_5678);
+
+        // Native player FieldMoveModel[0] at [FieldMap + 0x1490]
+        mem.write32_privileged(field_map + 0x1490, mm_arr);
+        mem.write32_privileged(field_map + 0x1494, 1);
+        mem.write32_privileged(mm_arr + 0x898, collision_sys);
+        mem.write32_privileged(mm_arr + 0x8AC, field_map);
+
+        // Verify read_kusa_mgr_with_menu finds kusa_mgr via [FieldSys+0x50][+0x1C][+0x20] even when fsys+0x8AC == 0
+        mem.write32_privileged(0x08C5_4044, fsys);
+        assert_eq!(read_kusa_mgr(&mut mem, 0), Some(kusa_mgr));
+
+        // Simulate heartbeat & eff_mgr pointer written by ARM Entry trampoline
+        mem.write32_privileged(kusa_mb + KMB_EFF_HB, 5);
+        mem.write32_privileged(kusa_mb + KMB_EFF_MGR, eff_mgr);
+
+        let mut hook = FieldHook::default();
+        hook.installed = true;
+        hook.kusa_installed = true;
+        hook.sites = Some(FieldHookSites {
+            hook_addr: 0x08D1_0000,
+            resume_addr: 0x08D1_0004,
+            trigger_hook_addr: 0x08D1_0010,
+            trigger_resume_addr: 0x08D1_0014,
+            trigger_ret1_addr: 0x08D1_0020,
+            req_change_tab_addr: 0x08D1_0030,
+            pss_config_menu_addr: None,
+            cam3d_hook_addr: None,
+            shoot_hook_addr: None,
+            kusa_hide_addr: None,
+            kusa_show_addr: None,
+            native_kusa: Some(NativeKusaSites {
+                eff_entry_hook_addr: 0x08D1_0100,
+                eff_slot_hook_addr: 0x08D1_0148,
+                add_effect_addr: 0x08D1_0200,
+                remove_effect_addr: 0x08D1_0300,
+                get_map_attr_addr: 0x08D1_0400,
+                is_enc_grass_addr: 0x08D1_0500,
+                kusa_mb_addr: kusa_mb,
+                proxy_mm_addr: proxy,
+            }),
+            cave_addr: cave,
+            mailbox_addr: cave + 0x5C4,
+        });
+
+        let live = hook.sync_native_kusa_actors(
+            &mut mem,
+            false,
+            true,
+            Some(([297.0, 0.0, 315.0], true)),
+            &[(42, [351.0, 0.0, 333.0], false)],
+        );
+        assert!(live);
+        assert_eq!(FieldHook::read_u32(&mut mem, kusa_mb + KMB_READY), Some(1));
+        assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x0B4), Some(0x1234_5678));
+        assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x0B8), Some(kusa_mgr));
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, proxy + 0x0D8),
+            Some(1.0f32.to_bits())
+        );
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, proxy + 0x0E0),
+            Some(1.0f32.to_bits())
+        );
+        assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x898), Some(collision_sys));
+        assert_eq!(FieldHook::read_u32(&mut mem, proxy + 0x8AC), Some(field_map));
+
+        // Slot 0 = Follower (active=1, move_state=1, spawn_req=1, evict=0xFF)
+        let a0 = kusa_mb + KMB_ACTORS_BASE;
+        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0xFF01_0101));
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, a0 + KA_POS_X),
+            Some(297.0f32.to_bits())
+        );
+        // Slot 1 = Wild id=42 (active=1, move_state=0, spawn_req=1, evict=0xFF)
+        let a1 = a0 + KMB_ACTOR_STRIDE;
+        assert_eq!(FieldHook::read_u32(&mut mem, a1 + KA_ACTIVE), Some(0xFF01_0001));
+
+        // Simulate 2 active EffectEncKusa slots for Follower (slot index 3 age=5, slot index 7 age=12)
+        // plus >=6 free slots, and move Follower to next tile -> must pick oldest slot 7 for eviction.
+        let s3 = slots + 3 * 348;
+        let s7 = slots + 7 * 348;
+        mem.write32_privileged(s3, 1);
+        mem.write32_privileged(s3 + 0x04, 1);
+        mem.write32_privileged(s3 + 0x08, 5);
+        mem.write32_privileged(s3 + 0x14, proxy);
+        mem.write32_privileged(s3 + 0x18, 1);
+        mem.write32_privileged(s7, 1);
+        mem.write32_privileged(s7 + 0x04, 1);
+        mem.write32_privileged(s7 + 0x08, 12);
+        mem.write32_privileged(s7 + 0x14, proxy);
+        mem.write32_privileged(s7 + 0x18, 1);
+        // Clear pending spawn_req (simulating ARM consumption) and move follower one tile over
+        mem.write32_privileged(a0 + KA_ACTIVE, 0xFF00_0101);
+        assert!(hook.sync_native_kusa_actors(
+            &mut mem,
+            false,
+            true,
+            Some(([315.0, 0.0, 315.0], true)),
+            &[(42, [351.0, 0.0, 333.0], false)],
+        ));
+        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0x0701_0101));
+
+        // Entering battle disarms cleanly and zeroes KMB_READY + active flags
+        assert!(!hook.sync_native_kusa_actors(&mut mem, true, false, None, &[]));
+        assert_eq!(FieldHook::read_u32(&mut mem, kusa_mb + KMB_READY), Some(0));
+        assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0xFF00_0000));
     }
 
     #[test]

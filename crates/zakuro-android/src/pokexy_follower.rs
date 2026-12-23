@@ -52,6 +52,7 @@ pub struct FollowerController {
     active_animator: Option<PokemonAnimator>,
     active_fail_status: String,
     status_tick: u32,
+    last_visible: bool,
 }
 
 impl Default for FollowerController {
@@ -80,6 +81,7 @@ impl FollowerController {
             active_animator: None,
             active_fail_status: String::new(),
             status_tick: 0,
+            last_visible: false,
         }
     }
 
@@ -114,7 +116,13 @@ impl FollowerController {
         self.active_animator = None;
         self.active_fail_status.clear();
         self.status_tick = 0;
+        self.last_visible = false;
         set_status("Waiting for overworld".to_owned());
+    }
+
+    /// Returns live `(world_pos, is_walking)` for native `EffectEncKusa` grass disturbance.
+    pub fn active_grass_actor(&self) -> Option<([f32; 3], bool)> {
+        (self.last_visible && self.active_key.is_some()).then_some((self.current_pos, self.is_walking))
     }
 
     pub fn step_frame(
@@ -124,6 +132,7 @@ impl FollowerController {
         in_battle: bool,
         a_pressed: bool,
     ) -> Option<Scene3DInstance> {
+        self.last_visible = false;
         self.status_tick = self.status_tick.wrapping_add(1);
         let update_diag = self.status_tick.is_multiple_of(30);
 
@@ -294,6 +303,7 @@ impl FollowerController {
             self.walk_phase.sin() * 0.03 * self.walk_bob_blend
         };
 
+        self.last_visible = true;
         Some(Scene3DInstance {
             model,
             world_pos: self.current_pos,

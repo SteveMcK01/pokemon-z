@@ -2006,7 +2006,33 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             player_input_xz,
             patcher.wild_hook_status(),
         );
-        if !in_battle && overworld_ready && wild_ctrl.has_pending_kusa_op() {
+        let mut wild_grass_actors = Vec::with_capacity(8);
+        let follower_actor = if !suppress_overworld_3d {
+            follower.active_grass_actor()
+        } else {
+            None
+        };
+        if !suppress_overworld_3d {
+            if let Some(p) = pose {
+                wild_ctrl.collect_ground_grass_actors(
+                    [p.world_x, p.world_y, p.world_z],
+                    &mut wild_grass_actors,
+                );
+            }
+        }
+        let native_kusa_live = patcher.hooks_mut().1.sync_native_kusa_actors(
+            &mut system.memory,
+            in_battle,
+            overworld_ready && !suppress_overworld_3d,
+            follower_actor,
+            &wild_grass_actors,
+        );
+        wild_ctrl.set_native_kusa_active(native_kusa_live);
+        if !in_battle
+            && overworld_ready
+            && (!native_kusa_live || wild_ctrl.has_pending_kusa_op())
+            && wild_ctrl.has_pending_kusa_op()
+        {
             let fm_ptr = patcher.hooks_mut().1.last_field_menu_ptr();
             if let Some(kusa_mgr) = crate::pokexy_field_hook::read_kusa_mgr_with_menu(
                 &mut system.memory,
