@@ -12,25 +12,25 @@ use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
-const CAVE_SIZE: usize = 0x5C4;
-const MAILBOX_SIZE: usize = 0x50;
-const KUSA_MB_OFFSET: u32 = 0x614;
-const KUSA_MB_SIZE: usize = 0xC0;
-const PROXY_MM_OFFSET: u32 = 0x6D8;
+const CAVE_SIZE: usize = 0x590;
+const MAILBOX_SIZE: usize = 0x48;
+const KUSA_MB_OFFSET: u32 = 0x5D8;
+const KUSA_MB_SIZE: usize = 0x90;
+const PROXY_MM_OFFSET: u32 = 0x668;
 const PROXY_MM_SIZE: usize = 0x8B0;
-const TOTAL_CAVE_BYTES: usize = 0xF88;
+const TOTAL_CAVE_BYTES: usize = 0xF18;
 const CAM3D_TRAMP_OFFSET: u32 = 0x370;
 const SHOOT_TRAMP_OFFSET: u32 = 0x398;
 const EFF_TRAMP_OFFSET: u32 = 0x3C4;
-const EFF_TRAMP_SIZE: usize = 0x200;
+const EFF_TRAMP_SIZE: usize = 0x1CC;
 
-pub const MAX_KUSA_ACTORS: usize = 8;
+pub const MAX_KUSA_ACTORS: usize = 6;
 const KMB_EFF_HB: u32 = 0x00;
 const KMB_EFF_MGR: u32 = 0x04;
 const KMB_READY: u32 = 0x08;
 const KMB_SPAWN_COUNT: u32 = 0x10;
 const KMB_ATTR_COUNT: u32 = 0x14;
-const KMB_ACTORS_BASE: u32 = 0x20;
+const KMB_ACTORS_BASE: u32 = 0x18;
 const KMB_ACTOR_STRIDE: u32 = 20;
 const KA_ACTIVE: u32 = 0x00;
 const KA_MOVE_STATE: u32 = 0x01;
@@ -490,7 +490,7 @@ pub fn scan_dllfield_hook_diag(
             break;
         }
     }
-    let cave_rel = align_up(last_nz + 1, 0x20);
+    let cave_rel = align_up(last_nz + 1, 0x08);
     if cave_rel + TOTAL_CAVE_BYTES > text_limit
         || !cro_buf[cave_rel..cave_rel + TOTAL_CAVE_BYTES]
             .iter()
@@ -1111,7 +1111,7 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     emit_b_lbl(&mut insns, &mut fixups, 0x0, L_EXIT); // beq L_EXIT
 
     insns.push(0xE3A0_4000); // mov r4, #0 (actor index)
-    insns.push(0xE287_5020); // add r5, r7, #0x20 (&actors[0])
+    insns.push(0xE287_5018); // add r5, r7, #0x18 (&actors[0])
     labels[L_LOOP] = insns.len();
     insns.push(0xE5D5_0002); // ldrb r0, [r5, #2] (KA_SPAWN_REQ)
     insns.push(0xE350_0000); // cmp r0, #0
@@ -1185,7 +1185,7 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     labels[L_NEXT] = insns.len();
     insns.push(0xE284_4001); // add r4, r4, #1
     insns.push(0xE285_5014); // add r5, r5, #20
-    insns.push(0xE354_0008); // cmp r4, #8
+    insns.push(0xE354_0006); // cmp r4, #6
     emit_b_lbl(&mut insns, &mut fixups, 0x3, L_LOOP); // blo L_LOOP
 
     labels[L_EXIT] = insns.len();
@@ -1208,12 +1208,12 @@ pub fn build_native_kusa_trampolines(sites: &FieldHookSites) -> Option<(Vec<u32>
     emit_b_lbl(&mut insns, &mut fixups, 0x1, L_SLOT_ORIG); // bne L_SLOT_ORIG
     insns.push(0xE594_1018); // ldr r1, [r4, #0x18] (actor_tag)
     insns.push(0xE251_1001); // subs r1, r1, #1
-    insns.push(0xE351_0008); // cmp r1, #8
+    insns.push(0xE351_0006); // cmp r1, #6
     emit_b_lbl(&mut insns, &mut fixups, 0x2, L_SLOT_ORIG); // bhs L_SLOT_ORIG
     emit_ldr_lit(&mut insns, &mut fixups, 2, L_LIT_KUSA_MB); // r2 = kusa_mb_addr
     insns.push(0xE3A0_3014); // mov r3, #20
     insns.push(0xE001_0193); // mul r1, r3, r1
-    insns.push(0xE282_2020); // add r2, r2, #0x20
+    insns.push(0xE282_2018); // add r2, r2, #0x18
     insns.push(0xE082_2001); // add r2, r2, r1 (&actors[actor_idx])
     insns.push(0xE5D2_0000); // ldrb r0, [r2, #0] (KA_ACTIVE)
     insns.push(0xE350_0000); // cmp r0, #0
@@ -1302,6 +1302,8 @@ pub struct FieldHook {
     kusa_eff_hb: u32,
     kusa_diag_frames: u16,
     kusa_diag_reported: bool,
+    kusa_fail_frames: u16,
+    kusa_fail_reported: bool,
     kusa_diag_toast: Option<String>,
     kusa_last_nz_attr: [u32; MAX_KUSA_ACTORS],
     kusa_slot_ids: [u32; MAX_KUSA_ACTORS],
@@ -1337,6 +1339,8 @@ impl Default for FieldHook {
             kusa_eff_hb: 0,
             kusa_diag_frames: 0,
             kusa_diag_reported: false,
+            kusa_fail_frames: 0,
+            kusa_fail_reported: false,
             kusa_diag_toast: None,
             kusa_last_nz_attr: [0; MAX_KUSA_ACTORS],
             kusa_slot_ids: [0; MAX_KUSA_ACTORS],
@@ -1417,6 +1421,8 @@ impl FieldHook {
         self.kusa_eff_hb = 0;
         self.kusa_diag_frames = 0;
         self.kusa_diag_reported = false;
+        self.kusa_fail_frames = 0;
+        self.kusa_fail_reported = false;
         self.kusa_diag_toast = None;
         self.kusa_last_nz_attr = [0; MAX_KUSA_ACTORS];
         self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
@@ -1442,6 +1448,26 @@ impl FieldHook {
                 self.kusa_eff_hb,
                 self.kusa_last_eff_mgr
             );
+        }
+    }
+
+    fn note_kusa_fail(&mut self, stage: &'static str, in_battle: bool, overworld_ready: bool) {
+        self.set_kusa_stage(stage);
+        if !in_battle && overworld_ready && !self.kusa_fail_reported {
+            self.kusa_fail_frames = self.kusa_fail_frames.saturating_add(1);
+            if self.kusa_fail_frames >= 60 {
+                self.kusa_fail_reported = true;
+                let msg = format!(
+                    "[KUSA FAIL] st={} inst={} fm={} kinst={} hb={}",
+                    stage,
+                    self.install_status,
+                    self.installed as u8,
+                    self.kusa_installed as u8,
+                    self.kusa_eff_hb
+                );
+                log::info!("PokeZPatcher: {msg}");
+                self.kusa_diag_toast = Some(msg);
+            }
         }
     }
 
@@ -2081,19 +2107,19 @@ impl FieldHook {
         wilds: &[(u32, [f32; 3], bool)],
     ) -> bool {
         let Some(sites) = self.sites else {
-            self.set_kusa_stage("no-sites");
+            self.note_kusa_fail("no-sites", in_battle, overworld_ready);
             return false;
         };
         let Some(kusa) = sites.native_kusa else {
-            self.set_kusa_stage("no-kusa-sig");
+            self.note_kusa_fail("no-kusa-sig", in_battle, overworld_ready);
             return false;
         };
         if !self.kusa_installed {
-            self.set_kusa_stage("not-inst");
+            self.note_kusa_fail("not-inst", in_battle, overworld_ready);
             return false;
         }
         if !mem.is_writable(kusa.kusa_mb_addr, KUSA_MB_SIZE as u32) {
-            self.set_kusa_stage("mb-ro");
+            self.note_kusa_fail("mb-ro", in_battle, overworld_ready);
             return false;
         }
 
@@ -2130,11 +2156,11 @@ impl FieldHook {
             self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
             self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
             self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
-            self.set_kusa_stage(if in_battle || !overworld_ready {
-                "paused"
+            if in_battle || !overworld_ready {
+                self.set_kusa_stage("paused");
             } else {
-                "no-eff-mgr"
-            });
+                self.note_kusa_fail("no-eff-mgr", in_battle, overworld_ready);
+            }
             return false;
         }
 
@@ -2269,7 +2295,7 @@ impl FieldHook {
             if !initialized {
                 let _ = mem.write32_privileged(mb + KMB_READY, 0);
                 self.kusa_ready = false;
-                self.set_kusa_stage(fail_stage);
+                self.note_kusa_fail(fail_stage, in_battle, overworld_ready);
                 return false;
             }
         }
@@ -2423,8 +2449,9 @@ impl FieldHook {
         }
 
         let live = self.is_native_kusa_live();
-        self.set_kusa_stage(if live { "live" } else { "no-hb" });
         if live {
+            self.set_kusa_stage("live");
+            self.kusa_fail_frames = 0;
             let attr_cnt = Self::read_u32(mem, mb + KMB_ATTR_COUNT).unwrap_or(0);
             let spn_cnt = Self::read_u32(mem, mb + KMB_SPAWN_COUNT).unwrap_or(0);
             self.kusa_diag_frames = self.kusa_diag_frames.saturating_add(1);
@@ -2450,6 +2477,8 @@ impl FieldHook {
                 log::info!("PokeZPatcher: {msg}");
                 self.kusa_diag_toast = Some(msg);
             }
+        } else {
+            self.note_kusa_fail("no-hb", in_battle, overworld_ready);
         }
         live
     }
@@ -2925,7 +2954,7 @@ mod tests {
         assert_eq!(sites.req_change_tab_addr, req_tab);
         assert_eq!(sites.pss_config_menu_addr, Some(cfg_target));
         assert_eq!(sites.cave_addr, base + 0x000E_D060);
-        assert_eq!(sites.mailbox_addr, base + 0x000E_D624);
+        assert_eq!(sites.mailbox_addr, base + 0x000E_D5F0);
         assert!(sites.cam3d_hook_addr.is_some());
         assert!(sites.shoot_hook_addr.is_some());
         assert_eq!(sites.kusa_hide_addr, None);
@@ -3249,9 +3278,15 @@ mod tests {
         let s1_off = u32::from_le_bytes(mapped[seg_tbl + 12..seg_tbl + 16].try_into().unwrap());
         write_u32_le(&mut mapped, 0xB0, base.wrapping_add(s0_off));
         write_u32_le(&mut mapped, 0xB4, s0_sz);
+        // Simulate live ldr:ro internal relocations at 0xED060..0xED0A4 after linking DllField.cro.
+        for off in (0xED060usize..0xED0A4usize).step_by(4) {
+            write_u32_le(&mut mapped, off, base.wrapping_add(0x000E_81D4));
+        }
 
         let sites = scan_dllfield_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
             .expect("real DllField.cro must scan cleanly with Kusa hooks");
+        assert!(sites.cave_addr >= base + 0x000E_D0A4);
+        assert!(sites.cave_addr + TOTAL_CAVE_BYTES as u32 <= base + 0x000E_E000);
         let hide = sites.kusa_hide_addr.expect("kusa_hide_addr");
         let show = sites.kusa_show_addr.expect("kusa_show_addr");
         let kusa = sites.native_kusa.expect("native_kusa sites");
@@ -3502,7 +3537,7 @@ mod tests {
                 proxy_mm_addr: proxy,
             }),
             cave_addr: cave,
-            mailbox_addr: cave + 0x5C4,
+            mailbox_addr: cave + CAVE_SIZE as u32,
         });
 
         let live = hook.sync_native_kusa_actors(
