@@ -15,6 +15,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.TextUtils;
@@ -190,6 +191,7 @@ final class PokeZHudOverlay {
     private Dialog battleMoveForgetDialog = null;
     private String lastMoveForgetKey = "";
     private int moveForgetSelectedIdx = 0;
+    private long wazaForgetSentAtMs = 0L;
 
     PokeZHudOverlay(Activity activity, String titleId, HostActions hostActions) {
         this.activity = activity;
@@ -343,6 +345,7 @@ final class PokeZHudOverlay {
             if (nextWazaForget != uiWazaForgetLive) {
                 uiWazaForgetLive = nextWazaForget;
                 if (nextWazaForget) {
+                    wazaForgetSentAtMs = 0L;
                     moveForgetSelectedIdx = 0;
                     lastMoveForgetKey = "";
                     battlePartyOpen = false;
@@ -413,7 +416,9 @@ final class PokeZHudOverlay {
         } else if (uiSceneCode >= 13 && uiSceneCode <= 15 || introOverlayDialog != null) {
             pollIntroOverlay();
         } else if (uiInBattle && !uiRawBottomVisible && uiSceneCode != 19) {
-            if (uiWazaForgetLive && (battleMoveForgetDialog == null || !battleMoveForgetDialog.isShowing())) {
+            if (uiWazaForgetLive
+                    && (battleMoveForgetDialog == null || !battleMoveForgetDialog.isShowing())
+                    && (SystemClock.uptimeMillis() - wazaForgetSentAtMs >= 700L)) {
                 battlePartyOpen = false;
                 dismissBattleBagOverlay();
                 dismissBattlePartyOverlay();
@@ -7081,6 +7086,7 @@ final class PokeZHudOverlay {
         cancelTop.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff3b82f6, 0xff1d4ed8, 0xff1e3a8a, 0xff93c5fd, 9));
         cancelTop.setOnClickListener(v -> {
             PokeZSfx.playCancel();
+            wazaForgetSentAtMs = SystemClock.uptimeMillis();
             dismissBattleMoveForgetOverlay();
             PokeZCompanion.nativeUiAction(89);
         });
@@ -7179,6 +7185,7 @@ final class PokeZHudOverlay {
         confirmBtn.setBackground(PokeZTheme.battleGlossCmd(activity, 0xff22c55e, 0xff15803d, 0xff14532d, 0xff86efac, 10));
         confirmBtn.setOnClickListener(v -> {
             PokeZSfx.playDecide();
+            wazaForgetSentAtMs = SystemClock.uptimeMillis();
             dismissBattleMoveForgetOverlay();
             PokeZCompanion.nativeUiAction(85 + selIdx);
         });
@@ -7234,6 +7241,7 @@ final class PokeZHudOverlay {
             mc.setOnClickListener(v -> {
                 if (moveForgetSelectedIdx == slotIdx) {
                     PokeZSfx.playDecide();
+                    wazaForgetSentAtMs = SystemClock.uptimeMillis();
                     dismissBattleMoveForgetOverlay();
                     PokeZCompanion.nativeUiAction(85 + slotIdx);
                 } else {
@@ -7319,6 +7327,7 @@ final class PokeZHudOverlay {
             if (ev.getAction() == KeyEvent.ACTION_UP
                     && (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)) {
                 PokeZSfx.playCancel();
+                wazaForgetSentAtMs = SystemClock.uptimeMillis();
                 dismissBattleMoveForgetOverlay();
                 PokeZCompanion.nativeUiAction(89);
                 return true;

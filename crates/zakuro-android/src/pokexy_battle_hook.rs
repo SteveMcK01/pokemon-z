@@ -202,16 +202,17 @@ const BTL_SHIFT_POKELIST_CALL_SIG: [(u32, u32); 9] = [
     (0xE5D4_1265, 0xFFFF_FFFF),
 ];
 
-const BTL_POLL_WAZASEL_SIG: [(u32, u32); 9] = [
-    (0xE284_0F93, 0xFFFF_FFFF), // add   r0, r4, #588
-    (0xEB00_0000, 0xFF00_0000), // bl    PollWazaSelect_TickUI
-    (0xE5D5_0064, 0xFFFF_FFFF), // ldrb  r0, [r5, #0x64]
-    (0xE350_0000, 0xFFFF_FFFF), // cmp   r0, #0          <-- hook (+0x0C)
-    (0x0A00_0000, 0xFF00_0000), // beq   <wait>          <-- resume (+0x10)
-    (0xE5D4_0265, 0xFFFF_FFFF), // ldrb  r0, [r4, #0x265]
-    (0xE350_0006, 0xFFFF_FFFF), // cmp   r0, #6
-    (0x379F_F100, 0xFFFF_FFFF), // ldrlo pc, [pc, r0, lsl #2]
-    (0xEA00_0000, 0xFF00_0000), // b     <default>
+const BTL_WAIT_WAZASEL_SIG: [(u32, u32); 10] = [
+    (0xE3A0_1000, 0xFFFF_FFFF), // mov   r1, #0
+    (0xE5C4_1000, 0xFFFF_FFFF), // strb  r1, [r4]
+    (0xE590_0190, 0xFFFF_FFFF), // ldr   r0, [r0, #0x190] <-- hook (+0x08)
+    (0xEB00_0000, 0xFF00_0000), // bl    PollWazaSelect   <-- resume (+0x0C)
+    (0xE350_000B, 0xFFFF_FFFF), // cmp   r0, #11
+    (0x0A00_0000, 0xFF00_0000), // beq   ...
+    (0xCA00_0000, 0xFF00_0000), // bgt   ...
+    (0xE350_0002, 0xFFFF_FFFF), // cmp   r0, #2
+    (0x0A00_0000, 0xFF00_0000), // beq   ...
+    (0xE350_000A, 0xFFFF_FFFF), // cmp   r0, #10
 ];
 
 // Mailbox word offsets (bytes relative to `mailbox_addr`):
@@ -235,6 +236,7 @@ const MB_POKELIST_WORD: u32 = 0x44;
 const MB_WAZA_HB: u32 = 0x48;
 const MB_WAZA_UIMGR: u32 = 0x4C;
 const MB_WAZA_CMD: u32 = 0x50;
+const MB_WAZA_STATE: u32 = 0x54;
 
 const CMD_NONE: u32 = 0;
 const CMD_ACTION: u32 = 1;
@@ -245,7 +247,7 @@ const FLAG_SUB_ITEM: u32 = 1 << 3;
 
 const YESNO_REPLACED_WORD: u32 = 0xE1B0_6000; // movs r6, r0
 const POKELIST_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
-const WAZASEL_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
+const WAZASEL_REPLACED_WORD: u32 = 0xE590_0190; // ldr r0, [r0, #0x190]
 
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
@@ -593,9 +595,9 @@ pub fn scan_dllbattle_hook_diag(
             .map(|rel| cro_base.wrapping_add((rel + 0x08) as u32));
 
     let (wazasel_hook_addr, wazasel_resume_addr) =
-        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_POLL_WAZASEL_SIG)
+        find_masked_sig(cro_buf, code_rel, text_limit, &BTL_WAIT_WAZASEL_SIG)
             .and_then(|rel| {
-                let h = cro_base.wrapping_add((rel + 0x0C) as u32);
+                let h = cro_base.wrapping_add((rel + 0x08) as u32);
                 let r = h.wrapping_add(4);
                 let ws_cave = cave_addr.wrapping_add(CAVE_WAZASEL_OFF as u32);
                 if encode_arm_branch(h, ws_cave, false).is_some()
@@ -1041,7 +1043,13 @@ pub fn build_pokelist_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     finalize_trampoline(base, CAVE_POKELIST_SIZE, insns, &labels, fixups)
 }
 
-/// Assembles the `PollWazaSelect` ARM32 trampoline placed at `sites.wazasel_cave_addr()`.
+/// Assembles the `WaitWazaSelect` ARM32 trampoline placed at `sites.wazasel_cave_addr()`.
+///
+/// Hooks `WaitWazaSelect` at `0x3C964` (`ldr r0, [r0, #0x190]`) immediately before
+/// `0x3C968: bl PollWazaSelect`. While `[ui_mgr + 0x3c] <= 1`, increments `MB_WAZA_HB`,
+/// captures `ui_mgr`, and once `[ui_mgr + 0x3c] == 1` (State 1), writes `choice` (`[ui_mgr + 0x265]`)
+/// and `is_decided = 1` (`[ui_mgr + 0x264]`) when `MB_WAZA_CMD != 0`, letting `PollWazaSelect`
+/// drive its normal State 1 -> 2 -> 3 -> 4 cleanup and return cleanly.
 pub fn build_wazasel_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     let resume_addr = sites.wazasel_resume_addr?;
     let base = sites.wazasel_cave_addr();
@@ -1049,26 +1057,33 @@ pub fn build_wazasel_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     const L_PASS: usize = 0;
     const L_LIT_MAILBOX: usize = 1;
 
-    let mut insns: Vec<u32> = Vec::with_capacity(24);
+    let mut insns: Vec<u32> = Vec::with_capacity(32);
     let mut labels = [0usize; 2];
-    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(6);
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(8);
 
     let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
         fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
         insns.push(0);
     };
 
+    insns.push(WAZASEL_REPLACED_WORD); // ldr r0, [r0, #0x190] (ui_mgr)
     fixups.push((insns.len(), FixupKind::LdrLiteral(1, L_LIT_MAILBOX)));
     insns.push(0); // ldr r1, [pc, #lit_mb]
     insns.push(0xE350_0000); // cmp r0, #0
-    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASS); // bne L_PASS (native 3DS touch passthrough)
-    // wazasel_hb++ and capture ui_mgr (r4)
-    insns.push(0xE591_2048); // ldr r2, [r1, #0x48]
-    insns.push(0xE282_2001); // add r2, r2, #1
-    insns.push(0xE581_2048); // str r2, [r1, #0x48]
-    insns.push(0xE581_404C); // str r4, [r1, #0x4c]
-    // Check MB_WAZA_CMD ([r1, #0x50]): 1..=4 = forget slot 0..3, 5 = cancel (choice=4)
-    insns.push(0xE591_2050); // ldr r2, [r1, #0x50]
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE590_203C); // ldr r2, [r0, #0x3c] (waza_state)
+    insns.push(0xE581_2054); // str r2, [r1, #0x54] (MB_WAZA_STATE)
+    insns.push(0xE352_0001); // cmp r2, #1
+    emit_b_lbl(&mut insns, &mut fixups, 0x8, L_PASS); // bhi L_PASS (skip states 2/3/4 teardown)
+    // wazasel_hb++ and capture ui_mgr (r0)
+    insns.push(0xE591_3048); // ldr r3, [r1, #0x48]
+    insns.push(0xE283_3001); // add r3, r3, #1
+    insns.push(0xE581_3048); // str r3, [r1, #0x48]
+    insns.push(0xE581_004C); // str r0, [r1, #0x4c]
+    // Inject decision only once PollWazaSelect has reached State 1 (after WazaWasureList init)
+    insns.push(0xE352_0001); // cmp r2, #1
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASS); // bne L_PASS
+    insns.push(0xE591_2050); // ldr r2, [r1, #0x50] (MB_WAZA_CMD)
     insns.push(0xE352_0000); // cmp r2, #0
     emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
     insns.push(0xE3A0_3000); // mov r3, #0
@@ -1079,12 +1094,11 @@ pub fn build_wazasel_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     insns.push(0xE242_2001); // sub r2, r2, #1
     insns.push(0xE352_0004); // cmp r2, #4
     insns.push(0x83A0_2004); // movhi r2, #4
-    insns.push(0xE5C4_2265); // strb r2, [r4, #0x265]
-    insns.push(0xE3A0_0001); // mov r0, #1
-    insns.push(0xE5C5_0064); // strb r0, [r5, #0x64]
+    insns.push(0xE5C0_2265); // strb r2, [r0, #0x265] (choice)
+    insns.push(0xE3A0_3001); // mov r3, #1
+    insns.push(0xE5C0_3264); // strb r3, [r0, #0x264] (is_decided = 1)
 
     labels[L_PASS] = insns.len();
-    insns.push(WAZASEL_REPLACED_WORD); // cmp r0, #0
     fixups.push((insns.len(), FixupKind::AbsBranch(resume_addr, false)));
     insns.push(0);
 
@@ -2399,7 +2413,7 @@ mod tests {
         let wait_end_pl_off = code_rel + 0x0439C0;
         let forced_sw_off = code_rel + 0x06F334;
         let shift_pl_off = code_rel + 0x00E2D4;
-        let wazasel_sig_off = code_rel + 0x0A30B0;
+        let wazasel_sig_off = code_rel + 0x03C95C;
 
         if with_sigs {
             write_u32_le(&mut buf, hook_off - 0x18, 0xE594_00C8);
@@ -2429,7 +2443,7 @@ mod tests {
             write_sig(&mut buf, wait_end_pl_off, &BTL_WAIT_END_POKELIST_SIG);
             write_sig(&mut buf, forced_sw_off, &BTL_FORCED_SWITCH_CALL_SIG);
             write_sig(&mut buf, shift_pl_off, &BTL_SHIFT_POKELIST_CALL_SIG);
-            write_sig(&mut buf, wazasel_sig_off, &BTL_POLL_WAZASEL_SIG);
+            write_sig(&mut buf, wazasel_sig_off, &BTL_WAIT_WAZASEL_SIG);
         }
 
         SyntheticCroInfo {
@@ -2448,7 +2462,7 @@ mod tests {
             wait_end_pokelist: base + wait_end_pl_off as u32,
             forced_switch_ret: base + (forced_sw_off + 0x08) as u32,
             shift_pokelist_ret: base + (shift_pl_off + 0x08) as u32,
-            wazasel_hook: base + (wazasel_sig_off + 0x0C) as u32,
+            wazasel_hook: base + (wazasel_sig_off + 0x08) as u32,
         }
     }
 
@@ -2569,7 +2583,7 @@ mod tests {
         let ws = build_wazasel_trampoline(&sites).expect("wazasel trampoline builds cleanly");
         assert!(ws.len() * 4 <= CAVE_WAZASEL_SIZE);
         assert!(!contains_armv7_only(&ws));
-        assert_eq!(ws[ws.len() - 3], WAZASEL_REPLACED_WORD);
+        assert_eq!(ws[0], WAZASEL_REPLACED_WORD);
         assert_eq!(ws[ws.len() - 1], sites.mailbox_addr);
         assert_eq!(
             decode_arm_branch_target(
@@ -3056,7 +3070,7 @@ mod tests {
         assert!(!contains_armv7_only(&ws));
         assert_eq!(
             sites.wazasel_hook_addr,
-            Some(base.wrapping_add(s0_off).wrapping_add(0x000A_30BC))
+            Some(base.wrapping_add(s0_off).wrapping_add(0x0003_C964))
         );
     }
 }
