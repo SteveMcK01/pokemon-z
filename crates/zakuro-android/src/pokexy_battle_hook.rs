@@ -1149,15 +1149,21 @@ impl BattleHook {
                 .unwrap_or(0)
                 .min(6);
             if count > 0 {
+                let active_count = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0xBC))
+                    .unwrap_or(1)
+                    .clamp(1, 3)
+                    .min(count);
                 let pos_idx = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0xBD))
                     .unwrap_or(0);
-                if pos_idx < count {
-                    if let Some(bpp_pos) =
-                        Self::read_u32(mem, party_ptr.wrapping_add((pos_idx as u32) * 4))
-                    {
-                        if is_owned_btlpoke(mem, bpp_pos) && bpp_hp(mem, bpp_pos) > 0 {
-                            return Some(bpp_pos);
-                        }
+                // `SelAct_NextPoke` increments `+0xBD` to `active_count` after selecting the last
+                // active battler's move; reading `party_ptr[active_count]` during turn animations
+                // would read benched party slot 1 instead of active `BtlParty[0]`.
+                let field_idx = if pos_idx < active_count { pos_idx } else { 0 };
+                if let Some(bpp_pos) =
+                    Self::read_u32(mem, party_ptr.wrapping_add((field_idx as u32) * 4))
+                {
+                    if is_owned_btlpoke(mem, bpp_pos) && bpp_hp(mem, bpp_pos) > 0 {
+                        return Some(bpp_pos);
                     }
                 }
                 let mut first_owned: Option<u32> = None;
@@ -2668,6 +2674,27 @@ mod tests {
         hook.sync_after_frame(&mut mem);
         assert_eq!(hook.last_client_ptr, client);
         assert_eq!(hook.frames_since_heartbeat, 1);
+
+        // Switching cleanly in Single Battle (`active_count=1`): once `SelAct_NextPoke` advances
+        // `+0xBD` (`pos_idx`) to `1` during turn execution, `active_player_btlpoke_ptr` MUST still
+        // return active `BtlParty[0]` (Scatterbug), NOT benched `BtlParty[1]` (alive Froakie),
+        // even when `[client + 0x0C]` is stale (`bpp_party0`) and `frames_since_heartbeat > 24`.
+        mem.write_bytes(client + 0xBC, &[1]); // Single Battle (active_count = 1)
+        mem.write_bytes(client + 0xBD, &[1]); // pos_idx incremented to 1 after action select
+        mem.write32_privileged(bpp_party0 + 0x0E, 28u32 | (28u32 << 16)); // Froakie (benched) still healthy!
+        mem.write32_privileged(bpp_party1 + 0x0E, 21u32 | (21u32 << 16)); // Scatterbug (now active in BtlParty[0])
+        mem.write32_privileged(party_mgr, bpp_party1);
+        mem.write32_privileged(party_mgr + 4, bpp_party0);
+        mem.write32_privileged(client + 0x0C, bpp_party0);
+        hook.frames_since_heartbeat = 40;
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party1));
+
+        // Double Battle (`active_count=2`, `pos_idx=1 < 2`) DOES select BtlParty[1] for slot 1's turn!
+        mem.write_bytes(client + 0xBC, &[2]);
+        mem.write_bytes(client + 0xBD, &[1]);
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
+        mem.write_bytes(client + 0xBC, &[1]);
+        mem.write_bytes(client + 0xBD, &[0]);
 
         // Even after > 60 frames without WaitAct heartbeat (during KO/switch animations) and stale
         // [client + 0x0C] pointing at fainted slot 0, active_player_btlpoke_ptr returns switched-in
