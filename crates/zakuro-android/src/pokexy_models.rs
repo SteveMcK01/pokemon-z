@@ -769,6 +769,20 @@ pub fn overworld_pokemon_scale(model: &Scene3DModel, dex_height_cm: u16) -> (f32
     (scale, shadow_radius)
 }
 
+/// Returns `(hover_bob_y, shadow_radius_scale)` for airborne Flying-type Pokémon.
+/// Flightless ground-runners (Doduo #084, Dodrio #085) stay grounded while winged Flying-types
+/// hover smoothly off the ground (`bob_y`) with their contact shadow planted at `world_pos[1]`.
+pub fn flying_hover_offset(is_flying: bool, species: u16, is_water: bool, phase: f32) -> (f32, f32) {
+    if !is_flying || matches!(species, 84 | 85) {
+        return (0.0, 1.0);
+    }
+    if is_water {
+        (4.5 + phase.sin() * 1.2, 0.65)
+    } else {
+        (7.0 + phase.sin() * 1.4, 0.78)
+    }
+}
+
 fn is_helper_mesh(mat_name: &str) -> bool {
     let mat_l = mat_name.to_ascii_lowercase();
     mat_l.contains("shadow") || mat_l.contains("silhouette") || mat_l.contains("outline")
@@ -1099,5 +1113,16 @@ mod tests {
             .filter(|s| s.alpha_blend && s.alpha_mask_texture.is_some())
             .count();
         assert_eq!(anim_iris_count, 2);
+    }
+
+    #[test]
+    fn flying_hover_offset_lifts_winged_flyers_while_keeping_doduo_grounded() {
+        let (hy_pidgey, sh_pidgey) = flying_hover_offset(true, 16, false, 0.0);
+        assert!((hy_pidgey - 7.0).abs() < 1e-4 && sh_pidgey < 0.9);
+        let (hy_water, sh_water) = flying_hover_offset(true, 16, true, 0.0);
+        assert!((hy_water - 4.5).abs() < 1e-4 && sh_water < 0.9);
+        assert_eq!(flying_hover_offset(true, 84, false, 0.0), (0.0, 1.0)); // Doduo grounded
+        assert_eq!(flying_hover_offset(true, 85, false, 0.0), (0.0, 1.0)); // Dodrio grounded
+        assert_eq!(flying_hover_offset(false, 656, false, 0.0), (0.0, 1.0)); // Froakie grounded
     }
 }

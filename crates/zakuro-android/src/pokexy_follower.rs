@@ -280,7 +280,14 @@ impl FollowerController {
         } else {
             self.walk_phase.sin().abs() * 0.65 * self.walk_bob_blend
         };
-        let walk_bob = trot_bob + base_hop;
+        let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset(
+            crate::pokexy_dex::species_is_flying(species),
+            species,
+            false,
+            self.walk_phase,
+        );
+        let walk_bob = trot_bob + base_hop + hover_y;
+        let shadow_radius = shadow_radius * shadow_scale;
         let tilt_rad = if has_skeletal {
             0.0
         } else {

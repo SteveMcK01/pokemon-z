@@ -153,6 +153,8 @@ pub struct LiveHudSnapshot {
     pub player_rot: u16,
     pub pos_src: String,
     pub in_battle: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_party_slot: Option<u8>,
     pub player_battler: Option<LivePlayerBattler>,
     pub enemy_battler: Option<PartyMonSummary>,
     pub party: Vec<PartyMonSummary>,
@@ -1288,14 +1290,22 @@ pub fn select_best_player_battler(
         else {
             return synthesize_player_battler_from_party(party);
         };
-        let mon = &party[lead_slot];
+        let lead_fainted_in_btl = candidates.iter().any(|(pb, orig_slot, _)| {
+            (*orig_slot as usize) == lead_slot
+                && pb.species == party[lead_slot].species
+                && pb.hp == 0
+        });
         let mut best: Option<(u32, &LivePlayerBattler)> = None;
         for (pb, orig_slot, is_primary_ptr) in candidates {
-            if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(*orig_slot) != Some(0)
-                || (*orig_slot as usize) != lead_slot
-            {
+            if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(*orig_slot) != Some(0) {
                 continue;
             }
+            if !lead_fainted_in_btl && (*orig_slot as usize) != lead_slot {
+                continue;
+            }
+            let Some(mon) = party.get(*orig_slot as usize) else {
+                continue;
+            };
             if mon.is_egg
                 || mon.species != pb.species
                 || (mon.hp_max > 0
@@ -1314,6 +1324,12 @@ pub fn select_best_player_battler(
             let mut score = 1000 + (matching_moves as u32) * 50;
             if matching_moves == pb.moves.len() {
                 score += 200;
+            }
+            if pb.hp > 0 {
+                score += 400;
+            }
+            if (*orig_slot as usize) == lead_slot {
+                score += 80;
             }
             if pb.hp == mon.hp {
                 score += 100;
@@ -2276,12 +2292,14 @@ impl LiveZoneTracker {
         clear_live_zone();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         mem: &mut zakuro_core::memory::Memory,
         in_battle_scene: bool,
         allow_battle_flag: bool,
         active_player_bpp: Option<u32>,
+        battle_party_overlay: Option<([Option<(u16, u16)>; 6], Option<u8>)>,
         cfg: &PokeZConfig,
         expected_aspect: f32,
     ) -> Option<String> {
@@ -2469,10 +2487,26 @@ impl LiveZoneTracker {
         let in_battle = in_battle_scene || flag_in_battle;
         LIVE_IN_BATTLE.store(in_battle, Ordering::Release);
 
-        let party = read_live_overworld_party(mem, delta);
+        let mut party = read_live_overworld_party(mem, delta);
         if !party.is_empty() {
             self.last_valid_party = party.clone();
+        } else if in_battle && !self.last_valid_party.is_empty() {
+            party = self.last_valid_party.clone();
         }
+        let mut active_party_slot = if in_battle {
+            battle_party_overlay.and_then(|(hp_map, active_slot)| {
+                for mon in &mut party {
+                    let orig_idx = mon.slot.saturating_sub(1) as usize;
+                    if let Some(Some((live_hp, live_hp_max))) = hp_map.get(orig_idx) {
+                        mon.hp = *live_hp;
+                        mon.hp_max = *live_hp_max;
+                    }
+                }
+                active_slot
+            })
+        } else {
+            None
+        };
         let battle_party: &[PartyMonSummary] = if party.is_empty() && in_battle {
             &self.last_valid_party
         } else {
@@ -2512,7 +2546,12 @@ impl LiveZoneTracker {
                     let orig_slot = buf[0x19];
                     parse_btlpoke_slice(&buf)
                         .filter(|pb| is_valid_direct_player_battler(pb, orig_slot, battle_party))
-                        .map(|pb| (pb, orig_slot))
+                        .map(|pb| {
+                            if active_party_slot.is_none() && orig_slot < 6 {
+                                active_party_slot = Some(orig_slot);
+                            }
+                            (pb, orig_slot)
+                        })
                 } else {
                     None
                 }
@@ -2704,6 +2743,7 @@ impl LiveZoneTracker {
             player_rot: pose.rot,
             pos_src,
             in_battle,
+            active_party_slot,
             player_battler,
             enemy_battler,
             party,
@@ -4056,6 +4096,20 @@ mod tests {
             select_best_player_battler(Some((wild_zigzagoon.clone(), 0)), &[], &ditto_party)
                 .unwrap();
         assert_eq!(transformed_ditto, wild_zigzagoon);
+
+        // If Froakie in slot 0 is fainted (hp=0) in live BtlPoke fallback scan while bench_scatterbug
+        // in slot 2 is alive (hp>0), fallback prefers alive switched-in bench_scatterbug!
+        let fainted_froakie = LivePlayerBattler {
+            hp: 0,
+            ..lead_froakie.clone()
+        };
+        let faint_switch_candidates = vec![
+            (fainted_froakie, 0u8, false),
+            (bench_scatterbug.clone(), 2u8, true),
+        ];
+        let after_ko =
+            select_best_player_battler(None, &faint_switch_candidates, &party).unwrap();
+        assert_eq!(after_ko, bench_scatterbug);
     }
 
     #[test]

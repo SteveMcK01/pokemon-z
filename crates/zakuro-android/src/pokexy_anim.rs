@@ -813,9 +813,22 @@ impl ResolvedMotion {
         rest_poses: &[BonePose],
         out_poses: &mut [BonePose],
     ) {
+        self.apply_filtered_at(frame, bch_rest_rot, rest_poses, out_poses, |_| true);
+    }
+
+    fn apply_filtered_at<F>(
+        &self,
+        frame: f32,
+        bch_rest_rot: &[[f32; 3]],
+        rest_poses: &[BonePose],
+        out_poses: &mut [BonePose],
+        mut allow_bone: F,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
         for tr in &self.tracks {
             let bi = tr.bone_idx;
-            if bi >= out_poses.len() {
+            if bi >= out_poses.len() || !allow_bone(bi) {
                 continue;
             }
             let mut tx = rest_poses[bi].trans[0];
@@ -1637,25 +1650,42 @@ impl PokemonAnimator {
 }
 
 /// Native 3D encounter-grass disturbance animator (`a/2/3/0` `grassXX_sswing` BCH + 4-quadrant parting).
+/// Native 3D encounter-grass disturbance animator (`a/0/6/6` `EffectEncKusa` 12-clip BCH +
+/// `a/2/3/0` `grassXX_sswing` fallback).
 #[derive(Debug, Clone)]
 pub struct NativeGrassAnimator {
     anim: PokemonAnimator,
     frames_count: f32,
+    tile_scale: f32,
     quad_bones: [Option<usize>; 4],
     quad_dirs: [[f32; 2]; 4],
     quad_centers_world: [[f32; 2]; 4],
     quad_parent_inv_rot: [[[f32; 3]; 3]; 4],
+    /// Native `EffectEncKusa` per-quadrant banks: `[0]=t00 (brush), [1]=t01 (step-in), [2]=t02 (spring-out)`.
+    kusa_clips: Option<Box<[[ResolvedMotion; 4]; 3]>>,
+    uses_enhana_tex: Vec<bool>,
+}
+
+fn find_quad_bones(bones: &[crate::pokexy_bch::BchBone]) -> [Option<usize>; 4] {
+    const SUFFIXES: [&str; 4] = ["_a0jt", "_a1jt", "_a2jt", "_a3jt"];
+    const LEGACY_NAMES: [&str; 4] = ["enkusa_a0", "enkusa_a1", "enkusa_a2", "enkusa_a3"];
+    let mut out = [None; 4];
+    for q in 0..4 {
+        out[q] = bones.iter().position(|b| {
+            let bl = b.name.to_ascii_lowercase();
+            bl == LEGACY_NAMES[q] || bl.ends_with(SUFFIXES[q])
+        });
+    }
+    out
 }
 
 impl NativeGrassAnimator {
-    pub fn from_bch(model_bch: &[u8], anim_bch: &[u8]) -> Option<Self> {
+    fn init_grass_core(
+        model_bch: &[u8],
+        idle_clip: Option<ResolvedMotion>,
+    ) -> Option<(Self, Vec<crate::pokexy_bch::BchBone>)> {
         let skinned = crate::pokexy_bch::extract_bch_skinned_model(model_bch)?;
         let tex_map = crate::pokexy_bch::extract_bch_textures(model_bch);
-        let motion = parse_bch_skeletal_animation(anim_bch)?;
-        let resolved = ResolvedMotion::from_gf1(&motion, &skinned.bones);
-        if resolved.track_count() == 0 {
-            return None;
-        }
         let fallback_tex = tex_map
             .iter()
             .find(|(k, _)| !k.ends_with("_s"))
@@ -1663,8 +1693,10 @@ impl NativeGrassAnimator {
         let mut mesh_textures = Vec::with_capacity(skinned.meshes.len());
         let mut mesh_alpha = Vec::with_capacity(skinned.meshes.len());
         let mut mesh_masks = Vec::with_capacity(skinned.meshes.len());
+        let mut uses_enhana_tex = Vec::with_capacity(skinned.meshes.len());
         for m in &skinned.meshes {
             let key = m.material_tex_name.to_ascii_lowercase();
+            uses_enhana_tex.push(key.contains("enhana") || key.is_empty());
             let tex = tex_map
                 .get(&key)
                 .or_else(|| {
@@ -1679,19 +1711,29 @@ impl NativeGrassAnimator {
             mesh_alpha.push(false);
             mesh_masks.push(None);
         }
-        let frames_count = resolved.frames_count;
+        let frames_count = idle_clip.as_ref().map_or(10.0, |c| c.frames_count);
         let mut anim = PokemonAnimator::build_from_clips(
             &skinned,
             &mesh_textures,
             &mesh_alpha,
             &mesh_masks,
-            Some(resolved),
+            idle_clip,
             None,
             None,
             None,
             1,
             0,
         )?;
+
+        let span_xz = (anim.working_model.max_radius * 2.0).max(1.0);
+        let raw_scale = 18.0 / span_xz;
+        let tile_scale = if (0.85..=1.15).contains(&raw_scale) {
+            1.0
+        } else if (0.42..=0.58).contains(&raw_scale) {
+            0.5
+        } else {
+            raw_scale.clamp(0.45, 1.25)
+        };
 
         // Lighten root grass AO to match bright static Route grass cleanly.
         let max_y = anim
@@ -1735,9 +1777,6 @@ impl NativeGrassAnimator {
                 .collect();
         }
 
-        // Resolve `enkusa_a0..enkusa_a3` quadrant bones, rest outward XZ directions, scaled
-        // world quadrant centers, and parent-space inverse rotation matrices from bind pose.
-        const QUAD_NAMES: [&str; 4] = ["enkusa_a0", "enkusa_a1", "enkusa_a2", "enkusa_a3"];
         const FALLBACK_DIRS: [[f32; 2]; 4] = [
             [-0.70710677, -0.70710677],
             [0.70710677, -0.70710677],
@@ -1749,16 +1788,10 @@ impl NativeGrassAnimator {
         anim.blend_poses.copy_from_slice(&anim.rest_poses);
         anim.skin_from_blend_poses(None);
 
-        let mut quad_bones = [None; 4];
+        let quad_bones = find_quad_bones(&skinned.bones);
         let mut sum_x = [0.0f32; 4];
         let mut sum_z = [0.0f32; 4];
         let mut sum_w = [0.0f32; 4];
-        for (q, name) in QUAD_NAMES.iter().enumerate() {
-            quad_bones[q] = skinned
-                .bones
-                .iter()
-                .position(|b| b.name.eq_ignore_ascii_case(name));
-        }
 
         let mut bone_quad = vec![None; anim.bones.len()];
         for bi in 0..anim.bones.len() {
@@ -1819,7 +1852,10 @@ impl NativeGrassAnimator {
             if len > 0.25 {
                 let dir = [cx / len, cz / len];
                 quad_dirs[q] = dir;
-                quad_centers_world[q] = [(cx * 0.5).clamp(-6.0, 6.0), (cz * 0.5).clamp(-6.0, 6.0)];
+                quad_centers_world[q] = [
+                    (cx * tile_scale).clamp(-6.0, 6.0),
+                    (cz * tile_scale).clamp(-6.0, 6.0),
+                ];
             }
             let parent = anim.bones[bi].parent;
             if parent >= 0 && (parent as usize) < anim.world_mats.len() {
@@ -1830,7 +1866,6 @@ impl NativeGrassAnimator {
                 let n0 = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt().max(1e-5);
                 let n1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt().max(1e-5);
                 let n2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt().max(1e-5);
-                // World -> parent rotation matrix = R^T
                 quad_parent_inv_rot[q] = [
                     [c0[0] / n0, c0[1] / n0, c0[2] / n0],
                     [c1[0] / n1, c1[1] / n1, c1[2] / n1],
@@ -1839,14 +1874,75 @@ impl NativeGrassAnimator {
             }
         }
 
-        Some(Self {
-            anim,
-            frames_count,
-            quad_bones,
-            quad_dirs,
-            quad_centers_world,
-            quad_parent_inv_rot,
-        })
+        let bones = skinned.bones.clone();
+        Some((
+            Self {
+                anim,
+                frames_count,
+                tile_scale,
+                quad_bones,
+                quad_dirs,
+                quad_centers_world,
+                quad_parent_inv_rot,
+                kusa_clips: None,
+                uses_enhana_tex,
+            },
+            bones,
+        ))
+    }
+
+    /// Loads `EffectEncKusa`'s exact model and 12 per-quadrant skeletal clips (`4 x brush`,
+    /// `4 x step-in`, `4 x spring-out`) from `a/0/6/6[0]`.
+    pub fn from_effect_enc_kusa(model_bch: &[u8], clip_bchs: [&[u8]; 12]) -> Option<Self> {
+        let mut parsed_clips = Vec::with_capacity(12);
+        for cb in clip_bchs {
+            parsed_clips.push(parse_bch_skeletal_animation(cb)?);
+        }
+        let (mut base, bones) = Self::init_grass_core(model_bch, None)?;
+        let resolve = |idx: usize| {
+            let rm = ResolvedMotion::from_gf1(&parsed_clips[idx], &bones);
+            (rm.track_count() > 0).then_some(rm)
+        };
+        let banks = [
+            [resolve(0)?, resolve(1)?, resolve(2)?, resolve(3)?],
+            [resolve(4)?, resolve(5)?, resolve(6)?, resolve(7)?],
+            [resolve(8)?, resolve(9)?, resolve(10)?, resolve(11)?],
+        ];
+        base.frames_count = banks[0][0].frames_count;
+        base.kusa_clips = Some(Box::new(banks));
+        Some(base)
+    }
+
+    pub fn from_bch(model_bch: &[u8], anim_bch: &[u8]) -> Option<Self> {
+        let skinned = crate::pokexy_bch::extract_bch_skinned_model(model_bch)?;
+        let motion = parse_bch_skeletal_animation(anim_bch)?;
+        let resolved = ResolvedMotion::from_gf1(&motion, &skinned.bones);
+        if resolved.track_count() == 0 {
+            return None;
+        }
+        Self::init_grass_core(model_bch, Some(resolved)).map(|(g, _)| g)
+    }
+
+    pub fn has_effect_enc_kusa_clips(&self) -> bool {
+        self.kusa_clips.is_some()
+    }
+
+    pub fn tile_scale(&self) -> f32 {
+        self.tile_scale
+    }
+
+    pub fn kusa_clip_frames(&self, state: u8, quad: usize) -> f32 {
+        if let Some(clips) = &self.kusa_clips {
+            let q = quad.min(3);
+            let bank = match state {
+                0 => 1,
+                1 => 2,
+                _ => 0,
+            };
+            clips[bank][q].frames_count
+        } else {
+            self.frames_count
+        }
     }
 
     pub fn frames_count(&self) -> f32 {
@@ -1857,6 +1953,99 @@ impl NativeGrassAnimator {
         self.quad_centers_world
     }
 
+    /// Evaluates native 4-quadrant `EffectEncKusa` clips (`0=step-in, 1=spring-out, 2=brush, 3=idle`).
+    pub fn eval_kusa_quadrants(
+        &mut self,
+        quad_state: [u8; 4],
+        quad_frame: [f32; 4],
+        seasonal_enhana: Option<&Scene3DTexture>,
+    ) -> Arc<Scene3DModel> {
+        let Some(clips) = &self.kusa_clips else {
+            let mut quad_push = [0.0f32; 4];
+            let mut max_f = 0.0f32;
+            let mut sway_amp = 0.0f32;
+            for q in 0..4 {
+                match quad_state[q] {
+                    0 => quad_push[q] = 1.0,
+                    1 => {
+                        let t = (quad_frame[q] / 4.0).clamp(0.0, 1.0);
+                        quad_push[q] = 1.0 - t;
+                        sway_amp = sway_amp.max(0.5);
+                        max_f = max_f.max(quad_frame[q]);
+                    }
+                    2 => {
+                        sway_amp = 1.0;
+                        max_f = max_f.max(quad_frame[q]);
+                    }
+                    _ => {}
+                }
+            }
+            return self.eval_at_quadrant_parting(max_f, quad_push, sway_amp);
+        };
+
+        self.anim.blend_poses.copy_from_slice(&self.anim.rest_poses);
+        let state_to_bank = |st: u8| -> Option<usize> {
+            match st {
+                0 => Some(1), // t01_aniXX: crush / step down
+                1 => Some(2), // t02_aniXX: spring back up
+                2 => Some(0), // t00_aniXX: brush sway
+                _ => None,
+            }
+        };
+
+        // Shared center/top bones follow the single highest-priority active quadrant.
+        let mut best_shared: Option<(u8, f32, usize, usize)> = None;
+        for q in 0..4 {
+            let Some(bank) = state_to_bank(quad_state[q]) else {
+                continue;
+            };
+            let prio = quad_state[q];
+            let f = quad_frame[q];
+            if best_shared.is_none_or(|(bp, bf, _, _)| prio < bp || (prio == bp && f < bf)) {
+                best_shared = Some((prio, f, bank, q));
+            }
+        }
+        let quad_bones = self.quad_bones;
+        if let Some((_, f, bank, q)) = best_shared {
+            let clip = &clips[bank][q];
+            let cf = f.clamp(0.0, clip.frames_count.max(1.0));
+            clip.apply_filtered_at(
+                cf,
+                &self.anim.rest_eulers,
+                &self.anim.rest_poses,
+                &mut self.anim.blend_poses,
+                |bi| !quad_bones.contains(&Some(bi)),
+            );
+        }
+        // Apply each quadrant's own clip strictly to its `a{q}JT` bone so quadrants never clobber one another.
+        for q in 0..4 {
+            let (Some(bank), Some(qb)) = (state_to_bank(quad_state[q]), quad_bones[q]) else {
+                continue;
+            };
+            let clip = &clips[bank][q];
+            let cf = quad_frame[q].clamp(0.0, clip.frames_count.max(1.0));
+            clip.apply_filtered_at(
+                cf,
+                &self.anim.rest_eulers,
+                &self.anim.rest_poses,
+                &mut self.anim.blend_poses,
+                |bi| bi == qb,
+            );
+        }
+
+        self.anim.skin_from_blend_poses(None);
+        let mut model = self.anim.working_model.clone();
+        for (mi, sm) in model.submeshes.iter_mut().enumerate() {
+            sm.normals.clear();
+            if let Some(tex) = seasonal_enhana {
+                if self.uses_enhana_tex.get(mi).copied().unwrap_or(false) {
+                    sm.texture = Some(tex.clone());
+                }
+            }
+        }
+        Arc::new(model)
+    }
+
     pub fn eval_at_quadrant_parting(
         &mut self,
         frame: f32,
@@ -1864,9 +2053,14 @@ impl NativeGrassAnimator {
         sway_amp: f32,
     ) -> Arc<Scene3DModel> {
         self.anim.blend_poses.copy_from_slice(&self.anim.rest_poses);
+        let clip_ref = self
+            .kusa_clips
+            .as_ref()
+            .map(|c| &c[0][0])
+            .or(self.anim.idle_clip.as_ref());
         let sway = sway_amp.clamp(0.0, 1.0);
         if sway > 0.005 {
-            if let Some(idle) = &self.anim.idle_clip {
+            if let Some(idle) = clip_ref {
                 let f = frame.clamp(0.0, idle.frames_count.max(1.0));
                 if sway >= 0.995 {
                     idle.apply_at(
@@ -1910,7 +2104,7 @@ impl NativeGrassAnimator {
             self.anim.blend_poses[bi].rot = quat_mul(q_bend, self.anim.blend_poses[bi].rot);
         }
 
-        let is_world = self.anim.idle_clip.as_ref().map(|m| m.world_space_flags.clone());
+        let is_world = clip_ref.map(|m| m.world_space_flags.clone());
         self.anim.skin_from_blend_poses(is_world.as_deref());
         let mut model = self.anim.working_model.clone();
         // Clear normals on the snapshot so `flush_scene3d` uses pure baked AO without artificial darkening.
@@ -1923,9 +2117,13 @@ impl NativeGrassAnimator {
     pub fn eval_at_frame(
         &mut self,
         frame: f32,
-        _seasonal_enhana: Option<&Scene3DTexture>,
+        seasonal_enhana: Option<&Scene3DTexture>,
     ) -> Arc<Scene3DModel> {
-        self.eval_at_quadrant_parting(frame, [0.0; 4], 1.0)
+        if self.kusa_clips.is_some() {
+            self.eval_kusa_quadrants([2; 4], [frame; 4], seasonal_enhana)
+        } else {
+            self.eval_at_quadrant_parting(frame, [0.0; 4], 1.0)
+        }
     }
 }
 

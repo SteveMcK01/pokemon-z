@@ -1625,13 +1625,12 @@ pub fn read_kusa_mgr_with_menu(
             return None;
         }
         let count = rd16(m, km.wrapping_add(0x30))?;
+        let stride = rd32(m, km.wrapping_add(0x38))?;
         let chunks = rd32(m, km.wrapping_add(0x78))?;
-        let extra = rd32(m, km.wrapping_add(0x7C))?;
-        if (1..=64).contains(&count)
+        if (1..=512).contains(&count)
+            && (1..=512).contains(&stride)
             && is_ram_ptr(chunks)
             && m.is_readable(chunks, 12)
-            && is_ram_ptr(extra)
-            && m.is_readable(extra, 4)
         {
             Some(km)
         } else {
@@ -2427,15 +2426,15 @@ mod tests {
         let env = 0x08C5_A000u32;
         let kusa_mgr = 0x08C5_B000u32;
         let chunks = 0x08C5_C000u32;
-        let extra = 0x08C5_C400u32;
         mem.write32_privileged(0x08C5_4044, root);
         mem.write32_privileged(root + 0xD8, fsys);
         mem.write32_privileged(fsys + 0x8AC, field_map);
         mem.write32_privileged(field_map + 0x14, env);
         mem.write32_privileged(env + 0xFC, kusa_mgr);
         mem.write32_privileged(kusa_mgr + 0x30, 4); // 4 chunks
+        mem.write32_privileged(kusa_mgr + 0x38, 12); // valid chunk stride
         mem.write32_privileged(kusa_mgr + 0x78, chunks);
-        mem.write32_privileged(kusa_mgr + 0x7C, extra);
+        mem.write32_privileged(kusa_mgr + 0x7C, 0); // non-pointer extra must not reject valid KusaManager
 
         assert_eq!(read_kusa_mgr(&mut mem, 0), Some(kusa_mgr));
 

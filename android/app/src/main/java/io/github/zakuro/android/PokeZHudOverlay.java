@@ -389,6 +389,31 @@ final class PokeZHudOverlay {
             pollFacilityOverlay();
         } else if (uiSceneCode >= 13 && uiSceneCode <= 15 || introOverlayDialog != null) {
             pollIntroOverlay();
+        } else if (uiInBattle && !uiRawBottomVisible && uiSceneCode != 19) {
+            if ((uiBattlePromptState == 3 || uiBattlePromptState == 4)
+                    && (battlePartyDialog == null || !battlePartyDialog.isShowing())) {
+                battlePartyOpen = true;
+                battleDeckCollapsed = false;
+                battlePartySummaryOpen = false;
+                battlePartySelectedIdx = pickFirstConsciousBenchIdx(lastLiveObj);
+                dismissBattleBagOverlay();
+                showBattlePartyOverlay();
+            }
+            if (++battleTickCount % 2 == 0) {
+                String raw = PokeZCompanion.nativeLiveHudJson();
+                if (raw != null && !raw.equals(lastLiveJson)) {
+                    lastLiveJson = raw;
+                    try {
+                        lastLiveObj = new JSONObject(raw);
+                    } catch (Exception ignored) {
+                    }
+                    renderBattleTopBar();
+                    renderBattleDock();
+                    if (battlePartyDialog != null && battlePartyDialog.isShowing()) {
+                        showBattlePartyOverlay();
+                    }
+                }
+            }
         } else if (uiSceneCode >= 5) {
             boolean liveChanged = false;
             if ((uiSceneCode == 7 || uiSceneCode == 8 || uiSceneCode == 10 || uiSceneCode == 11
@@ -405,17 +430,6 @@ final class PokeZHudOverlay {
                 }
             }
             pollTownMapAndSync(liveChanged);
-        } else if (uiInBattle && !uiRawBottomVisible && (++battleTickCount % 2 == 0)) {
-            String raw = PokeZCompanion.nativeLiveHudJson();
-            if (raw != null && !raw.equals(lastLiveJson)) {
-                lastLiveJson = raw;
-                try {
-                    lastLiveObj = new JSONObject(raw);
-                } catch (Exception ignored) {
-                }
-                renderBattleTopBar();
-                renderBattleDock();
-            }
         }
     }
 
@@ -6976,8 +6990,9 @@ final class PokeZHudOverlay {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
         int pLen = party != null ? party.length() : 0;
+        int activeIdx = getActiveBattlePartyIdx(lastLiveObj);
         if (pLen > 0 && battlePartySelectedIdx >= pLen) battlePartySelectedIdx = 0;
-        String key = uiBattlePromptState + ":" + battlePartySelectedIdx + ":"
+        String key = uiBattlePromptState + ":" + activeIdx + ":" + battlePartySelectedIdx + ":"
                 + (battlePartySummaryOpen ? 1 : 0) + ":" + (party != null ? party.toString().hashCode() : 0);
         if (key.equals(lastBattlePartyKey) && battlePartyDialog != null && battlePartyDialog.isShowing()) {
             return;
@@ -7086,7 +7101,7 @@ final class PokeZHudOverlay {
                         b2lp.setMarginStart(dp(4));
                         subR.addView(b2, b2lp);
                     }
-                    if (idx == 0 && !isEgg && hp > 0) {
+                    if (idx == activeIdx && !isEgg && hp > 0) {
                         TextView stB = badge("IN BATTLE", 0xff15803d);
                         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(-2, -2);
                         stLp.setMarginStart(dp(4));
@@ -7371,7 +7386,7 @@ final class PokeZHudOverlay {
             rightCol.addView(new View(activity), new LinearLayout.LayoutParams(dp(1), 0, 1f));
         }
 
-        boolean canSwitch = selMon != null && !selEgg && selHp > 0 && battlePartySelectedIdx != 0;
+        boolean canSwitch = selMon != null && !selEgg && selHp > 0 && battlePartySelectedIdx != activeIdx;
         TextView swBtn = txt("SWITCH IN  (A)", 14.5f, 0xffffffff, true);
         swBtn.setGravity(Gravity.CENTER);
         swBtn.setPadding(dp(14), dp(13), dp(14), dp(13));
@@ -7435,17 +7450,36 @@ final class PokeZHudOverlay {
         battlePartyDialog = d;
     }
 
+    private int getActiveBattlePartyIdx(JSONObject liveObj) {
+        JSONArray party = liveObj != null ? liveObj.optJSONArray("party") : null;
+        int pLen = party != null ? party.length() : 0;
+        if (pLen <= 0) return 0;
+        int slot = liveObj.optInt("active_party_slot", -1);
+        if (slot >= 0 && slot < pLen) {
+            return slot;
+        }
+        for (int i = 0; i < pLen; i++) {
+            JSONObject mon = party.optJSONObject(i);
+            if (mon != null && !mon.optBoolean("is_egg") && mon.optInt("hp") > 0) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
     private int pickFirstConsciousBenchIdx(JSONObject liveObj) {
         JSONArray party = liveObj != null ? liveObj.optJSONArray("party") : null;
+        int activeIdx = getActiveBattlePartyIdx(liveObj);
         if (party != null) {
-            for (int i = 1; i < party.length(); i++) {
+            for (int i = 0; i < party.length(); i++) {
+                if (i == activeIdx) continue;
                 JSONObject mon = party.optJSONObject(i);
                 if (mon != null && !mon.optBoolean("is_egg") && mon.optInt("hp") > 0) {
                     return i;
                 }
             }
         }
-        return 0;
+        return activeIdx == 0 ? 1 : 0;
     }
 
     private static boolean isPokeballId(int id) {

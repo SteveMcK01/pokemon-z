@@ -1008,6 +1008,7 @@ pub struct BattleHook {
     frames_since_pokelist_hb: u8,
     last_pokelist_out_ptr: u32,
     last_pokelist_lr: u32,
+    last_pokelist_is_forced: bool,
     mega_used_in_battle: bool,
     last_move_was_multi_target: bool,
 }
@@ -1031,6 +1032,7 @@ impl Default for BattleHook {
             frames_since_pokelist_hb: 255,
             last_pokelist_out_ptr: 0,
             last_pokelist_lr: 0,
+            last_pokelist_is_forced: false,
             mega_used_in_battle: false,
             last_move_was_multi_target: false,
         }
@@ -1066,6 +1068,7 @@ impl BattleHook {
         self.mega_used_in_battle = false;
         self.last_client_ptr = 0;
         self.last_pokelist_out_ptr = 0;
+        self.last_pokelist_is_forced = false;
         self.frames_since_heartbeat = 255;
         self.frames_since_yesno_hb = 255;
         self.frames_since_pokelist_hb = 255;
@@ -1113,10 +1116,7 @@ impl BattleHook {
     /// Returns the live active player `BtlPoke*` captured from `BtlClient` during battle,
     /// enforcing `[bpp + 0x19]` client ownership via `DllBattle.cro`'s `0x740DC` mapping.
     pub fn active_player_btlpoke_ptr(&self, mem: &mut Memory) -> Option<u32> {
-        if !self.installed
-            || self.frames_since_heartbeat > 60
-            || !Self::is_player_btl_client(mem, self.last_client_ptr)
-        {
+        if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
             return None;
         }
         let my_id = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0x90))?;
@@ -1127,45 +1127,135 @@ impl BattleHook {
                     .and_then(Self::btl_poke_id_to_client)
                     == Some(my_id)
         };
+        let bpp_hp = |mem: &mut Memory, bpp: u32| -> u16 {
+            Self::read_u16(mem, bpp.wrapping_add(0x10)).unwrap_or(0)
+        };
+
+        let mut client_active_owned: Option<u32> = None;
         if let Some(bpp) = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0x0C)) {
             if is_owned_btlpoke(mem, bpp) {
-                return Some(bpp);
+                client_active_owned = Some(bpp);
+                // Trust [client + 0x0C] only while WaitAct root menu is fresh AND the battler is
+                // conscious (in Single Battle `[client + 0x0C]` can briefly lag after KO/switch).
+                if self.frames_since_heartbeat <= 24 && bpp_hp(mem, bpp) > 0 {
+                    return Some(bpp);
+                }
             }
         }
-        let party_ptr = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8))?;
-        let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))?.min(6);
-        if count == 0 {
+
+        let party_ptr = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8));
+        if let Some(party_ptr) = party_ptr {
+            let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))
+                .unwrap_or(0)
+                .min(6);
+            if count > 0 {
+                let pos_idx = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0xBD))
+                    .unwrap_or(0);
+                if pos_idx < count {
+                    if let Some(bpp_pos) =
+                        Self::read_u32(mem, party_ptr.wrapping_add((pos_idx as u32) * 4))
+                    {
+                        if is_owned_btlpoke(mem, bpp_pos) && bpp_hp(mem, bpp_pos) > 0 {
+                            return Some(bpp_pos);
+                        }
+                    }
+                }
+                let mut first_owned: Option<u32> = None;
+                for i in 0..(count as u32) {
+                    let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
+                        continue;
+                    };
+                    if !is_owned_btlpoke(mem, bpp_i) {
+                        continue;
+                    }
+                    if first_owned.is_none() {
+                        first_owned = Some(bpp_i);
+                    }
+                    if bpp_hp(mem, bpp_i) > 0 {
+                        return Some(bpp_i);
+                    }
+                }
+                return client_active_owned.or(first_owned);
+            }
+        }
+        client_active_owned
+    }
+
+    /// Reads live in-battle `(hp, hp_max)` per original 0..5 party slot plus the active battler's
+    /// original party slot from `BtlParty` (`[BtlClient + 0xB8]`).
+    pub fn live_battle_party_overlay(
+        &self,
+        mem: &mut Memory,
+    ) -> Option<([Option<(u16, u16)>; 6], Option<u8>)> {
+        if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
             return None;
         }
-        let mut first_owned: Option<u32> = None;
+        let my_id = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0x90))?;
+        let party_ptr = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8))?;
+        let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))?.min(6);
+        let mut hp_map: [Option<(u16, u16)>; 6] = [None; 6];
         for i in 0..(count as u32) {
             let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
                 continue;
             };
-            if !is_owned_btlpoke(mem, bpp_i) {
+            if !(0x0010_0000..0x4000_0000).contains(&bpp_i) || !mem.is_readable(bpp_i, 0x160) {
                 continue;
             }
-            if first_owned.is_none() {
-                first_owned = Some(bpp_i);
+            let Some(orig_slot) = Self::read_u8(mem, bpp_i.wrapping_add(0x19)) else {
+                continue;
+            };
+            if Self::btl_poke_id_to_client(orig_slot) != Some(my_id) || orig_slot >= 6 {
+                continue;
             }
+            let hp_max = Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0);
             let hp = Self::read_u16(mem, bpp_i.wrapping_add(0x10)).unwrap_or(0);
-            if hp > 0 {
-                return Some(bpp_i);
+            if hp_max > 0 && hp <= hp_max {
+                hp_map[orig_slot as usize] = Some((hp, hp_max));
             }
         }
-        first_owned
+        let active_slot = self
+            .active_player_btlpoke_ptr(mem)
+            .and_then(|bpp| Self::read_u8(mem, bpp.wrapping_add(0x19)))
+            .filter(|&s| s < 6);
+        Some((hp_map, active_slot))
+    }
+
+    pub fn is_forced_switch_context(&self, mem: &mut Memory) -> bool {
+        let client = self.last_pokelist_out_ptr.wrapping_sub(0x24C);
+        if !Self::is_player_btl_client(mem, client) {
+            return false;
+        }
+        if Self::read_u8(mem, client.wrapping_add(0xA0)) != Some(1) {
+            return false;
+        }
+        let Some(party_ptr) = Self::read_u32(mem, client.wrapping_add(0xB8)) else {
+            return false;
+        };
+        let Some(count) = Self::read_u8(mem, party_ptr.wrapping_add(0x18)) else {
+            return false;
+        };
+        if count == 0 {
+            return false;
+        }
+        let Some(bpp0) = Self::read_u32(mem, party_ptr) else {
+            return false;
+        };
+        if !(0x0010_0000..0x4000_0000).contains(&bpp0) || !mem.is_readable(bpp0, 0x20) {
+            return false;
+        }
+        Self::read_u16(mem, bpp0.wrapping_add(0x10)) == Some(0)
     }
 
     pub fn is_yesno_live(&self) -> bool {
         self.installed
             && self.sites.and_then(|s| s.yesno_hook_addr).is_some()
-            && self.frames_since_yesno_hb <= 6
+            && self.frames_since_yesno_hb <= 24
     }
 
     pub fn is_pokelist_live(&self) -> bool {
         self.installed
             && self.sites.and_then(|s| s.pokelist_hook_addr).is_some()
-            && self.frames_since_pokelist_hb <= 6
+            && self.frames_since_pokelist_hb <= 24
             && (0x0010_0000..0x4000_0000).contains(&self.last_pokelist_out_ptr)
     }
 
@@ -1175,7 +1265,10 @@ impl BattleHook {
         let Some(sites) = self.sites else {
             return 0;
         };
-        if self.is_yesno_live() {
+        if self.is_yesno_live()
+            && (!self.is_pokelist_live()
+                || self.frames_since_yesno_hb < self.frames_since_pokelist_hb)
+        {
             if Some(self.last_yesno_lr) == sites.shift_yesno_ret_addr {
                 1
             } else if Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr {
@@ -1186,7 +1279,9 @@ impl BattleHook {
                 2
             }
         } else if self.is_pokelist_live() {
-            if Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr {
+            if Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr
+                || self.last_pokelist_is_forced
+            {
                 3
             } else if Some(self.last_pokelist_lr) == sites.shift_pokelist_ret_addr {
                 4
@@ -1215,6 +1310,7 @@ impl BattleHook {
         self.frames_since_pokelist_hb = 255;
         self.last_pokelist_out_ptr = 0;
         self.last_pokelist_lr = 0;
+        self.last_pokelist_is_forced = false;
         self.mega_used_in_battle = false;
     }
 
@@ -1508,6 +1604,8 @@ impl BattleHook {
             self.last_yesno_hb = yn_hb;
             self.frames_since_yesno_hb = 0;
             self.last_yesno_lr = rd(MB_YESNO_LR);
+            self.frames_since_pokelist_hb = 255;
+            self.last_pokelist_is_forced = false;
         } else {
             self.frames_since_yesno_hb = self.frames_since_yesno_hb.saturating_add(1);
         }
@@ -1516,10 +1614,21 @@ impl BattleHook {
         if pl_hb != self.last_pokelist_hb {
             self.last_pokelist_hb = pl_hb;
             self.frames_since_pokelist_hb = 0;
+            self.frames_since_yesno_hb = 255;
             self.last_pokelist_out_ptr = rd(MB_POKELIST_OUT);
             self.last_pokelist_lr = rd(MB_POKELIST_LR);
+            let cand_client = self.last_pokelist_out_ptr.wrapping_sub(0x24C);
+            if Self::is_player_btl_client(mem, cand_client) {
+                self.last_client_ptr = cand_client;
+            }
+            self.last_pokelist_is_forced =
+                Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr
+                    || self.is_forced_switch_context(mem);
         } else {
             self.frames_since_pokelist_hb = self.frames_since_pokelist_hb.saturating_add(1);
+            if self.frames_since_pokelist_hb > 24 {
+                self.last_pokelist_is_forced = false;
+            }
         }
 
         let is_learn_yn = self.is_yesno_live()
@@ -1785,7 +1894,9 @@ impl BattleHook {
             return DirectResult::Fallback;
         };
 
-        if Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr {
+        if Some(self.last_pokelist_lr) == sites.forced_switch_ret_addr
+            || self.last_pokelist_is_forced
+        {
             let req_cnt = Self::read_u8(mem, client.wrapping_add(0xA0)).unwrap_or(0);
             if req_cnt != 1 {
                 self.last_fallback_reason = "multi-ko";
@@ -1804,6 +1915,8 @@ impl BattleHook {
             if mem.write32_privileged(mb + MB_POKELIST_WORD, word)
                 && mem.write32_privileged(mb + MB_POKELIST_CMD, 1)
             {
+                self.frames_since_pokelist_hb = 255;
+                self.last_pokelist_is_forced = false;
                 return DirectResult::HandledMsg(format!(
                     "[HOOK] Forced Switch → Slot {}",
                     target_orig_slot + 1
@@ -1820,6 +1933,7 @@ impl BattleHook {
             if mem.write32_privileged(mb + MB_POKELIST_WORD, word)
                 && mem.write32_privileged(mb + MB_POKELIST_CMD, 1)
             {
+                self.frames_since_pokelist_hb = 255;
                 return DirectResult::HandledMsg(format!(
                     "[HOOK] Shift Switch → Slot {}",
                     target_orig_slot + 1
@@ -1859,6 +1973,7 @@ impl BattleHook {
         if mem.write32_privileged(mb + MB_POKELIST_WORD, 1u32 << 24)
             && mem.write32_privileged(mb + MB_POKELIST_CMD, 1)
         {
+            self.frames_since_pokelist_hb = 255;
             DirectResult::Handled(Some("[HOOK] Shift Switch Cancelled"))
         } else {
             self.last_fallback_reason = "mb-write";
@@ -1886,6 +2001,7 @@ impl BattleHook {
             return DirectResult::Fallback;
         }
         if mem.write32_privileged(sites.mailbox_addr + MB_YESNO_CMD, if yes { 1 } else { 2 }) {
+            self.frames_since_yesno_hb = 255;
             DirectResult::Handled(Some(if yes {
                 "[HOOK] Battle Prompt → YES"
             } else {
@@ -1950,11 +2066,15 @@ impl BattleHook {
                 if btl_idx < active_count {
                     return DirectResult::Handled(Some("That Pokémon is already in battle!"));
                 }
-                let Some(mon) = Self::read_live_party_mon(mem, target_orig_slot) else {
+                let live_hp = Self::read_u16(mem, bpp_i.wrapping_add(0x10));
+                let mon_opt = Self::read_live_party_mon(mem, target_orig_slot);
+                let is_egg = mon_opt.as_ref().is_some_and(|m| m.is_egg);
+                let hp_val = live_hp.or_else(|| mon_opt.map(|m| m.hp));
+                let Some(hp) = hp_val else {
                     self.last_fallback_reason = "mon-read";
                     return DirectResult::Fallback;
                 };
-                if mon.is_egg || mon.hp == 0 {
+                if is_egg || hp == 0 {
                     return DirectResult::Handled(Some("That Pokémon can't battle!"));
                 }
                 let word0 = pack_act_change(pos_idx, btl_idx);
@@ -2395,21 +2515,21 @@ mod tests {
         mem.write_bytes(client + 0xA0, &[1, 0, 0]); // req_cnt = 1, fainted_pos = 0
         hook.sync_after_frame(&mut mem);
         assert_eq!(hook.prompt_state_code(), 3);
-        assert!(matches!(hook.try_battle_switch(&mut mem, 1), DirectResult::HandledMsg(_)));
-        assert_eq!(
-            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_POKELIST_WORD),
-            Some(1u32 | (1u32 << 16))
-        );
-        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
 
         // Verify fainted switch guard checks +0x10 current HP (max_hp=30, hp=0 rejects switch)
-        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
         mem.write32_privileged(bpp0 + 0x0E, 30u32 | (0u32 << 16));
         assert_eq!(
             hook.try_battle_switch(&mut mem, 0),
             DirectResult::Handled(Some("That Pokémon can't battle!"))
         );
         mem.write32_privileged(bpp0 + 0x0E, 30u32 | (30u32 << 16));
+
+        assert!(matches!(hook.try_battle_switch(&mut mem, 1), DirectResult::HandledMsg(_)));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_POKELIST_WORD),
+            Some(1u32 | (1u32 << 16))
+        );
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
 
         // Switch LR to Shift PokeList -> supports cancel!
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_HB, 4);
@@ -2518,6 +2638,7 @@ mod tests {
         mem.write_bytes(enemy_client + 0x90, &[1]);
         mem.write32_privileged(enemy_client + 0xC8, 0);
         let mb = 0x08E0_7000u32;
+        let out_struct = client + 0x24C;
         let mut sites = BattleHookSites {
             hook_addr: 0x0800_1000,
             resume_addr: 0x0800_1004,
@@ -2531,11 +2652,11 @@ mod tests {
             learn_yesno_ret_addr: None,
             giveup_yesno_ret_addr: None,
             learn_rec_lit_addr: None,
-            pokelist_hook_addr: None,
-            pokelist_resume_addr: None,
-            wait_end_pokelist_addr: None,
-            forced_switch_ret_addr: None,
-            shift_pokelist_ret_addr: None,
+            pokelist_hook_addr: Some(0x0800_5000),
+            pokelist_resume_addr: Some(0x0800_5004),
+            wait_end_pokelist_addr: Some(0x0800_6000),
+            forced_switch_ret_addr: Some(0x0800_7000),
+            shift_pokelist_ret_addr: Some(0x0800_8000),
             cave_addr: 0x08E0_6A00,
             mailbox_addr: mb,
         };
@@ -2547,6 +2668,37 @@ mod tests {
         hook.sync_after_frame(&mut mem);
         assert_eq!(hook.last_client_ptr, client);
         assert_eq!(hook.frames_since_heartbeat, 1);
+
+        // Even after > 60 frames without WaitAct heartbeat (during KO/switch animations) and stale
+        // [client + 0x0C] pointing at fainted slot 0, active_player_btlpoke_ptr returns switched-in
+        // alive BtlParty[0] AND live_battle_party_overlay reflects updated HP + active_slot.
+        mem.write32_privileged(client + 0x0C, bpp_party0);
+        mem.write32_privileged(bpp_party0 + 0x0E, 30u32 | (0u32 << 16)); // Froakie fainted
+        mem.write32_privileged(bpp_party1 + 0x0E, 25u32 | (22u32 << 16)); // Switched-in mon alive
+        mem.write32_privileged(party_mgr, bpp_party1);
+        mem.write32_privileged(party_mgr + 4, bpp_party0);
+        hook.frames_since_heartbeat = 120;
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party1));
+        let (hp_map, active_slot) = hook
+            .live_battle_party_overlay(&mut mem)
+            .expect("live battle party overlay");
+        assert_eq!(hp_map[0], Some((0, 30)));
+        assert_eq!(hp_map[1], Some((22, 25)));
+        assert_eq!(active_slot, Some(1));
+
+        // Forced switch fallback detection (when LR wasn't matched directly): req_cnt=1 & BtlParty[0] fainted -> prompt 3, stays live up to 24 frames!
+        mem.write32_privileged(party_mgr, bpp_party0);
+        mem.write32_privileged(party_mgr + 4, bpp_party1);
+        mem.write_bytes(client + 0xA0, &[1, 0, 0]);
+        mem.write32_privileged(mb + MB_POKELIST_HB, 9);
+        mem.write32_privileged(mb + MB_POKELIST_OUT, out_struct);
+        mem.write32_privileged(mb + MB_POKELIST_LR, 0x0800_9999);
+        hook.sync_after_frame(&mut mem);
+        assert!(hook.is_pokelist_live());
+        assert_eq!(hook.prompt_state_code(), 3);
+        hook.frames_since_pokelist_hb = 20;
+        assert!(hook.is_pokelist_live());
+        assert_eq!(hook.prompt_state_code(), 3);
     }
 
     #[test]
