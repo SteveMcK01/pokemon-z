@@ -3001,8 +3001,8 @@ mod tests {
             fly_inst.world_pos[1]
         );
         assert!(
-            fly_inst.bob_y >= 5.0,
-            "airborne flying wild must hover cleanly off ground, got bob_y={}",
+            fly_inst.bob_y >= 15.0,
+            "airborne flying wild must hover at head level off ground, got bob_y={}",
             fly_inst.bob_y
         );
 

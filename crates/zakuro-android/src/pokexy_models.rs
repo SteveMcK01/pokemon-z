@@ -753,19 +753,25 @@ impl PokemonModelLibrary {
 pub fn overworld_pokemon_scale(model: &Scene3DModel, dex_height_cm: u16) -> (f32, f32) {
     let h = model.height.max(1.0);
     let diam = (model.max_radius * 2.0).max(1.0);
-    let dominant = h.max(diam);
     let size_cm = if dex_height_cm > 0 {
         dex_height_cm as f32
     } else {
         h.max(diam * 0.85)
     };
-    let norm = ((size_cm.clamp(10.0, 600.0) - 10.0) / 590.0).sqrt();
-    let target_span = (9.5 + norm * 18.5).clamp(9.5, 28.0);
-    let scale = (target_span / dominant)
-        .min(24.0 / h)
-        .min(28.0 / diam)
-        .max(8.5 / dominant);
-    let shadow_radius = (model.max_radius * scale * 1.05).clamp(6.4, 15.0);
+    let norm = ((size_cm.clamp(10.0, 500.0) - 10.0) / 490.0).sqrt();
+    // Scale primarily by standing height (~13.0..26.0u; tall grass is ~10.5u, player ~32u)
+    // so small and quadruped tall-grass Pokémon stand clearly visible above the grass, while
+    // capping horizontal XZ span so flat/long models (Dunsparce, Stunfisk, Wailord) stay natural.
+    let target_h = (13.0 + norm * 13.0).clamp(13.0, 26.0);
+    let mut max_diam = (16.0 + norm * 14.0).clamp(16.0, 30.0);
+    if diam > h * 2.4 && size_cm <= 200.0 {
+        max_diam = max_diam.min(20.5);
+    }
+    let scale = (target_h / h)
+        .min(max_diam / diam)
+        .min(27.0 / h)
+        .max(11.5 / h.max(diam));
+    let shadow_radius = (model.max_radius * scale * 1.05).clamp(6.8, 16.5);
     (scale, shadow_radius)
 }
 
@@ -788,9 +794,9 @@ pub fn flying_hover_offset(is_flying: bool, species: u16, is_water: bool, phase:
         return (0.0, 1.0);
     }
     if is_water {
-        (4.5 + phase.sin() * 1.2, 0.65)
+        (14.5 + phase.sin() * 1.4, 0.58)
     } else {
-        (7.0 + phase.sin() * 1.4, 0.78)
+        (17.0 + phase.sin() * 1.6, 0.66)
     }
 }
 
@@ -1073,21 +1079,32 @@ mod tests {
         let (s_dun, _) = overworld_pokemon_scale(&make(49.1, 71.8), 150);
         assert!((143.6 * s_dun) <= 21.0 && (49.1 * s_dun) <= 8.0, "dunsparce scale={s_dun}");
 
-        // Stunfisk (70 cm, 8.2 tall x 74.7 wide): < 1 tile wide, not 7.5 tiles
+        // Stunfisk (70 cm, 8.2 tall x 74.7 wide): < 1.2 tiles wide, not 7.5 tiles
         let (s_stun, _) = overworld_pokemon_scale(&make(8.2, 37.35), 70);
-        assert!((74.7 * s_stun) <= 17.0, "stunfisk scale={s_stun}");
+        assert!((74.7 * s_stun) <= 21.0, "stunfisk scale={s_stun}");
 
-        // Fennekin (40 cm, 55.0 tall x 58.7 span): knee-high companion (~12-15 units)
+        // Fennekin (40 cm, 55.0 tall x 58.7 span): clearly visible above ~10.5u tall grass
         let (s_fen, _) = overworld_pokemon_scale(&make(55.0, 29.35), 40);
-        assert!((11.0..=15.0).contains(&(55.0 * s_fen)), "fennekin h={}", 55.0 * s_fen);
+        assert!((14.5..=18.5).contains(&(55.0 * s_fen)), "fennekin h={}", 55.0 * s_fen);
 
-        // Joltik (10 cm, 10.0 tall x 14.8 span): smallest tier (~9-10 units wide)
+        // Froakie (30 cm) & Litleo (60 cm): clearly visible above ~10.5u tall grass
+        let (s_fro, _) = overworld_pokemon_scale(&make(42.0, 26.0), 30);
+        assert!(42.0 * s_fro >= 13.5, "froakie h={}", 42.0 * s_fro);
+        let (s_lit, _) = overworld_pokemon_scale(&make(50.0, 36.0), 60);
+        assert!(50.0 * s_lit >= 13.5, "litleo h={}", 50.0 * s_lit);
+
+        // Joltik (10 cm, 10.0 tall x 14.8 span): visible small tier (~12..16.5u wide, >= 10u tall)
         let (s_jol, _) = overworld_pokemon_scale(&make(10.0, 7.4), 10);
-        assert!((8.5..=11.0).contains(&(14.8 * s_jol)), "joltik span={}", 14.8 * s_jol);
+        assert!(
+            (12.0..=16.5).contains(&(14.8 * s_jol)) && (10.0 * s_jol) >= 10.0,
+            "joltik span={} h={}",
+            14.8 * s_jol,
+            10.0 * s_jol
+        );
 
-        // Wailord (1450 cm, 583 tall x 1488.7 long): capped at <= 28.0 world units
+        // Wailord (1450 cm, 583 tall x 1488.7 long): capped at <= 30.0w x 27.0h world units
         let (s_wai, _) = overworld_pokemon_scale(&make(583.0, 744.35), 1450);
-        assert!((1488.7 * s_wai) <= 28.1 && (583.0 * s_wai) <= 24.1, "wailord scale={s_wai}");
+        assert!((1488.7 * s_wai) <= 30.1 && (583.0 * s_wai) <= 27.1, "wailord scale={s_wai}");
     }
 
     #[test]
@@ -1129,9 +1146,9 @@ mod tests {
     #[test]
     fn flying_hover_offset_lifts_winged_flyers_while_keeping_grounded_species_planted() {
         let (hy_pidgeotto, sh_pidgeotto) = flying_hover_offset(true, 17, false, 0.0);
-        assert!((hy_pidgeotto - 7.0).abs() < 1e-4 && sh_pidgeotto < 0.9);
+        assert!((hy_pidgeotto - 17.0).abs() < 1e-4 && sh_pidgeotto < 0.75);
         let (hy_talonflame, sh_talonflame) = flying_hover_offset(true, 663, true, 0.0);
-        assert!((hy_talonflame - 4.5).abs() < 1e-4 && sh_talonflame < 0.9);
+        assert!((hy_talonflame - 14.5).abs() < 1e-4 && sh_talonflame < 0.7);
         for grounded_sp in [16u16, 21, 83, 84, 85, 580, 661, 701, 656] {
             let is_fly = grounded_sp != 656;
             assert_eq!(
