@@ -1148,7 +1148,10 @@ impl WildOverworldController {
             let w_wx = self.wilds[i].world_pos[0];
             let w_wz = self.wilds[i].world_pos[2];
             let target_base_y = resolve_ground_y(provider, w_wx, w_wz, p_pos, self.ground_ref_y)
-                + wild_water_offset(self.wilds[i].is_water, self.wilds[i].is_flying);
+                + wild_water_offset(
+                    self.wilds[i].is_water,
+                    is_airborne_flyer(self.wilds[i].is_flying, self.wilds[i].species),
+                );
             if (target_base_y - p_pos[1]).abs() > 72.0 {
                 if self.engaged_id == Some(self.wilds[i].id) {
                     self.engaged_id = None;
@@ -1603,13 +1606,16 @@ impl WildOverworldController {
             let model = Arc::clone(&w.model);
             let (scale, base_shadow) =
                 crate::pokexy_models::overworld_pokemon_scale(&model, w.dex_height_cm);
+            let sm_grounded =
+                w.animator.as_ref().is_some_and(|a| a.has_sm_walk_clips()) && model.min_y <= 1.5;
+            let airborne = is_airborne_flyer(w.is_flying, w.species) && !sm_grounded;
             let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset(
-                w.is_flying,
+                airborne,
                 w.species,
                 w.is_water,
                 w.hop_phase,
             );
-            let shadow_radius = if w.is_water && !w.is_flying {
+            let shadow_radius = if w.is_water && !airborne {
                 0.0
             } else {
                 base_shadow * shadow_scale
@@ -1747,7 +1753,7 @@ impl WildOverworldController {
         let is_water = tile == 8;
         let is_flying = provider.species_is_flying(slot.sp);
         let dex_height_cm = provider.species_height_cm(slot.sp);
-        let base_y = ground_y + wild_water_offset(is_water, is_flying);
+        let base_y = ground_y + wild_water_offset(is_water, is_airborne_flyer(is_flying, slot.sp));
         let (wx, wz) = tile_to_world_xz(tx, ty);
         let yaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
         let id = self.next_id;
@@ -1796,6 +1802,11 @@ impl WildOverworldController {
             toast,
         ))
     }
+}
+
+#[inline]
+fn is_airborne_flyer(is_flying: bool, species: u16) -> bool {
+    is_flying && !crate::pokexy_models::is_grounded_flying_species(species)
 }
 
 #[inline]
@@ -1871,7 +1882,7 @@ mod tests {
                 )],
                 grass_rects: vec![(0, 0, 35, 35)],
                 water_rect: None,
-                flying_species: vec![16],
+                flying_species: vec![17],
                 has_map: true,
                 ground_y_fn: None,
                 species_heights: Vec::new(),
@@ -2058,14 +2069,14 @@ mod tests {
                 300,
                 vec![DexZoneSlot {
                     method: "Surf".to_owned(),
-                    sp: 16,
+                    sp: 17,
                     min: 5,
                     max: 5,
                 }],
             )],
             grass_rects: vec![(0, 0, 1, 1)],
             water_rect: Some((0, 0, 35, 35)),
-            flying_species: vec![16],
+            flying_species: vec![17],
             has_map: true,
             ..FakeWildProvider::default()
         };
@@ -2961,12 +2972,12 @@ mod tests {
                 260,
                 vec![DexZoneSlot {
                     method: "Grass".to_owned(),
-                    sp: 16, // Pidgey (Flying)
+                    sp: 17, // Pidgeotto (Airborne Flying)
                     min: 4,
                     max: 4,
                 }],
             )],
-            flying_species: vec![16],
+            flying_species: vec![17, 83],
             ..FakeWildProvider::default()
         };
         let mut cfg = PokeZConfig::default();
@@ -2993,6 +3004,34 @@ mod tests {
             fly_inst.bob_y >= 5.0,
             "airborne flying wild must hover cleanly off ground, got bob_y={}",
             fly_inst.bob_y
+        );
+
+        // Farfetch'd (#083) is Flying-type with a grounded 3D model -> must stay on ground
+        ctrl.wilds.clear();
+        prov.encounters = vec![(
+            261,
+            vec![DexZoneSlot {
+                method: "Grass".to_owned(),
+                sp: 83,
+                min: 4,
+                max: 4,
+            }],
+        )];
+        let pose2 = pose_at_tile(261, 18.0, 18.0, 10.0);
+        for _ in 0..45 {
+            let (fi, _, _, _) =
+                ctrl.step_with_provider(&mut prov, Some(pose2), &cfg, false, None, "CRO+RAM");
+            insts = fi;
+        }
+        assert_eq!(ctrl.wilds.len(), 1);
+        let farfetchd = insts
+            .iter()
+            .find(|i| i.shadow_radius > 0.0)
+            .expect("farfetchd instance");
+        assert!(
+            farfetchd.bob_y.abs() < 1e-4,
+            "Farfetch'd must stay grounded at bob_y=0, got {}",
+            farfetchd.bob_y
         );
     }
 }

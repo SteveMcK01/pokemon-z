@@ -1341,7 +1341,6 @@ pub struct FieldHook {
     kusa_spawn_reported: bool,
     kusa_fail_frames: u16,
     kusa_fail_reported: bool,
-    kusa_diag_toast: Option<String>,
     kusa_last_nz_attr: [u32; MAX_KUSA_ACTORS],
     kusa_slot_ids: [u32; MAX_KUSA_ACTORS],
     kusa_last_tile: [Option<(i32, i32)>; MAX_KUSA_ACTORS],
@@ -1379,7 +1378,6 @@ impl Default for FieldHook {
             kusa_spawn_reported: false,
             kusa_fail_frames: 0,
             kusa_fail_reported: false,
-            kusa_diag_toast: None,
             kusa_last_nz_attr: [0; MAX_KUSA_ACTORS],
             kusa_slot_ids: [0; MAX_KUSA_ACTORS],
             kusa_last_tile: [None; MAX_KUSA_ACTORS],
@@ -1462,17 +1460,12 @@ impl FieldHook {
         self.kusa_spawn_reported = false;
         self.kusa_fail_frames = 0;
         self.kusa_fail_reported = false;
-        self.kusa_diag_toast = None;
         self.kusa_last_nz_attr = [0; MAX_KUSA_ACTORS];
         self.kusa_slot_ids = [0; MAX_KUSA_ACTORS];
         self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
         self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
         self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
         reset_camera3d_state();
-    }
-
-    pub fn take_kusa_diag_toast(&mut self) -> Option<String> {
-        self.kusa_diag_toast.take()
     }
 
     pub fn native_kusa_stage(&self) -> &'static str {
@@ -1505,7 +1498,6 @@ impl FieldHook {
                     self.kusa_eff_hb
                 );
                 log::info!("PokeZPatcher: {msg}");
-                self.kusa_diag_toast = Some(msg);
             }
         }
     }
@@ -2519,7 +2511,6 @@ impl FieldHook {
                     self.kusa_last_nz_attr[1]
                 );
                 log::info!("PokeZPatcher: {msg}");
-                self.kusa_diag_toast = Some(msg);
             }
         } else {
             self.note_kusa_fail("no-hb", in_battle, overworld_ready);

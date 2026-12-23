@@ -769,11 +769,22 @@ pub fn overworld_pokemon_scale(model: &Scene3DModel, dex_height_cm: u16) -> (f32
     (scale, shadow_radius)
 }
 
+/// Returns `true` for Gen 1–6 Flying-type Pokémon whose Pokémon X/Y 3D idle/walk models stand
+/// on the ground (`min_y <= 0.1` in `a/0/0/7`), so they must not be artificially levitated.
+pub fn is_grounded_flying_species(species: u16) -> bool {
+    matches!(
+        species,
+        16 | 21 | 83 | 84 | 85 | 163 | 177 | 198 | 225 | 276 | 396 | 441 | 519 | 566 | 580
+            | 627 | 629 | 661 | 701
+    )
+}
+
 /// Returns `(hover_bob_y, shadow_radius_scale)` for airborne Flying-type Pokémon.
-/// Flightless ground-runners (Doduo #084, Dodrio #085) stay grounded while winged Flying-types
-/// hover smoothly off the ground (`bob_y`) with their contact shadow planted at `world_pos[1]`.
+/// Grounded walkers/standers (e.g. Pidgey, Spearow, Farfetch'd, Doduo/Dodrio, Fletchling,
+/// Hawlucha) stay planted at `y = 0`, while airborne flyers hover smoothly off the ground (`bob_y`)
+/// with their contact shadow planted at `world_pos[1]`.
 pub fn flying_hover_offset(is_flying: bool, species: u16, is_water: bool, phase: f32) -> (f32, f32) {
-    if !is_flying || matches!(species, 84 | 85) {
+    if !is_flying || is_grounded_flying_species(species) {
         return (0.0, 1.0);
     }
     if is_water {
@@ -1116,13 +1127,57 @@ mod tests {
     }
 
     #[test]
-    fn flying_hover_offset_lifts_winged_flyers_while_keeping_doduo_grounded() {
-        let (hy_pidgey, sh_pidgey) = flying_hover_offset(true, 16, false, 0.0);
-        assert!((hy_pidgey - 7.0).abs() < 1e-4 && sh_pidgey < 0.9);
-        let (hy_water, sh_water) = flying_hover_offset(true, 16, true, 0.0);
-        assert!((hy_water - 4.5).abs() < 1e-4 && sh_water < 0.9);
-        assert_eq!(flying_hover_offset(true, 84, false, 0.0), (0.0, 1.0)); // Doduo grounded
-        assert_eq!(flying_hover_offset(true, 85, false, 0.0), (0.0, 1.0)); // Dodrio grounded
-        assert_eq!(flying_hover_offset(false, 656, false, 0.0), (0.0, 1.0)); // Froakie grounded
+    fn flying_hover_offset_lifts_winged_flyers_while_keeping_grounded_species_planted() {
+        let (hy_pidgeotto, sh_pidgeotto) = flying_hover_offset(true, 17, false, 0.0);
+        assert!((hy_pidgeotto - 7.0).abs() < 1e-4 && sh_pidgeotto < 0.9);
+        let (hy_talonflame, sh_talonflame) = flying_hover_offset(true, 663, true, 0.0);
+        assert!((hy_talonflame - 4.5).abs() < 1e-4 && sh_talonflame < 0.9);
+        for grounded_sp in [16u16, 21, 83, 84, 85, 580, 661, 701, 656] {
+            let is_fly = grounded_sp != 656;
+            assert_eq!(
+                flying_hover_offset(is_fly, grounded_sp, false, 0.0),
+                (0.0, 1.0),
+                "species #{grounded_sp} should remain grounded"
+            );
+        }
+    }
+
+    #[test]
+    fn real_rom_grounded_flying_species_match_animated_idle_bounds() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let tmp_dir = std::path::PathBuf::from("/tmp/pokexy_fly_audit");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        crate::pokexy_dex::build_and_cache_dex(
+            &title,
+            &tmp_dir,
+            &crate::pokexy_config::PokeZConfig::default(),
+            2,
+        );
+        let mut lib = PokemonModelLibrary::open(&title).expect("open a/0/0/7");
+
+        let mut flying_count = 0usize;
+        for sp in 1u16..=721 {
+            if !crate::pokexy_dex::species_is_flying(sp) {
+                continue;
+            }
+            flying_count += 1;
+            let anim = lib
+                .load_animated(sp, 0, false)
+                .unwrap_or_else(|| panic!("animated model missing for #{sp:03}"));
+            let f0_y = anim.rest_snapshot().min_y;
+            assert_eq!(
+                is_grounded_flying_species(sp),
+                f0_y <= 1.0,
+                "species #{sp:03} ({}) mismatch: f0_y={f0_y:.2}",
+                crate::pokexy_dex::species_name(sp)
+            );
+        }
+        assert_eq!(flying_count, 90);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

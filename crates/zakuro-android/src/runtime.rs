@@ -2028,9 +2028,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             &wild_grass_actors,
         );
         wild_ctrl.set_native_kusa_active(native_kusa_live);
-        if let Some(msg) = patcher.hooks_mut().1.take_kusa_diag_toast() {
-            platform::message(app, &msg);
-        }
         if !in_battle
             && overworld_ready
             && (!native_kusa_live || wild_ctrl.has_pending_kusa_op())
