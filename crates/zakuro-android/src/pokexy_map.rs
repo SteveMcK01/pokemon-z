@@ -725,6 +725,16 @@ fn dir_from_npc(face_dir: u16, deg: f32) -> u8 {
     }
 }
 
+fn compass_deg_from_dir(dir: u8) -> u16 {
+    match dir {
+        0 => 0,   // North (-Y)
+        1 => 180, // South (+Y)
+        2 => 270, // West (-X)
+        3 => 90,  // East (+X)
+        _ => 180,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ZoneMeta {
     mtype: u8,
@@ -1071,7 +1081,9 @@ fn parse_zone_entities(
         } else if model == 0x200C || model == 0x2034 || script == 10000 || script == 10006 {
             npcs.push(MapPoint::simple(x, y, script, model, "RockSmash"));
         } else {
-            npcs.push(MapPoint::simple(x, y, script, model, "NPC"));
+            let mut pt = MapPoint::simple(x, y, script, model, "NPC");
+            pt.rot = compass_deg_from_dir(dir_from_npc(face_dir, deg));
+            npcs.push(pt);
         }
     }
 
@@ -4173,7 +4185,6 @@ mod tests {
     #[test]
     fn classifies_hm_cut_strength_rocksmash_and_route3_cut_tree() {
         let mut zo = vec![0u8; 12];
-        zo[5] = 4; // npc_count = 4
         let push_npc = |buf: &mut Vec<u8>, model: u16, script: u16, x: u16, y: u16| {
             let mut rec = [0u8; 0x30];
             rec[2..4].copy_from_slice(&model.to_le_bytes());
@@ -4182,10 +4193,21 @@ mod tests {
             rec[0x2A..0x2C].copy_from_slice(&y.to_le_bytes());
             buf.extend_from_slice(&rec);
         };
+        let push_facing_npc = |buf: &mut Vec<u8>, model: u16, face_dir: u16, x: u16, y: u16| {
+            let mut rec = [0u8; 0x30];
+            rec[2..4].copy_from_slice(&model.to_le_bytes());
+            rec[0x0C..0x0E].copy_from_slice(&face_dir.to_le_bytes());
+            rec[0x28..0x2A].copy_from_slice(&x.to_le_bytes());
+            rec[0x2A..0x2C].copy_from_slice(&y.to_le_bytes());
+            buf.extend_from_slice(&rec);
+        };
+        zo[5] = 6; // npc_count = 6
         push_npc(&mut zo, 0x200B, 10002, 12, 34); // Cut tree
         push_npc(&mut zo, 0x2009, 10004, 14, 34); // Strength boulder
         push_npc(&mut zo, 0x200C, 10000, 16, 34); // Rock Smash rock
         push_npc(&mut zo, 0x2034, 10006, 18, 34); // Rock Smash wall/rock
+        push_facing_npc(&mut zo, 0x0003, 0, 20, 34); // NPC facing North
+        push_facing_npc(&mut zo, 0x0004, 2, 22, 34); // NPC facing West
 
         let mut warps = Vec::new();
         let mut trainers = Vec::new();
@@ -4196,6 +4218,8 @@ mod tests {
         assert!(npcs.iter().any(|p| p.kind == "StrengthBoulder" && p.x == 14 && p.y == 34));
         assert!(npcs.iter().any(|p| p.kind == "RockSmash" && p.x == 16 && p.y == 34));
         assert!(npcs.iter().any(|p| p.kind == "RockSmash" && p.x == 18 && p.y == 34));
+        assert!(npcs.iter().any(|p| p.kind == "NPC" && p.x == 20 && p.rot == 0));
+        assert!(npcs.iter().any(|p| p.kind == "NPC" && p.x == 22 && p.rot == 270));
 
         let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
         if std::path::Path::new(rom_path).exists() {

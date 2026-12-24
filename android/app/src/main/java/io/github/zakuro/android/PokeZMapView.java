@@ -325,9 +325,20 @@ final class PokeZMapView extends View {
         return (bmp != null && !bmp.isRecycled()) ? bmp : null;
     }
 
+    private static int dirToCompassDeg(int dir) {
+        switch (dir) {
+            case 0: return 0;   // North
+            case 2: return 270; // West
+            case 3: return 90;  // East
+            default: return 180; // South
+        }
+    }
+
     private void drawHeadIconToken(Canvas canvas, Bitmap head, float px, float py, float headSize,
-            int backFill, int ringColor, float ringStrokeDp, boolean softHalo) {
+            int backFill, int ringColor, float ringStrokeDp, boolean softHalo,
+            float facingDeg, int arrowColor) {
         float r = headSize * 0.56f;
+        float ringR = r + dp(1.1f);
         if (softHalo) {
             fillPaint.setColor(0x4438bdf8);
             canvas.drawCircle(px, py, r + dp(3.0f), fillPaint);
@@ -337,7 +348,27 @@ final class PokeZMapView extends View {
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setColor(ringColor);
         strokePaint.setStrokeWidth(dp(ringStrokeDp));
-        canvas.drawCircle(px, py, r + dp(1.1f), strokePaint);
+        canvas.drawCircle(px, py, ringR, strokePaint);
+
+        // Little outward-pointing facing arrow anchored on the ring edge
+        float arrowLen = Math.max(dp(miniMode ? 3.8f : 5.0f), headSize * 0.24f);
+        float arrowHalfW = arrowLen * 0.82f;
+        canvas.save();
+        canvas.rotate(facingDeg, px, py);
+        tmpPath.reset();
+        tmpPath.moveTo(px, py - ringR - arrowLen);
+        tmpPath.lineTo(px - arrowHalfW, py - ringR + dp(0.7f));
+        tmpPath.lineTo(px + arrowHalfW, py - ringR + dp(0.7f));
+        tmpPath.close();
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        strokePaint.setColor(0xe6081224);
+        strokePaint.setStrokeWidth(dp(miniMode ? 1.8f : 2.2f));
+        canvas.drawPath(tmpPath, strokePaint);
+        fillPaint.setColor(arrowColor);
+        canvas.drawPath(tmpPath, fillPaint);
+        canvas.restore();
+
         float half = headSize * 0.5f;
         tmpRect.set(px - half, py - half, px + half, py + half);
         canvas.drawBitmap(head, null, tmpRect, pixelArtPaint);
@@ -771,7 +802,8 @@ final class PokeZMapView extends View {
                 int trModel = t.optInt("model", 0);
                 warmNpcHeadBitmap(trModel);
                 trainers.add(tc);
-                pois.add(new Poi(tc.x, tc.y, "Trainer", "Trainer #" + tc.id, 0xffef4444, 1, trModel));
+                pois.add(new Poi(tc.x, tc.y, "Trainer", "Trainer #" + tc.id, 0xffef4444,
+                        1, trModel, dirToCompassDeg(tc.dir), 0f, 0f));
             }
         }
         JSONArray its = map.optJSONArray("items");
@@ -2294,7 +2326,7 @@ final class PokeZMapView extends View {
                     float sz = Math.min(dp(miniMode ? 24 : 36),
                             Math.max(dp(miniMode ? 16 : 22), zoom * (miniMode ? 1.04f : 1.12f)));
                     drawHeadIconToken(canvas, trHead, px, py, sz, 0xd80b1324, 0xffef4444,
-                            miniMode ? 1.6f : 2.1f, false);
+                            miniMode ? 1.6f : 2.1f, false, poi.rot, 0xffef4444);
                 } else if (bmpIcons != null) {
                     drawAtlasCell(canvas, bmpIcons, 4, 3, 1, 1,
                             px - pinSize * 0.5f, py - pinSize * 0.85f,
@@ -2319,7 +2351,7 @@ final class PokeZMapView extends View {
                     float sz = Math.min(dp(miniMode ? 22 : 34),
                             Math.max(dp(miniMode ? 14.5f : 20), zoom * (miniMode ? 0.94f : 1.04f)));
                     drawHeadIconToken(canvas, npcHead, px, py, sz, 0xc40f172a, 0xff64748b,
-                            miniMode ? 1.2f : 1.5f, false);
+                            miniMode ? 1.2f : 1.5f, false, poi.rot, 0xffcbd5e1);
                     continue;
                 }
             }
@@ -2388,7 +2420,7 @@ final class PokeZMapView extends View {
                 float sz = Math.min(dp(miniMode ? 27 : 40),
                         Math.max(dp(miniMode ? 18 : 24), zoom * (miniMode ? 1.16f : 1.22f)));
                 drawHeadIconToken(canvas, sPlayerHeadBmp, px, py, sz, 0x990b1324, 0xdcf8fafc,
-                        miniMode ? 1.5f : 1.9f, true);
+                        miniMode ? 1.5f : 1.9f, true, renderRotDeg, 0xff38bdf8);
             } else {
                 float arrowSize = Math.max(dp(miniMode ? 18 : 22), zoom * 1.15f);
                 fillPaint.setColor(0x5538bdf8);
