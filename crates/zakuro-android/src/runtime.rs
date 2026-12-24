@@ -1976,14 +1976,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let suppress_overworld_3d = raw_suppress_3d || scene3d_resume_cooldown > 0 || menu_soft_paused;
         let a_pressed = (configured.buttons.bits() & 1) != 0;
         let mut instances = Vec::with_capacity(7);
-        if let Some(f_inst) = follower.step_frame(
-            system.gpu.scene3d_stats(),
-            &pz_cfg,
-            suppress_overworld_3d,
-            a_pressed,
-        ) {
-            instances.push(f_inst);
-        }
         let mut move_x = configured.circle_x;
         let mut move_z = -configured.circle_y;
         if configured.buttons.contains(PadState::RIGHT) {
@@ -2004,14 +1996,31 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             None
         };
-        let (w_insts, wild_cmd, wild_toast, wild_nudge) = wild_ctrl.step_frame(
-            follower.library_mut(),
-            pose,
-            &pz_cfg,
-            suppress_overworld_3d,
-            player_input_xz,
-            patcher.wild_hook_status(),
-        );
+        let (w_insts, wild_cmd, wild_toast, wild_nudge) = if menu_soft_paused {
+            let cmd = if in_battle {
+                crate::pokexy_wild::WildEncounterCommand::Vanilla
+            } else {
+                crate::pokexy_wild::WildEncounterCommand::Suppress
+            };
+            (Vec::new(), cmd, None, None)
+        } else {
+            if let Some(f_inst) = follower.step_frame(
+                system.gpu.scene3d_stats(),
+                &pz_cfg,
+                suppress_overworld_3d,
+                a_pressed,
+            ) {
+                instances.push(f_inst);
+            }
+            wild_ctrl.step_frame(
+                follower.library_mut(),
+                pose,
+                &pz_cfg,
+                suppress_overworld_3d,
+                player_input_xz,
+                patcher.wild_hook_status(),
+            )
+        };
         let mut wild_grass_actors = Vec::with_capacity(8);
         let follower_actor = if !suppress_overworld_3d {
             follower.active_grass_actor()

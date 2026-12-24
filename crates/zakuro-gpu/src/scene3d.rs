@@ -157,7 +157,7 @@ impl Default for Scene3DState {
             prev_player_world_pos: None,
             instances: Vec::new(),
             last_slots: None,
-            clusters: Vec::with_capacity(8),
+            clusters: Vec::with_capacity(24),
             captured: None,
             pending_camera: None,
             pending_age: 0,
@@ -331,34 +331,48 @@ impl Scene3DState {
                 let hits = existing.hits;
                 *existing = CapturedCamera { hits, ..cap };
             }
-        } else if self.clusters.len() < 8 {
+        } else if self.clusters.len() < 24 {
             self.clusters.push(CapturedCamera { hits: 1, ..cap });
-        } else if let Some((idx, worst)) = self
-            .clusters
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
-        {
-            if worst.hits <= 1 && cap.score < worst.score {
+        } else if let Some((idx, worst)) = self.clusters.iter().enumerate().min_by(|(_, a), (_, b)| {
+            b.mode
+                .cmp(&a.mode)
+                .then_with(|| a.hits.cmp(&b.hits))
+                .then_with(|| b.score.total_cmp(&a.score))
+        }) {
+            if cap.mode < worst.mode
+                || (cap.mode == worst.mode && worst.hits <= 1 && cap.score < worst.score)
+            {
                 self.clusters[idx] = CapturedCamera { hits: 1, ..cap };
             }
         }
-        // Pick the shared uninjected scene ViewMtx cluster with the most draw calls (tie-break by best score)
+        // Pick the shared uninjected world-space ViewMtx cluster (mode 1 > mode 2 > mode 3,
+        // tie-break by most draw calls then best score)
+        let cmp_cluster = |a: &&CapturedCamera, b: &&CapturedCamera| {
+            b.mode
+                .cmp(&a.mode)
+                .then_with(|| a.hits.cmp(&b.hits))
+                .then_with(|| b.score.total_cmp(&a.score))
+        };
         self.captured = self
             .clusters
             .iter()
             .filter(|c| !self.was_target_injected(c.target.registers_target_addr))
-            .max_by(|a, b| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
-            .or_else(|| {
-                self.clusters
-                    .iter()
-                    .max_by(|a, b| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
-            })
+            .max_by(cmp_cluster)
+            .or_else(|| self.clusters.iter().max_by(cmp_cluster))
             .copied();
         if let Some(c) = self.captured {
             if !self.was_target_injected(c.target.registers_target_addr) {
-                self.pending_camera = Some(c);
-                self.pending_age = 0;
+                let keep_better_pending = self.pending_camera.as_ref().is_some_and(|p| {
+                    p.target
+                        .registers_target_addr
+                        .abs_diff(c.target.registers_target_addr)
+                        <= 0x1000
+                        && p.mode < c.mode
+                });
+                if !keep_better_pending {
+                    self.pending_camera = Some(c);
+                    self.pending_age = 0;
+                }
             }
         }
     }
@@ -377,7 +391,7 @@ impl Scene3DState {
             } else {
                 drawn
             };
-            self.last_slots = if cap.mode != 3 {
+            self.last_slots = if cap.mode == 1 {
                 Some((cap.proj_slot, cap.view_slot, cap.mode))
             } else {
                 None
@@ -425,25 +439,24 @@ impl Scene3DState {
             return;
         }
         self.draws_scanned += 1;
-        if self.draws_scanned > 160
-            || (self.draws_scanned > 48
-                && self.captured.is_some_and(|c| {
-                    c.hits >= 6 && !self.was_target_injected(c.target.registers_target_addr)
-                }))
-        {
+        let locked_m1 = self.captured.is_some_and(|c| {
+            c.mode == 1
+                && c.hits >= 6
+                && !self.was_target_injected(c.target.registers_target_addr)
+        });
+        if self.draws_scanned > 320 || (self.draws_scanned > 48 && locked_m1) {
             return;
         }
 
-        // Fast path: check cached (proj_slot, view_slot, mode) first
+        // Fast path: check cached world-space (proj_slot, view_slot, mode=1) first
         if let Some((ps, vs, mode)) = self.last_slots {
-            let cap = if mode == 3 {
-                eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target)
-            } else {
-                eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
-            };
-            if let Some(cap) = cap {
-                self.record_capture(cap);
-                return;
+            if mode == 1 {
+                if let Some(cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
+                    .filter(|c| c.mode == 1)
+                {
+                    self.record_capture(cap);
+                    return;
+                }
             }
         }
 
@@ -1304,5 +1317,129 @@ mod tests {
         assert!(st.captured.is_none());
         assert!(st.clusters.is_empty());
         assert!(!st.was_target_injected(0x0010_0000));
+    }
+
+    #[test]
+    fn prefers_world_mode1_v90_over_more_frequent_chunk_mode2_v1_and_never_caches_mode2() {
+        let target = CapturedTarget {
+            registers_target_addr: 0x0010_0000,
+            registers_depth_addr: 0x0020_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        // Route 3 world pos: (9000, 74, 10800) => chunk_ox = (9000/720).floor()*720 = 8640,
+        // chunk_oz = (10800/720).floor()*720 = 10800.
+        let r3_pos = [9000.0f32, 74.0, 10800.0];
+        let mut st = Scene3DState::default();
+        let dummy_model = Arc::new(Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 16.0,
+            max_radius: 8.0,
+        });
+        let inst = Scene3DInstance {
+            model: dummy_model,
+            world_pos: r3_pos,
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+
+        // Build 96-slot bank matching Route 3 (`P:c86`, chunk-local `V:c1` mode=2, world `V:c90` mode=1)
+        let mut u_both = vec![[0.0f32; 4]; 96];
+        u_both[86] = [0.0, 2.4, 0.0, 0.0];
+        u_both[87] = [-1.44, 0.0, 0.0, 0.0];
+        u_both[88] = [0.0, 0.0, 1.005, 2.0];
+        u_both[89] = [0.0, 0.0, -1.0, 0.0];
+
+        // V:c1 = chunk-local View looking at rel (9000-8640=360, 74, 10800-10800=0) -> eye (0, 0, -150)
+        // NOTE: in world coords (offset 0), V:c1 places rel at x = 9000-360 = +8640 -> outside NDC -> ONLY matches mode 2!
+        u_both[1] = [1.0, 0.0, 0.0, -360.0];
+        u_both[2] = [0.0, 1.0, 0.0, -74.0];
+        u_both[3] = [0.0, 0.0, 1.0, -150.0];
+
+        // V:c90 = true world-space View looking at world (9000, 74, 10800) -> eye (0, 0, -150) -> matches mode 1!
+        u_both[90] = [1.0, 0.0, 0.0, -9000.0];
+        u_both[91] = [0.0, 1.0, 0.0, -74.0];
+        u_both[92] = [0.0, 0.0, 1.0, -10950.0];
+
+        // Chunk-only uniform bank (no V:c90 yet, only V:c1)
+        let mut u_m2_only = u_both.clone();
+        u_m2_only[90] = [0.0; 4];
+        u_m2_only[91] = [0.0; 4];
+        u_m2_only[92] = [0.0; 4];
+
+        // 1) After 60 mode-2 draws across >8 distinct V:c1 offsets, draw #61 with V:c90 is STILL
+        //    scanned (not halted at 48!) and locks mode 1 (P:c86, V:c90) over the 60-hit m2 clusters.
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: r3_pos,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st.begin_list();
+        for k in 0..60 {
+            let mut u = u_m2_only.clone();
+            u[1][3] = -360.0 + ((k % 12) as f32) * 0.25;
+            st.observe_draw(&u, target);
+        }
+        assert_eq!(st.captured.expect("m2 fallback before m1").mode, 2);
+        st.observe_draw(&u_both, target);
+        let cap = st.captured.expect("m1 V:c90 must win over m2");
+        assert_eq!(cap.mode, 1);
+        assert_eq!(cap.proj_slot, 86);
+        assert_eq!(cap.view_slot, 90);
+        st.end_list(0);
+        assert_eq!(st.last_slots, Some((86, 90, 1)));
+
+        // 2) If a list ONLY sees m2 (V:c1), end_list must NOT cache last_slots so the next list full-scans m1
+        st.on_buffer_presented(target.registers_target_addr, true);
+        st.last_slots = None;
+        st.begin_list();
+        st.observe_draw(&u_m2_only, target);
+        assert_eq!(st.captured.expect("m2 only").mode, 2);
+        st.end_list(0);
+        assert!(st.last_slots.is_none(), "mode 2 must NEVER be cached in last_slots");
+
+        // 3) Multi-list protection: List 1 locks m1 P:c86 V:c90 into pending_camera for `target`;
+        //    List 2 has only m2 P:c86 V:c1 for `target` -> must NOT overwrite pending_camera with m2!
+        st.begin_list();
+        st.observe_draw(&u_both, target);
+        assert_eq!(st.pending_camera.expect("m1 armed").mode, 1);
+        st.end_list(0);
+        st.begin_list();
+        st.observe_draw(&u_m2_only, target);
+        let p_after = st.pending_camera.expect("pending remains armed");
+        assert_eq!(p_after.mode, 1, "m2 list must not downgrade m1 pending_camera");
+        assert_eq!(p_after.view_slot, 90);
+        st.end_list(0);
+
+        // 4) Even if last_slots held (86, 1, 1) from an earlier small zone, when V:c1 degrades to
+        //    mode 2 at Route 3 coords, observe_draw rejects the fast path and full-scans m1 V:c90!
+        st.pending_camera = None;
+        st.last_slots = Some((86, 1, 1));
+        st.begin_list();
+        st.observe_draw(&u_both, target);
+        let cap4 = st.captured.expect("fast path degradation triggers full scan");
+        assert_eq!(cap4.mode, 1);
+        assert_eq!(cap4.view_slot, 90);
     }
 }
