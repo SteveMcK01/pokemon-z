@@ -1595,6 +1595,7 @@ struct FieldPosTracker {
     alt_grounded: Vec<PosCandidate>,
     candidates: Vec<PosCandidate>,
     prev_pos: Option<[f32; 3]>,
+    last_sit_pos: Option<[f32; 3]>,
     last_rot: u16,
     last_src: &'static str,
 }
@@ -1967,22 +1968,31 @@ impl FieldPosTracker {
         frame: u32,
         expected_aspect: f32,
     ) -> Option<([f32; 3], u16, &'static str)> {
-        if self.last_zone_id != sit_pose.zone_id as i32 {
-            let seamless = self
-                .locked_addr
-                .and_then(|addr| mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)))
-                .zip(self.prev_pos)
-                .is_some_and(|(cur, prev)| {
-                    let dx = cur[0] - prev[0];
-                    let dz = cur[2] - prev[2];
-                    (dx * dx + dz * dz).sqrt() <= 60.0
-                });
+        let sit_xyz = [sit_pose.world_x, sit_pose.world_y, sit_pose.world_z];
+        let sit_teleported = self.last_sit_pos.is_some_and(|prev| {
+            ((sit_xyz[0] - prev[0]).powi(2) + (sit_xyz[2] - prev[2]).powi(2)).sqrt() > 120.0
+        });
+        if self.last_zone_id != sit_pose.zone_id as i32 || sit_teleported {
+            let seamless = !sit_teleported
+                && self
+                    .locked_addr
+                    .and_then(|addr| mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)))
+                    .zip(self.prev_pos)
+                    .is_some_and(|(cur, prev)| {
+                        let dx = cur[0] - prev[0];
+                        let dz = cur[2] - prev[2];
+                        let sd_x = cur[0] - sit_xyz[0];
+                        let sd_z = cur[2] - sit_xyz[2];
+                        (dx * dx + dz * dz).sqrt() <= 60.0
+                            && (sd_x * sd_x + sd_z * sd_z).sqrt() <= 160.0
+                    });
             if seamless {
                 self.last_zone_id = sit_pose.zone_id as i32;
             } else {
                 self.reset_zone(sit_pose.zone_id as i32);
             }
         }
+        self.last_sit_pos = Some(sit_xyz);
         if let Some(addr) = self.locked_addr {
             if let Some(mut p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
                 if !self.locked_is_camera {
@@ -4055,6 +4065,71 @@ mod tests {
         assert_eq!(src2, "Field");
         assert!((p_zone2[1] - 4.5).abs() < 0.01);
         assert_eq!(rot_zone2, rot_north);
+    }
+
+    #[test]
+    fn field_pos_tracker_resets_locked_heap_addr_on_zone_warp_even_when_old_addr_stays_static() {
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]),
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_vec3(0x0848_0020, [9000.0, 0.0, 10080.0]);
+
+        let sit_r3 = SituationPose {
+            zone_id: 260,
+            tile_x: 500.0,
+            tile_y: 560.0,
+            world_x: 9000.0,
+            world_y: 0.0,
+            world_z: 10080.0,
+            rot: 0,
+        };
+        let mut tracker = FieldPosTracker::default();
+        assert!(tracker.poll_live_pos(&mut ram, 0, sit_r3, 1, 1.17).is_none());
+
+        ram.write_vec3(0x0848_0020, [9018.0, 0.0, 10080.0]);
+        let (p_r3, _, src) = tracker.poll_live_pos(&mut ram, 0, sit_r3, 2, 1.17).unwrap();
+        assert_eq!(src, "Field");
+        assert!((p_r3[0] - 9018.0).abs() < 0.01);
+        assert_eq!(tracker.locked_addr, Some(0x0848_0020));
+
+        // Warp to Santalune Forest (zone 286) while stale Route 3 address STILL holds 9018, 10080!
+        let sit_forest = SituationPose {
+            zone_id: 286,
+            tile_x: 20.0,
+            tile_y: 40.0,
+            world_x: 369.0,
+            world_y: 0.0,
+            world_z: 729.0,
+            rot: 0,
+        };
+        let res = tracker.poll_live_pos(&mut ram, 0, sit_forest, 3, 1.17);
+        assert!(
+            res.is_none(),
+            "warping across zones must reset stale heap lock instead of returning old Route 3 coords"
+        );
+        assert!(tracker.locked_addr.is_none());
+
+        // Seamless nearby crossing (zone changes while Situation6 stays adjacent) keeps lock intact
+        ram.write_vec3(0x0848_0020, [369.0, 0.0, 729.0]);
+        let _ = tracker.poll_live_pos(&mut ram, 0, sit_forest, 4, 1.17);
+        ram.write_vec3(0x0848_0020, [387.0, 0.0, 729.0]);
+        assert!(tracker.poll_live_pos(&mut ram, 0, sit_forest, 5, 1.17).is_some());
+        let sit_adjacent = SituationPose {
+            zone_id: 287,
+            tile_x: 21.0,
+            tile_y: 40.0,
+            world_x: 387.0,
+            world_y: 0.0,
+            world_z: 729.0,
+            rot: 0,
+        };
+        ram.write_vec3(0x0848_0020, [405.0, 0.0, 729.0]);
+        let (p_adj, _, _) = tracker
+            .poll_live_pos(&mut ram, 0, sit_adjacent, 6, 1.17)
+            .expect("adjacent zone keeps lock");
+        assert!((p_adj[0] - 405.0).abs() < 0.01);
     }
 
     #[test]

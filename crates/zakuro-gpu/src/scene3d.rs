@@ -111,7 +111,8 @@ pub(crate) struct Scene3DState {
     pub(crate) clusters: Vec<CapturedCamera>,
     pub(crate) captured: Option<CapturedCamera>,
     pub(crate) pending_camera: Option<CapturedCamera>,
-    pub(crate) injected_targets: Vec<u32>,
+    pub(crate) pending_age: u8,
+    pub(crate) injected_targets: Vec<(u32, u8)>,
     pub(crate) draws_scanned: u32,
     pub(crate) proj_seen: u32,
     pub(crate) view_seen: u32,
@@ -157,6 +158,7 @@ impl Default for Scene3DState {
             clusters: Vec::with_capacity(8),
             captured: None,
             pending_camera: None,
+            pending_age: 0,
             injected_targets: Vec::with_capacity(4),
             draws_scanned: 0,
             proj_seen: 0,
@@ -173,16 +175,51 @@ impl Default for Scene3DState {
 }
 
 impl Scene3DState {
+    pub(crate) fn on_frame_begin(
+        &mut self,
+        hint: Scene3DCameraHint,
+        instances: Vec<Scene3DInstance>,
+    ) {
+        self.hint = hint;
+        self.instances = instances;
+        if !self.hint.enabled || self.instances.is_empty() {
+            self.pending_camera = None;
+            self.pending_age = 0;
+            self.injected_targets.clear();
+            self.last_slots = None;
+            self.captured = None;
+            self.clusters.clear();
+        } else {
+            for (_, age) in &mut self.injected_targets {
+                *age = age.saturating_add(1);
+            }
+            self.injected_targets.retain(|(_, age)| *age < 3);
+            if self.pending_camera.is_some() {
+                self.pending_age = self.pending_age.saturating_add(1);
+                if self.pending_age >= 3 {
+                    self.pending_camera = None;
+                    self.pending_age = 0;
+                }
+            }
+        }
+    }
+
     pub(crate) fn was_target_injected(&self, target_addr: u32) -> bool {
-        self.injected_targets.contains(&target_addr)
+        self.injected_targets.iter().any(|&(t, _)| t == target_addr)
     }
 
     pub(crate) fn mark_target_injected(&mut self, target_addr: u32) {
-        if !self.injected_targets.contains(&target_addr) {
+        if let Some((_, age)) = self
+            .injected_targets
+            .iter_mut()
+            .find(|(t, _)| *t == target_addr)
+        {
+            *age = 0;
+        } else {
             if self.injected_targets.len() >= 8 {
                 self.injected_targets.remove(0);
             }
-            self.injected_targets.push(target_addr);
+            self.injected_targets.push((target_addr, 0));
         }
         if self
             .pending_camera
@@ -190,6 +227,7 @@ impl Scene3DState {
             .is_some_and(|p| p.target.registers_target_addr.abs_diff(target_addr) <= 0x1000)
         {
             self.pending_camera = None;
+            self.pending_age = 0;
         }
     }
 
@@ -202,33 +240,42 @@ impl Scene3DState {
     }
 
     pub(crate) fn record_injected(&mut self, drawn: u32) {
+        self.pending_camera = None;
+        self.pending_age = 0;
         if drawn > 0 {
             self.stats.instances_drawn = drawn;
-            self.pending_camera = None;
         }
     }
 
     pub(crate) fn on_buffer_cleared(&mut self, addr: u32, len: u32) {
         let end = addr.saturating_add(len);
-        self.injected_targets.retain(|&t| t < addr || t >= end);
+        self.injected_targets.retain(|&(t, _)| t < addr || t >= end);
         if self
             .pending_camera
             .as_ref()
             .is_some_and(|p| p.target.registers_target_addr >= addr && p.target.registers_target_addr < end)
         {
             self.pending_camera = None;
+            self.pending_age = 0;
         }
     }
 
-    pub(crate) fn on_buffer_presented(&mut self, input_addr: u32) {
+    pub(crate) fn on_buffer_presented(&mut self, input_addr: u32, is_top_screen_present: bool) {
+        if is_top_screen_present {
+            self.injected_targets.clear();
+            self.pending_camera = None;
+            self.pending_age = 0;
+            return;
+        }
         self.injected_targets
-            .retain(|&t| t.abs_diff(input_addr) > 0x1000);
+            .retain(|&(t, _)| t.abs_diff(input_addr) > 0x1000);
         if self
             .pending_camera
             .as_ref()
             .is_some_and(|p| p.target.registers_target_addr.abs_diff(input_addr) <= 0x1000)
         {
             self.pending_camera = None;
+            self.pending_age = 0;
         }
     }
 
@@ -283,6 +330,7 @@ impl Scene3DState {
         if let Some(c) = self.captured {
             if !self.was_target_injected(c.target.registers_target_addr) {
                 self.pending_camera = Some(c);
+                self.pending_age = 0;
             }
         }
     }
@@ -313,6 +361,7 @@ impl Scene3DState {
                 instances_drawn,
             };
         } else {
+            self.last_slots = None;
             self.stats = Scene3DCameraStats {
                 locked: false,
                 draws_scanned: self.draws_scanned,
@@ -344,7 +393,7 @@ impl Scene3DState {
             return;
         }
         self.draws_scanned += 1;
-        if self.draws_scanned > 96 || (self.draws_scanned > 48 && self.captured.is_some()) {
+        if self.draws_scanned > 160 || (self.draws_scanned > 48 && self.captured.is_some()) {
             return;
         }
 
@@ -827,7 +876,7 @@ mod tests {
         assert!(st.was_target_injected(addr));
 
         // Display transfer / copy resets the presented target for the next frame
-        st.on_buffer_presented(addr);
+        st.on_buffer_presented(addr, false);
         assert!(!st.was_target_injected(addr));
 
         // Memory fill clear over the target also resets the guard
@@ -982,5 +1031,87 @@ mod tests {
         assert!(center[3] >= 150, "center alpha={}", center[3]);
         assert!(mid_ring[3] > 100, "mid_ring alpha={}", mid_ring[3]);
         assert_eq!(corner[3], 0, "corner must be transparent");
+    }
+
+    #[test]
+    fn self_heals_injected_targets_and_pending_camera_across_postproc_presents_and_frames() {
+        let mut st = Scene3DState::default();
+        let hint_on = Scene3DCameraHint {
+            player_world_pos: [100.0, 0.0, 100.0],
+            enabled: true,
+        };
+        let inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 10.0,
+                max_radius: 5.0,
+            }),
+            world_pos: [100.0, 0.0, 100.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 5.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+
+        // 1. Offscreen 3D buffer marked injected -> top-screen present of DIFFERENT composited buffer clears it!
+        st.on_frame_begin(hint_on, vec![inst.clone()]);
+        st.mark_target_injected(0x0010_0000);
+        assert!(st.was_target_injected(0x0010_0000));
+        st.on_buffer_presented(0x0090_0000, false); // Bottom/small present does NOT clear unrelated 3D target
+        assert!(st.was_target_injected(0x0010_0000));
+        st.on_buffer_presented(0x0090_0000, true); // Top-screen present clears ALL injected targets
+        assert!(!st.was_target_injected(0x0010_0000));
+
+        // 2. Without any present/clear, injected_targets expires after 3 frames so it can never wedge permanently
+        st.mark_target_injected(0x0020_0000);
+        st.on_frame_begin(hint_on, vec![inst.clone()]); // age 1
+        assert!(st.was_target_injected(0x0020_0000));
+        st.on_frame_begin(hint_on, vec![inst.clone()]); // age 2
+        assert!(st.was_target_injected(0x0020_0000));
+        st.on_frame_begin(hint_on, vec![inst.clone()]); // age 3 -> expired
+        assert!(!st.was_target_injected(0x0020_0000));
+
+        // 3. record_injected(0) and disabled on_frame_begin always clear pending_camera and last_slots
+        st.pending_camera = Some(CapturedCamera {
+            proj: [[0.0; 4]; 4],
+            view: [[0.0; 4]; 4],
+            world_offset: [0.0; 3],
+            target: CapturedTarget {
+                registers_target_addr: 0x0010_0000,
+                registers_depth_addr: 0x0020_0000,
+                color_format_reg: 0,
+                depth_format_reg: 0,
+                depth_color_mask_reg: 0,
+                depthmap_enable_reg: 0,
+                depth_range_reg: 0,
+                depth_near_reg: 0,
+                viewport_xy_reg: 0,
+                viewport_w_reg: 0,
+                viewport_h_reg: 0,
+                fb_dims_reg: 0,
+                width: 240,
+                height: 400,
+                viewport: (0.0, 0.0, 240.0, 400.0),
+                upside_down: false,
+                rotated_90: true,
+            },
+            score: 0.0,
+            hits: 1,
+            mode: 1,
+            proj_slot: 0,
+            view_slot: 4,
+        });
+        st.record_injected(0);
+        assert!(st.pending_camera.is_none());
+
+        st.last_slots = Some((10, 20, 1));
+        st.mark_target_injected(0x0030_0000);
+        st.on_frame_begin(Scene3DCameraHint::default(), Vec::new());
+        assert!(st.last_slots.is_none());
+        assert!(!st.was_target_injected(0x0030_0000));
     }
 }

@@ -281,8 +281,7 @@ impl Gpu {
         hint: scene3d::Scene3DCameraHint,
         instances: Vec<scene3d::Scene3DInstance>,
     ) {
-        self.scene3d.hint = hint;
-        self.scene3d.instances = instances;
+        self.scene3d.on_frame_begin(hint, instances);
     }
 
     pub fn scene3d_stats(&self) -> scene3d::Scene3DCameraStats {
@@ -478,13 +477,15 @@ impl Gpu {
             0
         };
         let output_paddr = output_paddr.wrapping_add(skew);
+        let is_top_screen =
+            input_width.min(input_height) >= 200 && input_width.max(input_height) >= 360;
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
         #[cfg(feature = "vulkan")]
         if self.scene3d.pending_matches_target(input_base) {
             let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
             self.scene3d.record_injected(injected);
         }
-        self.scene3d.on_buffer_presented(input_base);
+        self.scene3d.on_buffer_presented(input_base, is_top_screen);
 
         log::debug!(
             "display transfer: 0x{input_paddr:08X} {input_width}x{input_height} \
@@ -633,7 +634,7 @@ impl Gpu {
             let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
             self.scene3d.record_injected(injected);
         }
-        self.scene3d.on_buffer_presented(input);
+        self.scene3d.on_buffer_presented(input, false);
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
 
@@ -1268,7 +1269,11 @@ impl Gpu {
                 self.scene3d.observe_draw(&self.vertex_shader.float_uniforms[..], target);
             } else if self.internal[REG_COLOR_BUFFER_WRITE] != 0 && self.scene3d.pending_camera.is_some() {
                 let color_addr = raster::current_color_target(&self.internal, memory);
-                if self.scene3d.pending_matches_target(color_addr) {
+                let tex0_match = (self.internal[REG_TEXTURE_CONFIG] & 1) != 0
+                    && self
+                        .scene3d
+                        .pending_matches_target(memory.translate(self.internal[REG_TEXTURE0_ADDRESS] << 3));
+                if self.scene3d.pending_matches_target(color_addr) || tex0_match {
                     let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
                     self.scene3d.record_injected(injected);
                 }
