@@ -171,7 +171,7 @@ pub fn sort_box_slice(raw: &mut [u8], slot_count: usize, mode: u8) -> Result<usi
     for idx in 0..slot_count {
         let start = idx * SIZE_6STORED;
         let slice = &raw[start..start + SIZE_6STORED];
-        if slice.iter().all(|&b| b == 0) {
+        if box_slot_is_cleanly_empty(slice) {
             continue;
         }
         let parsed = pokexy_save::parse_live_ram_party_slot(idx + 1, slice)
@@ -222,13 +222,14 @@ pub fn sort_box_slice(raw: &mut [u8], slot_count: usize, mode: u8) -> Result<usi
         _ => {} // compact gaps only, preserve original order
     }
 
+    let (empty_core, _) = build_empty_live_party_buffers();
     let total = entries.len();
     for i in 0..slot_count {
         let start = i * SIZE_6STORED;
         if let Some(entry) = entries.get(i) {
             raw[start..start + SIZE_6STORED].copy_from_slice(&entry.raw_pk6);
         } else {
-            raw[start..start + SIZE_6STORED].fill(0);
+            raw[start..start + SIZE_6STORED].copy_from_slice(&empty_core);
         }
     }
     Ok(total)
@@ -286,11 +287,31 @@ fn build_pair_from_stored(
 }
 
 fn box_slot_is_cleanly_empty(box_slot_buf: &[u8]) -> bool {
-    if box_slot_buf.iter().all(|&b| b == 0) {
+    if box_slot_buf.len() != SIZE_6STORED {
+        return false;
+    }
+    if box_slot_buf.iter().all(|&b| b == 0) || box_slot_buf.iter().all(|&b| b == 0xFF) {
         return true;
     }
     let (empty_core, _) = build_empty_live_party_buffers();
-    box_slot_buf == empty_core
+    if box_slot_buf == empty_core {
+        return true;
+    }
+    let mut dec = [0u8; SIZE_6STORED];
+    dec.copy_from_slice(box_slot_buf);
+    pokexy_save::pk6_decrypt_if_needed(&mut dec);
+    if u16::from_le_bytes([dec[0x08], dec[0x09]]) == 0 {
+        return true;
+    }
+    if !pokexy_save::pk6_is_encrypted(box_slot_buf) {
+        let mut forced = [0u8; SIZE_6STORED];
+        forced.copy_from_slice(box_slot_buf);
+        pokexy_save::pk6_force_decrypt(&mut forced);
+        if u16::from_le_bytes([forced[0x08], forced[0x09]]) == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn first_non_egg_party_idx(
@@ -330,8 +351,13 @@ pub fn transfer_party_and_box_slot(
         None
     } else {
         Some(
-            pokexy_save::parse_live_ram_party_slot(1, box_slot_buf)
-                .ok_or_else(|| "Selected PC slot is invalid or corrupted".to_owned())?,
+            pokexy_save::parse_live_ram_party_slot(1, box_slot_buf).ok_or_else(|| {
+                log::warn!(
+                    "PC transfer: rejected non-empty box slot head={:02X?}",
+                    &box_slot_buf[..16]
+                );
+                "Selected PC slot is invalid or corrupted".to_owned()
+            })?,
         )
     };
 
@@ -391,7 +417,8 @@ pub fn transfer_party_and_box_slot(
             let dst = *party_count;
             let in_pair = build_pair_from_stored(box_slot_buf, in_mon.species)?;
             party_slots[dst] = in_pair;
-            box_slot_buf.fill(0);
+            let (empty_core, _) = build_empty_live_party_buffers();
+            box_slot_buf.copy_from_slice(&empty_core);
             *party_count += 1;
             Ok(PartyBoxTransferResult::Withdrawn {
                 name: in_mon.nickname,
@@ -828,12 +855,17 @@ mod tests {
         buf[4 * SIZE_6STORED..5 * SIZE_6STORED].copy_from_slice(&egg_sp133);
         buf[5 * SIZE_6STORED..6 * SIZE_6STORED].copy_from_slice(&shiny_sp4);
 
-        // Mode 3: Compact keeps original order (653, 133 Egg, 4) and zeroes 3..6
+        // Mode 3: Compact keeps original order (653, 133 Egg, 4) and writes empty PK6 to 3..6
         assert_eq!(sort_box_slice(&mut buf, 6, 3).unwrap(), 3);
         assert_eq!(summarize_box_slot(0, &buf[0..SIZE_6STORED]).unwrap().species, 653);
         assert!(summarize_box_slot(1, &buf[SIZE_6STORED..2 * SIZE_6STORED]).unwrap().is_egg);
         assert_eq!(summarize_box_slot(2, &buf[2 * SIZE_6STORED..3 * SIZE_6STORED]).unwrap().species, 4);
-        assert!(buf[3 * SIZE_6STORED..].iter().all(|&b| b == 0));
+        let (empty_core, _) = build_empty_live_party_buffers();
+        for s in 3..6 {
+            let sl = &buf[s * SIZE_6STORED..(s + 1) * SIZE_6STORED];
+            assert_eq!(sl, &empty_core);
+            assert!(box_slot_is_cleanly_empty(sl));
+        }
 
         // Mode 0: National Dex # pushes non-Egg #4 first, #653 second, Egg last
         assert_eq!(sort_box_slice(&mut buf, 6, 0).unwrap(), 3);
@@ -902,7 +934,38 @@ mod tests {
         assert_eq!(withdrawn.species, 653);
         assert_eq!(withdrawn.level, 50);
         assert!(withdrawn.hp_max > 10);
-        assert!(empty_box.iter().all(|&b| b == 0));
+        assert_eq!(empty_box.as_slice(), &build_empty_live_party_buffers().0);
+        assert!(box_slot_is_cleanly_empty(&empty_box));
+
+        // Deposit into various real XY / PKForge empty slot encodings:
+        // (a) EC = 0 encrypted empty PK6
+        let (mut ec0_box, _) = build_empty_live_party_buffers();
+        let mut p_copy = party_slots;
+        let mut cnt_copy = party_count;
+        assert!(transfer_party_and_box_slot(&mut p_copy, &mut cnt_copy, 0, &mut ec0_box).is_ok());
+        // (b) non-zero EC encrypted species == 0
+        let mut nonzero_enc_box = vec![0u8; SIZE_6STORED];
+        nonzero_enc_box[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        pokexy_save::pk6_encrypt(&mut nonzero_enc_box);
+        assert!(pokexy_save::pk6_is_encrypted(&nonzero_enc_box));
+        p_copy = party_slots;
+        cnt_copy = party_count;
+        assert!(transfer_party_and_box_slot(&mut p_copy, &mut cnt_copy, 0, &mut nonzero_enc_box).is_ok());
+        // (c) unencrypted species == 0 with non-zero EC / junk trainer bytes
+        let mut nonzero_plain_box = vec![0u8; SIZE_6STORED];
+        nonzero_plain_box[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        nonzero_plain_box[0x1C] = 5;
+        p_copy = party_slots;
+        cnt_copy = party_count;
+        assert!(transfer_party_and_box_slot(&mut p_copy, &mut cnt_copy, 0, &mut nonzero_plain_box).is_ok());
+        // (d) genuinely corrupted occupied slot (valid-range species with bad checksum) is still rejected
+        let mut corrupt_box = make_encrypted_mon(25, 1_000, false, "Pikachu");
+        corrupt_box[12] ^= 0xFF;
+        p_copy = party_slots;
+        cnt_copy = party_count;
+        let corrupt_err = transfer_party_and_box_slot(&mut p_copy, &mut cnt_copy, 0, &mut corrupt_box)
+            .unwrap_err();
+        assert!(corrupt_err.contains("invalid or corrupted"));
 
         // Guardrail: depositing Egg (slot 1), then another -> single Pokémon cannot be deposited
         let mut egg_box = vec![0u8; SIZE_6STORED];

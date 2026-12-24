@@ -203,8 +203,11 @@ pub fn pk6_is_encrypted(data: &[u8]) -> bool {
     nick_end != 0 || ot_end != 0
 }
 
-pub fn pk6_decrypt_if_needed(data: &mut [u8]) {
-    if data.len() < SIZE_6STORED || !pk6_is_encrypted(data) {
+/// Unconditionally decrypts and unshuffles a 232+ byte Gen 6 `PK6` buffer using its EC.
+/// Unlike `pk6_decrypt_if_needed`, this still decrypts even if bytes `0x58..0x5A` and
+/// `0xC8..0xCA` happen to be zero (e.g. certain empty or cleared `BoxData` slots).
+pub(crate) fn pk6_force_decrypt(data: &mut [u8]) {
+    if data.len() < SIZE_6STORED {
         return;
     }
     let pv = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -214,6 +217,13 @@ pub fn pk6_decrypt_if_needed(data: &mut [u8]) {
         crypt_array(&mut data[SIZE_6STORED..], pv);
     }
     shuffle_blocks_56(&mut data[8..SIZE_6STORED], sv);
+}
+
+pub fn pk6_decrypt_if_needed(data: &mut [u8]) {
+    if data.len() < SIZE_6STORED || !pk6_is_encrypted(data) {
+        return;
+    }
+    pk6_force_decrypt(data);
 }
 
 pub fn pk6_encrypt(data: &mut [u8]) {

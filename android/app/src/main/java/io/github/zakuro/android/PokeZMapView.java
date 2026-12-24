@@ -694,6 +694,10 @@ final class PokeZMapView extends View {
             if (id < 0 || !Float.isFinite(tx) || !Float.isFinite(ty) || !Float.isFinite(deg)) {
                 continue;
             }
+            if (mapW > 0 && mapH > 0 && (tx < originX - 8f || tx > originX + mapW + 8f
+                    || ty < originY - 8f || ty > originY + mapH + 8f)) {
+                continue;
+            }
             for (Poi poi : pois) {
                 if (poi.entityId != id) continue;
                 if (!"NPC".equals(poi.kind) && !"Trainer".equals(poi.kind)) continue;

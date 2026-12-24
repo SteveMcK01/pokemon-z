@@ -1799,6 +1799,7 @@ fn read_live_field_npcs<R: RamRead>(
     ram: &mut R,
     delta: i32,
     hook_field_map: u32,
+    expected_zone_id: Option<u16>,
 ) -> Vec<LiveFieldNpc> {
     let field_map = if is_3ds_ram_ptr(hook_field_map)
         && ram
@@ -1831,7 +1832,17 @@ fn read_live_field_npcs<R: RamRead>(
     };
     let count = (mm_cnt as u32).min(128);
     let mut out = Vec::new();
-    for idx in 1..count {
+    let is_valid_world_pos = |p: [f32; 3]| -> bool {
+        p[0].is_finite()
+            && p[2].is_finite()
+            && p[0].abs() <= 100_000.0
+            && p[2].abs() <= 100_000.0
+            && (p[0].abs() > 0.01 || p[2].abs() > 0.01)
+    };
+    let is_valid_dir = |v: [f32; 3]| -> bool {
+        v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
+    };
+    for idx in 0..count {
         let mm = mm_arr.wrapping_add(idx * 0xAA8);
         if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
             continue;
@@ -1845,28 +1856,36 @@ fn read_live_field_npcs<R: RamRead>(
         let Some(model_id) = ram.read_u16_checked(mm.wrapping_add(0x10)) else {
             continue;
         };
-        if entity_id == 0xFFFF || model_id == 0 {
+        if entity_id == 0xFF || entity_id == 0xFFFF || model_id == 0 {
             continue;
+        }
+        if let Some(want_zone) = expected_zone_id {
+            let npc_zone = ram.read_u16_checked(mm.wrapping_add(0x0E)).unwrap_or(0xFFFF);
+            if npc_zone != want_zone {
+                continue;
+            }
         }
         let flags1 = ram.read_u32_checked(mm.wrapping_add(0x08)).unwrap_or(0);
         let visible = (flags1 & 0x10) == 0;
-        let Some(pos) = ram.read_vec3_checked(mm.wrapping_add(0x114)) else {
+        let pos_mode = ram.read_u16_checked(mm.wrapping_add(0xE8)).unwrap_or(0xFFFF);
+        let pos_e8 = if pos_mode == 0 {
+            ram.read_vec3_checked(mm.wrapping_add(0xEC))
+                .filter(|&p| is_valid_world_pos(p))
+        } else {
+            None
+        };
+        let pos_114 = ram
+            .read_vec3_checked(mm.wrapping_add(0x114))
+            .filter(|&p| is_valid_world_pos(p));
+        let Some(pos) = pos_e8.or(pos_114) else {
             continue;
         };
-        if !pos[0].is_finite()
-            || !pos[2].is_finite()
-            || pos[0].abs() > 100_000.0
-            || pos[2].abs() > 100_000.0
-        {
-            continue;
-        }
         let dir_vec = ram
-            .read_vec3_checked(mm.wrapping_add(0x1C))
-            .filter(|v| v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4)
+            .read_vec3_checked(mm.wrapping_add(0x28))
+            .filter(|&v| is_valid_dir(v))
             .or_else(|| {
-                ram.read_vec3_checked(mm.wrapping_add(0x28)).filter(|v| {
-                    v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
-                })
+                ram.read_vec3_checked(mm.wrapping_add(0x1C))
+                    .filter(|&v| is_valid_dir(v))
             });
         let facing_deg = match dir_vec {
             Some(v) => v[0].atan2(-v[2]).to_degrees().rem_euclid(360.0),
@@ -2965,7 +2984,7 @@ impl LiveZoneTracker {
                 }
                 if self.frame_counter.is_multiple_of(2) {
                     let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
-                    let npcs = read_live_field_npcs(mem, delta, hook_fm);
+                    let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
                     let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
                     if guard.0 != pose.zone_id as i32 || (guard.1.is_empty() && !npcs.is_empty()) {
                         log::info!(
@@ -3004,7 +3023,7 @@ impl LiveZoneTracker {
                     }
                     if self.frame_counter.is_multiple_of(2) {
                         let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
-                        let npcs = read_live_field_npcs(mem, delta, hook_fm);
+                        let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
                         let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
                         if guard.0 != pose.zone_id as i32
                             || (guard.1.is_empty() && !npcs.is_empty())
@@ -5263,16 +5282,18 @@ mod tests {
         ram.write_u32(m1 + 0x04, 1);
         ram.write_u32(m1 + 0x08, 0);
         write_u16(&mut ram, m1 + 0x0C, 7);
+        write_u16(&mut ram, m1 + 0x0E, 142);
         write_u16(&mut ram, m1 + 0x10, 42);
         ram.write_vec3(m1 + 0x1C, [1.0, 0.0, 0.0]);
         ram.write_vec3(m1 + 0x114, [12.0 * 18.0 + 9.0, 0.0, 8.0 * 18.0 + 9.0]);
 
-        // Slot 2: vanished/hidden Trainer (flags1 bit 4 = 0x10) facing North (-Z) using fallback +0x28
+        // Slot 2: vanished/hidden Trainer (flags1 bit 4 = 0x10) facing North (-Z) using +0x28
         let m2 = 0x084B_0000u32 + 2 * 0xAA8;
         ram.write_u32(m2 + 0x8AC, 0x084A_0000);
         ram.write_u32(m2 + 0x04, 1);
         ram.write_u32(m2 + 0x08, 0x10);
         write_u16(&mut ram, m2 + 0x0C, 15);
+        write_u16(&mut ram, m2 + 0x0E, 142);
         write_u16(&mut ram, m2 + 0x10, 88);
         ram.write_vec3(m2 + 0x1C, [0.0, 0.0, 0.0]);
         ram.write_vec3(m2 + 0x28, [0.0, 0.0, -1.0]);
@@ -5283,6 +5304,7 @@ mod tests {
         ram.write_u32(m3 + 0x8AC, 0x084A_0000);
         ram.write_u32(m3 + 0x04, 0);
         write_u16(&mut ram, m3 + 0x0C, 99);
+        write_u16(&mut ram, m3 + 0x0E, 142);
         write_u16(&mut ram, m3 + 0x10, 50);
 
         // Slot 4: diagonal NE facing vector (1, 0, -1) -> 45 deg
@@ -5290,11 +5312,12 @@ mod tests {
         ram.write_u32(m4 + 0x8AC, 0x084A_0000);
         ram.write_u32(m4 + 0x04, 1);
         write_u16(&mut ram, m4 + 0x0C, 21);
+        write_u16(&mut ram, m4 + 0x0E, 142);
         write_u16(&mut ram, m4 + 0x10, 64);
         ram.write_vec3(m4 + 0x1C, [1.0, 0.0, -1.0]);
         ram.write_vec3(m4 + 0x114, [1.0 * 18.0 + 9.0, 0.0, 2.0 * 18.0 + 9.0]);
 
-        let npcs = read_live_field_npcs(&mut ram, 0, 0);
+        let npcs = read_live_field_npcs(&mut ram, 0, 0, Some(142));
         assert_eq!(npcs.len(), 3);
         assert_eq!(npcs[0].entity_id, 7);
         assert_eq!(npcs[0].model_id, 42);
@@ -5322,15 +5345,65 @@ mod tests {
         high_ram.write_u32(hm1 + 0x8AC, 0x1480_0000);
         high_ram.write_u32(hm1 + 0x04, 1);
         write_u16(&mut high_ram, hm1 + 0x0C, 33);
+        write_u16(&mut high_ram, hm1 + 0x0E, 142);
         write_u16(&mut high_ram, hm1 + 0x10, 125);
         high_ram.write_vec3(hm1 + 0x1C, [0.0, 0.0, 1.0]);
         high_ram.write_vec3(hm1 + 0x114, [20.0 * 18.0 + 9.0, 0.0, 14.0 * 18.0 + 9.0]);
-        let high_npcs = read_live_field_npcs(&mut high_ram, 0, 0x1480_0000);
+        let high_npcs = read_live_field_npcs(&mut high_ram, 0, 0x1480_0000, Some(142));
         assert_eq!(high_npcs.len(), 1);
         assert_eq!(high_npcs[0].entity_id, 33);
         assert!((high_npcs[0].tile_x - 20.0).abs() < 1e-4);
         assert!((high_npcs[0].tile_y - 14.0).abs() < 1e-4);
         assert!((high_npcs[0].facing_deg - 180.0).abs() < 1e-3);
+
+        // Multi-zone seamless collision test (Santalune City 53 vs Route 3 260, both entity_id 0)
+        // plus live +0xE8 PosStruct & +0x28 Dir overriding stale +0x114 / +0x1C when flags0 bit 3 is set
+        let mut mz_ram = MockRam(vec![
+            (0x1480_0000, vec![0u8; 0x1500]),
+            (0x1490_0000, vec![0u8; 3 * 0xAA8]),
+        ]);
+        mz_ram.write_u32(0x1480_0000 + 0x1490, 0x1490_0000);
+        mz_ram.write_u32(0x1480_0000 + 0x1494, 3);
+        // Slot 0: Santalune City (zone 53), entity_id 0, model 0x0028 at (485, 579)
+        let s0 = 0x1490_0000u32;
+        mz_ram.write_u32(s0 + 0x8AC, 0x1480_0000);
+        mz_ram.write_u32(s0 + 0x04, 1);
+        write_u16(&mut mz_ram, s0 + 0x0C, 0);
+        write_u16(&mut mz_ram, s0 + 0x0E, 53);
+        write_u16(&mut mz_ram, s0 + 0x10, 0x0028);
+        mz_ram.write_vec3(s0 + 0x28, [0.0, 0.0, 1.0]);
+        mz_ram.write_vec3(s0 + 0xEC, [485.0 * 18.0 + 9.0, 0.0, 579.0 * 18.0 + 9.0]);
+        // Slot 1: Route 3 (zone 260), entity_id 0, model 0x0028, flags0 = 1 | 8
+        // Stale +0x114 = (487, 607), Stale +0x1C = North (0, 0, -1), Live +0xEC = (486, 607), Live +0x28 = East (1, 0, 0)
+        let s1 = 0x1490_0000u32 + 0xAA8;
+        mz_ram.write_u32(s1 + 0x8AC, 0x1480_0000);
+        mz_ram.write_u32(s1 + 0x04, 1 | 8);
+        write_u16(&mut mz_ram, s1 + 0x0C, 0);
+        write_u16(&mut mz_ram, s1 + 0x0E, 260);
+        write_u16(&mut mz_ram, s1 + 0x10, 0x0028);
+        mz_ram.write_vec3(s1 + 0x1C, [0.0, 0.0, -1.0]);
+        mz_ram.write_vec3(s1 + 0x28, [1.0, 0.0, 0.0]);
+        mz_ram.write_vec3(s1 + 0xEC, [486.0 * 18.0 + 9.0, 0.0, 607.0 * 18.0 + 9.0]);
+        mz_ram.write_vec3(s1 + 0x114, [487.0 * 18.0 + 9.0, 0.0, 607.0 * 18.0 + 9.0]);
+        // Slot 2: player (entity_id 0xFF) -> skipped
+        let s2 = 0x1490_0000u32 + 2 * 0xAA8;
+        mz_ram.write_u32(s2 + 0x8AC, 0x1480_0000);
+        mz_ram.write_u32(s2 + 0x04, 1);
+        write_u16(&mut mz_ram, s2 + 0x0C, 0xFF);
+        write_u16(&mut mz_ram, s2 + 0x0E, 260);
+        write_u16(&mut mz_ram, s2 + 0x10, 1);
+
+        let r3 = read_live_field_npcs(&mut mz_ram, 0, 0x1480_0000, Some(260));
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].entity_id, 0);
+        assert!((r3[0].tile_x - 486.0).abs() < 1e-4);
+        assert!((r3[0].tile_y - 607.0).abs() < 1e-4);
+        assert!((r3[0].facing_deg - 90.0).abs() < 1e-3);
+
+        let sc = read_live_field_npcs(&mut mz_ram, 0, 0x1480_0000, Some(53));
+        assert_eq!(sc.len(), 1);
+        assert!((sc[0].tile_x - 485.0).abs() < 1e-4);
+        assert!((sc[0].tile_y - 579.0).abs() < 1e-4);
 
         // Verify live_field_npcs_fast packs 6 floats/actor and enforces zone filter
         *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (142, npcs);
