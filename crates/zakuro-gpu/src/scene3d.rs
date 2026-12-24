@@ -365,7 +365,14 @@ impl Scene3DState {
         let rank_key = |c: &CapturedCamera| {
             let not_frozen = !slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view);
             let in_frame = c.mode == 1 && c.score <= 0.30;
-            (std::cmp::Reverse(c.mode), not_frozen, c.fresh, in_frame)
+            let adjacent_block = c.mode == 1 && is_adjacent_proj_view(c.proj_slot, c.view_slot);
+            (
+                std::cmp::Reverse(c.mode),
+                not_frozen,
+                c.fresh,
+                in_frame,
+                adjacent_block,
+            )
         };
         let cmp_cluster = |a: &CapturedCamera, b: &CapturedCamera| {
             rank_key(a)
@@ -420,14 +427,32 @@ impl Scene3DState {
         if let Some(c) = self.captured {
             if !was_injected(c.target.registers_target_addr) {
                 let keep_better_pending = self.pending_camera.as_ref().is_some_and(|p| {
-                    p.target
+                    if p.target
                         .registers_target_addr
                         .abs_diff(c.target.registers_target_addr)
-                        <= 0x1000
-                        && (p.mode < c.mode
-                            || (p.mode == c.mode
-                                && !slot_is_frozen(frozen_slots, p.proj_slot, p.view_slot, &p.view)
-                                && slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view)))
+                        > 0x1000
+                    {
+                        return false;
+                    }
+                    if p.mode < c.mode {
+                        return true;
+                    }
+                    if p.mode == c.mode {
+                        let p_frozen =
+                            slot_is_frozen(frozen_slots, p.proj_slot, p.view_slot, &p.view);
+                        let c_frozen =
+                            slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view);
+                        if !p_frozen && c_frozen {
+                            return true;
+                        }
+                        if p_frozen == c_frozen
+                            && is_adjacent_proj_view(p.proj_slot, p.view_slot)
+                            && !is_adjacent_proj_view(c.proj_slot, c.view_slot)
+                        {
+                            return true;
+                        }
+                    }
+                    false
                 });
                 if !keep_better_pending {
                     self.pending_camera = Some(c);
@@ -529,6 +554,7 @@ impl Scene3DState {
             c.mode == 1
                 && c.fresh
                 && c.score <= 0.30
+                && is_adjacent_proj_view(c.proj_slot, c.view_slot)
                 && !self.is_slot_frozen(c.proj_slot, c.view_slot, &c.view)
                 && c.hits >= 6
                 && !self.was_target_injected(c.target.registers_target_addr)
@@ -571,7 +597,11 @@ impl Scene3DState {
                         }
                         cap.fresh = view_is_fresh(vs);
                         self.record_capture(cap);
-                        if !self.is_slot_frozen(ps, vs, &cap.view) && cap.score <= 0.30 {
+                        if cap.fresh
+                            && !self.is_slot_frozen(ps, vs, &cap.view)
+                            && cap.score <= 0.30
+                            && (is_adjacent_proj_view(ps, vs) || self.draws_scanned > 32)
+                        {
                             self.clear_moved_frozen_slots(
                                 uniforms,
                                 self.hint.player_world_pos,
@@ -688,6 +718,10 @@ fn dist_xz_3(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 fn dist_3(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn is_adjacent_proj_view(ps: usize, vs: usize) -> bool {
+    vs == ps + 4 || ps == vs + 3
 }
 
 fn slot_is_frozen(
@@ -1725,10 +1759,43 @@ mod tests {
             }
         }
 
-        // Case C: Cumulative drift >= 10u breaks frozen startup lock on V:c4 and switches to V:c90;
-        // then if V:c4 later updates its translation, V:c4 automatically clears from frozen_slots.
+        // Case C: Non-fresh fast-path non-adjacent V:c4 upgrades immediately to fresh V:c90 at 0.0u
+        // movement; and even if V:c4 stays fresh, cumulative drift >= 10u breaks frozen lock and
+        // later clears (86, 4) from frozen_slots as soon as V:c4 updates.
+        let mut st_up = Scene3DState::default();
+        let mut u_c4_only = make_bank(p0, p0);
+        u_c4_only[90..93].fill([0.0; 4]);
+        st_up.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p0,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_up.begin_list();
+        st_up.observe_draw(&u_c4_only, 0b111u128 << 4, target);
+        assert_eq!(st_up.captured.expect("fade-in V:c4").view_slot, 4);
+        st_up.end_list(1);
+
+        let u_both_p0 = make_bank(p0, p0);
+        st_up.on_buffer_presented(target.registers_target_addr, true);
+        st_up.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p0,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_up.begin_list();
+        st_up.observe_draw(&u_both_p0, 0b111u128 << 90, target);
+        let cap_up = st_up
+            .captured
+            .expect("fresh V:c90 replaces stale non-fresh V:c4 even at 0.0u");
+        assert_eq!(cap_up.view_slot, 90);
+        st_up.end_list(1);
+        assert_eq!(st_up.last_slots, Some((86, 90, 1)));
+
         let mut st_b = Scene3DState::default();
-        let u_b0 = make_bank(p0, p0);
         st_b.on_frame_begin(
             Scene3DCameraHint {
                 player_world_pos: p0,
@@ -1738,7 +1805,7 @@ mod tests {
         );
         st_b.last_slots = Some((86, 4, 1));
         st_b.begin_list();
-        st_b.observe_draw(&u_b0, u128::MAX, target);
+        st_b.observe_draw(&u_c4_only, u128::MAX, target);
         assert_eq!(st_b.captured.expect("initial V:c4").view_slot, 4);
         st_b.end_list(1);
 
@@ -1839,5 +1906,58 @@ mod tests {
         }
         let cap_c = st_c.captured.expect("in-frame V:c90 beats off-center V:c4");
         assert_eq!(cap_c.view_slot, 90);
+
+        // Case F: Frame 0 startup / post-battle adjacent camera priority: 55 draws of non-adjacent
+        // UnivReg slot V:c25 (fresh=true, score=0.0) must NOT trigger early cutoff at draw #48 or
+        // outrank adjacent ViewMtx P:c86 V:c90 appearing at draw #56 with XY feet offset (score~0.12).
+        let mut st_f = Scene3DState::default();
+        let mut u_c25_only = vec![[0.0f32; 4]; 96];
+        u_c25_only[86] = [0.0, 2.4, 0.0, 0.0];
+        u_c25_only[87] = [-1.44, 0.0, 0.0, 0.0];
+        u_c25_only[88] = [0.0, 0.0, 1.005, 2.0];
+        u_c25_only[89] = [0.0, 0.0, -1.0, 0.0];
+        u_c25_only[25] = [1.0, 0.0, 0.0, -p0[0]];
+        u_c25_only[26] = [0.0, 1.0, 0.0, -p0[1]];
+        u_c25_only[27] = [0.0, 0.0, 1.0, -p0[2] - 150.0];
+
+        let mut u_c90_with_c25 = u_c25_only.clone();
+        u_c90_with_c25[90] = [1.0, 0.0, 0.0, -p0[0]];
+        u_c90_with_c25[91] = [0.0, 1.0, 0.0, -p0[1]];
+        u_c90_with_c25[92] = [0.0, 0.0, 1.0, -(p0[2] - 22.0) - 150.0]; // score ~ 0.12 <= 0.30
+
+        st_f.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p0,
+                enabled: true,
+            },
+            vec![Scene3DInstance {
+                model: Arc::new(Scene3DModel {
+                    submeshes: Vec::new(),
+                    min_y: 0.0,
+                    height: 16.0,
+                    max_radius: 8.0,
+                }),
+                world_pos: p0,
+                yaw_rad: 0.0,
+                scale: 1.0,
+                bob_y: 0.0,
+                tilt_rad: 0.0,
+                shadow_radius: 7.0,
+                tint: [1.0, 1.0, 1.0],
+                depth_bias: 0.0,
+            }],
+        );
+        st_f.begin_list();
+        for _ in 0..55 {
+            st_f.observe_draw(&u_c25_only, u128::MAX, target);
+        }
+        st_f.observe_draw(&u_c90_with_c25, u128::MAX, target);
+        let cap_adj = st_f
+            .captured
+            .expect("adjacent P:c86 V:c90 must override 55 hits of non-adjacent V:c25 on Frame 0");
+        assert_eq!(cap_adj.proj_slot, 86);
+        assert_eq!(cap_adj.view_slot, 90);
+        st_f.end_list(1);
+        assert_eq!(st_f.last_slots, Some((86, 90, 1)));
     }
 }

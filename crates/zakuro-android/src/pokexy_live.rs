@@ -2168,6 +2168,7 @@ impl FieldPosTracker {
 pub struct LiveZoneTracker {
     situation_base: Option<u32>,
     field_pos: FieldPosTracker,
+    was_in_battle: bool,
     frame_counter: u32,
     scan_cooldown: u32,
     pc_scan_cooldown: u16,
@@ -2491,29 +2492,21 @@ impl LiveZoneTracker {
             force_refresh = true;
         }
 
+        let in_battle_now = in_battle_scene
+            || (allow_battle_flag && read_u32(mem, BATTLE_FLAG_ADDR) == Some(0x0004_0001));
+        if in_battle_now {
+            self.was_in_battle = true;
+        } else if self.was_in_battle {
+            self.was_in_battle = false;
+            self.field_pos.reset_zone(-1);
+        }
+
         if let Some((addr, mut pose)) = read_live_situation_direct(mem, delta) {
             if self.situation_base != Some(addr) {
                 log::info!("Radar: locked live Situation6 at 0x{addr:08X} (zone {})", pose.zone_id);
                 self.situation_base = Some(addr);
             }
-            if let Some((xyz, rot, _)) =
-                self.field_pos
-                    .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
-            {
-                pose.world_x = xyz[0];
-                pose.world_y = xyz[1];
-                pose.world_z = xyz[2];
-                pose.tile_x = (xyz[0] - 9.0) / 18.0;
-                pose.tile_y = (xyz[2] - 9.0) / 18.0;
-                pose.rot = rot;
-            }
-            self.last_pose = Some(pose);
-            *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
-            if pose.zone_id as i32 != live_zone_id() {
-                self.publish_zone(pose.zone_id as i32, 1);
-            }
-        } else if let Some(base) = self.situation_base {
-            if let Some(mut pose) = check_situation_addr(mem, base) {
+            if !in_battle_now {
                 if let Some((xyz, rot, _)) =
                     self.field_pos
                         .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
@@ -2524,6 +2517,27 @@ impl LiveZoneTracker {
                     pose.tile_x = (xyz[0] - 9.0) / 18.0;
                     pose.tile_y = (xyz[2] - 9.0) / 18.0;
                     pose.rot = rot;
+                }
+            }
+            self.last_pose = Some(pose);
+            *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
+            if pose.zone_id as i32 != live_zone_id() {
+                self.publish_zone(pose.zone_id as i32, 1);
+            }
+        } else if let Some(base) = self.situation_base {
+            if let Some(mut pose) = check_situation_addr(mem, base) {
+                if !in_battle_now {
+                    if let Some((xyz, rot, _)) =
+                        self.field_pos
+                            .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
+                    {
+                        pose.world_x = xyz[0];
+                        pose.world_y = xyz[1];
+                        pose.world_z = xyz[2];
+                        pose.tile_x = (xyz[0] - 9.0) / 18.0;
+                        pose.tile_y = (xyz[2] - 9.0) / 18.0;
+                        pose.rot = rot;
+                    }
                 }
                 self.last_pose = Some(pose);
                 *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
@@ -4226,6 +4240,15 @@ mod tests {
         ram.write_vec3(0x0850_080C, [9500.0, 0.0, 10080.0]);
         assert!(tracker.poll_live_pos(&mut ram, 0, sit_r3, 13, 1.17).is_none());
         assert!(tracker.locked_addr.is_none(), "drifted Field lock (>220u from cam) must self-heal");
+
+        // Re-lock and verify reset_zone(-1) on battle exit drops stale pre-battle heap lock
+        let _ = tracker.poll_live_pos(&mut ram, 0, sit_r3, 14, 1.17);
+        ram.write_vec3(0x084B_0040, [9018.0, 0.0, 10080.0]);
+        let _ = tracker.poll_live_pos(&mut ram, 0, sit_r3, 15, 1.17);
+        assert!(tracker.locked_addr.is_some());
+        tracker.reset_zone(-1);
+        assert!(tracker.locked_addr.is_none());
+        assert_eq!(tracker.last_zone_id, -1);
     }
 
     #[test]
