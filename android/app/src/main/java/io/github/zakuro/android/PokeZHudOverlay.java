@@ -132,6 +132,7 @@ final class PokeZHudOverlay {
     private int lastPipShellState = -1;
     private int lastPipRepelBadge = -1;
     private int fastMapTickCount = 0;
+    private final float[] fastPoseBuf = new float[5];
 
     private int lastUiBits = 0;
     private boolean uiInBattle = false;
@@ -494,6 +495,18 @@ final class PokeZHudOverlay {
                 && uiSceneCode == 1 && uiOverworldReady && zoneId >= 0 && !inBattle && !uiXMenuOpen;
     }
 
+    /** Zero-allocation vsync-rate minimap pose poll from Rust LIVE_POSE. */
+    boolean tickMapPoseFrame() {
+        if (!isLiveMapActive()) return false;
+        if (!PokeZCompanion.nativeLivePlayerPose(fastPoseBuf)) return false;
+        int zoneId = Math.round(fastPoseBuf[3]);
+        if (zoneId < 0) return false;
+        int srcCode = Math.round(fastPoseBuf[4]);
+        String src = srcCode == 3 ? "Field" : srcCode == 2 ? "Cam" : srcCode == 1 ? "Sit6" : "";
+        pipMapView.updatePlayer(fastPoseBuf[0], fastPoseBuf[1], Math.round(fastPoseBuf[2]), true, src);
+        return true;
+    }
+
     /** High-frequency minimap update (~160 ms) while MAP PiP tab is open so dot & chunks follow smoothly. */
     void tickMapFast() {
         if (!isLiveMapActive()) return;
@@ -526,7 +539,7 @@ final class PokeZHudOverlay {
         if (zoneId >= 0 && (lastMapObj == null || lastMapObj.optInt("zone_id", -1) != zoneId)) {
             PokeZCompanion.nativeRequestZoneMap(zoneId);
         }
-        if (liveChanged && lastLiveObj != null) {
+        if (!tickMapPoseFrame() && liveChanged && lastLiveObj != null) {
             pipMapView.updatePlayer(
                     (float) lastLiveObj.optDouble("player_tx"),
                     (float) lastLiveObj.optDouble("player_ty"),
@@ -569,7 +582,7 @@ final class PokeZHudOverlay {
             if (zoneId >= 0 && (lastMapObj == null || lastMapObj.optInt("zone_id", -1) != zoneId)) {
                 PokeZCompanion.nativeRequestZoneMap(zoneId);
             }
-            if (lastLiveObj != null) {
+            if (!tickMapPoseFrame() && lastLiveObj != null) {
                 pipMapView.updatePlayer(
                         (float) lastLiveObj.optDouble("player_tx"),
                         (float) lastLiveObj.optDouble("player_ty"),
@@ -1059,7 +1072,7 @@ final class PokeZHudOverlay {
         if (zoneId >= 0 && (lastMapObj == null || lastMapObj.optInt("zone_id", -1) != zoneId)) {
             PokeZCompanion.nativeRequestZoneMap(zoneId);
         }
-        if (lastLiveObj != null) {
+        if (!tickMapPoseFrame() && lastLiveObj != null) {
             pipMapView.updatePlayer(
                     (float) lastLiveObj.optDouble("player_tx"),
                     (float) lastLiveObj.optDouble("player_ty"),

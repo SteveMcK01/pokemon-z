@@ -120,9 +120,19 @@ final class PokeZMapView extends View {
     private final List<TrainerCone> trainers = new ArrayList<>();
 
     private float playerX, playerY;
+    private float renderX, renderY;
+    private float renderRotDeg = 180f;
+    private boolean hasRenderPose;
+    private long lastAnimNs;
     private boolean hasPlayer;
     private int playerRot;
     private String posSrc = "";
+    private String cachedMiniLegend;
+    private int cachedLegendX = Integer.MIN_VALUE;
+    private int cachedLegendY = Integer.MIN_VALUE;
+    private String cachedLegendSrc = "";
+    private String cachedLegendWp = "";
+    private int cachedLegendSteps = -1;
 
     private boolean miniMode = false;
     private boolean showExits = true, showTrainers = true, showItems = true, showNpcs = true;
@@ -512,7 +522,7 @@ final class PokeZMapView extends View {
             wpSynced = true;
         }
         if (!wpSynced && valid == hasPlayer && rot == playerRot && cleanSrc.equals(posSrc)
-                && Math.abs(tx - playerX) < 0.02f && Math.abs(ty - playerY) < 0.02f) {
+                && Math.abs(tx - playerX) < 0.002f && Math.abs(ty - playerY) < 0.002f) {
             return;
         }
         int prevTileX = Math.round(this.playerX);
@@ -522,6 +532,15 @@ final class PokeZMapView extends View {
         this.playerRot = rot;
         this.hasPlayer = valid;
         this.posSrc = cleanSrc;
+        if (!valid) {
+            this.hasRenderPose = false;
+        } else if (!this.hasRenderPose || !this.miniMode || Math.hypot(tx - this.renderX, ty - this.renderY) > 3.0) {
+            this.renderX = tx;
+            this.renderY = ty;
+            this.renderRotDeg = 180f - (rot / 65536f) * 360f;
+            this.hasRenderPose = true;
+            this.lastAnimNs = System.nanoTime();
+        }
         if (Math.round(tx) != prevTileX || Math.round(ty) != prevTileY) {
             this.pathDirty = true;
         }
@@ -575,6 +594,7 @@ final class PokeZMapView extends View {
     void setMapData(JSONObject map) {
         if (map == null || map.optInt("zone_id", -1) < 0) {
             mapZoneId = -1;
+            hasRenderPose = false;
             mapW = 0;
             mapH = 0;
             orthoMapBitmap = null;
@@ -600,6 +620,9 @@ final class PokeZMapView extends View {
         }
         int newZoneId = map.optInt("zone_id", -1);
         int renderSeq = map.optInt("render_seq", 0);
+        if (newZoneId != mapZoneId) {
+            hasRenderPose = false;
+        }
         mapZoneId = newZoneId;
         classifyZoneBiome(map.optString("name", ""), map.optBoolean("is_indoor", false));
         hasBchBrickTiles = false;
@@ -1690,10 +1713,53 @@ final class PokeZMapView extends View {
         ensureAtlases();
         syncSharedWaypoint();
 
+        boolean needNextFrame = false;
+        if (hasPlayer) {
+            float targetRotDeg = 180f - (playerRot / 65536f) * 360f;
+            long nowNs = System.nanoTime();
+            if (!hasRenderPose || !miniMode) {
+                renderX = playerX;
+                renderY = playerY;
+                renderRotDeg = targetRotDeg;
+                hasRenderPose = true;
+                lastAnimNs = nowNs;
+            } else {
+                double dt = lastAnimNs > 0L ? (nowNs - lastAnimNs) * 1e-9 : (1.0 / 60.0);
+                if (dt < 0.001) dt = 0.001;
+                if (dt > 0.05) dt = 0.05;
+                lastAnimNs = nowNs;
+
+                float dx = playerX - renderX;
+                float dy = playerY - renderY;
+                if (Math.abs(dx) > 0.0015f || Math.abs(dy) > 0.0015f) {
+                    float posAlpha = 1f - (float) Math.exp(-dt * 24.0);
+                    renderX += dx * posAlpha;
+                    renderY += dy * posAlpha;
+                    needNextFrame = true;
+                } else {
+                    renderX = playerX;
+                    renderY = playerY;
+                }
+
+                float diff = (targetRotDeg - renderRotDeg) % 360f;
+                if (diff > 180f) diff -= 360f;
+                else if (diff < -180f) diff += 360f;
+                if (Math.abs(diff) > 0.25f) {
+                    float rotAlpha = 1f - (float) Math.exp(-dt * 18.0);
+                    renderRotDeg += diff * rotAlpha;
+                    needNextFrame = true;
+                } else {
+                    renderRotDeg = targetRotDeg;
+                }
+            }
+        }
+        float drawX = hasPlayer ? renderX : playerX;
+        float drawY = hasPlayer ? renderY : playerY;
+
         boolean orthoMode = orthoMapBitmap != null && !orthoMapBitmap.isRecycled();
         boolean inBounds = playerInExtractedBounds();
-        float focusX = inBounds ? (playerX - originX + 0.5f) : (mapW * 0.5f);
-        float focusY = inBounds ? (playerY - originY + 0.5f) : (mapH * 0.5f);
+        float focusX = inBounds ? (drawX - originX + 0.5f) : (mapW * 0.5f);
+        float focusY = inBounds ? (drawY - originY + 0.5f) : (mapH * 0.5f);
         float pxPan = miniMode ? 0f : panX;
         float pyPan = miniMode ? 0f : panY;
         float baseLeft = getWidth() * 0.5f - focusX * zoom + pxPan;
@@ -2189,8 +2255,8 @@ final class PokeZMapView extends View {
             float wx = baseLeft + (wpX - originX + 0.5f) * zoom;
             float wy = baseTop + (wpY - originY + 0.5f) * zoom;
             if (hasPlayer) {
-                float px = baseLeft + (playerX - originX + 0.5f) * zoom;
-                float py = baseTop + (playerY - originY + 0.5f) * zoom;
+                float px = baseLeft + (drawX - originX + 0.5f) * zoom;
+                float py = baseTop + (drawY - originY + 0.5f) * zoom;
                 if (!routeDirectFallback && routeNodeCount >= 1) {
                     tmpPath.reset();
                     tmpPath.moveTo(px, py);
@@ -2225,15 +2291,14 @@ final class PokeZMapView extends View {
 
         // Pass 5: Live Directional Blue Player Arrow (with soft halo)
         if (hasPlayer) {
-            float px = baseLeft + (playerX - originX + 0.5f) * zoom;
-            float py = baseTop + (playerY - originY + 0.5f) * zoom;
+            float px = baseLeft + (drawX - originX + 0.5f) * zoom;
+            float py = baseTop + (drawY - originY + 0.5f) * zoom;
             float arrowSize = Math.max(dp(miniMode ? 18 : 22), zoom * 1.15f);
             fillPaint.setColor(0x5538bdf8);
             canvas.drawCircle(px, py, arrowSize * 0.52f, fillPaint);
             if (bmpIcons != null) {
-                float rotDeg = 180f - (playerRot / 65536f) * 360f;
                 canvas.save();
-                canvas.rotate(rotDeg, px, py);
+                canvas.rotate(renderRotDeg, px, py);
                 drawAtlasCell(canvas, bmpIcons, 4, 3, 0, 1,
                         px - arrowSize * 0.5f, py - arrowSize * 0.5f,
                         px + arrowSize * 0.5f, py + arrowSize * 0.5f, 0, spritePaint);
@@ -2245,7 +2310,7 @@ final class PokeZMapView extends View {
                 strokePaint.setColor(0xffffffff);
                 strokePaint.setStrokeWidth(dp(1.8f));
                 canvas.drawCircle(px, py, rad * 1.15f, strokePaint);
-                double ang = (playerRot / 65536.0) * Math.PI * 2.0;
+                double ang = ((180f - renderRotDeg) / 180.0) * Math.PI;
                 fillPaint.setColor(0xfffacc15);
                 canvas.drawCircle(px + (float) Math.sin(ang) * rad * 0.7f,
                         py + (float) Math.cos(ang) * rad * 0.7f, rad * 0.36f, fillPaint);
@@ -2259,19 +2324,37 @@ final class PokeZMapView extends View {
                 canvas.drawRect(0, 0, getWidth(), dp(15), fillPaint);
                 textPaint.setColor(hasWaypoint ? 0xff7dd3fc : 0xffcbd5e1);
                 textPaint.setTextSize(dp(8.5f));
-                String label;
-                if (hasWaypoint && routeSteps > 0) {
-                    String shortWp = wpLabel.length() > 16 ? wpLabel.substring(0, 15) + "…" : wpLabel;
-                    label = String.format(Locale.ROOT, "(%.0f, %.0f) → %s (%dst)",
-                            playerX, playerY, shortWp, routeSteps);
-                } else {
-                    label = posSrc.isEmpty()
-                            ? String.format(Locale.ROOT, "(%.0f, %.0f)", playerX, playerY)
-                            : String.format(Locale.ROOT, "(%.0f, %.0f) · %s", playerX, playerY, posSrc);
+                int lx = Math.round(drawX);
+                int ly = Math.round(drawY);
+                String curWp = hasWaypoint ? wpLabel : "";
+                int curSteps = hasWaypoint ? routeSteps : 0;
+                if (cachedMiniLegend == null || lx != cachedLegendX || ly != cachedLegendY
+                        || !posSrc.equals(cachedLegendSrc) || !curWp.equals(cachedLegendWp)
+                        || curSteps != cachedLegendSteps) {
+                    cachedLegendX = lx;
+                    cachedLegendY = ly;
+                    cachedLegendSrc = posSrc;
+                    cachedLegendWp = curWp;
+                    cachedLegendSteps = curSteps;
+                    if (hasWaypoint && routeSteps > 0) {
+                        String shortWp = wpLabel.length() > 16 ? wpLabel.substring(0, 15) + "…" : wpLabel;
+                        cachedMiniLegend = String.format(Locale.ROOT, "(%d, %d) → %s (%dst)",
+                                lx, ly, shortWp, routeSteps);
+                    } else {
+                        cachedMiniLegend = posSrc.isEmpty()
+                                ? String.format(Locale.ROOT, "(%d, %d)", lx, ly)
+                                : String.format(Locale.ROOT, "(%d, %d) · %s", lx, ly, posSrc);
+                    }
                 }
-                canvas.drawText(label, dp(6), dp(11), textPaint);
+                canvas.drawText(cachedMiniLegend, dp(6), dp(11), textPaint);
+            }
+            if (needNextFrame && isAttachedToWindow() && getVisibility() == View.VISIBLE) {
+                postInvalidateOnAnimation();
             }
             return;
+        }
+        if (needNextFrame && isAttachedToWindow() && getVisibility() == View.VISIBLE) {
+            postInvalidateOnAnimation();
         }
         fillPaint.setColor(0xb00f172a);
         canvas.drawRect(0, 0, getWidth(), dp(20), fillPaint);

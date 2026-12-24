@@ -6,7 +6,7 @@ use crate::{
     pokexy_sm_anim, pokexy_sprites, pokexy_strinput_hook, pokexy_types,
 };
 use jni::{
-    objects::{JObject, JString},
+    objects::{JFloatArray, JObject, JString},
     sys::{jboolean, jbyteArray, jfloat, jint, jintArray, jstring},
     JNIEnv,
 };
@@ -48,6 +48,24 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveHu
     _: JObject<'_>,
 ) -> jstring {
     return_json(env, &pokexy_live::live_hud_json())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLivePlayerPose(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    out: JFloatArray<'_>,
+) -> jboolean {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(vals) = pokexy_live::live_player_pose_fast() else {
+        return 0;
+    };
+    if env.set_float_array_region(&out, 0, &vals).is_err() {
+        return 0;
+    }
+    1
 }
 
 #[no_mangle]

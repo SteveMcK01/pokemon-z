@@ -198,6 +198,7 @@ public final class Game extends NativeActivity {
             }
             if (pokezHud != null && !menuOpen && !isFinishing()) {
                 pokezHud.tick();
+                syncMapPoseLoop();
             }
             if (++saveSyncWatchTicks >= 3 && !isFinishing()) {
                 saveSyncWatchTicks = 0;
@@ -222,6 +223,27 @@ public final class Game extends NativeActivity {
             SaveManager.syncToExternal(getApplicationContext(), id, false);
         }
     }
+    private boolean mapPoseLoopActive = false;
+    private final android.view.Choreographer.FrameCallback mapPoseFrame = new android.view.Choreographer.FrameCallback() {
+        @Override public void doFrame(long frameTimeNanos) {
+            if (isFinishing() || menuOpen || pokezHud == null || !pokezHud.isLiveMapActive()) {
+                mapPoseLoopActive = false;
+                return;
+            }
+            pokezHud.tickMapPoseFrame();
+            android.view.Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+    private void syncMapPoseLoop() {
+        boolean shouldRun = !isFinishing() && !menuOpen && pokezHud != null && pokezHud.isLiveMapActive();
+        if (shouldRun && !mapPoseLoopActive) {
+            mapPoseLoopActive = true;
+            android.view.Choreographer.getInstance().postFrameCallback(mapPoseFrame);
+        } else if (!shouldRun && mapPoseLoopActive) {
+            mapPoseLoopActive = false;
+            android.view.Choreographer.getInstance().removeFrameCallback(mapPoseFrame);
+        }
+    }
     private final Runnable mapTick = new Runnable() {
         public void run() {
             if (pokezHud != null && !menuOpen && !isFinishing()) {
@@ -229,6 +251,10 @@ public final class Game extends NativeActivity {
                 if (pokezHud.isLiveMapActive()) {
                     pokezHud.tickMapFast();
                 }
+                syncMapPoseLoop();
+            } else if (mapPoseLoopActive) {
+                mapPoseLoopActive = false;
+                android.view.Choreographer.getInstance().removeFrameCallback(mapPoseFrame);
             }
             hud.postDelayed(this, 160);
         }
@@ -678,6 +704,8 @@ public final class Game extends NativeActivity {
         if (displays != null) displays.unregisterDisplayListener(displayListener);
         if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay=null; }
         nativeSecondSurface(null);
+        mapPoseLoopActive = false;
+        android.view.Choreographer.getInstance().removeFrameCallback(mapPoseFrame);
         hud.removeCallbacksAndMessages(null);
         if (pokezHud != null) {
             pokezHud.dismissStrInputOverlay();
@@ -729,6 +757,7 @@ public final class Game extends NativeActivity {
         if ((menuOpen && softPauseMenuOpen) || (!menuOpen && hudSoftPauseOpen)) {
             nativeCommand(MENU_PAUSE);
         }
+        syncMapPoseLoop();
     }
     private long playStart;
     // a game that is killed loses at most the last minute of play time, not the session
@@ -747,6 +776,8 @@ public final class Game extends NativeActivity {
         playStart=time;
     }
     @Override protected void onPause() {
+        mapPoseLoopActive = false;
+        android.view.Choreographer.getInstance().removeFrameCallback(mapPoseFrame);
         playClock.removeCallbacks(playCheckpoint);
         recordPlay(true);
         String gameId = getIntent().getStringExtra("game_id");

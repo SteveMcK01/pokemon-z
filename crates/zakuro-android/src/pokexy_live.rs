@@ -32,6 +32,7 @@ static LIVE_AUDIO_MUTE_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
 static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
 static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
+static LIVE_POS_SRC: AtomicU8 = AtomicU8::new(0);
 static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
 
 const FIELD_ROOT_ADDR: u32 = 0x08C5_4044;
@@ -588,8 +589,31 @@ fn write_live_select_item(
     Some(slots)
 }
 
+fn encode_pos_src(src: &str) -> u8 {
+    match src {
+        "Sit6" => 1,
+        "Cam" => 2,
+        "Field" => 3,
+        _ => 0,
+    }
+}
+
 pub fn live_player_pose() -> Option<SituationPose> {
     *LIVE_POSE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Zero-allocation fast path for 60/120 Hz Android minimap frame updates:
+/// returns `[tile_x, tile_y, rot as f32, zone_id as f32, src_code as f32]`.
+pub fn live_player_pose_fast() -> Option<[f32; 5]> {
+    let pose = (*LIVE_POSE.read().unwrap_or_else(|e| e.into_inner()))?;
+    let src = LIVE_POS_SRC.load(Ordering::Acquire) as f32;
+    Some([
+        pose.tile_x,
+        pose.tile_y,
+        pose.rot as f32,
+        pose.zone_id as f32,
+        src,
+    ])
 }
 
 pub fn live_lead_follower_mon() -> Option<(u16, u8, bool)> {
@@ -1006,6 +1030,7 @@ pub fn clear_live_zone() {
     LIVE_BAG_JSON.write().unwrap_or_else(|e| e.into_inner()).clear();
     *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    LIVE_POS_SRC.store(0, Ordering::Release);
     *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -2506,8 +2531,9 @@ impl LiveZoneTracker {
                 log::info!("Radar: locked live Situation6 at 0x{addr:08X} (zone {})", pose.zone_id);
                 self.situation_base = Some(addr);
             }
+            let mut pos_src = "Sit6";
             if !in_battle_now {
-                if let Some((xyz, rot, _)) =
+                if let Some((xyz, rot, src)) =
                     self.field_pos
                         .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
                 {
@@ -2517,8 +2543,10 @@ impl LiveZoneTracker {
                     pose.tile_x = (xyz[0] - 9.0) / 18.0;
                     pose.tile_y = (xyz[2] - 9.0) / 18.0;
                     pose.rot = rot;
+                    pos_src = src;
                 }
             }
+            LIVE_POS_SRC.store(encode_pos_src(pos_src), Ordering::Release);
             self.last_pose = Some(pose);
             *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
             if pose.zone_id as i32 != live_zone_id() {
@@ -2526,8 +2554,9 @@ impl LiveZoneTracker {
             }
         } else if let Some(base) = self.situation_base {
             if let Some(mut pose) = check_situation_addr(mem, base) {
+                let mut pos_src = "Sit6";
                 if !in_battle_now {
-                    if let Some((xyz, rot, _)) =
+                    if let Some((xyz, rot, src)) =
                         self.field_pos
                             .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
                     {
@@ -2537,8 +2566,10 @@ impl LiveZoneTracker {
                         pose.tile_x = (xyz[0] - 9.0) / 18.0;
                         pose.tile_y = (xyz[2] - 9.0) / 18.0;
                         pose.rot = rot;
+                        pos_src = src;
                     }
                 }
+                LIVE_POS_SRC.store(encode_pos_src(pos_src), Ordering::Release);
                 self.last_pose = Some(pose);
                 *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
                 if pose.zone_id as i32 != live_zone_id() {
@@ -4620,5 +4651,30 @@ mod tests {
             ),
             1.0
         );
+    }
+
+    #[test]
+    fn live_player_pose_fast_exposes_subtile_pose_and_clears_cleanly() {
+        *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(SituationPose {
+            zone_id: 210,
+            rot: 16384,
+            world_x: 9012.5,
+            world_y: 74.0,
+            world_z: 10091.25,
+            tile_x: 500.1944,
+            tile_y: 560.125,
+        });
+        LIVE_POS_SRC.store(encode_pos_src("Field"), Ordering::Release);
+
+        let fast = live_player_pose_fast().expect("fast pose populated");
+        assert!((fast[0] - 500.1944).abs() < 1e-4);
+        assert!((fast[1] - 560.125).abs() < 1e-4);
+        assert_eq!(fast[2] as u16, 16384);
+        assert_eq!(fast[3] as u16, 210);
+        assert_eq!(fast[4] as u8, 3);
+
+        clear_live_zone();
+        assert!(live_player_pose_fast().is_none());
+        assert_eq!(LIVE_POS_SRC.load(Ordering::Acquire), 0);
     }
 }

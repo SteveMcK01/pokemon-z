@@ -59,6 +59,7 @@ final class PokeZCompanion {
 
     static native int nativeLiveZoneId();
     static native String nativeLiveHudJson();
+    static native boolean nativeLivePlayerPose(float[] out5);
     static native float nativeMoveEffectiveness(int moveType, int defType1, int defType2, int defAbility, boolean inverse);
     static native float nativeMoveEffectivenessEx(int moveType, int moveId, int atkAbility, int defType1, int defType2, int defType3, int defAbility, boolean inverse);
     static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
