@@ -14,7 +14,7 @@ use crate::pokexy_bch::{
     parse_gf_container_slots, trs_to_3x4, BchBone, ExtractedBchSkinnedParts,
 };
 use crate::pokexy_fashion::FashionFields;
-use crate::pokexy_model_render::render_scene3d_full_portrait_argb;
+use crate::pokexy_model_render::{render_scene3d_full_portrait_argb, render_scene3d_head_argb};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zakuro_fs::Title;
@@ -174,6 +174,17 @@ pub fn attach_title(title: &Title) {
 pub fn clear() {
     let mut guard = TRAINER_DRESSUP.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
+}
+
+/// Renders a head-only 3D shot from the currently attached `a/0/8/9` trainer dress-up state.
+pub(crate) fn render_cached_trainer_head_argb(
+    fields: &FashionFields,
+    size: u32,
+    yaw_deg: f32,
+) -> Option<(u32, u32, Vec<u32>)> {
+    let guard = TRAINER_DRESSUP.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.as_ref()?;
+    render_trainer_head_from_garc(&state.garc_bytes, &state.garc_index, fields, size, yaw_deg)
 }
 
 /// Renders a waist-up 3D portrait of the player character wearing `fields`.
@@ -977,6 +988,24 @@ pub(crate) fn render_from_garc_bytes(
     render_with_motion_override(garc, index, chosen_clip.map(|m| (m, 0.0)), fields, width, height, yaw_deg)
 }
 
+pub(crate) fn render_trainer_head_from_garc(
+    garc: &[u8],
+    index: &GarcIndex,
+    fields: &FashionFields,
+    size: u32,
+    yaw_deg: f32,
+) -> Option<(u32, u32, Vec<u32>)> {
+    let scene_model = assemble_trainer_scene_model(garc, index, None, fields, true)?;
+    let max_y = scene_model.min_y + scene_model.height;
+    Some(render_scene3d_head_argb(
+        &scene_model,
+        size,
+        yaw_deg,
+        scene_model.min_y,
+        max_y,
+    ))
+}
+
 pub(crate) fn render_with_motion_override(
     garc: &[u8],
     index: &GarcIndex,
@@ -986,6 +1015,25 @@ pub(crate) fn render_with_motion_override(
     height: u32,
     yaw_deg: f32,
 ) -> Option<(u32, u32, Vec<u32>)> {
+    let scene_model = assemble_trainer_scene_model(garc, index, motion_clip, fields, false)?;
+    let top_y = scene_model.min_y + scene_model.height;
+    Some(render_scene3d_full_portrait_argb(
+        &scene_model,
+        width,
+        height,
+        yaw_deg,
+        scene_model.min_y,
+        top_y,
+    ))
+}
+
+fn assemble_trainer_scene_model(
+    garc: &[u8],
+    index: &GarcIndex,
+    motion_clip: Option<(&Gf1Motion, f32)>,
+    fields: &FashionFields,
+    head_only: bool,
+) -> Option<Scene3DModel> {
     let cfg = if fields.gender == 0 { &MALE_CFG } else { &FEMALE_CFG };
     let tables = parse_dressup_tables(garc, index, cfg.table_base)?;
     let proc_pose = natural_trainer_card_pose();
@@ -1176,52 +1224,56 @@ pub(crate) fn render_with_motion_override(
         }
     }
 
-    // 4. Determine Shoes first so Bottom & Socks select matching `_lboots` vs `_shoes` leg geometry
-    let req_shoe_row = if fields.shoes > 0 {
-        (fields.shoes - 1) as usize
-    } else {
-        cfg.default_shoe_row
-    };
-    let (chosen_shoe_row, chosen_shoe_sub) = match resolve_cat_item_variant(&tables, cfg, cfg.shoes_cat, req_shoe_row, 0) {
-        Some((Some(_), sub, trefs)) if !trefs.is_empty() => (req_shoe_row, sub),
-        _ => {
-            let sub = resolve_cat_item_variant(&tables, cfg, cfg.shoes_cat, cfg.default_shoe_row, 0)
-                .map(|(_, s, _)| s)
-                .unwrap_or(0);
-            (cfg.default_shoe_row, sub)
+    // 4..5. Full body clothing (skip when rendering head-only icon)
+    if !head_only {
+        // 4. Determine Shoes first so Bottom & Socks select matching `_lboots` vs `_shoes` leg geometry
+        let req_shoe_row = if fields.shoes > 0 {
+            (fields.shoes - 1) as usize
+        } else {
+            cfg.default_shoe_row
+        };
+        let (chosen_shoe_row, chosen_shoe_sub) =
+            match resolve_cat_item_variant(&tables, cfg, cfg.shoes_cat, req_shoe_row, 0) {
+                Some((Some(_), sub, trefs)) if !trefs.is_empty() => (req_shoe_row, sub),
+                _ => {
+                    let sub = resolve_cat_item_variant(&tables, cfg, cfg.shoes_cat, cfg.default_shoe_row, 0)
+                        .map(|(_, s, _)| s)
+                        .unwrap_or(0);
+                    (cfg.default_shoe_row, sub)
+                }
+            };
+        let shoe_variant = if fields.gender == 0 {
+            if chosen_shoe_sub == 27 { 0 } else { 1 }
+        } else if chosen_shoe_sub == 38 || chosen_shoe_sub == 39 {
+            0
+        } else {
+            1
+        };
+
+        // 5. Top / One-Piece Dress + Bottom + Socks/Bare Legs + Shoes + Bag
+        let wearing_dress = fields.gender != 0 && fields.dress > 0 && cfg.dress_cat.is_some();
+        if wearing_dress {
+            if let Some(d_cat) = cfg.dress_cat {
+                add_clothing_part_variant(d_cat, (fields.dress - 1) as usize, 0);
+            }
+        } else {
+            let top_row = if fields.top > 0 { (fields.top - 1) as usize } else { 0 };
+            add_clothing_part_variant(4, top_row, 0);
+            let bot_row = if fields.bottom > 0 { (fields.bottom - 1) as usize } else { 0 };
+            add_clothing_part_variant(5, bot_row, shoe_variant);
         }
-    };
-    let shoe_variant = if fields.gender == 0 {
-        if chosen_shoe_sub == 27 { 0 } else { 1 }
-    } else if chosen_shoe_sub == 38 || chosen_shoe_sub == 39 {
-        0
-    } else {
-        1
-    };
 
-    // 5. Top / One-Piece Dress + Bottom + Socks/Bare Legs + Shoes + Bag
-    let wearing_dress = fields.gender != 0 && fields.dress > 0 && cfg.dress_cat.is_some();
-    if wearing_dress {
-        if let Some(d_cat) = cfg.dress_cat {
-            add_clothing_part_variant(d_cat, (fields.dress - 1) as usize, 0);
+        let socks_row = if fields.socks > 0 {
+            (fields.socks - 1) as usize
+        } else {
+            cfg.default_socks_row
+        };
+        add_clothing_part_variant(cfg.socks_cat, socks_row, shoe_variant);
+        add_clothing_part_variant(cfg.shoes_cat, chosen_shoe_row, 0);
+
+        if fields.bag > 0 {
+            add_clothing_part_variant(cfg.bag_cat, (fields.bag - 1) as usize, 0);
         }
-    } else {
-        let top_row = if fields.top > 0 { (fields.top - 1) as usize } else { 0 };
-        add_clothing_part_variant(4, top_row, 0);
-        let bot_row = if fields.bottom > 0 { (fields.bottom - 1) as usize } else { 0 };
-        add_clothing_part_variant(5, bot_row, shoe_variant);
-    }
-
-    let socks_row = if fields.socks > 0 {
-        (fields.socks - 1) as usize
-    } else {
-        cfg.default_socks_row
-    };
-    add_clothing_part_variant(cfg.socks_cat, socks_row, shoe_variant);
-    add_clothing_part_variant(cfg.shoes_cat, chosen_shoe_row, 0);
-
-    if fields.bag > 0 {
-        add_clothing_part_variant(cfg.bag_cat, (fields.bag - 1) as usize, 0);
     }
 
     // Fallback to full bt0002_00 / bt0001_00 if modular assembly produced no submeshes
@@ -1255,21 +1307,73 @@ pub(crate) fn render_with_motion_override(
         .filter(|y| y.is_finite())
         .fold(f32::INFINITY, f32::min);
 
-    let scene_model = Scene3DModel {
+    Some(Scene3DModel {
         submeshes,
         min_y: min_all_y,
         height: (top_y - min_all_y).max(1.0),
         max_radius: 1.0,
-    };
+    })
+}
 
-    Some(render_scene3d_full_portrait_argb(
-        &scene_model,
-        width,
-        height,
-        yaw_deg,
-        min_all_y,
-        top_y,
-    ))
+pub(crate) fn save_argb_png(path: &std::path::Path, w: u32, h: u32, argb: &[u32]) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let mut crc_in = Vec::with_capacity(4 + payload.len());
+        crc_in.extend_from_slice(tag);
+        crc_in.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        for x in 0..w as usize {
+            let p = argb[y * w as usize + x];
+            raw.push(((p >> 16) & 0xFF) as u8);
+            raw.push(((p >> 8) & 0xFF) as u8);
+            raw.push((p & 0xFF) as u8);
+            raw.push(((p >> 24) & 0xFF) as u8);
+        }
+    }
+    let mut z = vec![0x78u8, 0x01u8];
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let last = if pos + chunk_len >= raw.len() { 1u8 } else { 0u8 };
+        z.push(last);
+        z.extend_from_slice(&(chunk_len as u16).to_le_bytes());
+        z.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
+        z.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in &raw {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &z);
+    push_chunk(&mut png, b"IEND", &[]);
+    let _ = std::fs::write(path, &png);
 }
 
 #[cfg(test)]
@@ -1290,69 +1394,6 @@ mod tests {
         let blue = eye_color_rgb(&f);
         assert!(green[1] > green[2]);
         assert!(blue[2] > blue[1]);
-    }
-
-    fn save_argb_png(path: &std::path::Path, w: u32, h: u32, argb: &[u32]) {
-        // Composite over Dusk Lumiose gradient ONLY? No, save genuine transparent RGBA PNG!
-        fn crc32(data: &[u8]) -> u32 {
-            let mut c = 0xFFFF_FFFFu32;
-            for &b in data {
-                c ^= b as u32;
-                for _ in 0..8 {
-                    c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-                }
-            }
-            !c
-        }
-        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
-            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-            out.extend_from_slice(tag);
-            out.extend_from_slice(payload);
-            let mut crc_in = Vec::with_capacity(4 + payload.len());
-            crc_in.extend_from_slice(tag);
-            crc_in.extend_from_slice(payload);
-            out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
-        }
-        let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
-        for y in 0..h as usize {
-            raw.push(0); // filter 0
-            for x in 0..w as usize {
-                let p = argb[y * w as usize + x];
-                raw.push(((p >> 16) & 0xFF) as u8);
-                raw.push(((p >> 8) & 0xFF) as u8);
-                raw.push((p & 0xFF) as u8);
-                raw.push(((p >> 24) & 0xFF) as u8);
-            }
-        }
-        // zlib stored blocks (max 65535 per block)
-        let mut z = vec![0x78u8, 0x01u8];
-        let mut pos = 0usize;
-        while pos < raw.len() {
-            let chunk_len = (raw.len() - pos).min(65535);
-            let last = if pos + chunk_len >= raw.len() { 1u8 } else { 0u8 };
-            z.push(last);
-            z.extend_from_slice(&(chunk_len as u16).to_le_bytes());
-            z.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
-            z.extend_from_slice(&raw[pos..pos + chunk_len]);
-            pos += chunk_len;
-        }
-        let mut s1 = 1u32;
-        let mut s2 = 0u32;
-        for &b in &raw {
-            s1 = (s1 + b as u32) % 65521;
-            s2 = (s2 + s1) % 65521;
-        }
-        z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
-
-        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&w.to_be_bytes());
-        ihdr.extend_from_slice(&h.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-        push_chunk(&mut png, b"IHDR", &ihdr);
-        push_chunk(&mut png, b"IDAT", &z);
-        push_chunk(&mut png, b"IEND", &[]);
-        let _ = std::fs::write(path, &png);
     }
 
     #[test]

@@ -263,6 +263,30 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeZoneMa
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeNpcHeadIconArgb(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    model_id: jint,
+) -> jintArray {
+    let Some((w, h, px)) = crate::pokexy_npc_icons::get_npc_head_icon_argb(model_id) else {
+        return std::ptr::null_mut();
+    };
+    let mut packed = Vec::with_capacity(2 + px.len());
+    packed.push(w as jint);
+    packed.push(h as jint);
+    for p in px {
+        packed.push(p as jint);
+    }
+    let Ok(arr) = env.new_int_array(packed.len() as jint) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_int_array_region(&arr, 0, &packed).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLivePcBoxJson(
     env: JNIEnv<'_>,
     _: JObject<'_>,

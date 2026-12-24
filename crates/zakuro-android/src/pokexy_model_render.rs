@@ -335,11 +335,79 @@ pub fn render_scene3d_full_portrait_argb(
         eye: [0.0f32, dist * pitch_rad.sin(), dist * pitch_rad.cos()],
         target: [0.0f32, 0.0f32, 0.0f32],
         tan_half_y,
-        draw_shadow: Some((min_y - center[1], bound_r * 0.72)),
+        draw_shadow: Some((min_p_shadow(min_y, center[1]), bound_r * 0.72)),
         key_light: norm3([0.32, 0.52, 0.79]),
         ambient_base: 0.78,
         diffuse_gain: 0.25,
         rim_gain: 0.11,
+    };
+    rasterize_scene3d_argb(model, &cam)
+}
+
+#[inline]
+fn min_p_shadow(min_y: f32, center_y: f32) -> f32 {
+    min_y - center_y
+}
+
+/// Software-rasterizes a tightly framed, near-orthographic front head shot (`size x size`)
+/// for 16-bit NPC/trainer minimap icon generation with crisp Gen-5 cel lighting and no shadow.
+pub fn render_scene3d_head_argb(
+    model: &Scene3DModel,
+    size: u32,
+    yaw_deg: f32,
+    min_y: f32,
+    max_y: f32,
+) -> (u32, u32, Vec<u32>) {
+    let sz = size.clamp(16, 256);
+    let cutoff_y = min_y - 0.5;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for sm in &model.submeshes {
+        for &vi in &sm.indices {
+            let Some(&p) = sm.positions.get(vi as usize) else {
+                continue;
+            };
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[1] >= cutoff_y {
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_z = min_z.min(p[2]);
+                max_z = max_z.max(p[2]);
+            }
+        }
+    }
+    if !min_x.is_finite() || !max_x.is_finite() {
+        return (sz, sz, vec![0u32; (sz * sz) as usize]);
+    }
+
+    let center = [
+        (min_x + max_x) * 0.5,
+        (min_y + max_y) * 0.5,
+        (min_z + max_z) * 0.5,
+    ];
+    let half_x = ((max_x - min_x) * 0.5).max(0.25);
+    let half_y = ((max_y - min_y) * 0.5).max(0.25);
+    let hz = ((max_z - min_z) * 0.5).max(0.25);
+
+    let tan_half_y = 6.0f32.to_radians().tan();
+    let pitch_rad = (-3.5f32).to_radians();
+    let dist = (half_y.max(half_x) * 1.08) / tan_half_y + hz;
+
+    let cam = CameraSpec {
+        width: sz,
+        height: sz,
+        yaw_deg,
+        pitch_rad,
+        center,
+        eye: [0.0f32, dist * pitch_rad.sin(), dist * pitch_rad.cos()],
+        target: [0.0f32, 0.0f32, 0.0f32],
+        tan_half_y,
+        draw_shadow: None,
+        key_light: norm3([0.20, 0.55, 0.81]),
+        ambient_base: 0.86,
+        diffuse_gain: 0.18,
+        rim_gain: 0.0,
     };
     rasterize_scene3d_argb(model, &cam)
 }

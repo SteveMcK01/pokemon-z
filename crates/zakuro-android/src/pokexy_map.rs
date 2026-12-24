@@ -46,6 +46,7 @@ pub struct MapTrainer {
     pub dir: u8,
     pub sight: u8,
     pub id: u16,
+    pub model: u16,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1059,6 +1060,7 @@ fn parse_zone_entities(
                 dir: dir_from_npc(face_dir, deg),
                 sight: sight as u8,
                 id,
+                model,
             });
         } else if (7000..=7999).contains(&script) || model == 0x001D {
             items.push(MapPoint::simple(x, y, script, model, "Item"));

@@ -166,6 +166,7 @@ final class PokeZMapView extends View {
     private final Paint routeCorePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint tilePaint = new Paint();
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint pixelArtPaint = new Paint();
     private final Paint orthoPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Path tmpPath = new Path();
     private final Path tmpClipPath = new Path();
@@ -189,6 +190,11 @@ final class PokeZMapView extends View {
     private Bitmap bmpInteriorPropsA;
     private Bitmap bmpInteriorPropsB;
     private final HashMap<Long, Rect> cellCropCache = new HashMap<>();
+
+    private static Bitmap sPlayerHeadBmp;
+    private static final android.util.SparseArray<Bitmap> sNpcHeadCache =
+            new android.util.SparseArray<>();
+    private static final java.util.HashSet<Integer> sNpcHeadMiss = new java.util.HashSet<>();
 
     private static final class Poi {
         final float x, y;
@@ -274,7 +280,67 @@ final class PokeZMapView extends View {
         tilePaint.setFilterBitmap(true);
         tilePaint.setAntiAlias(false);
         tilePaint.setDither(true);
+        pixelArtPaint.setAntiAlias(false);
+        pixelArtPaint.setFilterBitmap(false);
+        pixelArtPaint.setDither(false);
         this.zoom = dp(24);
+    }
+
+    private static Bitmap decodeHeadIconArgb(int modelId) {
+        try {
+            int[] argb = PokeZCompanion.nativeNpcHeadIconArgb(modelId);
+            if (argb != null && argb.length >= 2) {
+                int bw = argb[0];
+                int bh = argb[1];
+                if (bw > 0 && bh > 0 && argb.length >= 2 + bw * bh) {
+                    return Bitmap.createBitmap(argb, 2, bw, bw, bh, Bitmap.Config.ARGB_8888);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void ensurePlayerHeadBitmap() {
+        if (sPlayerHeadBmp == null || sPlayerHeadBmp.isRecycled()) {
+            sPlayerHeadBmp = decodeHeadIconArgb(-1);
+        }
+    }
+
+    private static void warmNpcHeadBitmap(int modelId) {
+        if (modelId <= 0 || modelId >= 0x1000 || sNpcHeadMiss.contains(modelId)) return;
+        Bitmap existing = sNpcHeadCache.get(modelId);
+        if (existing != null && !existing.isRecycled()) return;
+        Bitmap bmp = decodeHeadIconArgb(modelId);
+        if (bmp != null) {
+            sNpcHeadCache.put(modelId, bmp);
+        } else {
+            sNpcHeadMiss.add(modelId);
+        }
+    }
+
+    private static Bitmap getCachedNpcHeadBitmap(int modelId) {
+        if (modelId <= 0 || modelId >= 0x1000) return null;
+        Bitmap bmp = sNpcHeadCache.get(modelId);
+        return (bmp != null && !bmp.isRecycled()) ? bmp : null;
+    }
+
+    private void drawHeadIconToken(Canvas canvas, Bitmap head, float px, float py, float headSize,
+            int backFill, int ringColor, float ringStrokeDp, boolean softHalo) {
+        float r = headSize * 0.56f;
+        if (softHalo) {
+            fillPaint.setColor(0x4438bdf8);
+            canvas.drawCircle(px, py, r + dp(3.0f), fillPaint);
+        }
+        fillPaint.setColor(backFill);
+        canvas.drawCircle(px, py, r + dp(0.8f), fillPaint);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setColor(ringColor);
+        strokePaint.setStrokeWidth(dp(ringStrokeDp));
+        canvas.drawCircle(px, py, r + dp(1.1f), strokePaint);
+        float half = headSize * 0.5f;
+        tmpRect.set(px - half, py - half, px + half, py + half);
+        canvas.drawBitmap(head, null, tmpRect, pixelArtPaint);
     }
 
     private void ensureAtlases() {
@@ -694,6 +760,7 @@ final class PokeZMapView extends View {
                         "Exit:" + kind, w.optString("dest_name", "Exit"), c, 1, 0, bw, bh));
             }
         }
+        ensurePlayerHeadBitmap();
         JSONArray tr = map.optJSONArray("trainers");
         if (tr != null) {
             for (int i = 0; i < tr.length(); i++) {
@@ -701,8 +768,10 @@ final class PokeZMapView extends View {
                 if (t == null) continue;
                 TrainerCone tc = new TrainerCone((float) t.optDouble("x"), (float) t.optDouble("y"),
                         t.optInt("dir"), t.optInt("sight"), t.optInt("id"));
+                int trModel = t.optInt("model", 0);
+                warmNpcHeadBitmap(trModel);
                 trainers.add(tc);
-                pois.add(new Poi(tc.x, tc.y, "Trainer", "Trainer #" + tc.id, 0xffef4444));
+                pois.add(new Poi(tc.x, tc.y, "Trainer", "Trainer #" + tc.id, 0xffef4444, 1, trModel));
             }
         }
         JSONArray its = map.optJSONArray("items");
@@ -723,6 +792,9 @@ final class PokeZMapView extends View {
                 if (npc == null) continue;
                 String kind = npc.optString("kind", "NPC");
                 int model = npc.optInt("model", 0);
+                if ("NPC".equals(kind)) {
+                    warmNpcHeadBitmap(model);
+                }
                 int span = ("Fountain".equals(kind) || "BgBldg".equals(kind))
                         ? Math.max(1, npc.optInt("script", 5))
                         : "CafeTable".equals(kind) ? 3
@@ -1895,7 +1967,7 @@ final class PokeZMapView extends View {
             boolean isProp = isHm || isDecorProp;
             boolean isNpc = !isExit && !isTr && !isItem && !isProp;
             if ((isExit && !showExits) || (isTr && !showTrainers) || (isItem && !showItems)
-                    || (isNpc && (!showNpcs || miniMode))) {
+                    || (isNpc && !showNpcs)) {
                 continue;
             }
             float px = baseLeft + (poi.activeX(orthoMode) - originX + 0.5f) * zoom;
@@ -2216,10 +2288,18 @@ final class PokeZMapView extends View {
                 }
                 continue;
             }
-            if (isTr && bmpIcons != null) {
-                drawAtlasCell(canvas, bmpIcons, 4, 3, 1, 1,
-                        px - pinSize * 0.5f, py - pinSize * 0.85f,
-                        px + pinSize * 0.5f, py + pinSize * 0.15f, 0, spritePaint);
+            if (isTr) {
+                Bitmap trHead = getCachedNpcHeadBitmap(poi.model);
+                if (trHead != null) {
+                    float sz = Math.min(dp(miniMode ? 24 : 36),
+                            Math.max(dp(miniMode ? 16 : 22), zoom * (miniMode ? 1.04f : 1.12f)));
+                    drawHeadIconToken(canvas, trHead, px, py, sz, 0xd80b1324, 0xffef4444,
+                            miniMode ? 1.6f : 2.1f, false);
+                } else if (bmpIcons != null) {
+                    drawAtlasCell(canvas, bmpIcons, 4, 3, 1, 1,
+                            px - pinSize * 0.5f, py - pinSize * 0.85f,
+                            px + pinSize * 0.5f, py + pinSize * 0.15f, 0, spritePaint);
+                }
                 continue;
             }
             if (isItem && bmpIcons != null) {
@@ -2232,6 +2312,16 @@ final class PokeZMapView extends View {
                         px - itemSize * 0.5f, py - itemSize * 0.5f,
                         px + itemSize * 0.5f, py + itemSize * 0.5f, 0, spritePaint);
                 continue;
+            }
+            if (isNpc) {
+                Bitmap npcHead = getCachedNpcHeadBitmap(poi.model);
+                if (npcHead != null) {
+                    float sz = Math.min(dp(miniMode ? 22 : 34),
+                            Math.max(dp(miniMode ? 14.5f : 20), zoom * (miniMode ? 0.94f : 1.04f)));
+                    drawHeadIconToken(canvas, npcHead, px, py, sz, 0xc40f172a, 0xff64748b,
+                            miniMode ? 1.2f : 1.5f, false);
+                    continue;
+                }
             }
 
             // Fallback / generic NPC circle
@@ -2289,31 +2379,35 @@ final class PokeZMapView extends View {
             canvas.drawCircle(wx, wy, retRad, strokePaint);
         }
 
-        // Pass 5: Live Directional Blue Player Arrow (with soft halo)
+        // Pass 5: Front-facing Grayscale Green-Beanie Player Head (no directional arrow)
         if (hasPlayer) {
             float px = baseLeft + (drawX - originX + 0.5f) * zoom;
             float py = baseTop + (drawY - originY + 0.5f) * zoom;
-            float arrowSize = Math.max(dp(miniMode ? 18 : 22), zoom * 1.15f);
-            fillPaint.setColor(0x5538bdf8);
-            canvas.drawCircle(px, py, arrowSize * 0.52f, fillPaint);
-            if (bmpIcons != null) {
-                canvas.save();
-                canvas.rotate(renderRotDeg, px, py);
-                drawAtlasCell(canvas, bmpIcons, 4, 3, 0, 1,
-                        px - arrowSize * 0.5f, py - arrowSize * 0.5f,
-                        px + arrowSize * 0.5f, py + arrowSize * 0.5f, 0, spritePaint);
-                canvas.restore();
+            ensurePlayerHeadBitmap();
+            if (sPlayerHeadBmp != null && !sPlayerHeadBmp.isRecycled()) {
+                float sz = Math.min(dp(miniMode ? 27 : 40),
+                        Math.max(dp(miniMode ? 18 : 24), zoom * (miniMode ? 1.16f : 1.22f)));
+                drawHeadIconToken(canvas, sPlayerHeadBmp, px, py, sz, 0x990b1324, 0xdcf8fafc,
+                        miniMode ? 1.5f : 1.9f, true);
             } else {
-                fillPaint.setColor(0xff2563eb);
-                canvas.drawCircle(px, py, rad * 1.15f, fillPaint);
-                strokePaint.setStyle(Paint.Style.STROKE);
-                strokePaint.setColor(0xffffffff);
-                strokePaint.setStrokeWidth(dp(1.8f));
-                canvas.drawCircle(px, py, rad * 1.15f, strokePaint);
-                double ang = ((180f - renderRotDeg) / 180.0) * Math.PI;
-                fillPaint.setColor(0xfffacc15);
-                canvas.drawCircle(px + (float) Math.sin(ang) * rad * 0.7f,
-                        py + (float) Math.cos(ang) * rad * 0.7f, rad * 0.36f, fillPaint);
+                float arrowSize = Math.max(dp(miniMode ? 18 : 22), zoom * 1.15f);
+                fillPaint.setColor(0x5538bdf8);
+                canvas.drawCircle(px, py, arrowSize * 0.52f, fillPaint);
+                if (bmpIcons != null) {
+                    canvas.save();
+                    canvas.rotate(renderRotDeg, px, py);
+                    drawAtlasCell(canvas, bmpIcons, 4, 3, 0, 1,
+                            px - arrowSize * 0.5f, py - arrowSize * 0.5f,
+                            px + arrowSize * 0.5f, py + arrowSize * 0.5f, 0, spritePaint);
+                    canvas.restore();
+                } else {
+                    fillPaint.setColor(0xff2563eb);
+                    canvas.drawCircle(px, py, rad * 1.15f, fillPaint);
+                    strokePaint.setStyle(Paint.Style.STROKE);
+                    strokePaint.setColor(0xffffffff);
+                    strokePaint.setStrokeWidth(dp(1.8f));
+                    canvas.drawCircle(px, py, rad * 1.15f, strokePaint);
+                }
             }
         }
 

@@ -1251,6 +1251,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     pokexy_fashion::clear();
                     crate::pokexy_sprites::clear();
                     crate::pokexy_model_render::clear();
+                    crate::pokexy_npc_icons::clear();
                     crate::pokexy_cry::clear();
                     active_aspect = None;
                     last_display_key = None;
@@ -1489,6 +1490,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 crate::pokexy_sprites::attach_title(title);
                 crate::pokexy_model_render::attach_title(title);
+                crate::pokexy_npc_icons::attach_title(title);
                 crate::pokexy_cry::attach_title(title);
                 crate::pokexy_sfx::ensure_extracted_from_title(
                     title,

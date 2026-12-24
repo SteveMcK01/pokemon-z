@@ -71,6 +71,7 @@ final class PokeZCompanion {
     static native String nativeZoneMapJson();
     static native void nativeRequestZoneMap(int zoneId);
     static native int[] nativeZoneMapImageArgb(int zoneId, int originX, int originY);
+    static native int[] nativeNpcHeadIconArgb(int modelId);
     static native String nativeLivePcBoxJson();
     static native void nativeRequestPcBox(int boxIndex);
     static native void nativePcSwapParty(int partySlot, int boxIndex, int boxSlot);

@@ -65,6 +65,8 @@ mod pokexy_model_render;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_models;
 #[cfg(any(target_os = "android", test))]
+mod pokexy_npc_icons;
+#[cfg(any(target_os = "android", test))]
 mod pokexy_patches;
 #[cfg(any(target_os = "android", test))]
 mod pokexy_pc;
