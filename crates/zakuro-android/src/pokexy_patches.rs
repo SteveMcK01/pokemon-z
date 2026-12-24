@@ -1010,10 +1010,14 @@ impl PokeZPatcher {
         }
 
         // Fallback if encounter suppression offsets didn't match (e.g. unknown build): sustain Repel.
+        // Only engage after boot/zone load so early title frames never stomp `ENCOUNT_REPEL_STEPS_ADDR`.
         let repel_addr = addr_with_delta(ENCOUNT_REPEL_STEPS_ADDR, live_ram_delta());
+        let in_overworld_ready =
+            self.frame_counter >= 180 && crate::pokexy_live::live_zone_id() >= 0;
         if self.no_encounters.site.is_none()
             && self.dllfield_enc_site.is_none()
             && self.text_enc_site.is_none()
+            && in_overworld_ready
             && system.memory.is_writable(repel_addr, 1)
         {
             if cfg.no_random_encounters && !in_battle && !wild_triggering {

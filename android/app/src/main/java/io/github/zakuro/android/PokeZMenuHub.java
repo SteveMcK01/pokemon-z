@@ -3498,7 +3498,7 @@ final class PokeZMenuHub {
                 actRow.addView(mvBtn, new LinearLayout.LayoutParams(0, -2, 1f));
             }
 
-            TextView dexBtn = txt("VIEW IN DEX", 13f, 0xff0f172a, true);
+            TextView dexBtn = txt("DEX", 13f, 0xff0f172a, true);
             dexBtn.setGravity(Gravity.CENTER);
             dexBtn.setMinimumHeight(dp(42));
             dexBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 9));
@@ -3510,9 +3510,62 @@ final class PokeZMenuHub {
                     renderTab();
                 }
             });
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, -2, 1f);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, -2, 0.72f);
             dlp.setMarginStart(dp(8));
             actRow.addView(dexBtn, dlp);
+
+            if (!isEgg) {
+                final boolean canEdit = livePcBoxObj == null || livePcBoxObj.optBoolean("safe_to_edit", true);
+                final int partyCountNow = party != null ? party.length() : 0;
+                final boolean isPartySel = previewingParty;
+                final int monLevel = selMon.optInt("level");
+                final String targetName = dispName;
+                final int selPartyIdx = pcSelectedPartyIdx;
+                final int selBoxSlot = pcSelectedSlot;
+                final int curBoxIdx = pcBoxIdx;
+                TextView relBtn = txt("RELEASE", 13f, 0xffdc2626, true);
+                relBtn.setGravity(Gravity.CENTER);
+                relBtn.setMinimumHeight(dp(42));
+                relBtn.setBackground(PokeZTheme.lightBevelButton(
+                        activity, 0xfffef2f2, 0xfffee2e2, 0xfffca5a5, 9));
+                relBtn.setOnClickListener(v -> {
+                    if (!canEdit) {
+                        Toast.makeText(activity, "Release is only available in the overworld", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (isPartySel && partyCountNow <= 1) {
+                        Toast.makeText(activity, "Cannot release your last Pokémon", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String subMsg = (isPartySel ? ("Party #" + (selPartyIdx + 1)) : ("Box " + (curBoxIdx + 1) + " #" + (selBoxSlot + 1)))
+                            + " · Lv." + monLevel + " · This cannot be undone";
+                    PokeZTheme.showKalosChoiceDialog(
+                            activity,
+                            "Release " + targetName + "?",
+                            subMsg,
+                            new String[]{"Release " + targetName + " (Permanent)", "Cancel (Keep Pokémon)"},
+                            1,
+                            which -> {
+                                if (which != 0) return;
+                                PokeZSfx.playDecide2();
+                                pcMoveSourceBox = -1;
+                                pcMoveSourceSlot = -1;
+                                pcSwapPartySourceIdx = -1;
+                                pcSelectedPartyIdx = -1;
+                                pcSelectedSlot = -1;
+                                if (isPartySel) {
+                                    PokeZCompanion.nativePcReleasePartySlot(selPartyIdx, curBoxIdx);
+                                    refreshLiveHudLater(140L);
+                                } else {
+                                    PokeZCompanion.nativePcReleaseBoxSlot(curBoxIdx, selBoxSlot);
+                                }
+                                pollPcAsync(0);
+                            });
+                });
+                LinearLayout.LayoutParams rbp = new LinearLayout.LayoutParams(0, -2, 0.85f);
+                rbp.setMarginStart(dp(8));
+                actRow.addView(relBtn, rbp);
+            }
             rightPane.addView(actRow);
         } else {
             LinearLayout emptyPane = new LinearLayout(activity);

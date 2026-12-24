@@ -79,6 +79,8 @@ final class PokeZCompanion {
     static native void nativeRequestPcBox(int boxIndex);
     static native void nativePcSwapParty(int partySlot, int boxIndex, int boxSlot);
     static native void nativePcMoveSlot(int srcBox, int srcSlot, int dstBox, int dstSlot);
+    static native void nativePcReleaseBoxSlot(int boxIndex, int boxSlot);
+    static native void nativePcReleasePartySlot(int partySlot, int activeBox);
     static native void nativePcSort(int scopeBox, int activeBox, int mode);
     static native void nativeUseFieldMove(int moveId);
     static native void nativeRestoreFieldMove();

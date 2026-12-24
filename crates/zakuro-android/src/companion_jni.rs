@@ -418,6 +418,30 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcMove
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcReleaseBoxSlot(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    box_index: jint,
+    box_slot: jint,
+) {
+    if let (Ok(bi), Ok(bs)) = (usize::try_from(box_index), usize::try_from(box_slot)) {
+        pokexy_pc::request_release_box_slot(bi, bs);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcReleasePartySlot(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    party_slot: jint,
+    active_box: jint,
+) {
+    if let (Ok(ps), Ok(ab)) = (usize::try_from(party_slot), usize::try_from(active_box)) {
+        pokexy_pc::request_release_party_slot(ps, ab);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePcSort(
     _: JNIEnv<'_>,
     _: JObject<'_>,

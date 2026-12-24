@@ -2737,6 +2737,64 @@ impl FieldPosTracker {
 }
 
 #[derive(Default)]
+struct RepelPromptState {
+    cycle_armed: bool,
+    dismissed_cycle: bool,
+    prompt_visible: bool,
+    prev_steps: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepelUpdate {
+    None,
+    AutoRenewPreferred,
+}
+
+fn step_repel_prompt_state(
+    st: &mut RepelPromptState,
+    repel_mode: u8,
+    no_random_encounters: bool,
+    in_battle: bool,
+    zone_id: i32,
+    bag_valid: bool,
+    repel_total: u32,
+    repel_item: u16,
+    repel_steps: u8,
+) -> (bool, RepelUpdate) {
+    let has_active_repel = repel_item != 0 && repel_steps > 0 && !no_random_encounters;
+    if zone_id < 0 || no_random_encounters {
+        st.prompt_visible = false;
+        st.cycle_armed = false;
+        st.prev_steps = 0;
+        return (false, RepelUpdate::None);
+    }
+    if has_active_repel {
+        st.cycle_armed = true;
+        if repel_steps > 5 {
+            st.dismissed_cycle = false;
+            st.prompt_visible = false;
+        }
+    }
+    let mut action = RepelUpdate::None;
+    if repel_mode == 0 || in_battle || !bag_valid || repel_total == 0 {
+        st.prompt_visible = false;
+    } else if repel_mode == 2 {
+        st.prompt_visible = false;
+        if st.cycle_armed && st.prev_steps > 1 && repel_steps <= 1 {
+            action = RepelUpdate::AutoRenewPreferred;
+        }
+    } else if repel_mode == 1 && !st.dismissed_cycle && st.cycle_armed {
+        if (repel_item != 0 && (1..=5).contains(&repel_steps))
+            || (st.prev_steps > 0 && repel_steps == 0)
+        {
+            st.prompt_visible = true;
+        }
+    }
+    st.prev_steps = if has_active_repel { repel_steps } else { 0 };
+    (has_active_repel, action)
+}
+
+#[derive(Default)]
 pub struct LiveZoneTracker {
     situation_base: Option<u32>,
     field_pos: FieldPosTracker,
@@ -2749,10 +2807,8 @@ pub struct LiveZoneTracker {
     last_logged_delta: i32,
     last_pose: Option<SituationPose>,
     last_valid_party: Vec<PartyMonSummary>,
-    prev_repel_steps: u8,
     last_repel_item: u16,
-    repel_prompt: bool,
-    dismissed_repel_cycle: bool,
+    repel_state: RepelPromptState,
 }
 
 const ZUKAN_LIVE_OWNED_OFF: usize = 0x0C;
@@ -3032,8 +3088,9 @@ impl LiveZoneTracker {
         if pending_item != 0 {
             if let Some(rem) = apply_repel_from_ram(mem, delta, pending_item) {
                 self.last_repel_item = pending_item;
-                self.repel_prompt = false;
-                self.dismissed_repel_cycle = false;
+                self.repel_state.cycle_armed = true;
+                self.repel_state.prompt_visible = false;
+                self.repel_state.dismissed_cycle = false;
                 toast = Some(format!(
                     "Used {} (×{rem} left)",
                     repel_item_name(pending_item)
@@ -3042,8 +3099,9 @@ impl LiveZoneTracker {
             }
         }
         if dismissed_now {
-            self.repel_prompt = false;
-            self.dismissed_repel_cycle = true;
+            self.repel_state.cycle_armed = false;
+            self.repel_state.prompt_visible = false;
+            self.repel_state.dismissed_cycle = true;
             force_refresh = true;
         }
         if PENDING_GRANT_SKATEBOARD.swap(false, Ordering::AcqRel) {
@@ -3490,58 +3548,62 @@ impl LiveZoneTracker {
         if repel_item != 0 {
             self.last_repel_item = repel_item;
         }
-        if repel_steps > 5 {
-            self.dismissed_repel_cycle = false;
-            self.repel_prompt = false;
-        }
 
         let zone_id = live_zone_id();
         let repel_total: u32 =
             repel_counts[0] as u32 + repel_counts[1] as u32 + repel_counts[2] as u32;
-        if cfg.repel_mode == 0 || in_battle || zone_id < 0 || !bag_valid || repel_total == 0 {
-            self.repel_prompt = false;
-        } else if cfg.repel_mode == 2 {
-            self.repel_prompt = false;
-            if self.prev_repel_steps > 1 && repel_steps <= 1 {
-                let preferred = [
-                    self.last_repel_item,
-                    ITEM_MAX_REPEL,
-                    ITEM_SUPER_REPEL,
-                    ITEM_REPEL,
-                ]
-                .into_iter()
-                .find(|&id| match id {
-                    ITEM_REPEL => repel_counts[0] > 0,
-                    ITEM_SUPER_REPEL => repel_counts[1] > 0,
-                    ITEM_MAX_REPEL => repel_counts[2] > 0,
-                    _ => false,
-                });
-                if let Some(chosen) = preferred {
-                    if let Some(rem) = apply_repel_from_ram(mem, delta, chosen) {
-                        repel_item = chosen;
-                        repel_steps = repel_steps_for_item(chosen).unwrap_or(100);
-                        match chosen {
-                            ITEM_REPEL => repel_counts[0] = rem,
-                            ITEM_SUPER_REPEL => repel_counts[1] = rem,
-                            ITEM_MAX_REPEL => repel_counts[2] = rem,
-                            _ => {}
-                        }
-                        self.last_repel_item = chosen;
-                        toast = Some(format!(
-                            "Auto-renewed {} (×{rem} left)",
-                            repel_item_name(chosen)
-                        ));
+        let (mut has_active_repel, repel_action) = step_repel_prompt_state(
+            &mut self.repel_state,
+            cfg.repel_mode,
+            cfg.no_random_encounters,
+            in_battle,
+            zone_id,
+            bag_valid,
+            repel_total,
+            repel_item,
+            repel_steps,
+        );
+        if repel_action == RepelUpdate::AutoRenewPreferred {
+            let preferred = [
+                self.last_repel_item,
+                ITEM_MAX_REPEL,
+                ITEM_SUPER_REPEL,
+                ITEM_REPEL,
+            ]
+            .into_iter()
+            .find(|&id| match id {
+                ITEM_REPEL => repel_counts[0] > 0,
+                ITEM_SUPER_REPEL => repel_counts[1] > 0,
+                ITEM_MAX_REPEL => repel_counts[2] > 0,
+                _ => false,
+            });
+            if let Some(chosen) = preferred {
+                if let Some(rem) = apply_repel_from_ram(mem, delta, chosen) {
+                    repel_item = chosen;
+                    repel_steps = repel_steps_for_item(chosen).unwrap_or(100);
+                    self.repel_state.prev_steps = repel_steps;
+                    self.repel_state.cycle_armed = true;
+                    has_active_repel = true;
+                    match chosen {
+                        ITEM_REPEL => repel_counts[0] = rem,
+                        ITEM_SUPER_REPEL => repel_counts[1] = rem,
+                        ITEM_MAX_REPEL => repel_counts[2] = rem,
+                        _ => {}
                     }
+                    self.last_repel_item = chosen;
+                    toast = Some(format!(
+                        "Auto-renewed {} (×{rem} left)",
+                        repel_item_name(chosen)
+                    ));
                 }
             }
-        } else if cfg.repel_mode == 1 && !self.dismissed_repel_cycle {
-            if (1..=5).contains(&repel_steps)
-                || (self.prev_repel_steps > 0 && repel_steps == 0)
-            {
-                self.repel_prompt = true;
-            }
         }
-        self.prev_repel_steps = repel_steps;
+        let published_repel_steps = if has_active_repel { repel_steps } else { 0 };
+        let published_repel_item = if has_active_repel {
+            repel_item
+        } else {
+            self.last_repel_item
+        };
         let pose = self.last_pose.unwrap_or(SituationPose {
             zone_id: 0,
             tile_x: 0.0,
@@ -3581,13 +3643,9 @@ impl LiveZoneTracker {
             active_field_borrow,
             level_cap,
             hard_level_cap: cfg.hard_level_cap,
-            repel_steps,
-            repel_item: if repel_item != 0 {
-                repel_item
-            } else {
-                self.last_repel_item
-            },
-            repel_prompt: self.repel_prompt,
+            repel_steps: published_repel_steps,
+            repel_item: published_repel_item,
+            repel_prompt: self.repel_state.prompt_visible,
             repel_counts,
             pokeballs,
             enemy_caught,
@@ -4534,6 +4592,42 @@ mod tests {
             grant_key_item_in_pouch(&mut raw, ITEM_BICYCLE_GREEN, ITEM_BICYCLE_YELLOW),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn repel_prompt_stays_off_until_real_repel_is_active_and_expires() {
+        let mut st = RepelPromptState::default();
+
+        // Stray non-zero steps without a valid Repel item ID (e.g. boot fallback or noise) must never arm or prompt
+        for steps in [250u8, 5, 3, 1, 0] {
+            let (active, act) = step_repel_prompt_state(&mut st, 1, false, false, 53, true, 3, 0, steps);
+            assert!(!active);
+            assert_eq!(act, RepelUpdate::None);
+            assert!(!st.prompt_visible, "spurious prompt when repel_item==0 at steps={steps}");
+        }
+
+        // Genuine Repel countdown with no_random_encounters=true must never prompt
+        let (active, _) = step_repel_prompt_state(&mut st, 1, true, false, 53, true, 3, ITEM_REPEL, 3);
+        assert!(!active);
+        assert!(!st.prompt_visible);
+
+        // Genuine Repel active -> 100 -> 5 -> 0 prompts cleanly and stays until dismissed
+        let (active, _) = step_repel_prompt_state(&mut st, 1, false, false, 53, true, 3, ITEM_REPEL, 100);
+        assert!(active);
+        assert!(!st.prompt_visible);
+        let (active, _) = step_repel_prompt_state(&mut st, 1, false, false, 53, true, 3, ITEM_REPEL, 5);
+        assert!(active);
+        assert!(st.prompt_visible);
+        let (active, _) = step_repel_prompt_state(&mut st, 1, false, false, 53, true, 3, 0, 0);
+        assert!(!active);
+        assert!(st.prompt_visible);
+
+        // Dismiss clears prompt and stays off on subsequent 0 steps
+        st.cycle_armed = false;
+        st.prompt_visible = false;
+        st.dismissed_cycle = true;
+        let (_, _) = step_repel_prompt_state(&mut st, 1, false, false, 53, true, 3, 0, 0);
+        assert!(!st.prompt_visible);
     }
 
     #[test]

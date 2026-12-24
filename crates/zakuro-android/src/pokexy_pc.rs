@@ -42,6 +42,14 @@ enum PcCommand {
         dst_box: usize,
         dst_slot: usize,
     },
+    ReleaseBoxSlot {
+        box_index: usize,
+        box_slot: usize,
+    },
+    ReleasePartySlot {
+        party_slot: usize,
+        active_box: usize,
+    },
     SortBoxes {
         scope_box: Option<usize>,
         active_box: usize,
@@ -132,6 +140,26 @@ pub fn request_move_slot(src_box: usize, src_slot: usize, dst_box: usize, dst_sl
             src_slot,
             dst_box,
             dst_slot,
+        });
+}
+
+pub fn request_release_box_slot(box_index: usize, box_slot: usize) {
+    PENDING_CMDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(PcCommand::ReleaseBoxSlot {
+            box_index,
+            box_slot,
+        });
+}
+
+pub fn request_release_party_slot(party_slot: usize, active_box: usize) {
+    PENDING_CMDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(PcCommand::ReleasePartySlot {
+            party_slot,
+            active_box: active_box.min(BOX_COUNT - 1),
         });
 }
 
@@ -473,6 +501,56 @@ pub fn swap_party_and_box_slot(
     Ok((outgoing.nickname, incoming.nickname))
 }
 
+/// Validates and releases a single occupied `232`-byte PC Box slot, returning its nickname.
+pub fn release_box_slot_buf(box_slot_buf: &mut [u8]) -> Result<String, String> {
+    if box_slot_buf.len() != SIZE_6STORED {
+        return Err("Invalid PC Box slot buffer".to_owned());
+    }
+    if box_slot_is_cleanly_empty(box_slot_buf) {
+        return Err("Selected PC slot is empty".to_owned());
+    }
+    let mon = pokexy_save::parse_live_ram_party_slot(1, box_slot_buf)
+        .ok_or_else(|| "Selected PC slot is invalid or corrupted".to_owned())?;
+    if mon.is_egg {
+        return Err("Eggs cannot be released".to_owned());
+    }
+    let (empty_core, _) = build_empty_live_party_buffers();
+    box_slot_buf.copy_from_slice(&empty_core);
+    Ok(mon.nickname)
+}
+
+/// Validates and releases an active Party slot, compacting remaining members left.
+pub fn release_party_slot_buf(
+    party_slots: &mut [([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]); 6],
+    party_count: &mut usize,
+    party_idx: usize,
+) -> Result<String, String> {
+    if party_idx >= *party_count || *party_count > 6 {
+        return Err("Selected party slot is empty or invalid".to_owned());
+    }
+    let out_mon = parse_party_pair(party_idx, &party_slots[party_idx])
+        .ok_or_else(|| "Selected party slot is empty or invalid".to_owned())?;
+    if out_mon.is_egg {
+        return Err("Eggs cannot be released".to_owned());
+    }
+    if *party_count <= 1 {
+        return Err("Cannot release your last Pokémon".to_owned());
+    }
+    let has_other_conscious = (0..*party_count).any(|i| {
+        i != party_idx
+            && parse_party_pair(i, &party_slots[i]).is_some_and(|m| !m.is_egg && m.hp > 0)
+    });
+    if !has_other_conscious {
+        return Err("Cannot release your last conscious Pokémon".to_owned());
+    }
+    for i in party_idx..(*party_count - 1) {
+        party_slots[i] = party_slots[i + 1];
+    }
+    *party_count -= 1;
+    party_slots[*party_count] = build_empty_live_party_buffers();
+    Ok(out_mon.nickname)
+}
+
 fn read_box_snapshot(
     mem: &mut Memory,
     box_index: usize,
@@ -731,6 +809,87 @@ fn execute_pc_command(
                 *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
             }
             Some(format!("Moved PC slot -> Box {} #{}", dst_box + 1, dst_slot + 1))
+        }
+        PcCommand::ReleaseBoxSlot {
+            box_index,
+            box_slot,
+        } => {
+            if in_battle || zone_id < 0 {
+                return Some("Release is only available in the overworld".to_owned());
+            }
+            if box_index >= BOX_COUNT || box_slot >= BOX_SLOTS {
+                return Some("Invalid PC Box slot".to_owned());
+            }
+            let delta = live_ram_delta();
+            let box_addr = addr_with_delta(PC_BOXES_BASE_V15, delta)
+                .wrapping_add((box_index * BOX_STRIDE + box_slot * SIZE_6STORED) as u32);
+            if !mem.is_readable(box_addr, SIZE_6STORED as u32)
+                || !mem.is_writable(box_addr, SIZE_6STORED as u32)
+            {
+                return Some("PC Box RAM unavailable".to_owned());
+            }
+            let mut box_buf = vec![0u8; SIZE_6STORED];
+            mem.read_bytes(box_addr, &mut box_buf);
+            match release_box_slot_buf(&mut box_buf) {
+                Ok(name) => {
+                    mem.write_bytes(box_addr, &box_buf);
+                    crate::pokexy_live::mark_pc_boxes_dirty();
+                    if let Some(snap) = read_box_snapshot(mem, box_index, in_battle, zone_id) {
+                        *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                    }
+                    Some(format!("Released {name}. Bye-bye, {name}!"))
+                }
+                Err(msg) => Some(msg),
+            }
+        }
+        PcCommand::ReleasePartySlot {
+            party_slot,
+            active_box,
+        } => {
+            if in_battle || zone_id < 0 {
+                return Some("Release is only available in the overworld".to_owned());
+            }
+            if party_slot >= 6 {
+                return Some("Invalid Party slot".to_owned());
+            }
+            let delta = live_ram_delta();
+            let Some(layout) = locate_live_poke_party_in_mem(mem, delta, true) else {
+                return Some("Release unavailable right now (party header not located)".to_owned());
+            };
+            if !mem.is_writable(layout.party_addr.wrapping_add(0x18), 2) {
+                return Some("Party RAM unavailable".to_owned());
+            }
+            let mut slots = [([0u8; SIZE_6STORED], [0u8; LIVE_STATS_LEN]); 6];
+            for (i, sp) in layout.slots.iter().enumerate() {
+                if !mem.is_readable(sp.core_addr, SIZE_6STORED as u32)
+                    || !mem.is_writable(sp.core_addr, SIZE_6STORED as u32)
+                    || !mem.is_readable(sp.calc_addr, LIVE_STATS_LEN as u32)
+                    || !mem.is_writable(sp.calc_addr, LIVE_STATS_LEN as u32)
+                    || !mem.is_writable(sp.acc_addr.wrapping_add(0x0C), 2)
+                {
+                    return Some("Party RAM unavailable".to_owned());
+                }
+                mem.read_bytes(sp.core_addr, &mut slots[i].0);
+                mem.read_bytes(sp.calc_addr, &mut slots[i].1);
+            }
+            let mut count = (layout.member_count as usize).min(6);
+            match release_party_slot_buf(&mut slots, &mut count, party_slot) {
+                Ok(name) => {
+                    for (i, sp) in layout.slots.iter().enumerate() {
+                        mem.write_bytes(sp.core_addr, &slots[i].0);
+                        mem.write_bytes(sp.calc_addr, &slots[i].1);
+                        mem.write_bytes(sp.acc_addr.wrapping_add(0x0C), &[1, 0]);
+                    }
+                    let lead = first_non_egg_party_idx(&slots, count);
+                    mem.write_bytes(layout.party_addr.wrapping_add(0x18), &[count as u8, lead]);
+                    refresh_party_only(mem);
+                    if let Some(snap) = read_box_snapshot(mem, active_box, in_battle, zone_id) {
+                        *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                    }
+                    Some(format!("Released {name}. Bye-bye, {name}!"))
+                }
+                Err(msg) => Some(msg),
+            }
         }
         PcCommand::SortBoxes {
             scope_box,
@@ -1003,5 +1162,68 @@ mod tests {
             ]
         );
         clear();
+    }
+
+    #[test]
+    fn release_box_and_party_slots_enforce_guardrails() {
+        // 1. Box release clears valid mon and rejects empty or Egg slots
+        let mut mon_box = make_encrypted_mon(656, 1_000, false, "Froakie");
+        assert_eq!(release_box_slot_buf(&mut mon_box), Ok("Froakie".to_owned()));
+        assert!(box_slot_is_cleanly_empty(&mon_box));
+        assert!(release_box_slot_buf(&mut mon_box)
+            .unwrap_err()
+            .contains("empty"));
+
+        let mut egg_box = make_encrypted_mon(650, 1_000, true, "Egg");
+        assert!(release_box_slot_buf(&mut egg_box)
+            .unwrap_err()
+            .contains("Eggs"));
+
+        // 2. Party release shifts members left and enforces conscious + last-mon guardrails
+        let make_pair = |sp: u16, egg: bool, nick: &str| {
+            let stored = make_encrypted_mon(sp, 125_000, egg, nick);
+            build_pair_from_stored(&stored, sp).expect("valid party pair")
+        };
+        let empty = build_empty_live_party_buffers();
+        let mut party_slots = [
+            make_pair(656, false, "Froakie"),
+            make_pair(653, false, "Fennekin"),
+            make_pair(650, true, "MysteryEgg"),
+            make_pair(25, false, "Pikachu"),
+            empty,
+            empty,
+        ];
+        let mut cnt = 4usize;
+
+        // Egg cannot be released
+        assert!(release_party_slot_buf(&mut party_slots, &mut cnt, 2)
+            .unwrap_err()
+            .contains("Eggs"));
+        // Releasing Pikachu succeeds cleanly (3 -> compacted)
+        assert_eq!(
+            release_party_slot_buf(&mut party_slots, &mut cnt, 3),
+            Ok("Pikachu".to_owned())
+        );
+        assert_eq!(cnt, 3);
+        assert_eq!(
+            parse_party_pair(0, &party_slots[0]).unwrap().species,
+            656
+        );
+        // Releasing Fennekin succeeds (compacted: Froakie + MysteryEgg)
+        assert_eq!(
+            release_party_slot_buf(&mut party_slots, &mut cnt, 1),
+            Ok("Fennekin".to_owned())
+        );
+        assert_eq!(cnt, 2);
+        // Now party has conscious Froakie + Egg: cannot release Froakie (last conscious mon)
+        assert!(release_party_slot_buf(&mut party_slots, &mut cnt, 0)
+            .unwrap_err()
+            .contains("last conscious"));
+        // With a single healthy mon, cannot release last Pokémon
+        party_slots[1] = empty;
+        cnt = 1;
+        assert!(release_party_slot_buf(&mut party_slots, &mut cnt, 0)
+            .unwrap_err()
+            .contains("last Pokémon"));
     }
 }
