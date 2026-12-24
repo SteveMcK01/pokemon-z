@@ -45,6 +45,7 @@ pub struct ShaderUnit {
     pub program: Box<[u32; PROGRAM_SIZE]>,
     pub descriptors: Box<[u32; DESCRIPTOR_SIZE]>,
     pub float_uniforms: Box<[Vec4; FLOAT_UNIFORMS]>,
+    pub float_uniforms_written: u128,
     pub int_uniforms: [[u8; 4]; 4],
     pub bool_uniforms: u16,
     pub entry_point: u32,
@@ -100,6 +101,7 @@ impl ShaderUnit {
             program: Box::new([0; PROGRAM_SIZE]),
             descriptors: Box::new([0; DESCRIPTOR_SIZE]),
             float_uniforms: Box::new([ZERO; FLOAT_UNIFORMS]),
+            float_uniforms_written: 0,
             int_uniforms: [[0; 4]; 4],
             bool_uniforms: 0,
             entry_point: 0,
@@ -142,6 +144,7 @@ impl ShaderUnit {
         self.program.copy_from_slice(&state.program);
         self.descriptors.copy_from_slice(&state.descriptors);
         self.float_uniforms.copy_from_slice(&state.float_uniforms);
+        self.float_uniforms_written = 0;
         self.int_uniforms = state.int_uniforms;
         self.bool_uniforms = state.bool_uniforms;
         self.entry_point = state.entry_point;
@@ -203,6 +206,7 @@ impl ShaderUnit {
             program: self.program.clone(),
             descriptors: self.descriptors.clone(),
             float_uniforms: self.float_uniforms.clone(),
+            float_uniforms_written: 0,
             int_uniforms: self.int_uniforms,
             bool_uniforms: self.bool_uniforms,
             entry_point: self.entry_point,
@@ -357,6 +361,7 @@ impl ShaderUnit {
         }
         if self.float_uniform_index < FLOAT_UNIFORMS {
             self.float_uniforms[self.float_uniform_index] = value;
+            self.float_uniforms_written |= 1u128 << self.float_uniform_index;
         }
         self.float_uniform_index += 1;
     }

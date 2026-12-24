@@ -100,6 +100,7 @@ pub(crate) struct CapturedCamera {
     pub(crate) score: f32,
     pub(crate) hits: u32,
     pub(crate) mode: u8,
+    pub(crate) fresh: bool,
     pub(crate) proj_slot: usize,
     pub(crate) view_slot: usize,
 }
@@ -107,6 +108,9 @@ pub(crate) struct CapturedCamera {
 pub(crate) struct Scene3DState {
     pub(crate) hint: Scene3DCameraHint,
     pub(crate) prev_player_world_pos: Option<[f32; 3]>,
+    pub(crate) player_moved_this_frame: bool,
+    pub(crate) prev_locked_view: Option<(usize, usize, [[f32; 4]; 4])>,
+    pub(crate) stale_frozen_slots: Option<(usize, usize)>,
     pub(crate) instances: Vec<Scene3DInstance>,
     pub(crate) last_slots: Option<(usize, usize, u8)>,
     pub(crate) clusters: Vec<CapturedCamera>,
@@ -155,6 +159,9 @@ impl Default for Scene3DState {
         Self {
             hint: Scene3DCameraHint::default(),
             prev_player_world_pos: None,
+            player_moved_this_frame: false,
+            prev_locked_view: None,
+            stale_frozen_slots: None,
             instances: Vec::new(),
             last_slots: None,
             clusters: Vec::with_capacity(24),
@@ -182,13 +189,14 @@ impl Scene3DState {
         hint: Scene3DCameraHint,
         instances: Vec<Scene3DInstance>,
     ) {
-        let teleported = hint.enabled
-            && self.prev_player_world_pos.is_some_and(|prev| {
-                ((hint.player_world_pos[0] - prev[0]).powi(2)
-                    + (hint.player_world_pos[2] - prev[2]).powi(2))
-                .sqrt()
-                    > 120.0
-            });
+        let move_dist = self.prev_player_world_pos.map(|prev| {
+            ((hint.player_world_pos[0] - prev[0]).powi(2)
+                + (hint.player_world_pos[2] - prev[2]).powi(2))
+            .sqrt()
+        });
+        let teleported = hint.enabled && move_dist.is_some_and(|d| d > 120.0);
+        self.player_moved_this_frame =
+            hint.enabled && move_dist.is_some_and(|d| (2.0..=120.0).contains(&d));
         self.prev_player_world_pos = if hint.enabled {
             Some(hint.player_world_pos)
         } else {
@@ -203,6 +211,9 @@ impl Scene3DState {
             self.last_slots = None;
             self.captured = None;
             self.clusters.clear();
+            self.player_moved_this_frame = false;
+            self.prev_locked_view = None;
+            self.stale_frozen_slots = None;
         } else {
             for (_, age) in &mut self.injected_targets {
                 *age = age.saturating_add(1);
@@ -314,6 +325,17 @@ impl Scene3DState {
         let same_view = |a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]| -> bool {
             (0..3).all(|r| (0..4).all(|c| (a[r][c] - b[r][c]).abs() <= 1e-2))
         };
+        let rank_key = |c: &CapturedCamera| {
+            let not_frozen = self.stale_frozen_slots != Some((c.proj_slot, c.view_slot));
+            let centered = c.mode == 1 && c.score <= 0.08;
+            (std::cmp::Reverse(c.mode), not_frozen, c.fresh, centered)
+        };
+        let cmp_cluster = |a: &CapturedCamera, b: &CapturedCamera| {
+            rank_key(a)
+                .cmp(&rank_key(b))
+                .then_with(|| a.hits.cmp(&b.hits))
+                .then_with(|| b.score.total_cmp(&a.score))
+        };
         if let Some(existing) = self.clusters.iter_mut().find(|c| {
             c.proj_slot == cap.proj_slot
                 && c.view_slot == cap.view_slot
@@ -327,38 +349,34 @@ impl Scene3DState {
                 && same_view(&c.view, &cap.view)
         }) {
             existing.hits = existing.hits.saturating_add(1);
+            let fresh = existing.fresh || cap.fresh;
             if cap.score < existing.score {
                 let hits = existing.hits;
-                *existing = CapturedCamera { hits, ..cap };
+                *existing = CapturedCamera { hits, fresh, ..cap };
+            } else {
+                existing.fresh = fresh;
             }
         } else if self.clusters.len() < 24 {
             self.clusters.push(CapturedCamera { hits: 1, ..cap });
-        } else if let Some((idx, worst)) = self.clusters.iter().enumerate().min_by(|(_, a), (_, b)| {
-            b.mode
-                .cmp(&a.mode)
-                .then_with(|| a.hits.cmp(&b.hits))
-                .then_with(|| b.score.total_cmp(&a.score))
-        }) {
-            if cap.mode < worst.mode
-                || (cap.mode == worst.mode && worst.hits <= 1 && cap.score < worst.score)
+        } else if let Some((idx, worst)) = self
+            .clusters
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| cmp_cluster(a, b))
+        {
+            if cmp_cluster(&cap, worst).is_gt()
+                && (cap.mode < worst.mode || (cap.fresh && !worst.fresh) || worst.hits <= 1)
             {
                 self.clusters[idx] = CapturedCamera { hits: 1, ..cap };
             }
         }
-        // Pick the shared uninjected world-space ViewMtx cluster (mode 1 > mode 2 > mode 3,
-        // tie-break by most draw calls then best score)
-        let cmp_cluster = |a: &&CapturedCamera, b: &&CapturedCamera| {
-            b.mode
-                .cmp(&a.mode)
-                .then_with(|| a.hits.cmp(&b.hits))
-                .then_with(|| b.score.total_cmp(&a.score))
-        };
+        // Pick the shared uninjected live world-space ViewMtx cluster
         self.captured = self
             .clusters
             .iter()
             .filter(|c| !self.was_target_injected(c.target.registers_target_addr))
-            .max_by(cmp_cluster)
-            .or_else(|| self.clusters.iter().max_by(cmp_cluster))
+            .max_by(|a, b| cmp_cluster(a, b))
+            .or_else(|| self.clusters.iter().max_by(|a, b| cmp_cluster(a, b)))
             .copied();
         if let Some(c) = self.captured {
             if !self.was_target_injected(c.target.registers_target_addr) {
@@ -367,7 +385,7 @@ impl Scene3DState {
                         .registers_target_addr
                         .abs_diff(c.target.registers_target_addr)
                         <= 0x1000
-                        && p.mode < c.mode
+                        && rank_key(p) > rank_key(&c)
                 });
                 if !keep_better_pending {
                     self.pending_camera = Some(c);
@@ -391,11 +409,16 @@ impl Scene3DState {
             } else {
                 drawn
             };
-            self.last_slots = if cap.mode == 1 {
-                Some((cap.proj_slot, cap.view_slot, cap.mode))
-            } else {
-                None
-            };
+            if cap.mode == 1 {
+                self.prev_locked_view = Some((cap.proj_slot, cap.view_slot, cap.view));
+            }
+            self.last_slots =
+                if cap.mode == 1 && self.stale_frozen_slots != Some((cap.proj_slot, cap.view_slot))
+                {
+                    Some((cap.proj_slot, cap.view_slot, cap.mode))
+                } else {
+                    None
+                };
             self.stats = Scene3DCameraStats {
                 locked: true,
                 draws_scanned: self.draws_scanned,
@@ -426,6 +449,7 @@ impl Scene3DState {
     pub(crate) fn observe_draw(
         &mut self,
         uniforms: &[[f32; 4]],
+        written_mask: u128,
         target: CapturedTarget,
     ) {
         if !self.hint.enabled || self.instances.is_empty() {
@@ -441,6 +465,9 @@ impl Scene3DState {
         self.draws_scanned += 1;
         let locked_m1 = self.captured.is_some_and(|c| {
             c.mode == 1
+                && c.fresh
+                && c.score <= 0.08
+                && self.stale_frozen_slots != Some((c.proj_slot, c.view_slot))
                 && c.hits >= 6
                 && !self.was_target_injected(c.target.registers_target_addr)
         });
@@ -448,14 +475,33 @@ impl Scene3DState {
             return;
         }
 
-        // Fast path: check cached world-space (proj_slot, view_slot, mode=1) first
+        let view_is_fresh = |vs: usize| -> bool {
+            vs < 94 && (written_mask & (0b111u128 << vs)) == (0b111u128 << vs)
+        };
+
+        // Fast path: check cached live world-space (proj_slot, view_slot, mode=1) first
         if let Some((ps, vs, mode)) = self.last_slots {
             if mode == 1 {
-                if let Some(cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
-                    .filter(|c| c.mode == 1)
+                if let Some(mut cap) =
+                    eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
+                        .filter(|c| c.mode == 1)
                 {
-                    self.record_capture(cap);
-                    return;
+                    cap.fresh = view_is_fresh(vs);
+                    let frozen = self.player_moved_this_frame
+                        && self.prev_locked_view.is_some_and(|(lps, lvs, lv)| {
+                            lps == ps && lvs == vs && same_view_translation(&lv, &cap.view)
+                        });
+                    if frozen {
+                        self.stale_frozen_slots = Some((ps, vs));
+                    } else {
+                        if self.stale_frozen_slots == Some((ps, vs)) {
+                            self.stale_frozen_slots = None;
+                        }
+                        self.record_capture(cap);
+                        if cap.fresh && cap.score <= 0.08 {
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -485,12 +531,21 @@ impl Scene3DState {
                     continue;
                 }
                 views_found += 1;
+                let fresh = view_is_fresh(vs);
                 for &(ps, rot90) in proj_candidates[..proj_len].iter().flatten() {
                     if vs >= ps && vs < ps + 4 {
                         continue;
                     }
                     if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
                         cap.target.rotated_90 = rot90;
+                        cap.fresh = fresh;
+                        if self.stale_frozen_slots == Some((ps, vs))
+                            && self.prev_locked_view.is_some_and(|(lps, lvs, lv)| {
+                                lps == ps && lvs == vs && !same_view_translation(&lv, &cap.view)
+                            })
+                        {
+                            self.stale_frozen_slots = None;
+                        }
                         self.record_capture(cap);
                     }
                 }
@@ -501,7 +556,8 @@ impl Scene3DState {
         // Fallback: scan for combined 4x4 ViewProj matrices when separate Proj + View weren't present
         if self.captured.is_none() && proj_len == 0 {
             for ps in 0..=max_slot {
-                if let Some(cap) = eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target) {
+                if let Some(mut cap) = eval_combined_vp(uniforms, ps, self.hint.player_world_pos, target) {
+                    cap.fresh = ps < 93 && (written_mask & (0b1111u128 << ps)) == (0b1111u128 << ps);
                     self.record_capture(cap);
                 }
             }
@@ -544,6 +600,10 @@ pub fn classify_projection(m: &[[f32; 4]]) -> Option<bool> {
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn same_view_translation(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
+    (0..3).all(|r| (a[r][3] - b[r][3]).abs() < 0.05)
 }
 
 pub fn is_orthonormal_view(rows: &[[f32; 4]]) -> bool {
@@ -664,6 +724,7 @@ fn eval_slot_pair(
                 score,
                 hits: 1,
                 mode,
+                fresh: false,
                 proj_slot: ps,
                 view_slot: vs,
             });
@@ -724,6 +785,7 @@ fn eval_combined_vp(
                 score,
                 hits: 1,
                 mode: 3,
+                fresh: false,
                 proj_slot: ps,
                 view_slot: ps,
             });
@@ -820,7 +882,7 @@ mod tests {
             upside_down: true,
             rotated_90: true,
         };
-        st.observe_draw(&uniforms, target);
+        st.observe_draw(&uniforms, u128::MAX, target);
         let cap = st.captured.expect("should capture player-centered camera");
         assert_eq!(cap.proj_slot, 20);
         assert_eq!(cap.view_slot, 10);
@@ -840,7 +902,7 @@ mod tests {
         chunk_u[12] = [0.0, -0.6, 0.8, -214.8]; // 0.8*81 - 214.8 = -150
         st.hint.player_world_pos = [8307.0, 0.0, 8721.0];
         st.begin_list();
-        st.observe_draw(&chunk_u, target);
+        st.observe_draw(&chunk_u, u128::MAX, target);
         let ccap = st.captured.expect("should capture chunk-local telephoto camera");
         assert_eq!(ccap.mode, 2);
         assert_eq!(ccap.world_offset, [7920.0, 0.0, 8640.0]);
@@ -903,9 +965,9 @@ mod tests {
             upside_down: true,
             rotated_90: true,
         };
-        st.observe_draw(&prop_u, target);
+        st.observe_draw(&prop_u, u128::MAX, target);
         for _ in 0..5 {
-            st.observe_draw(&world_u, target);
+            st.observe_draw(&world_u, u128::MAX, target);
         }
         let cap = st.captured.expect("majority world View wins");
         assert_eq!(cap.hits, 5);
@@ -990,7 +1052,7 @@ mod tests {
             upside_down: true,
             rotated_90: false,
         };
-        st.observe_draw(&uniforms, target);
+        st.observe_draw(&uniforms, u128::MAX, target);
         assert!(st.captured.is_none(), "mirror view matrix must be rejected");
 
         // Now restore right-handed View matrix, but supply an UNROTATED standard projection into 240x400 portrait target
@@ -998,7 +1060,7 @@ mod tests {
         uniforms[21] = [0.0, 2.4, 0.0, 0.0];
         uniforms[12] = [0.0, -0.6, 0.8, -342.0];
         st.begin_list();
-        st.observe_draw(&uniforms, target);
+        st.observe_draw(&uniforms, u128::MAX, target);
         assert!(st.captured.is_none(), "non-rotated proj on portrait buffer must be rejected");
     }
 
@@ -1056,7 +1118,7 @@ mod tests {
             upside_down: true,
             rotated_90: true,
         };
-        st.observe_draw(&uniforms, mirror_rtt);
+        st.observe_draw(&uniforms, u128::MAX, mirror_rtt);
         assert!(st.captured.is_none(), "256x256 mirror RTT viewport must not capture camera");
 
         // Offscreen 3D post-process target (512x512 POT buffer with 240x400 top-screen viewport) -> accepted!
@@ -1066,7 +1128,7 @@ mod tests {
             viewport: (0.0, 0.0, 240.0, 400.0),
             ..mirror_rtt
         };
-        st.observe_draw(&uniforms, postproc_3d_target);
+        st.observe_draw(&uniforms, u128::MAX, postproc_3d_target);
         assert!(st.captured.is_some(), "offscreen 3D buffer with 240x400 viewport must capture camera");
     }
 
@@ -1152,6 +1214,7 @@ mod tests {
             score: 0.0,
             hits: 1,
             mode: 1,
+            fresh: true,
             proj_slot: 0,
             view_slot: 4,
         });
@@ -1226,8 +1289,8 @@ mod tests {
         };
 
         // 2 pre-pass draws to target_pre (even if > 48 prior draws don't block main target)
-        st.observe_draw(&uniforms, target_pre);
-        st.observe_draw(&uniforms, target_pre);
+        st.observe_draw(&uniforms, u128::MAX, target_pre);
+        st.observe_draw(&uniforms, u128::MAX, target_pre);
         assert!(st.pending_matches_target(target_pre.registers_target_addr));
 
         // Simulate flushing pre-pass on target switch and switching to target_main
@@ -1237,7 +1300,7 @@ mod tests {
 
         // Main scene draws to target_main with exact same camera matrices -> must form separate
         // cluster and arm pending_camera for target_main instead of merging into target_pre!
-        st.observe_draw(&uniforms, target_main);
+        st.observe_draw(&uniforms, u128::MAX, target_main);
         assert_eq!(st.clusters.len(), 2);
         assert!(st.pending_matches_target(target_main.registers_target_addr));
         assert_eq!(
@@ -1300,6 +1363,7 @@ mod tests {
             score: 0.0,
             hits: 1,
             mode: 1,
+            fresh: true,
             proj_slot: 20,
             view_slot: 10,
         });
@@ -1399,10 +1463,10 @@ mod tests {
         for k in 0..60 {
             let mut u = u_m2_only.clone();
             u[1][3] = -360.0 + ((k % 12) as f32) * 0.25;
-            st.observe_draw(&u, target);
+            st.observe_draw(&u, u128::MAX, target);
         }
         assert_eq!(st.captured.expect("m2 fallback before m1").mode, 2);
-        st.observe_draw(&u_both, target);
+        st.observe_draw(&u_both, u128::MAX, target);
         let cap = st.captured.expect("m1 V:c90 must win over m2");
         assert_eq!(cap.mode, 1);
         assert_eq!(cap.proj_slot, 86);
@@ -1414,7 +1478,7 @@ mod tests {
         st.on_buffer_presented(target.registers_target_addr, true);
         st.last_slots = None;
         st.begin_list();
-        st.observe_draw(&u_m2_only, target);
+        st.observe_draw(&u_m2_only, u128::MAX, target);
         assert_eq!(st.captured.expect("m2 only").mode, 2);
         st.end_list(0);
         assert!(st.last_slots.is_none(), "mode 2 must NEVER be cached in last_slots");
@@ -1422,11 +1486,11 @@ mod tests {
         // 3) Multi-list protection: List 1 locks m1 P:c86 V:c90 into pending_camera for `target`;
         //    List 2 has only m2 P:c86 V:c1 for `target` -> must NOT overwrite pending_camera with m2!
         st.begin_list();
-        st.observe_draw(&u_both, target);
+        st.observe_draw(&u_both, u128::MAX, target);
         assert_eq!(st.pending_camera.expect("m1 armed").mode, 1);
         st.end_list(0);
         st.begin_list();
-        st.observe_draw(&u_m2_only, target);
+        st.observe_draw(&u_m2_only, u128::MAX, target);
         let p_after = st.pending_camera.expect("pending remains armed");
         assert_eq!(p_after.mode, 1, "m2 list must not downgrade m1 pending_camera");
         assert_eq!(p_after.view_slot, 90);
@@ -1437,9 +1501,148 @@ mod tests {
         st.pending_camera = None;
         st.last_slots = Some((86, 1, 1));
         st.begin_list();
-        st.observe_draw(&u_both, target);
+        st.observe_draw(&u_both, u128::MAX, target);
         let cap4 = st.captured.expect("fast path degradation triggers full scan");
         assert_eq!(cap4.mode, 1);
         assert_eq!(cap4.view_slot, 90);
+    }
+
+    #[test]
+    fn rejects_stale_or_frozen_startup_view_slot_in_favor_of_live_v90() {
+        let target = CapturedTarget {
+            registers_target_addr: 0x0010_0000,
+            registers_depth_addr: 0x0020_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        let p0 = [8811.0f32, 74.0, 10971.0];
+        let p1 = [8829.0f32, 74.0, 10953.0]; // 1 tile SE
+        let p2 = [8865.0f32, 74.0, 10935.0]; // 3 tiles E / 2 tiles N -> ndc_r2 ~ 0.175 > 0.08 relative to View(p0)
+
+        let dummy_model = Arc::new(Scene3DModel {
+            submeshes: Vec::new(),
+            min_y: 0.0,
+            height: 16.0,
+            max_radius: 8.0,
+        });
+        let inst = Scene3DInstance {
+            model: dummy_model,
+            world_pos: p0,
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+
+        let make_bank = |view_c4_pos: [f32; 3], view_c90_pos: [f32; 3]| {
+            let mut u = vec![[0.0f32; 4]; 96];
+            u[86] = [0.0, 2.4, 0.0, 0.0];
+            u[87] = [-1.44, 0.0, 0.0, 0.0];
+            u[88] = [0.0, 0.0, 1.005, 2.0];
+            u[89] = [0.0, 0.0, -1.0, 0.0];
+            // V:c4 (frozen/stale slot)
+            u[4] = [1.0, 0.0, 0.0, -view_c4_pos[0]];
+            u[5] = [0.0, 1.0, 0.0, -view_c4_pos[1]];
+            u[6] = [0.0, 0.0, 1.0, -view_c4_pos[2] - 150.0];
+            // V:c90 (live camera slot)
+            u[90] = [1.0, 0.0, 0.0, -view_c90_pos[0]];
+            u[91] = [0.0, 1.0, 0.0, -view_c90_pos[1]];
+            u[92] = [0.0, 0.0, 1.0, -view_c90_pos[2] - 150.0];
+            u
+        };
+
+        // Case A: Leftover untouched V:c4 holds View(p0) while only V:c90 was written this frame
+        let mut st = Scene3DState::default();
+        let u_a = make_bank(p0, p0);
+        let mask_v90_only = 0b111u128 << 90;
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p0,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st.begin_list();
+        for _ in 0..8 {
+            st.observe_draw(&u_a, mask_v90_only, target);
+        }
+        let cap_a = st.captured.expect("fresh V:c90 must win on frame 0");
+        assert_eq!(cap_a.view_slot, 90);
+        assert!(cap_a.fresh);
+        st.end_list(1);
+
+        // Case B: Suppose V:c4 was locked at p0 with full write mask; when player steps to p1,
+        // V:c4 stays frozen at View(p0) while V:c90 updates to View(p1). Observe_draw must break
+        // out of fast path and switch to live V:c90 immediately!
+        let mut st_b = Scene3DState::default();
+        let u_b0 = make_bank(p0, p0);
+        st_b.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p0,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_b.last_slots = Some((86, 4, 1));
+        st_b.begin_list();
+        st_b.observe_draw(&u_b0, u128::MAX, target);
+        assert_eq!(st_b.captured.expect("initial V:c4").view_slot, 4);
+        st_b.end_list(1);
+
+        let u_b1 = make_bank(p0, p1);
+        st_b.on_buffer_presented(target.registers_target_addr, true);
+        st_b.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p1,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_b.begin_list();
+        st_b.observe_draw(&u_b1, u128::MAX, target);
+        assert_eq!(st_b.stale_frozen_slots, Some((86, 4)));
+        let cap_b = st_b.captured.expect("live moving V:c90 replaces frozen V:c4");
+        assert_eq!(cap_b.view_slot, 90);
+        st_b.end_list(1);
+        assert_eq!(st_b.last_slots, Some((86, 90, 1)));
+
+        // Case C: Off-center drifted V:c4 (ndc_r2 > 0.08 at p2 relative to View(p0)) loses to
+        // centered V:c90 (ndc_r2 == 0) even if V:c4 has more hits and no last_slots history.
+        let mut st_c = Scene3DState::default();
+        let mut u_c_only_c4 = make_bank(p0, p0);
+        u_c_only_c4[90..93].fill([0.0; 4]);
+        let u_c_both = make_bank(p0, p2);
+        st_c.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p2,
+                enabled: true,
+            },
+            vec![inst],
+        );
+        st_c.begin_list();
+        for _ in 0..40 {
+            st_c.observe_draw(&u_c_only_c4, u128::MAX, target);
+        }
+        for _ in 0..5 {
+            st_c.observe_draw(&u_c_both, u128::MAX, target);
+        }
+        let cap_c = st_c.captured.expect("centered V:c90 beats off-center V:c4");
+        assert_eq!(cap_c.view_slot, 90);
     }
 }

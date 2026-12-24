@@ -7736,6 +7736,7 @@ mod tests {
             score: 0.0,
             hits: 1,
             mode: 1,
+            fresh: true,
             proj_slot: 0,
             view_slot: 0,
         };

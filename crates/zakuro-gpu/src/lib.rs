@@ -281,6 +281,7 @@ impl Gpu {
         hint: scene3d::Scene3DCameraHint,
         instances: Vec<scene3d::Scene3DInstance>,
     ) {
+        self.vertex_shader.float_uniforms_written = 0;
         self.scene3d.on_frame_begin(hint, instances);
     }
 
@@ -1277,7 +1278,11 @@ impl Gpu {
                         }
                     }
                 }
-                self.scene3d.observe_draw(&self.vertex_shader.float_uniforms[..], target);
+                self.scene3d.observe_draw(
+                    &self.vertex_shader.float_uniforms[..],
+                    self.vertex_shader.float_uniforms_written,
+                    target,
+                );
             } else if self.internal[REG_COLOR_BUFFER_WRITE] != 0 && self.scene3d.pending_camera.is_some() {
                 let color_addr = raster::current_color_target(&self.internal, memory);
                 if self.scene3d.pending_matches_target(color_addr) {
@@ -2688,13 +2693,13 @@ mod tests {
 
         // List 1 (terrain): captures camera into pending_camera, does not inject prematurely
         gpu.scene3d.begin_list();
-        gpu.scene3d.observe_draw(&uniforms, target_a);
+        gpu.scene3d.observe_draw(&uniforms, u128::MAX, target_a);
         assert!(gpu.scene3d.pending_matches_target(0x0010_0000));
         assert!(!gpu.scene3d.was_target_injected(0x0010_0000));
         gpu.process_command_list(&mut memory, &mut renderer, 0x0, (list.len() * 4) as u32);
         // Simulate second list (ground decals) to same target: pending_camera stays armed until transfer!
         gpu.scene3d.begin_list();
-        gpu.scene3d.observe_draw(&uniforms, target_a);
+        gpu.scene3d.observe_draw(&uniforms, u128::MAX, target_a);
         assert!(gpu.scene3d.pending_matches_target(0x0010_0000));
         assert!(!gpu.scene3d.was_target_injected(0x0010_0000));
 
@@ -2774,7 +2779,7 @@ mod tests {
             rotated_90: true,
         };
         gpu.scene3d.begin_list();
-        gpu.scene3d.observe_draw(&uniforms, target_main);
+        gpu.scene3d.observe_draw(&uniforms, u128::MAX, target_main);
         assert!(gpu.scene3d.pending_matches_target(0x0010_0000));
 
         // Auxiliary tiled copy (flags bit 5 = keep layout, input_linear=0 -> output_tiled=true)
@@ -2878,7 +2883,7 @@ mod tests {
             rotated_90: true,
         };
         gpu.scene3d.begin_list();
-        gpu.scene3d.observe_draw(&uniforms, target_main);
+        gpu.scene3d.observe_draw(&uniforms, u128::MAX, target_main);
         assert!(gpu.scene3d.pending_matches_target(0x0010_0000));
 
         // Issue a draw onto a DIFFERENT color buffer (0x0030_0000) that samples target_main
