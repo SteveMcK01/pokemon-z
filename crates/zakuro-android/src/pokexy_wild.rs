@@ -62,10 +62,40 @@ pub struct LiveWildPose {
     pub is_shiny: bool,
 }
 
+#[cfg(not(test))]
 static LIVE_WILDS: RwLock<(i32, Vec<LiveWildPose>)> = RwLock::new((-1, Vec::new()));
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE_WILDS: std::cell::RefCell<(i32, Vec<LiveWildPose>)> =
+        const { std::cell::RefCell::new((-1, Vec::new())) };
+}
+
+fn set_live_wilds(zone: i32, poses: Vec<LiveWildPose>) {
+    #[cfg(not(test))]
+    {
+        *LIVE_WILDS.write().unwrap_or_else(|e| e.into_inner()) = (zone, poses);
+    }
+    #[cfg(test)]
+    {
+        TEST_LIVE_WILDS.with(|cell| *cell.borrow_mut() = (zone, poses));
+    }
+}
+
+fn with_live_wilds<R>(f: impl FnOnce(&(i32, Vec<LiveWildPose>)) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        let guard = LIVE_WILDS.read().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+    #[cfg(test)]
+    {
+        TEST_LIVE_WILDS.with(|cell| f(&cell.borrow()))
+    }
+}
+
 pub fn clear_live_wilds() {
-    *LIVE_WILDS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+    set_live_wilds(-1, Vec::new());
 }
 
 /// Packs up to `out.len() / 5` live wild Pokémon for `expected_zone_id` into `out` as 5 floats each:
@@ -75,20 +105,21 @@ pub fn live_wild_poses_fast(expected_zone_id: i32, out: &mut [f32]) -> usize {
     if expected_zone_id < 0 || max_wilds == 0 {
         return 0;
     }
-    let guard = LIVE_WILDS.read().unwrap_or_else(|e| e.into_inner());
-    if guard.0 != expected_zone_id {
-        return 0;
-    }
-    let count = guard.1.len().min(max_wilds);
-    for (i, w) in guard.1.iter().take(count).enumerate() {
-        let base = i * 5;
-        out[base] = w.id as f32;
-        out[base + 1] = w.species as f32;
-        out[base + 2] = w.tile_x;
-        out[base + 3] = w.tile_y;
-        out[base + 4] = if w.is_shiny { 1.0 } else { 0.0 };
-    }
-    count
+    with_live_wilds(|guard| {
+        if guard.0 != expected_zone_id {
+            return 0;
+        }
+        let count = guard.1.len().min(max_wilds);
+        for (i, w) in guard.1.iter().take(count).enumerate() {
+            let base = i * 5;
+            out[base] = w.id as f32;
+            out[base + 1] = w.species as f32;
+            out[base + 2] = w.tile_x;
+            out[base + 3] = w.tile_y;
+            out[base + 4] = if w.is_shiny { 1.0 } else { 0.0 };
+        }
+        count
+    })
 }
 
 pub fn status_summary() -> String {
@@ -841,7 +872,7 @@ impl WildOverworldController {
                 is_shiny: w.is_shiny,
             })
             .collect();
-        *LIVE_WILDS.write().unwrap_or_else(|e| e.into_inner()) = (self.active_zone, poses);
+        set_live_wilds(self.active_zone, poses);
     }
 
     pub fn has_pending_kusa_op(&self) -> bool {
