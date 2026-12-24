@@ -37,6 +37,11 @@ static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
 static LIVE_NPCS: RwLock<(i32, Vec<LiveFieldNpc>)> = RwLock::new((-1, Vec::new()));
 static LIVE_POKE_PARTY_ADDR: AtomicU32 = AtomicU32::new(0);
 
+pub const EVENT_FLAGS_LEN: usize = 416;
+pub const TRAINER_DEFEATED_FLAG_BASE: u16 = 1740;
+pub const MAX_TRAINER_FLAG_ID: u16 = 613;
+static LIVE_EVENT_FLAGS: RwLock<Option<[u8; EVENT_FLAGS_LEN]>> = RwLock::new(None);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveFieldNpc {
     pub entity_id: u16,
@@ -1086,6 +1091,7 @@ pub fn clear_live_zone() {
     LIVE_POS_SRC.store(0, Ordering::Release);
     *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+    *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
 }
 
@@ -1795,13 +1801,12 @@ fn resolve_fmap_from_root<R: RamRead>(ram: &mut R, root: u32) -> Option<u32> {
     None
 }
 
-fn read_live_field_npcs<R: RamRead>(
+fn resolve_live_field_map<R: RamRead>(
     ram: &mut R,
     delta: i32,
     hook_field_map: u32,
-    expected_zone_id: Option<u16>,
-) -> Vec<LiveFieldNpc> {
-    let field_map = if is_3ds_ram_ptr(hook_field_map)
+) -> Option<u32> {
+    if is_3ds_ram_ptr(hook_field_map)
         && ram
             .read_u32_checked(hook_field_map.wrapping_add(0x1490))
             .is_some_and(is_3ds_ram_ptr)
@@ -1817,8 +1822,56 @@ fn read_live_field_npcs<R: RamRead>(
                 ram.read_u32_checked(addr_with_delta(FIELD_ROOT_ADDR, delta))
                     .and_then(|r| resolve_fmap_from_root(ram, r))
             })
+    }
+}
+
+pub fn is_trainer_defeated_in_flags(flags: &[u8], trainer_id: u16) -> bool {
+    if trainer_id == 0 || trainer_id > MAX_TRAINER_FLAG_ID {
+        return false;
+    }
+    let flag = (TRAINER_DEFEATED_FLAG_BASE + trainer_id) as usize;
+    let byte_i = flag >> 3;
+    let bit = 1u8 << (flag & 7);
+    flags.get(byte_i).is_some_and(|&b| (b & bit) != 0)
+}
+
+pub fn live_event_flags_fast(out: &mut [u8]) -> bool {
+    if out.len() < EVENT_FLAGS_LEN {
+        return false;
+    }
+    let guard = LIVE_EVENT_FLAGS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(flags) = guard.as_ref() else {
+        return false;
     };
-    let Some(field_map) = field_map else {
+    out[..EVENT_FLAGS_LEN].copy_from_slice(flags);
+    true
+}
+
+fn read_live_event_flags<R: RamRead>(
+    ram: &mut R,
+    delta: i32,
+    hook_field_map: u32,
+) -> Option<[u8; EVENT_FLAGS_LEN]> {
+    let field_map = resolve_live_field_map(ram, delta, hook_field_map)?;
+    let p1 = ram
+        .read_u32_checked(field_map.wrapping_add(0x04))
+        .filter(|&p| is_3ds_ram_ptr(p))?;
+    let game_data = ram.read_u32_checked(p1).filter(|&p| is_3ds_ram_ptr(p))?;
+    let flags_addr = game_data.wrapping_add(0x13148 + 0x2F4);
+    let mut buf = [0u8; EVENT_FLAGS_LEN];
+    if !ram.read_bytes_checked(flags_addr, &mut buf) {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_live_field_npcs<R: RamRead>(
+    ram: &mut R,
+    delta: i32,
+    hook_field_map: u32,
+    expected_zone_id: Option<u16>,
+) -> Vec<LiveFieldNpc> {
+    let Some(field_map) = resolve_live_field_map(ram, delta, hook_field_map) else {
         return Vec::new();
     };
     let Some(mm_arr) = ram
@@ -2996,6 +3049,12 @@ impl LiveZoneTracker {
                     }
                     *guard = (pose.zone_id as i32, npcs);
                 }
+                if self.frame_counter.is_multiple_of(4) {
+                    let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+                    if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
+                        *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = Some(flags);
+                    }
+                }
             } else {
                 *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
             }
@@ -3036,6 +3095,13 @@ impl LiveZoneTracker {
                             );
                         }
                         *guard = (pose.zone_id as i32, npcs);
+                    }
+                    if self.frame_counter.is_multiple_of(4) {
+                        let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+                        if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
+                            *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) =
+                                Some(flags);
+                        }
                     }
                 } else {
                     *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
@@ -5418,6 +5484,49 @@ mod tests {
         assert_eq!(out[5], 1.0);
         assert_eq!(out[11], 0.0); // slot 2 vanished
         clear_live_zone();
+    }
+
+    #[test]
+    fn reads_live_event_flags_and_checks_trainer_defeated_bits() {
+        clear_live_zone();
+        let mut ram = MockRam(vec![
+            (0x1480_0000, vec![0u8; 0x1500]), // field_map
+            (0x1482_0000, vec![0u8; 0x10]),   // [field_map + 0x04]
+            (0x1484_0000, vec![0u8; 0x14000]), // GameData
+            (0x1490_0000, vec![0u8; 0xAA8]),   // dummy mm_arr
+        ]);
+        ram.write_u32(0x1480_0000 + 0x1490, 0x1490_0000);
+        ram.write_u32(0x1480_0000 + 0x1494, 1);
+        ram.write_u32(0x1480_0000 + 0x04, 0x1482_0000);
+        ram.write_u32(0x1482_0000, 0x1484_0000);
+
+        let flags_addr = 0x1484_0000u32 + 0x13148 + 0x2F4;
+        // Mark trainer_id 49 (script 3049) & 404 (script 5404) defeated: flag = 1740 + trainer_id
+        for tr_id in [49u16, 404u16] {
+            let f = (TRAINER_DEFEATED_FLAG_BASE + tr_id) as usize;
+            let byte_addr = flags_addr + (f >> 3) as u32;
+            let mut cur_byte = ram.read_u8_checked(byte_addr).unwrap_or(0);
+            cur_byte |= 1u8 << (f & 7);
+            for (base, buf) in &mut ram.0 {
+                if byte_addr >= *base && ((byte_addr - *base) as usize) < buf.len() {
+                    buf[(byte_addr - *base) as usize] = cur_byte;
+                }
+            }
+        }
+
+        let flags = read_live_event_flags(&mut ram, 0, 0x1480_0000).expect("read flags");
+        assert!(is_trainer_defeated_in_flags(&flags, 49));
+        assert!(is_trainer_defeated_in_flags(&flags, 404));
+        assert!(!is_trainer_defeated_in_flags(&flags, 48));
+        assert!(!is_trainer_defeated_in_flags(&flags, 0));
+        assert!(!is_trainer_defeated_in_flags(&flags, MAX_TRAINER_FLAG_ID + 1));
+
+        *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = Some(flags);
+        let mut out = [0u8; EVENT_FLAGS_LEN];
+        assert!(live_event_flags_fast(&mut out));
+        assert!(is_trainer_defeated_in_flags(&out, 49));
+        clear_live_zone();
+        assert!(!live_event_flags_fast(&mut out));
     }
 
     #[test]

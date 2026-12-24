@@ -94,6 +94,57 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveNp
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveWildPoses(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    expected_zone_id: jint,
+    out: JFloatArray<'_>,
+) -> jint {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(out_len) = env.get_array_length(&out) else {
+        return 0;
+    };
+    let max_floats = usize::try_from(out_len).unwrap_or(0).min(16 * 5);
+    if max_floats < 5 {
+        return 0;
+    }
+    let mut tmp = [0.0f32; 16 * 5];
+    let n = crate::pokexy_wild::live_wild_poses_fast(expected_zone_id, &mut tmp[..max_floats]);
+    if n > 0 && env.set_float_array_region(&out, 0, &tmp[..n * 5]).is_err() {
+        return 0;
+    }
+    n as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveEventFlags(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    out: jni::objects::JByteArray<'_>,
+) -> jboolean {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(out_len) = env.get_array_length(&out) else {
+        return 0;
+    };
+    if (out_len as usize) < pokexy_live::EVENT_FLAGS_LEN {
+        return 0;
+    }
+    let mut buf = [0u8; pokexy_live::EVENT_FLAGS_LEN];
+    if !pokexy_live::live_event_flags_fast(&mut buf) {
+        return 0;
+    }
+    let signed: [i8; pokexy_live::EVENT_FLAGS_LEN] = std::array::from_fn(|i| buf[i] as i8);
+    if env.set_byte_array_region(&out, 0, &signed).is_err() {
+        return 0;
+    }
+    1
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeMoveEffectiveness(
     _: JNIEnv<'_>,
     _: JObject<'_>,

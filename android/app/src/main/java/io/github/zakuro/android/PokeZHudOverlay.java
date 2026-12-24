@@ -134,6 +134,8 @@ final class PokeZHudOverlay {
     private int fastMapTickCount = 0;
     private final float[] fastPoseBuf = new float[5];
     private final float[] fastNpcBuf = new float[128 * 6];
+    private final float[] fastWildBuf = new float[16 * 5];
+    private final byte[] fastEventFlagsBuf = new byte[416];
 
     private int lastUiBits = 0;
     private boolean uiInBattle = false;
@@ -508,6 +510,11 @@ final class PokeZHudOverlay {
         int npcCnt = PokeZCompanion.nativeLiveNpcPoses(zoneId, fastNpcBuf);
         if (npcCnt > 0) {
             pipMapView.updateLiveNpcs(fastNpcBuf, npcCnt);
+        }
+        int wildCnt = PokeZCompanion.nativeLiveWildPoses(zoneId, fastWildBuf);
+        pipMapView.updateLiveWilds(fastWildBuf, wildCnt);
+        if (PokeZCompanion.nativeLiveEventFlags(fastEventFlagsBuf)) {
+            pipMapView.updateEventFlags(fastEventFlagsBuf);
         }
         return true;
     }

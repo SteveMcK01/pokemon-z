@@ -118,6 +118,8 @@ final class PokeZMapView extends View {
     private boolean hasBchBrickTiles = false;
     private final List<Poi> pois = new ArrayList<>();
     private final List<TrainerCone> trainers = new ArrayList<>();
+    private final List<WildMarker> liveWilds = new ArrayList<>();
+    private byte[] cachedEventFlags = null;
 
     private float playerX, playerY;
     private float renderX, renderY;
@@ -275,18 +277,20 @@ final class PokeZMapView extends View {
 
     private static final class TrainerCone {
         final float x, y;
-        final int dir, sight, id;
+        final int dir, sight, id, trainerId;
         float liveX, liveY, liveRotDeg;
         float drawX, drawY, drawRotDeg;
         boolean liveVisible = true;
+        boolean defeated = false;
         boolean hasLivePose = false;
 
-        TrainerCone(float x, float y, int dir, int sight, int id) {
+        TrainerCone(float x, float y, int dir, int sight, int id, int trainerId) {
             this.x = x;
             this.y = y;
             this.dir = dir;
             this.sight = sight;
             this.id = id;
+            this.trainerId = trainerId;
             float deg = dirToCompassDeg(dir);
             this.liveX = x;
             this.liveY = y;
@@ -294,6 +298,26 @@ final class PokeZMapView extends View {
             this.drawX = x;
             this.drawY = y;
             this.drawRotDeg = deg;
+        }
+    }
+
+    private static final class WildMarker {
+        final int id;
+        final int species;
+        final boolean shiny;
+        float liveX, liveY;
+        float drawX, drawY;
+        boolean seen;
+
+        WildMarker(int id, int species, boolean shiny, float x, float y) {
+            this.id = id;
+            this.species = species;
+            this.shiny = shiny;
+            this.liveX = x;
+            this.liveY = y;
+            this.drawX = x;
+            this.drawY = y;
+            this.seen = true;
         }
     }
 
@@ -745,6 +769,89 @@ final class PokeZMapView extends View {
         }
     }
 
+    void updateLiveWilds(float[] packed, int count) {
+        if (mapZoneId < 0) return;
+        for (int i = 0; i < liveWilds.size(); i++) {
+            liveWilds.get(i).seen = false;
+        }
+        boolean changed = false;
+        int limit = packed == null ? 0 : Math.min(Math.max(0, count), packed.length / 5);
+        for (int i = 0; i < limit; i++) {
+            int off = i * 5;
+            int id = Math.round(packed[off]);
+            int species = Math.round(packed[off + 1]);
+            float tx = packed[off + 2];
+            float ty = packed[off + 3];
+            boolean shiny = packed[off + 4] > 0.5f;
+            if (species <= 0 || !Float.isFinite(tx) || !Float.isFinite(ty)) continue;
+            if (mapW > 0 && mapH > 0 && (tx < originX - 8f || tx > originX + mapW + 8f
+                    || ty < originY - 8f || ty > originY + mapH + 8f)) {
+                continue;
+            }
+            WildMarker found = null;
+            for (int j = 0; j < liveWilds.size(); j++) {
+                WildMarker wm = liveWilds.get(j);
+                if (wm.id == id && wm.species == species) {
+                    found = wm;
+                    break;
+                }
+            }
+            if (found != null) {
+                found.seen = true;
+                boolean jump = Math.hypot(tx - found.drawX, ty - found.drawY) > 4.0;
+                if (Math.abs(tx - found.liveX) > 0.002f || Math.abs(ty - found.liveY) > 0.002f) {
+                    changed = true;
+                }
+                found.liveX = tx;
+                found.liveY = ty;
+                if (jump) {
+                    found.drawX = tx;
+                    found.drawY = ty;
+                }
+            } else {
+                liveWilds.add(new WildMarker(id, species, shiny, tx, ty));
+                changed = true;
+            }
+        }
+        for (int i = liveWilds.size() - 1; i >= 0; i--) {
+            if (!liveWilds.get(i).seen) {
+                liveWilds.remove(i);
+                changed = true;
+            }
+        }
+        if (changed) {
+            invalidate();
+        }
+    }
+
+    void updateEventFlags(byte[] flags) {
+        if (flags == null || flags.length < 416) return;
+        if (cachedEventFlags == null || cachedEventFlags.length < 416) {
+            cachedEventFlags = new byte[416];
+        }
+        System.arraycopy(flags, 0, cachedEventFlags, 0, 416);
+        if (applyEventFlagsToTrainers()) {
+            invalidate();
+        }
+    }
+
+    private boolean applyEventFlagsToTrainers() {
+        if (cachedEventFlags == null || cachedEventFlags.length < 416) return false;
+        boolean changed = false;
+        for (int i = 0; i < trainers.size(); i++) {
+            TrainerCone tc = trainers.get(i);
+            if (tc.trainerId >= 1 && tc.trainerId <= 613) {
+                int flag = 1740 + tc.trainerId;
+                boolean beaten = ((cachedEventFlags[flag >> 3] & 0xFF) & (1 << (flag & 7))) != 0;
+                if (tc.defeated != beaten) {
+                    tc.defeated = beaten;
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
     private void classifyZoneBiome(String rawName, boolean forceIndoor) {
         zoneName = rawName == null ? "" : rawName;
         String lower = zoneName.toLowerCase(Locale.ROOT);
@@ -811,6 +918,7 @@ final class PokeZMapView extends View {
             hasBchBrickTiles = false;
             pois.clear();
             trainers.clear();
+            liveWilds.clear();
             routeNodeCount = 0;
             pathDirty = true;
             invalidate();
@@ -820,6 +928,7 @@ final class PokeZMapView extends View {
         int renderSeq = map.optInt("render_seq", 0);
         if (newZoneId != mapZoneId) {
             hasRenderPose = false;
+            liveWilds.clear();
         }
         mapZoneId = newZoneId;
         classifyZoneBiome(map.optString("name", ""), map.optBoolean("is_indoor", false));
@@ -899,7 +1008,7 @@ final class PokeZMapView extends View {
                 JSONObject t = tr.optJSONObject(i);
                 if (t == null) continue;
                 TrainerCone tc = new TrainerCone((float) t.optDouble("x"), (float) t.optDouble("y"),
-                        t.optInt("dir"), t.optInt("sight"), t.optInt("id"));
+                        t.optInt("dir"), t.optInt("sight"), t.optInt("id"), t.optInt("trainer_id", 0));
                 int trModel = t.optInt("model", 0);
                 warmNpcHeadBitmap(trModel);
                 trainers.add(tc);
@@ -913,8 +1022,13 @@ final class PokeZMapView extends View {
                 JSONObject it = its.optJSONObject(i);
                 if (it == null) continue;
                 String kind = it.optString("kind", "Item");
+                String resolved = it.optString("label", "");
+                String itemLabel = !resolved.isEmpty()
+                        ? ("Hidden".equals(kind) && !"Berry Tree".equals(resolved)
+                                ? ("Hidden: " + resolved) : resolved)
+                        : (kind + " #" + it.optInt("script"));
                 pois.add(new Poi((float) it.optDouble("x"), (float) it.optDouble("y"),
-                        kind, kind + " #" + it.optInt("script"),
+                        kind, itemLabel,
                         "Hidden".equals(kind) ? 0xff38bdf8 : 0xfffacc15));
             }
         }
@@ -962,6 +1076,7 @@ final class PokeZMapView extends View {
             }
         }
         Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
+        applyEventFlagsToTrainers();
         syncSharedWaypoint();
         pathDirty = true;
         if (!initializedCenter) {
@@ -2004,6 +2119,19 @@ final class PokeZMapView extends View {
                 tc.drawRotDeg = tc.liveRotDeg;
             }
         }
+        for (int i = 0; i < liveWilds.size(); i++) {
+            WildMarker wm = liveWilds.get(i);
+            float dx = wm.liveX - wm.drawX;
+            float dy = wm.liveY - wm.drawY;
+            if (Math.abs(dx) > 0.0015f || Math.abs(dy) > 0.0015f) {
+                wm.drawX += dx * npcPosAlpha;
+                wm.drawY += dy * npcPosAlpha;
+                needNextFrame = true;
+            } else {
+                wm.drawX = wm.liveX;
+                wm.drawY = wm.liveY;
+            }
+        }
         float drawX = hasPlayer ? renderX : playerX;
         float drawY = hasPlayer ? renderY : playerY;
 
@@ -2052,7 +2180,7 @@ final class PokeZMapView extends View {
         if (showTrainers) {
             fillPaint.setColor(0x44ef4444);
             for (TrainerCone tc : trainers) {
-                if (!tc.liveVisible) continue;
+                if (!tc.liveVisible || tc.defeated) continue;
                 float sx = baseLeft + (tc.drawX - originX + 0.5f) * zoom;
                 float sy = baseTop + (tc.drawY - originY + 0.5f) * zoom;
                 float len = Math.max(1, tc.sight) * zoom;
@@ -2495,6 +2623,22 @@ final class PokeZMapView extends View {
                 drawAtlasCell(canvas, bmpIcons, 4, 3, iCol, 1,
                         px - itemSize * 0.5f, py - itemSize * 0.5f,
                         px + itemSize * 0.5f, py + itemSize * 0.5f, 0, spritePaint);
+                if (!miniMode && zoom >= dp(12) && poi.label != null && !poi.label.isEmpty()) {
+                    textPaint.setTextSize(dp(8.5f));
+                    float tw = textPaint.measureText(poi.label);
+                    float padX = dp(4.2f);
+                    float pillH = dp(13.0f);
+                    float top = py + itemSize * 0.5f + dp(2.0f);
+                    tmpRect.set(px - tw * 0.5f - padX, top, px + tw * 0.5f + padX, top + pillH);
+                    fillPaint.setColor(0xd80b1324);
+                    canvas.drawRoundRect(tmpRect, dp(4), dp(4), fillPaint);
+                    strokePaint.setStyle(Paint.Style.STROKE);
+                    strokePaint.setColor(poi.color);
+                    strokePaint.setStrokeWidth(dp(1.0f));
+                    canvas.drawRoundRect(tmpRect, dp(4), dp(4), strokePaint);
+                    textPaint.setColor(0xfff8fafc);
+                    canvas.drawText(poi.label, px - tw * 0.5f, top + pillH - dp(3.3f), textPaint);
+                }
                 continue;
             }
             if (isNpc) {
@@ -2521,6 +2665,24 @@ final class PokeZMapView extends View {
             strokePaint.setColor(0xff0f172a);
             strokePaint.setStrokeWidth(dp(1.1f));
             canvas.drawCircle(px, py, drawRad, strokePaint);
+        }
+
+        // Pass 3.5: Overworld Wild Pokémon (clean 2D sprites — no circle background, no arrows)
+        for (int i = 0; i < liveWilds.size(); i++) {
+            WildMarker wm = liveWilds.get(i);
+            Bitmap bmp = PokeZSprites.pokemonBitmap(wm.species);
+            if (bmp == null || bmp.isRecycled()) continue;
+            float px = baseLeft + (wm.drawX - originX + 0.5f) * zoom;
+            float py = baseTop + (wm.drawY - originY + 0.5f) * zoom;
+            float maxDim = Math.min(dp(miniMode ? 24 : 36),
+                    Math.max(dp(miniMode ? 17 : 23), zoom * (miniMode ? 1.15f : 1.25f)));
+            float bw = bmp.getWidth();
+            float bh = bmp.getHeight();
+            float scale = maxDim / Math.max(1f, Math.max(bw, bh));
+            float dw = bw * scale;
+            float dh = bh * scale;
+            tmpRect.set(px - dw * 0.5f, py - dh * 0.5f, px + dw * 0.5f, py + dh * 0.5f);
+            canvas.drawBitmap(bmp, null, tmpRect, pixelArtPaint);
         }
 
         // Pass 4: Collision-Aware Traceable A* Route Path & Waypoint Reticle

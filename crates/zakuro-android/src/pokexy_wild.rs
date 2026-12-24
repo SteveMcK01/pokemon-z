@@ -53,6 +53,44 @@ const WANDER_SPEED: f32 = 0.42;
 
 static WILD_STATUS: RwLock<String> = RwLock::new(String::new());
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveWildPose {
+    pub id: u32,
+    pub species: u16,
+    pub tile_x: f32,
+    pub tile_y: f32,
+    pub is_shiny: bool,
+}
+
+static LIVE_WILDS: RwLock<(i32, Vec<LiveWildPose>)> = RwLock::new((-1, Vec::new()));
+
+pub fn clear_live_wilds() {
+    *LIVE_WILDS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+}
+
+/// Packs up to `out.len() / 5` live wild Pokémon for `expected_zone_id` into `out` as 5 floats each:
+/// `[id, species, tile_x, tile_y, is_shiny (1.0 or 0.0)]`.
+pub fn live_wild_poses_fast(expected_zone_id: i32, out: &mut [f32]) -> usize {
+    let max_wilds = out.len() / 5;
+    if expected_zone_id < 0 || max_wilds == 0 {
+        return 0;
+    }
+    let guard = LIVE_WILDS.read().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != expected_zone_id {
+        return 0;
+    }
+    let count = guard.1.len().min(max_wilds);
+    for (i, w) in guard.1.iter().take(count).enumerate() {
+        let base = i * 5;
+        out[base] = w.id as f32;
+        out[base + 1] = w.species as f32;
+        out[base + 2] = w.tile_x;
+        out[base + 3] = w.tile_y;
+        out[base + 4] = if w.is_shiny { 1.0 } else { 0.0 };
+    }
+    count
+}
+
 pub fn status_summary() -> String {
     let s = WILD_STATUS.read().unwrap_or_else(|e| e.into_inner());
     if s.is_empty() {
@@ -787,7 +825,23 @@ impl WildOverworldController {
         self.last_scan_tile = None;
         self.cached_nearby_tiles = 0;
         self.cached_has_explicit = false;
+        clear_live_wilds();
         set_status("Waiting for overworld".to_owned());
+    }
+
+    fn publish_live_wilds(&self) {
+        let poses: Vec<LiveWildPose> = self
+            .wilds
+            .iter()
+            .map(|w| LiveWildPose {
+                id: w.id,
+                species: w.species,
+                tile_x: (w.world_pos[0] - TILE_HALF) / TILE_SIZE,
+                tile_y: (w.world_pos[2] - TILE_HALF) / TILE_SIZE,
+                is_shiny: w.is_shiny,
+            })
+            .collect();
+        *LIVE_WILDS.write().unwrap_or_else(|e| e.into_inner()) = (self.active_zone, poses);
     }
 
     pub fn has_pending_kusa_op(&self) -> bool {
@@ -875,6 +929,7 @@ impl WildOverworldController {
             if update_diag {
                 set_status("Disabled in Settings".to_owned());
             }
+            clear_live_wilds();
             return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         }
 
@@ -899,6 +954,7 @@ impl WildOverworldController {
                     self.wilds.len()
                 ));
             }
+            clear_live_wilds();
             return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         } else if self.was_in_battle {
             self.was_in_battle = false;
@@ -911,6 +967,7 @@ impl WildOverworldController {
             if update_diag {
                 set_status("Waiting for overworld".to_owned());
             }
+            clear_live_wilds();
             return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         };
 
@@ -973,6 +1030,7 @@ impl WildOverworldController {
             if update_diag {
                 set_status(format!("No wild pool in zone {}", pose.zone_id));
             }
+            clear_live_wilds();
             return (Vec::new(), WildEncounterCommand::Vanilla, None, None);
         }
 
@@ -1688,6 +1746,7 @@ impl WildOverworldController {
             ));
         }
 
+        self.publish_live_wilds();
         (instances, cmd, toast, contact_nudge)
     }
 
@@ -3120,5 +3179,39 @@ mod tests {
             !ctrl.wilds.is_empty(),
             "cave zone without explicit grass tiles should spawn on walkable cave floor (tile == 1)"
         );
+    }
+
+    #[test]
+    fn publishes_live_wild_poses_enforces_zone_and_clears() {
+        clear_live_wilds();
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            grass_rects: vec![(10, 10, 22, 22)],
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 3;
+
+        let pose = pose_at_tile(260, 15.0, 15.0, 0.0);
+        for _ in 0..120 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(!ctrl.wilds.is_empty());
+
+        let mut out = [0.0f32; 16 * 5];
+        assert_eq!(live_wild_poses_fast(999, &mut out), 0);
+        let cnt = live_wild_poses_fast(260, &mut out);
+        assert_eq!(cnt, ctrl.wilds.len());
+        for (i, w) in ctrl.wilds.iter().enumerate() {
+            let base = i * 5;
+            assert_eq!(out[base] as u32, w.id);
+            assert_eq!(out[base + 1] as u16, w.species);
+            assert!((out[base + 2] - (w.world_pos[0] - TILE_HALF) / TILE_SIZE).abs() < 1e-4);
+            assert!((out[base + 3] - (w.world_pos[2] - TILE_HALF) / TILE_SIZE).abs() < 1e-4);
+            assert_eq!(out[base + 4], if w.is_shiny { 1.0 } else { 0.0 });
+        }
+
+        ctrl.clear();
+        assert_eq!(live_wild_poses_fast(260, &mut out), 0);
     }
 }

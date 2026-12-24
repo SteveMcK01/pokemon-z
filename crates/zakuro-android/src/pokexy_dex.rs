@@ -92,9 +92,14 @@ static SPECIES_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ZONE_ENCOUNTERS: RwLock<BTreeMap<u16, Vec<DexZoneSlot>>> = RwLock::new(BTreeMap::new());
 static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static LOC_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static ITEM_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
 pub fn cached_loc_names() -> Vec<String> {
     LOC_NAMES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn cached_item_names() -> Vec<String> {
+    ITEM_NAMES.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn species_is_flying(species: u16) -> bool {
@@ -281,6 +286,7 @@ fn populate_species_cache(
     zone_names: &[String],
     loc_names: &[String],
     zones: &[DexZone],
+    item_names: &[String],
 ) {
     if let Ok(mut guard) = SPECIES_GROWTH.write() {
         for s in species {
@@ -344,6 +350,11 @@ fn populate_species_cache(
     }
     if let Ok(mut guard) = LOC_NAMES.write() {
         *guard = loc_names.to_vec();
+    }
+    if !item_names.is_empty() {
+        if let Ok(mut guard) = ITEM_NAMES.write() {
+            *guard = item_names.to_vec();
+        }
     }
 }
 
@@ -556,6 +567,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         #[serde(default)]
         loc_names: Vec<String>,
         #[serde(default)]
+        items: Vec<String>,
+        #[serde(default)]
         species: Vec<GrowthEntry>,
         #[serde(default)]
         zones: Vec<DexZone>,
@@ -630,6 +643,11 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         }
         if let Ok(mut guard) = LOC_NAMES.write() {
             *guard = c.loc_names;
+        }
+        if !c.items.is_empty() {
+            if let Ok(mut guard) = ITEM_NAMES.write() {
+                *guard = c.items;
+            }
         }
     }
     matches
@@ -1037,7 +1055,8 @@ pub fn extract_dex_cache_from_buffers(
         });
     }
 
-    populate_species_cache(&species_out, &zone_names, &loc_names, &zones);
+    let capped_items: Vec<String> = item_names.into_iter().take(760).collect();
+    populate_species_cache(&species_out, &zone_names, &loc_names, &zones, &capped_items);
 
     let _meta = MetaFlags {
         schema_version: DEX_CACHE_SCHEMA_VERSION,
@@ -1052,7 +1071,7 @@ pub fn extract_dex_cache_from_buffers(
         trade_evo_fixes: _meta.trade_evo_fixes,
         catch_em_all: _meta.catch_em_all,
         abilities: ability_names.into_iter().take(200).collect(),
-        items: item_names.into_iter().take(760).collect(),
+        items: capped_items,
         item_descs,
         move_descs,
         zone_names,

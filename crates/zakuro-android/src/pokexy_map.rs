@@ -2,7 +2,8 @@
 //! Uses zero-copy RomFS slicing + strict bounds checks so only the active zone's tiles and entities are decoded.
 
 use crate::garc::GarcIndex;
-use crate::pokexy_dex::{cached_loc_names, cached_zone_names, try_decompress_lz11};
+use crate::pokexy_dex::{cached_item_names, cached_loc_names, cached_zone_names, try_decompress_lz11};
+use crate::pokexy_text::{parse_text_file, TEXT_ITEMS};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -17,6 +18,154 @@ static CACHED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_CHUNK_KEY: AtomicI32 = AtomicI32::new(-1);
 static REQUESTED_ZONE_ID: AtomicI32 = AtomicI32::new(-1);
 static RENDER_SEQ_COUNTER: AtomicU32 = AtomicU32::new(1);
+static FIELD_ITEM_TABLES: RwLock<Option<FieldItemTables>> = RwLock::new(None);
+
+#[derive(Clone, Default)]
+pub(crate) struct FieldItemTables {
+    pub fld_items: Vec<(u16, u16)>,
+    pub hide_items: Vec<(u16, u16)>,
+}
+
+/// Expands a Pawn AMX bytecode container (handling `AMX_FLAG_COMPACT = 0x04`) into `[0..hea]`.
+fn expand_amx_compact(blob: &[u8]) -> Option<(Vec<u8>, usize, usize, usize)> {
+    if blob.len() < 36 {
+        return None;
+    }
+    let sz = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
+    let magic = u16::from_le_bytes([blob[4], blob[5]]);
+    let flags = u16::from_le_bytes([blob[8], blob[9]]);
+    let cod = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]) as usize;
+    let dat = u32::from_le_bytes([blob[16], blob[17], blob[18], blob[19]]) as usize;
+    let hea = u32::from_le_bytes([blob[20], blob[21], blob[22], blob[23]]) as usize;
+    if magic != 0xF1E0
+        || sz > blob.len()
+        || cod < 36
+        || dat < cod
+        || hea < dat
+        || sz < cod
+        || hea > 256 * 1024
+    {
+        return None;
+    }
+    if (flags & 0x04) == 0 {
+        return Some((blob[..hea].to_vec(), cod, dat, hea));
+    }
+    let mut out = vec![0u8; hea];
+    out[..sz].copy_from_slice(&blob[..sz]);
+    let mut i = sz;
+    let mut j = hea;
+    while i > cod {
+        let mut val: u32 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            i -= 1;
+            let b = out[i];
+            val |= ((b & 0x7F) as u32) << shift;
+            shift += 7;
+            if i <= cod || (out[i - 1] & 0x80) == 0 {
+                if (b & 0x40) != 0 && shift < 32 {
+                    val |= !0u32 << shift;
+                }
+                break;
+            }
+            if shift >= 32 {
+                break;
+            }
+        }
+        if j < cod + 4 {
+            break;
+        }
+        j -= 4;
+        out[j..j + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    Some((out, cod, dat, hea))
+}
+
+fn parse_amx_item_triples(blob: &[u8]) -> Vec<(u16, u16)> {
+    let Some((mem, _cod, dat, hea)) = expand_amx_compact(blob) else {
+        return Vec::new();
+    };
+    let mut cells = Vec::with_capacity((hea - dat) / 4);
+    for chunk in mem[dat..hea].chunks_exact(4) {
+        cells.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    let Some(sentinel) = cells.iter().position(|&c| c == u32::MAX) else {
+        return Vec::new();
+    };
+    let start = sentinel + 3;
+    if start >= cells.len() {
+        return Vec::new();
+    }
+    cells[start..]
+        .chunks_exact(3)
+        .map(|tri| (tri[0] as u16, tri[1] as u16))
+        .collect()
+}
+
+pub(crate) fn parse_field_item_tables_from_garc(common_scripts_garc: &[u8]) -> Option<FieldItemTables> {
+    let idx = GarcIndex::parse(common_scripts_garc).ok()?;
+    let fld_blob = entry_decoded(common_scripts_garc, &idx, 17)?;
+    let hide_blob = entry_decoded(common_scripts_garc, &idx, 26)?;
+    Some(FieldItemTables {
+        fld_items: parse_amx_item_triples(&fld_blob),
+        hide_items: parse_amx_item_triples(&hide_blob),
+    })
+}
+
+pub(crate) fn resolve_ground_item_label(
+    script: u16,
+    kind: &str,
+    tables: Option<&FieldItemTables>,
+    item_names: &[String],
+) -> (Option<u16>, Option<String>) {
+    let entry = if kind == "Item" && (7000..=7999).contains(&script) {
+        tables.and_then(|t| t.fld_items.get((script - 7000) as usize).copied())
+    } else if kind == "Hidden" {
+        if (8000..=8999).contains(&script) {
+            tables.and_then(|t| t.hide_items.get((script - 8000) as usize).copied())
+        } else if (10530..=10544).contains(&script) {
+            return (None, Some("Berry Tree".to_owned()));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((item_id, qty)) = entry else {
+        return (None, None);
+    };
+    if item_id == 0 {
+        return (None, None);
+    }
+    let name = item_names
+        .get(item_id as usize)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "---");
+    let label = name.map(|n| {
+        if qty > 1 {
+            format!("{n} ×{qty}")
+        } else {
+            n.to_owned()
+        }
+    });
+    (Some(item_id), label)
+}
+
+pub(crate) fn enrich_zone_items(
+    items: &mut [MapPoint],
+    tables: Option<&FieldItemTables>,
+    item_names: &[String],
+) {
+    for pt in items.iter_mut() {
+        let (item_id, label) = resolve_ground_item_label(pt.script, pt.kind, tables, item_names);
+        if item_id.is_some() {
+            pt.item_id = item_id;
+        }
+        if label.is_some() {
+            pt.label = label;
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ZoneGrassTextures {
@@ -47,6 +196,8 @@ pub struct MapTrainer {
     pub sight: u8,
     pub id: u16,
     pub model: u16,
+    #[serde(default)]
+    pub trainer_id: u16,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -63,6 +214,10 @@ pub struct MapPoint {
     pub h: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl MapPoint {
@@ -79,6 +234,8 @@ impl MapPoint {
             w: 0.0,
             h: 0.0,
             id: None,
+            item_id: None,
+            label: None,
         }
     }
 }
@@ -1067,6 +1224,13 @@ fn parse_zone_entities(
             continue;
         }
         if sight > 0 && sight <= 20 {
+            let trainer_id = if (3001..=3999).contains(&script) {
+                script - 3000
+            } else if (5001..=5999).contains(&script) {
+                script - 5000
+            } else {
+                0
+            };
             trainers.push(MapTrainer {
                 x,
                 y,
@@ -1074,6 +1238,7 @@ fn parse_zone_entities(
                 sight: sight as u8,
                 id,
                 model,
+                trainer_id,
             });
         } else if (7000..=7999).contains(&script) || model == 0x001D {
             items.push(MapPoint::simple(x, y, script, model, "Item"));
@@ -2789,6 +2954,8 @@ pub fn extract_zone_map_from_garcs_full(
                         w: fw,
                         h: fh,
                         id: None,
+                        item_id: None,
+                        label: None,
                     });
                 }
             }
@@ -2898,6 +3065,8 @@ pub fn extract_zone_map_from_garcs_full(
                     w: fw,
                     h: fh,
                     id: None,
+                    item_id: None,
+                    label: None,
                 });
             }
         }
@@ -3094,6 +3263,8 @@ pub fn extract_zone_map_from_garcs_full(
                     w: cw,
                     h: ch,
                     id: None,
+                    item_id: None,
+                    label: None,
                 });
             }
         }
@@ -3135,6 +3306,8 @@ pub fn extract_zone_map_from_garcs_full(
                 w: cw,
                 h: ch,
                 id: None,
+                item_id: None,
+                label: None,
             });
         }
         // Sort indoor fixtures north-to-south so foreground props (e.g. PC at y=23.5) draw over background desks (y=22.0)
@@ -3276,6 +3449,34 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Op
                 .wrapping_add(1)
                 .max(1);
             snap.render_seq = seq;
+        }
+        let need_tables = FIELD_ITEM_TABLES
+            .read()
+            .map(|g| g.is_none())
+            .unwrap_or(true);
+        if need_tables {
+            if let Some(cs_garc) = title.romfs_file_slice("a/0/3/1") {
+                if let Some(parsed) = parse_field_item_tables_from_garc(cs_garc) {
+                    *FIELD_ITEM_TABLES.write().unwrap_or_else(|e| e.into_inner()) = Some(parsed);
+                }
+            }
+        }
+        let mut item_names = cached_item_names();
+        if item_names.is_empty() {
+            if let Some(gt) = title
+                .romfs_file_slice("a/0/7/4")
+                .or_else(|| title.romfs_file_slice("a/0/7/2"))
+            {
+                if let Ok(idx) = GarcIndex::parse(gt) {
+                    if let Some(raw) = entry_decoded(gt, &idx, TEXT_ITEMS) {
+                        item_names = parse_text_file(&raw).unwrap_or_default();
+                    }
+                }
+            }
+        }
+        {
+            let guard = FIELD_ITEM_TABLES.read().unwrap_or_else(|e| e.into_inner());
+            enrich_zone_items(&mut snap.items, guard.as_ref(), &item_names);
         }
         crate::pokexy_map_render::publish_live_map_image(rendered);
         let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
@@ -4315,6 +4516,66 @@ mod tests {
             let cave = extract_zone_map_from_garcs_centered(303, enc, mm, gr, &[], None)
                 .expect("extract Glittering Cave");
             assert!(cave.allows_cave_floor_wilds(), "Glittering Cave must allow cave-floor fallback");
+        }
+    }
+
+    #[test]
+    fn parses_trainer_ids_and_real_rom_ground_item_names() {
+        let mut zo = vec![0u8; 12];
+        zo[5] = 2; // npc_count = 2
+        let mut tr1 = [0u8; 0x30];
+        tr1[0..2].copy_from_slice(&10u16.to_le_bytes()); // id
+        tr1[2..4].copy_from_slice(&0x0044u16.to_le_bytes()); // model
+        tr1[0x0A..0x0C].copy_from_slice(&3049u16.to_le_bytes()); // script -> trainer 49
+        tr1[0x0E..0x10].copy_from_slice(&4u16.to_le_bytes()); // sight
+        tr1[0x28..0x2A].copy_from_slice(&486u16.to_le_bytes());
+        tr1[0x2A..0x2C].copy_from_slice(&617u16.to_le_bytes());
+        zo.extend_from_slice(&tr1);
+
+        let mut tr2 = [0u8; 0x30];
+        tr2[0..2].copy_from_slice(&24u16.to_le_bytes());
+        tr2[2..4].copy_from_slice(&0x0064u16.to_le_bytes());
+        tr2[0x0A..0x0C].copy_from_slice(&5404u16.to_le_bytes()); // double trainer 404
+        tr2[0x0E..0x10].copy_from_slice(&3u16.to_le_bytes());
+        tr2[0x28..0x2A].copy_from_slice(&485u16.to_le_bytes());
+        tr2[0x2A..0x2C].copy_from_slice(&570u16.to_le_bytes());
+        zo.extend_from_slice(&tr2);
+
+        let mut warps = Vec::new();
+        let mut trainers = Vec::new();
+        let mut items = Vec::new();
+        let mut npcs = Vec::new();
+        parse_zone_entities(&zo, 1, "Route 3", None, &[], &[], &mut warps, &mut trainers, &mut items, &mut npcs);
+        assert_eq!(trainers.len(), 2);
+        assert_eq!(trainers[0].trainer_id, 49);
+        assert_eq!(trainers[1].trainer_id, 404);
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if std::path::Path::new(rom_path).exists() {
+            let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+            let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+            let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+            let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+            let cs = title.romfs_file_slice("a/0/3/1").unwrap();
+            let gt = title.romfs_file_slice("a/0/7/4").unwrap();
+            let gt_idx = GarcIndex::parse(gt).unwrap();
+            let item_names = parse_text_file(&entry_decoded(gt, &gt_idx, TEXT_ITEMS).unwrap()).unwrap();
+            let tables = parse_field_item_tables_from_garc(cs).expect("parse a/0/3/1 item tables");
+
+            let mut r3 = extract_zone_map_from_garcs_centered(260, enc, mm, gr, &[], None).unwrap();
+            enrich_zone_items(&mut r3.items, Some(&tables), &item_names);
+            assert!(r3.items.iter().any(|i| i.script == 7002 && i.label.as_deref() == Some("Super Potion")));
+            assert!(r3.items.iter().any(|i| i.script == 7003 && i.label.as_deref() == Some("Revive")));
+
+            let mut r4 = extract_zone_map_from_garcs_centered(261, enc, mm, gr, &[], None).unwrap();
+            enrich_zone_items(&mut r4.items, Some(&tables), &item_names);
+            assert!(r4.items.iter().any(|i| i.script == 7008 && i.label.as_deref() == Some("Great Ball")));
+            assert!(r4.items.iter().any(|i| i.script == 7009 && i.label.as_deref() == Some("Antidote")));
+            assert!(r4.items.iter().any(|i| i.script == 7010 && i.label.as_deref() == Some("Super Potion")));
+            assert!(r4.items.iter().any(|i| i.script == 7011 && i.label.as_deref() == Some("Repel")));
+            assert!(r4.items.iter().any(|i| i.script == 7012 && i.label.as_deref() == Some("Poison Barb")));
+            assert!(r4.items.iter().any(|i| i.script == 7013 && i.label.as_deref() == Some("Net Ball")));
+            assert!(r4.items.iter().any(|i| i.script == 7014 && i.label.as_deref() == Some("Ether")));
         }
     }
 }

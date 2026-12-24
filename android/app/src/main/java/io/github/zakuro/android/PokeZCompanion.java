@@ -61,6 +61,8 @@ final class PokeZCompanion {
     static native String nativeLiveHudJson();
     static native boolean nativeLivePlayerPose(float[] out5);
     static native int nativeLiveNpcPoses(int expectedZoneId, float[] out);
+    static native int nativeLiveWildPoses(int expectedZoneId, float[] out);
+    static native boolean nativeLiveEventFlags(byte[] out);
     static native float nativeMoveEffectiveness(int moveType, int defType1, int defType2, int defAbility, boolean inverse);
     static native float nativeMoveEffectivenessEx(int moveType, int moveId, int atkAbility, int defType1, int defType2, int defType3, int defAbility, boolean inverse);
     static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
@@ -198,6 +200,8 @@ final class PokeZCompanion {
     private PokeZMapView activeCompanionMapView;
     private final float[] companionPoseBuf = new float[5];
     private final float[] companionNpcBuf = new float[128 * 6];
+    private final float[] companionWildBuf = new float[16 * 5];
+    private final byte[] companionEventFlagsBuf = new byte[416];
     private boolean mapLiveTickerRunning = false;
     private final Runnable mapLiveTicker = new Runnable() {
         @Override public void run() {
@@ -214,6 +218,11 @@ final class PokeZCompanion {
                     int npcCnt = nativeLiveNpcPoses(zId, companionNpcBuf);
                     if (npcCnt > 0) {
                         mv.updateLiveNpcs(companionNpcBuf, npcCnt);
+                    }
+                    int wildCnt = nativeLiveWildPoses(zId, companionWildBuf);
+                    mv.updateLiveWilds(companionWildBuf, wildCnt);
+                    if (nativeLiveEventFlags(companionEventFlagsBuf)) {
+                        mv.updateEventFlags(companionEventFlagsBuf);
                     }
                 }
             }
@@ -785,6 +794,11 @@ final class PokeZCompanion {
                 if (npcCnt > 0) {
                     mapView.updateLiveNpcs(companionNpcBuf, npcCnt);
                 }
+                int wildCnt = nativeLiveWildPoses(zId, companionWildBuf);
+                mapView.updateLiveWilds(companionWildBuf, wildCnt);
+                if (nativeLiveEventFlags(companionEventFlagsBuf)) {
+                    mapView.updateEventFlags(companionEventFlagsBuf);
+                }
             }
         }
         activeCompanionMapView = mapView;
@@ -880,9 +894,12 @@ final class PokeZCompanion {
             if (o == null) continue;
             float tx = (float) o.optDouble("x");
             float ty = (float) o.optDouble("y");
+            String itemLbl = o.optString("label", "");
             String lbl = isWarp
                     ? ("[" + o.optString("kind") + "] " + o.optString("dest_name"))
-                    : ("[" + o.optString("kind") + "] #" + o.optInt("script"));
+                    : (!itemLbl.isEmpty()
+                            ? ("[" + o.optString("kind") + "] " + itemLbl)
+                            : ("[" + o.optString("kind") + "] #" + o.optInt("script")));
             TextView row = label(String.format(Locale.ROOT, "• %s  (%.0f, %.0f)", lbl, tx, ty), 12f, 0xff93c5fd, false);
             row.setPadding(0, dp(4), 0, dp(4));
             row.setOnClickListener(v -> {
