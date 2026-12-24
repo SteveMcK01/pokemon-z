@@ -34,6 +34,34 @@ static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
 static LIVE_POS_SRC: AtomicU8 = AtomicU8::new(0);
 static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
+static LIVE_NPCS: RwLock<(i32, Vec<LiveFieldNpc>)> = RwLock::new((-1, Vec::new()));
+static LIVE_POKE_PARTY_ADDR: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveFieldNpc {
+    pub entity_id: u16,
+    pub model_id: u16,
+    pub tile_x: f32,
+    pub tile_y: f32,
+    pub facing_deg: f32,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LivePokePartySlotPtrs {
+    pub wrapper_addr: u32,
+    pub core_addr: u32,
+    pub calc_addr: u32,
+    pub acc_addr: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LivePokePartyLayout {
+    pub party_addr: u32,
+    pub member_count: u8,
+    pub lead_idx: u8,
+    pub slots: [LivePokePartySlotPtrs; 6],
+}
 
 const FIELD_ROOT_ADDR: u32 = 0x08C5_4044;
 
@@ -620,6 +648,30 @@ pub fn live_lead_follower_mon() -> Option<(u16, u8, bool)> {
     *LIVE_FOLLOWER_MON.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Packs up to `out.len() / 6` live NPCs for `expected_zone_id` into `out` as 6 floats each:
+/// `[entity_id, model_id, tile_x, tile_y, facing_deg, visible (1.0 or 0.0)]`.
+pub fn live_field_npcs_fast(expected_zone_id: i32, out: &mut [f32]) -> usize {
+    let max_actors = out.len() / 6;
+    if expected_zone_id < 0 || max_actors == 0 {
+        return 0;
+    }
+    let guard = LIVE_NPCS.read().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != expected_zone_id {
+        return 0;
+    }
+    let count = guard.1.len().min(max_actors);
+    for (i, npc) in guard.1.iter().take(count).enumerate() {
+        let base = i * 6;
+        out[base] = npc.entity_id as f32;
+        out[base + 1] = npc.model_id as f32;
+        out[base + 2] = npc.tile_x;
+        out[base + 3] = npc.tile_y;
+        out[base + 4] = npc.facing_deg;
+        out[base + 5] = if npc.visible { 1.0 } else { 0.0 };
+    }
+    count
+}
+
 /// Immediately updates the cached `LIVE_HUD` party vector from live RAM (used after paused PC swaps).
 pub fn refresh_party_only(mem: &mut zakuro_core::memory::Memory) {
     let party = read_live_overworld_party(mem, live_ram_delta());
@@ -1032,6 +1084,8 @@ pub fn clear_live_zone() {
     *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_POS_SRC.store(0, Ordering::Release);
     *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+    LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
 }
 
 /// Live in-game 3DS clock `(hour, minute)` (`0..=23, 0..=59`) read directly from the emulated
@@ -1524,6 +1578,32 @@ fn detect_ram_delta(mem: &mut zakuro_core::memory::Memory) -> i32 {
 }
 
 fn read_live_overworld_party(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Vec<PartyMonSummary> {
+    if let Some(layout) = locate_live_poke_party_in_mem(mem, delta, false) {
+        let count = (layout.member_count as usize).min(6);
+        let mut out = Vec::with_capacity(count);
+        let mut combined = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+        let mut core_buf = [0u8; pokexy_save::SIZE_6STORED];
+        let mut calc_buf = [0u8; pokexy_save::LIVE_STATS_LEN];
+        for (i, slot_ptrs) in layout.slots.iter().take(count).enumerate() {
+            if !mem.read_bytes_checked(slot_ptrs.core_addr, &mut core_buf)
+                || !mem.read_bytes_checked(slot_ptrs.calc_addr, &mut calc_buf)
+            {
+                out.clear();
+                break;
+            }
+            combined[..pokexy_save::SIZE_6STORED].copy_from_slice(&core_buf);
+            combined[pokexy_save::SIZE_6STORED..pokexy_save::LIVE_STATS_OFFSET].fill(0);
+            combined[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN]
+                .copy_from_slice(&calc_buf);
+            if let Some(mon) = pokexy_save::parse_live_ram_party_slot(i + 1, &combined) {
+                out.push(mon);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
     let base = addr_with_delta(PARTY_BASE_ADDR, delta);
     let mut out = Vec::with_capacity(6);
     let mut buf = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
@@ -1628,6 +1708,22 @@ struct FieldPosTracker {
 
 trait RamRead {
     fn read_bytes_checked(&mut self, addr: u32, out: &mut [u8]) -> bool;
+    fn read_u8_checked(&mut self, addr: u32) -> Option<u8> {
+        let mut b = [0u8; 1];
+        if self.read_bytes_checked(addr, &mut b) {
+            Some(b[0])
+        } else {
+            None
+        }
+    }
+    fn read_u16_checked(&mut self, addr: u32) -> Option<u16> {
+        let mut b = [0u8; 2];
+        if self.read_bytes_checked(addr, &mut b) {
+            Some(u16::from_le_bytes(b))
+        } else {
+            None
+        }
+    }
     fn read_u32_checked(&mut self, addr: u32) -> Option<u32> {
         let mut b = [0u8; 4];
         if self.read_bytes_checked(addr, &mut b) {
@@ -1657,6 +1753,294 @@ impl RamRead for zakuro_core::memory::Memory {
         self.read_bytes(addr, out);
         true
     }
+}
+
+fn read_live_field_npcs<R: RamRead>(ram: &mut R, delta: i32) -> Vec<LiveFieldNpc> {
+    let Some(field_root) = ram
+        .read_u32_checked(FIELD_ROOT_ADDR)
+        .filter(|&p| is_field_heap_ptr(p))
+        .or_else(|| {
+            ram.read_u32_checked(addr_with_delta(FIELD_ROOT_ADDR, delta))
+                .filter(|&p| is_field_heap_ptr(p))
+        })
+    else {
+        return Vec::new();
+    };
+    let Some(fsys) = ram
+        .read_u32_checked(field_root.wrapping_add(0xD8))
+        .filter(|&p| is_field_heap_ptr(p))
+    else {
+        return Vec::new();
+    };
+    let Some(field_map) = ram
+        .read_u32_checked(fsys.wrapping_add(0x50))
+        .filter(|&p| is_field_heap_ptr(p))
+        .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
+        .filter(|&p| is_field_heap_ptr(p))
+        .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
+        .filter(|&p| is_field_heap_ptr(p))
+        .or_else(|| {
+            ram.read_u32_checked(fsys.wrapping_add(0x8AC))
+                .filter(|&p| is_field_heap_ptr(p))
+        })
+    else {
+        return Vec::new();
+    };
+    let Some(mm_arr) = ram
+        .read_u32_checked(field_map.wrapping_add(0x1490))
+        .filter(|&p| is_field_heap_ptr(p))
+    else {
+        return Vec::new();
+    };
+    let Some(mm_cnt) = ram.read_u16_checked(field_map.wrapping_add(0x1494)) else {
+        return Vec::new();
+    };
+    let count = (mm_cnt as u32).min(64);
+    let mut out = Vec::new();
+    for idx in 1..count {
+        let mm = mm_arr.wrapping_add(idx * 0xAA8);
+        if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
+            continue;
+        }
+        if (ram.read_u32_checked(mm.wrapping_add(0x04)).unwrap_or(0) & 1) == 0 {
+            continue;
+        }
+        let Some(entity_id) = ram.read_u16_checked(mm.wrapping_add(0x0C)) else {
+            continue;
+        };
+        let Some(model_id) = ram.read_u16_checked(mm.wrapping_add(0x10)) else {
+            continue;
+        };
+        if entity_id == 0xFFFF || model_id == 0 {
+            continue;
+        }
+        let flags1 = ram.read_u32_checked(mm.wrapping_add(0x08)).unwrap_or(0);
+        let visible = (flags1 & 0x10) == 0;
+        let Some(pos) = ram.read_vec3_checked(mm.wrapping_add(0x114)) else {
+            continue;
+        };
+        if !pos[0].is_finite()
+            || !pos[2].is_finite()
+            || pos[0].abs() > 100_000.0
+            || pos[2].abs() > 100_000.0
+        {
+            continue;
+        }
+        let dir_vec = ram
+            .read_vec3_checked(mm.wrapping_add(0x1C))
+            .filter(|v| v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4)
+            .or_else(|| {
+                ram.read_vec3_checked(mm.wrapping_add(0x28)).filter(|v| {
+                    v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
+                })
+            });
+        let facing_deg = match dir_vec {
+            Some(v) => v[0].atan2(-v[2]).to_degrees().rem_euclid(360.0),
+            None => 180.0,
+        };
+        out.push(LiveFieldNpc {
+            entity_id,
+            model_id,
+            tile_x: (pos[0] - 9.0) / 18.0,
+            tile_y: (pos[2] - 9.0) / 18.0,
+            facing_deg,
+            visible,
+        });
+    }
+    out
+}
+
+fn is_aligned_3ds_heap_ptr(addr: u32) -> bool {
+    (addr & 3) == 0 && (0x0800_0000..0x1000_0000).contains(&addr)
+}
+
+fn validate_poke_party_at<R: RamRead>(
+    ram: &mut R,
+    addr: u32,
+    party_base: u32,
+) -> Option<LivePokePartyLayout> {
+    let mut header = [0u8; 0x1C];
+    if !ram.read_bytes_checked(addr, &mut header) {
+        return None;
+    }
+    let member_count = header[0x18];
+    let lead_idx = header[0x19];
+    if !(1..=6).contains(&member_count) || lead_idx >= 6 {
+        return None;
+    }
+    let mut wrappers = [0u32; 6];
+    for i in 0..6usize {
+        let w = u32::from_le_bytes([
+            header[i * 4],
+            header[i * 4 + 1],
+            header[i * 4 + 2],
+            header[i * 4 + 3],
+        ]);
+        if !is_aligned_3ds_heap_ptr(w) || wrappers[..i].contains(&w) {
+            return None;
+        }
+        wrappers[i] = w;
+    }
+    let mut vtable = 0u32;
+    let mut seen_core_mask = 0u8;
+    let mut slots = [LivePokePartySlotPtrs {
+        wrapper_addr: 0,
+        core_addr: 0,
+        calc_addr: 0,
+        acc_addr: 0,
+    }; 6];
+    for (i, &w) in wrappers.iter().enumerate() {
+        let mut wbuf = [0u8; 0x10];
+        if !ram.read_bytes_checked(w, &mut wbuf) {
+            return None;
+        }
+        let vt = u32::from_le_bytes([wbuf[0], wbuf[1], wbuf[2], wbuf[3]]);
+        let core = u32::from_le_bytes([wbuf[4], wbuf[5], wbuf[6], wbuf[7]]);
+        let calc = u32::from_le_bytes([wbuf[8], wbuf[9], wbuf[10], wbuf[11]]);
+        let acc = u32::from_le_bytes([wbuf[12], wbuf[13], wbuf[14], wbuf[15]]);
+        if !looks_like_3ds_vtable(vt) {
+            return None;
+        }
+        if i == 0 {
+            vtable = vt;
+        } else if vt != vtable {
+            return None;
+        }
+        if !is_aligned_3ds_heap_ptr(calc) || !is_aligned_3ds_heap_ptr(acc) {
+            return None;
+        }
+        let diff = core.wrapping_sub(party_base);
+        if diff % STRIDE_PARTY_RAM != 0 {
+            return None;
+        }
+        let k = diff / STRIDE_PARTY_RAM;
+        if k >= 6 {
+            return None;
+        }
+        seen_core_mask |= 1u8 << (k as u8);
+        let mut acc_buf = [0u8; 0x10];
+        if !ram.read_bytes_checked(acc, &mut acc_buf) {
+            return None;
+        }
+        let acc_calc = u32::from_le_bytes([acc_buf[4], acc_buf[5], acc_buf[6], acc_buf[7]]);
+        let acc_core = u32::from_le_bytes([acc_buf[8], acc_buf[9], acc_buf[10], acc_buf[11]]);
+        if acc_calc != calc || acc_core != core || acc_buf[0x0C] > 1 || acc_buf[0x0D] > 1 {
+            return None;
+        }
+        slots[i] = LivePokePartySlotPtrs {
+            wrapper_addr: w,
+            core_addr: core,
+            calc_addr: calc,
+            acc_addr: acc,
+        };
+    }
+    if seen_core_mask != 0x3F {
+        return None;
+    }
+    Some(LivePokePartyLayout {
+        party_addr: addr,
+        member_count,
+        lead_idx,
+        slots,
+    })
+}
+
+fn scan_range_for_poke_party<R: RamRead>(
+    ram: &mut R,
+    start: u32,
+    end: u32,
+    party_base: u32,
+) -> Option<LivePokePartyLayout> {
+    let mut chunk = vec![0u8; 0x1000];
+    let mut cur = start & !3;
+    while cur < end {
+        let rem = (end - cur) as usize;
+        let len = if rem >= 0x1000 && ram.read_bytes_checked(cur, &mut chunk[..0x1000]) {
+            0x1000
+        } else if rem >= 0x100 && ram.read_bytes_checked(cur, &mut chunk[..0x100]) {
+            0x100
+        } else if rem >= 0x1C && ram.read_bytes_checked(cur, &mut chunk[..0x1C]) {
+            0x1C
+        } else {
+            cur = cur.saturating_add(0x40);
+            continue;
+        };
+        let max_off = len - 0x1C;
+        for off in (0..=max_off).step_by(4) {
+            let w0 = u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+            if !is_aligned_3ds_heap_ptr(w0) {
+                continue;
+            }
+            let member_count = chunk[off + 0x18];
+            let lead_idx = chunk[off + 0x19];
+            if !(1..=6).contains(&member_count) || lead_idx >= 6 {
+                continue;
+            }
+            let w1 = u32::from_le_bytes([
+                chunk[off + 4],
+                chunk[off + 5],
+                chunk[off + 6],
+                chunk[off + 7],
+            ]);
+            if w1 == w0 || !is_aligned_3ds_heap_ptr(w1) {
+                continue;
+            }
+            if let Some(layout) =
+                validate_poke_party_at(ram, cur.wrapping_add(off as u32), party_base)
+            {
+                return Some(layout);
+            }
+        }
+        let step = if len > 0x1C { len - 0x18 } else { 4 };
+        cur = cur.saturating_add(step as u32);
+    }
+    None
+}
+
+fn locate_live_poke_party<R: RamRead>(
+    ram: &mut R,
+    delta: i32,
+    allow_full_heap_scan: bool,
+) -> Option<LivePokePartyLayout> {
+    let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
+    let cached = LIVE_POKE_PARTY_ADDR.load(Ordering::Acquire);
+    if cached != 0 {
+        if let Some(layout) = validate_poke_party_at(ram, cached, party_base) {
+            return Some(layout);
+        }
+        LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
+    }
+    // 1. Tight window around PARTY_BASE_ADDR
+    if let Some(layout) = scan_range_for_poke_party(
+        ram,
+        party_base.saturating_sub(0x4000),
+        party_base.wrapping_add(6 * STRIDE_PARTY_RAM + 0x4000),
+        party_base,
+    ) {
+        LIVE_POKE_PARTY_ADDR.store(layout.party_addr, Ordering::Release);
+        return Some(layout);
+    }
+    // 2. GameData / SaveData region (`0x08C0_0000..0x08D4_0000`)
+    if let Some(layout) = scan_range_for_poke_party(ram, 0x08C0_0000, 0x08D4_0000, party_base) {
+        LIVE_POKE_PARTY_ADDR.store(layout.party_addr, Ordering::Release);
+        return Some(layout);
+    }
+    // 3. Optional full 3DS heap scan (`0x0800_0000..0x08C0_0000`) when requested by PC actions
+    if allow_full_heap_scan {
+        if let Some(layout) = scan_range_for_poke_party(ram, 0x0800_0000, 0x08C0_0000, party_base) {
+            LIVE_POKE_PARTY_ADDR.store(layout.party_addr, Ordering::Release);
+            return Some(layout);
+        }
+    }
+    None
+}
+
+pub(crate) fn locate_live_poke_party_in_mem(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    allow_full_heap_scan: bool,
+) -> Option<LivePokePartyLayout> {
+    locate_live_poke_party(mem, delta, allow_full_heap_scan)
 }
 
 fn is_field_heap_ptr(addr: u32) -> bool {
@@ -2545,6 +2929,13 @@ impl LiveZoneTracker {
                     pose.rot = rot;
                     pos_src = src;
                 }
+                if self.frame_counter.is_multiple_of(2) {
+                    let npcs = read_live_field_npcs(mem, delta);
+                    *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) =
+                        (pose.zone_id as i32, npcs);
+                }
+            } else {
+                *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
             }
             LIVE_POS_SRC.store(encode_pos_src(pos_src), Ordering::Release);
             self.last_pose = Some(pose);
@@ -2568,6 +2959,13 @@ impl LiveZoneTracker {
                         pose.rot = rot;
                         pos_src = src;
                     }
+                    if self.frame_counter.is_multiple_of(2) {
+                        let npcs = read_live_field_npcs(mem, delta);
+                        *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) =
+                            (pose.zone_id as i32, npcs);
+                    }
+                } else {
+                    *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
                 }
                 LIVE_POS_SRC.store(encode_pos_src(pos_src), Ordering::Release);
                 self.last_pose = Some(pose);
@@ -3209,6 +3607,99 @@ pub fn process_menu_commands(
             if slot_a == slot_b || slot_a >= 6 || slot_b >= 6 {
                 return None;
             }
+            if let Some(layout) = locate_live_poke_party_in_mem(mem, delta, true) {
+                let sa = layout.slots[slot_a];
+                let sb = layout.slots[slot_b];
+                if !mem.is_readable(sa.core_addr, pokexy_save::SIZE_6STORED as u32)
+                    || !mem.is_writable(sa.core_addr, pokexy_save::SIZE_6STORED as u32)
+                    || !mem.is_readable(sa.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+                    || !mem.is_writable(sa.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+                    || !mem.is_readable(sb.core_addr, pokexy_save::SIZE_6STORED as u32)
+                    || !mem.is_writable(sb.core_addr, pokexy_save::SIZE_6STORED as u32)
+                    || !mem.is_readable(sb.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+                    || !mem.is_writable(sb.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+                {
+                    return Some("Party RAM not ready yet".to_owned());
+                }
+                let read_combined = |m: &mut zakuro_core::memory::Memory,
+                                     ptrs: LivePokePartySlotPtrs|
+                 -> ([u8; pokexy_save::SIZE_6STORED], [u8; pokexy_save::LIVE_STATS_LEN], Vec<u8>) {
+                    let mut core = [0u8; pokexy_save::SIZE_6STORED];
+                    let mut calc = [0u8; pokexy_save::LIVE_STATS_LEN];
+                    m.read_bytes(ptrs.core_addr, &mut core);
+                    m.read_bytes(ptrs.calc_addr, &mut calc);
+                    let mut full = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+                    full[..pokexy_save::SIZE_6STORED].copy_from_slice(&core);
+                    full[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN]
+                        .copy_from_slice(&calc);
+                    (core, calc, full)
+                };
+                let (core_a, calc_a, full_a) = read_combined(mem, sa);
+                let (core_b, calc_b, full_b) = read_combined(mem, sb);
+                let Some(mon_a) = pokexy_save::parse_live_ram_party_slot(slot_a + 1, &full_a)
+                else {
+                    return Some("First slot is empty".to_owned());
+                };
+                let Some(mon_b) = pokexy_save::parse_live_ram_party_slot(slot_b + 1, &full_b)
+                else {
+                    return Some("Target slot is empty".to_owned());
+                };
+                if (slot_a == 0 && (mon_b.is_egg || mon_b.hp == 0))
+                    || (slot_b == 0 && (mon_a.is_egg || mon_a.hp == 0))
+                {
+                    let others_conscious = (0..6).any(|idx| {
+                        if idx == slot_a || idx == slot_b {
+                            return false;
+                        }
+                        let (_, _, tmp) = read_combined(mem, layout.slots[idx]);
+                        pokexy_save::parse_live_ram_party_slot(idx + 1, &tmp)
+                            .is_some_and(|m| !m.is_egg && m.hp > 0)
+                    });
+                    if !others_conscious {
+                        return Some("Keep at least one conscious Pokémon healthy".to_owned());
+                    }
+                }
+                mem.write_bytes(sa.core_addr, &core_b);
+                mem.write_bytes(sa.calc_addr, &calc_b);
+                if mem.is_writable(sa.acc_addr.wrapping_add(0x0C), 2) {
+                    mem.write_bytes(sa.acc_addr.wrapping_add(0x0C), &[1, 0]);
+                }
+                mem.write_bytes(sb.core_addr, &core_a);
+                mem.write_bytes(sb.calc_addr, &calc_a);
+                if mem.is_writable(sb.acc_addr.wrapping_add(0x0C), 2) {
+                    mem.write_bytes(sb.acc_addr.wrapping_add(0x0C), &[1, 0]);
+                }
+                let count = (layout.member_count as usize).min(6);
+                let mut lead = 0u8;
+                for idx in 0..count {
+                    let s = if idx == slot_a {
+                        slot_b
+                    } else if idx == slot_b {
+                        slot_a
+                    } else {
+                        idx
+                    };
+                    let (_, _, tmp) = if s == slot_a {
+                        read_combined(mem, sb)
+                    } else if s == slot_b {
+                        read_combined(mem, sa)
+                    } else {
+                        read_combined(mem, layout.slots[idx])
+                    };
+                    if pokexy_save::parse_live_ram_party_slot(idx + 1, &tmp)
+                        .is_some_and(|m| !m.is_egg)
+                    {
+                        lead = idx as u8;
+                        break;
+                    }
+                }
+                if mem.is_writable(layout.party_addr.wrapping_add(0x19), 1) {
+                    mem.write_bytes(layout.party_addr.wrapping_add(0x19), &[lead]);
+                }
+                refresh_party_only(mem);
+                return Some(format!("Swapped {} ↔ {}", mon_a.nickname, mon_b.nickname));
+            }
+
             let addr_a = party_base.wrapping_add((slot_a as u32) * STRIDE_PARTY_RAM);
             let addr_b = party_base.wrapping_add((slot_b as u32) * STRIDE_PARTY_RAM);
             if !mem.is_readable(addr_a, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
@@ -4676,5 +5167,145 @@ mod tests {
         clear_live_zone();
         assert!(live_player_pose_fast().is_none());
         assert_eq!(LIVE_POS_SRC.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn reads_live_field_npcs_with_pos_facing_and_visibility_filtering() {
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x10]),
+            (0x0848_0000, vec![0u8; 0x100]), // field_root
+            (0x0849_0000, vec![0u8; 0x900]), // fsys
+            (0x084A_0000, vec![0u8; 0x1500]), // field_map
+            (0x084B_0000, vec![0u8; 5 * 0xAA8]), // mm_arr (5 slots)
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x8AC, 0x084A_0000);
+        ram.write_u32(0x084A_0000 + 0x1490, 0x084B_0000);
+        // mm_cnt = 5 at +0x1494
+        ram.write_u32(0x084A_0000 + 0x1494, 5);
+
+        let write_u16 = |r: &mut MockRam, addr: u32, v: u16| {
+            for (base, buf) in &mut r.0 {
+                if addr >= *base && (addr - *base) as usize + 2 <= buf.len() {
+                    let off = (addr - *base) as usize;
+                    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+                    return;
+                }
+            }
+        };
+
+        // Slot 0 (player): must always be skipped even with valid flags
+        let m0 = 0x084B_0000u32;
+        ram.write_u32(m0 + 0x8AC, 0x084A_0000);
+        ram.write_u32(m0 + 0x04, 1);
+        write_u16(&mut ram, m0 + 0x0C, 0xFFFF);
+        write_u16(&mut ram, m0 + 0x10, 1);
+        ram.write_vec3(m0 + 0x114, [99.0, 0.0, 189.0]);
+
+        // Slot 1: visible NPC facing East (+X) at tile (12.0, 8.0) -> world (225.0, 0, 153.0)
+        let m1 = 0x084B_0000u32 + 0xAA8;
+        ram.write_u32(m1 + 0x8AC, 0x084A_0000);
+        ram.write_u32(m1 + 0x04, 1);
+        ram.write_u32(m1 + 0x08, 0);
+        write_u16(&mut ram, m1 + 0x0C, 7);
+        write_u16(&mut ram, m1 + 0x10, 42);
+        ram.write_vec3(m1 + 0x1C, [1.0, 0.0, 0.0]);
+        ram.write_vec3(m1 + 0x114, [12.0 * 18.0 + 9.0, 0.0, 8.0 * 18.0 + 9.0]);
+
+        // Slot 2: vanished/hidden Trainer (flags1 bit 4 = 0x10) facing North (-Z) using fallback +0x28
+        let m2 = 0x084B_0000u32 + 2 * 0xAA8;
+        ram.write_u32(m2 + 0x8AC, 0x084A_0000);
+        ram.write_u32(m2 + 0x04, 1);
+        ram.write_u32(m2 + 0x08, 0x10);
+        write_u16(&mut ram, m2 + 0x0C, 15);
+        write_u16(&mut ram, m2 + 0x10, 88);
+        ram.write_vec3(m2 + 0x1C, [0.0, 0.0, 0.0]);
+        ram.write_vec3(m2 + 0x28, [0.0, 0.0, -1.0]);
+        ram.write_vec3(m2 + 0x114, [5.5 * 18.0 + 9.0, 0.0, 3.0 * 18.0 + 9.0]);
+
+        // Slot 3: inactive slot (flags0 bit 0 == 0) -> skipped
+        let m3 = 0x084B_0000u32 + 3 * 0xAA8;
+        ram.write_u32(m3 + 0x8AC, 0x084A_0000);
+        ram.write_u32(m3 + 0x04, 0);
+        write_u16(&mut ram, m3 + 0x0C, 99);
+        write_u16(&mut ram, m3 + 0x10, 50);
+
+        // Slot 4: diagonal NE facing vector (1, 0, -1) -> 45 deg
+        let m4 = 0x084B_0000u32 + 4 * 0xAA8;
+        ram.write_u32(m4 + 0x8AC, 0x084A_0000);
+        ram.write_u32(m4 + 0x04, 1);
+        write_u16(&mut ram, m4 + 0x0C, 21);
+        write_u16(&mut ram, m4 + 0x10, 64);
+        ram.write_vec3(m4 + 0x1C, [1.0, 0.0, -1.0]);
+        ram.write_vec3(m4 + 0x114, [1.0 * 18.0 + 9.0, 0.0, 2.0 * 18.0 + 9.0]);
+
+        let npcs = read_live_field_npcs(&mut ram, 0);
+        assert_eq!(npcs.len(), 3);
+        assert_eq!(npcs[0].entity_id, 7);
+        assert_eq!(npcs[0].model_id, 42);
+        assert!((npcs[0].tile_x - 12.0).abs() < 1e-4);
+        assert!((npcs[0].tile_y - 8.0).abs() < 1e-4);
+        assert!((npcs[0].facing_deg - 90.0).abs() < 1e-3);
+        assert!(npcs[0].visible);
+
+        assert_eq!(npcs[1].entity_id, 15);
+        assert!(!npcs[1].visible);
+        assert!(npcs[1].facing_deg < 1e-3 || (npcs[1].facing_deg - 360.0).abs() < 1e-3);
+
+        assert_eq!(npcs[2].entity_id, 21);
+        assert!((npcs[2].facing_deg - 45.0).abs() < 1e-3);
+
+        // Verify live_field_npcs_fast packs 6 floats/actor and enforces zone filter
+        *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (142, npcs);
+        let mut out = [0.0f32; 24];
+        assert_eq!(live_field_npcs_fast(999, &mut out), 0);
+        assert_eq!(live_field_npcs_fast(142, &mut out), 3);
+        assert_eq!(out[0] as u16, 7);
+        assert_eq!(out[1] as u16, 42);
+        assert!((out[2] - 12.0).abs() < 1e-4);
+        assert!((out[3] - 8.0).abs() < 1e-4);
+        assert!((out[4] - 90.0).abs() < 1e-3);
+        assert_eq!(out[5], 1.0);
+        assert_eq!(out[11], 0.0); // slot 2 vanished
+        clear_live_zone();
+    }
+
+    #[test]
+    fn locates_permuted_live_poke_party_and_validates_accessors() {
+        let party_base = PARTY_BASE_ADDR;
+        let mut ram = MockRam(vec![
+            (party_base - 0x200, vec![0u8; 0x1000]),
+            (0x0850_0000, vec![0u8; 0x1000]), // heap wrappers + accessors
+        ]);
+        let party_addr = party_base - 0x100;
+        let perm = [2u32, 0, 5, 1, 4, 3];
+        for (i, &k) in perm.iter().enumerate() {
+            let wrapper = 0x0850_0000 + (i as u32) * 0x40;
+            let acc = 0x0850_0200 + (i as u32) * 0x40;
+            let core = party_base + k * STRIDE_PARTY_RAM;
+            let calc = core + 0x158;
+            ram.write_u32(party_addr + (i as u32) * 4, wrapper);
+            ram.write_u32(wrapper, 0x0059_8A50);
+            ram.write_u32(wrapper + 0x04, core);
+            ram.write_u32(wrapper + 0x08, calc);
+            ram.write_u32(wrapper + 0x0C, acc);
+            ram.write_u32(acc + 0x04, calc);
+            ram.write_u32(acc + 0x08, core);
+            ram.write_u32(acc + 0x0C, 1); // is_encrypted=1, is_fast_mode=0
+        }
+        // member_count = 3, lead_idx = 0 at +0x18/+0x19
+        ram.write_u32(party_addr + 0x18, 0x0000_0003);
+
+        LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
+        let found = locate_live_poke_party(&mut ram, 0, false).expect("located PokeParty");
+        assert_eq!(found.party_addr, party_addr);
+        assert_eq!(found.member_count, 3);
+        assert_eq!(found.lead_idx, 0);
+        for (i, &k) in perm.iter().enumerate() {
+            assert_eq!(found.slots[i].core_addr, party_base + k * STRIDE_PARTY_RAM);
+            assert_eq!(found.slots[i].calc_addr, found.slots[i].core_addr + 0x158);
+        }
+        clear_live_zone();
     }
 }

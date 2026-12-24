@@ -133,6 +133,7 @@ final class PokeZHudOverlay {
     private int lastPipRepelBadge = -1;
     private int fastMapTickCount = 0;
     private final float[] fastPoseBuf = new float[5];
+    private final float[] fastNpcBuf = new float[64 * 6];
 
     private int lastUiBits = 0;
     private boolean uiInBattle = false;
@@ -504,6 +505,10 @@ final class PokeZHudOverlay {
         int srcCode = Math.round(fastPoseBuf[4]);
         String src = srcCode == 3 ? "Field" : srcCode == 2 ? "Cam" : srcCode == 1 ? "Sit6" : "";
         pipMapView.updatePlayer(fastPoseBuf[0], fastPoseBuf[1], Math.round(fastPoseBuf[2]), true, src);
+        int npcCnt = PokeZCompanion.nativeLiveNpcPoses(zoneId, fastNpcBuf);
+        if (npcCnt > 0) {
+            pipMapView.updateLiveNpcs(fastNpcBuf, npcCnt);
+        }
         return true;
     }
 

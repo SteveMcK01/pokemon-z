@@ -205,27 +205,32 @@ final class PokeZMapView extends View {
         final int model;
         final int rot;
         final float footW, footH;
+        final int entityId;
+        float liveX, liveY, liveRotDeg;
+        float drawX, drawY, drawRotDeg;
+        boolean liveVisible = true;
+        boolean hasLivePose = false;
 
         Poi(float x, float y, String kind, String label, int color) {
-            this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f);
+            this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f, -1);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model) {
-            this(x, y, x, y, kind, label, color, span, model, 0, 0f, 0f);
+            this(x, y, x, y, kind, label, color, span, model, 0, 0f, 0f, -1);
         }
 
         Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
                 int span, int model, float footW, float footH) {
-            this(x, y, doorX, doorY, kind, label, color, span, model, 0, footW, footH);
+            this(x, y, doorX, doorY, kind, label, color, span, model, 0, footW, footH, -1);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model,
                 int rot, float footW, float footH) {
-            this(x, y, x, y, kind, label, color, span, model, rot, footW, footH);
+            this(x, y, x, y, kind, label, color, span, model, rot, footW, footH, -1);
         }
 
         Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
-                int span, int model, int rot, float footW, float footH) {
+                int span, int model, int rot, float footW, float footH, int entityId) {
             this.x = x;
             this.y = y;
             this.doorX = doorX;
@@ -238,6 +243,13 @@ final class PokeZMapView extends View {
             this.rot = ((rot % 360) + 360) % 360;
             this.footW = footW;
             this.footH = footH;
+            this.entityId = entityId;
+            this.liveX = x;
+            this.liveY = y;
+            this.liveRotDeg = this.rot;
+            this.drawX = x;
+            this.drawY = y;
+            this.drawRotDeg = this.rot;
         }
 
         float activeX(boolean orthoMode) {
@@ -247,11 +259,27 @@ final class PokeZMapView extends View {
         float activeY(boolean orthoMode) {
             return (orthoMode && kind.startsWith("Exit:")) ? doorY : y;
         }
+
+        float currentX(boolean orthoMode) {
+            return hasLivePose ? drawX : activeX(orthoMode);
+        }
+
+        float currentY(boolean orthoMode) {
+            return hasLivePose ? drawY : activeY(orthoMode);
+        }
+
+        float currentRotDeg() {
+            return hasLivePose ? drawRotDeg : rot;
+        }
     }
 
     private static final class TrainerCone {
         final float x, y;
         final int dir, sight, id;
+        float liveX, liveY, liveRotDeg;
+        float drawX, drawY, drawRotDeg;
+        boolean liveVisible = true;
+        boolean hasLivePose = false;
 
         TrainerCone(float x, float y, int dir, int sight, int id) {
             this.x = x;
@@ -259,6 +287,13 @@ final class PokeZMapView extends View {
             this.dir = dir;
             this.sight = sight;
             this.id = id;
+            float deg = dirToCompassDeg(dir);
+            this.liveX = x;
+            this.liveY = y;
+            this.liveRotDeg = deg;
+            this.drawX = x;
+            this.drawY = y;
+            this.drawRotDeg = deg;
         }
     }
 
@@ -644,6 +679,69 @@ final class PokeZMapView extends View {
         invalidate();
     }
 
+    void updateLiveNpcs(float[] packed, int count) {
+        if (packed == null || count <= 0 || mapZoneId < 0) return;
+        int limit = Math.min(count, packed.length / 6);
+        boolean changed = false;
+        for (int i = 0; i < limit; i++) {
+            int off = i * 6;
+            int id = Math.round(packed[off]);
+            int model = Math.round(packed[off + 1]);
+            float tx = packed[off + 2];
+            float ty = packed[off + 3];
+            float deg = packed[off + 4];
+            boolean vis = packed[off + 5] > 0.5f;
+            if (id < 0 || !Float.isFinite(tx) || !Float.isFinite(ty) || !Float.isFinite(deg)) {
+                continue;
+            }
+            for (Poi poi : pois) {
+                if (poi.entityId != id) continue;
+                if (!"NPC".equals(poi.kind) && !"Trainer".equals(poi.kind)) continue;
+                if (poi.model != 0 && model != 0 && poi.model != model) continue;
+                boolean wasVis = poi.liveVisible;
+                boolean first = !poi.hasLivePose;
+                boolean jump = Math.hypot(tx - poi.drawX, ty - poi.drawY) > 4.0;
+                if (first || Math.abs(tx - poi.liveX) > 0.002f || Math.abs(ty - poi.liveY) > 0.002f
+                        || Math.abs(deg - poi.liveRotDeg) > 0.5f || wasVis != vis) {
+                    changed = true;
+                }
+                poi.liveX = tx;
+                poi.liveY = ty;
+                poi.liveRotDeg = deg;
+                poi.liveVisible = vis;
+                poi.hasLivePose = true;
+                if (first || jump) {
+                    poi.drawX = tx;
+                    poi.drawY = ty;
+                    poi.drawRotDeg = deg;
+                }
+            }
+            for (TrainerCone tc : trainers) {
+                if (tc.id != id) continue;
+                boolean wasVis = tc.liveVisible;
+                boolean first = !tc.hasLivePose;
+                boolean jump = Math.hypot(tx - tc.drawX, ty - tc.drawY) > 4.0;
+                if (first || Math.abs(tx - tc.liveX) > 0.002f || Math.abs(ty - tc.liveY) > 0.002f
+                        || Math.abs(deg - tc.liveRotDeg) > 0.5f || wasVis != vis) {
+                    changed = true;
+                }
+                tc.liveX = tx;
+                tc.liveY = ty;
+                tc.liveRotDeg = deg;
+                tc.liveVisible = vis;
+                tc.hasLivePose = true;
+                if (first || jump) {
+                    tc.drawX = tx;
+                    tc.drawY = ty;
+                    tc.drawRotDeg = deg;
+                }
+            }
+        }
+        if (changed) {
+            invalidate();
+        }
+    }
+
     private void classifyZoneBiome(String rawName, boolean forceIndoor) {
         zoneName = rawName == null ? "" : rawName;
         String lower = zoneName.toLowerCase(Locale.ROOT);
@@ -802,8 +900,8 @@ final class PokeZMapView extends View {
                 int trModel = t.optInt("model", 0);
                 warmNpcHeadBitmap(trModel);
                 trainers.add(tc);
-                pois.add(new Poi(tc.x, tc.y, "Trainer", "Trainer #" + tc.id, 0xffef4444,
-                        1, trModel, dirToCompassDeg(tc.dir), 0f, 0f));
+                pois.add(new Poi(tc.x, tc.y, tc.x, tc.y, "Trainer", "Trainer #" + tc.id, 0xffef4444,
+                        1, trModel, dirToCompassDeg(tc.dir), 0f, 0f, tc.id));
             }
         }
         JSONArray its = map.optJSONArray("items");
@@ -856,7 +954,8 @@ final class PokeZMapView extends View {
                 int rot = npc.optInt("rot", 0);
                 float fw = (float) npc.optDouble("w", 0.0);
                 float fh = (float) npc.optDouble("h", 0.0);
-                pois.add(new Poi(fx, fy, kind, lbl, col, span, model, rot, fw, fh));
+                int entId = "NPC".equals(kind) ? npc.optInt("id", -1) : -1;
+                pois.add(new Poi(fx, fy, fx, fy, kind, lbl, col, span, model, rot, fw, fh, entId));
             }
         }
         Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
@@ -1818,21 +1917,20 @@ final class PokeZMapView extends View {
         syncSharedWaypoint();
 
         boolean needNextFrame = false;
+        long nowNs = System.nanoTime();
+        double dt = lastAnimNs > 0L ? (nowNs - lastAnimNs) * 1e-9 : (1.0 / 60.0);
+        if (dt < 0.001) dt = 0.001;
+        if (dt > 0.05) dt = 0.05;
+        lastAnimNs = nowNs;
+
         if (hasPlayer) {
             float targetRotDeg = 180f - (playerRot / 65536f) * 360f;
-            long nowNs = System.nanoTime();
             if (!hasRenderPose || !miniMode) {
                 renderX = playerX;
                 renderY = playerY;
                 renderRotDeg = targetRotDeg;
                 hasRenderPose = true;
-                lastAnimNs = nowNs;
             } else {
-                double dt = lastAnimNs > 0L ? (nowNs - lastAnimNs) * 1e-9 : (1.0 / 60.0);
-                if (dt < 0.001) dt = 0.001;
-                if (dt > 0.05) dt = 0.05;
-                lastAnimNs = nowNs;
-
                 float dx = playerX - renderX;
                 float dy = playerY - renderY;
                 if (Math.abs(dx) > 0.0015f || Math.abs(dy) > 0.0015f) {
@@ -1855,6 +1953,52 @@ final class PokeZMapView extends View {
                 } else {
                     renderRotDeg = targetRotDeg;
                 }
+            }
+        }
+        float npcPosAlpha = 1f - (float) Math.exp(-dt * 20.0);
+        float npcRotAlpha = 1f - (float) Math.exp(-dt * 18.0);
+        for (Poi poi : pois) {
+            if (!poi.hasLivePose) continue;
+            float dx = poi.liveX - poi.drawX;
+            float dy = poi.liveY - poi.drawY;
+            if (Math.abs(dx) > 0.0015f || Math.abs(dy) > 0.0015f) {
+                poi.drawX += dx * npcPosAlpha;
+                poi.drawY += dy * npcPosAlpha;
+                needNextFrame = true;
+            } else {
+                poi.drawX = poi.liveX;
+                poi.drawY = poi.liveY;
+            }
+            float diff = (poi.liveRotDeg - poi.drawRotDeg) % 360f;
+            if (diff > 180f) diff -= 360f;
+            else if (diff < -180f) diff += 360f;
+            if (Math.abs(diff) > 0.25f) {
+                poi.drawRotDeg += diff * npcRotAlpha;
+                needNextFrame = true;
+            } else {
+                poi.drawRotDeg = poi.liveRotDeg;
+            }
+        }
+        for (TrainerCone tc : trainers) {
+            if (!tc.hasLivePose) continue;
+            float dx = tc.liveX - tc.drawX;
+            float dy = tc.liveY - tc.drawY;
+            if (Math.abs(dx) > 0.0015f || Math.abs(dy) > 0.0015f) {
+                tc.drawX += dx * npcPosAlpha;
+                tc.drawY += dy * npcPosAlpha;
+                needNextFrame = true;
+            } else {
+                tc.drawX = tc.liveX;
+                tc.drawY = tc.liveY;
+            }
+            float diff = (tc.liveRotDeg - tc.drawRotDeg) % 360f;
+            if (diff > 180f) diff -= 360f;
+            else if (diff < -180f) diff += 360f;
+            if (Math.abs(diff) > 0.25f) {
+                tc.drawRotDeg += diff * npcRotAlpha;
+                needNextFrame = true;
+            } else {
+                tc.drawRotDeg = tc.liveRotDeg;
             }
         }
         float drawX = hasPlayer ? renderX : playerX;
@@ -1905,11 +2049,13 @@ final class PokeZMapView extends View {
         if (showTrainers) {
             fillPaint.setColor(0x44ef4444);
             for (TrainerCone tc : trainers) {
-                float sx = baseLeft + (tc.x - originX + 0.5f) * zoom;
-                float sy = baseTop + (tc.y - originY + 0.5f) * zoom;
+                if (!tc.liveVisible) continue;
+                float sx = baseLeft + (tc.drawX - originX + 0.5f) * zoom;
+                float sy = baseTop + (tc.drawY - originY + 0.5f) * zoom;
                 float len = Math.max(1, tc.sight) * zoom;
-                float dx = tc.dir == 2 ? -1f : tc.dir == 3 ? 1f : 0f;
-                float dy = tc.dir == 0 ? -1f : tc.dir == 1 ? 1f : 0f;
+                double radAng = Math.toRadians(tc.drawRotDeg);
+                float dx = (float) Math.sin(radAng);
+                float dy = (float) -Math.cos(radAng);
                 tmpPath.reset();
                 tmpPath.moveTo(sx, sy);
                 tmpPath.lineTo(sx + dx * len - dy * zoom * 0.45f, sy + dy * len + dx * zoom * 0.45f);
@@ -2002,8 +2148,11 @@ final class PokeZMapView extends View {
                     || (isNpc && !showNpcs)) {
                 continue;
             }
-            float px = baseLeft + (poi.activeX(orthoMode) - originX + 0.5f) * zoom;
-            float py = baseTop + (poi.activeY(orthoMode) - originY + 0.5f) * zoom;
+            if ((isTr || isNpc) && !poi.liveVisible) {
+                continue;
+            }
+            float px = baseLeft + (poi.currentX(orthoMode) - originX + 0.5f) * zoom;
+            float py = baseTop + (poi.currentY(orthoMode) - originY + 0.5f) * zoom;
 
             if (isHm) {
                 float hmRad = Math.max(dp(miniMode ? 7.5f : 9.5f), zoom * 0.52f);
@@ -2326,7 +2475,7 @@ final class PokeZMapView extends View {
                     float sz = Math.min(dp(miniMode ? 24 : 36),
                             Math.max(dp(miniMode ? 16 : 22), zoom * (miniMode ? 1.04f : 1.12f)));
                     drawHeadIconToken(canvas, trHead, px, py, sz, 0xd80b1324, 0xffef4444,
-                            miniMode ? 1.6f : 2.1f, false, poi.rot, 0xffef4444);
+                            miniMode ? 1.6f : 2.1f, false, poi.currentRotDeg(), 0xffef4444);
                 } else if (bmpIcons != null) {
                     drawAtlasCell(canvas, bmpIcons, 4, 3, 1, 1,
                             px - pinSize * 0.5f, py - pinSize * 0.85f,
@@ -2351,7 +2500,7 @@ final class PokeZMapView extends View {
                     float sz = Math.min(dp(miniMode ? 22 : 34),
                             Math.max(dp(miniMode ? 14.5f : 20), zoom * (miniMode ? 0.94f : 1.04f)));
                     drawHeadIconToken(canvas, npcHead, px, py, sz, 0xc40f172a, 0xff64748b,
-                            miniMode ? 1.2f : 1.5f, false, poi.rot, 0xffcbd5e1);
+                            miniMode ? 1.2f : 1.5f, false, poi.currentRotDeg(), 0xffcbd5e1);
                     continue;
                 }
             }
@@ -2557,8 +2706,11 @@ final class PokeZMapView extends View {
                     || (isNpc && !showNpcs)) {
                 continue;
             }
-            float ax = poi.activeX(orthoMode);
-            float ay = poi.activeY(orthoMode);
+            if ((isTr || isNpc) && !poi.liveVisible) {
+                continue;
+            }
+            float ax = poi.currentX(orthoMode);
+            float ay = poi.currentY(orthoMode);
             float px = baseLeft + (ax - originX + 0.5f) * zoom;
             float py = baseTop + (ay - originY + 0.5f) * zoom;
             double d = Math.hypot(px - sx, py - sy);
@@ -2568,8 +2720,8 @@ final class PokeZMapView extends View {
             }
         }
         if (best != null) {
-            float ax = best.activeX(orthoMode);
-            float ay = best.activeY(orthoMode);
+            float ax = best.currentX(orthoMode);
+            float ay = best.currentY(orthoMode);
             setWaypoint(ax, ay, best.label);
             if (listener != null) listener.onPoiSelected(best.kind, best.label, ax, ay);
         }

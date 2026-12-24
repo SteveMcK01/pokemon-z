@@ -61,6 +61,8 @@ pub struct MapPoint {
     pub rot: u16,
     pub w: f32,
     pub h: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u16>,
 }
 
 impl MapPoint {
@@ -76,6 +78,7 @@ impl MapPoint {
             rot: 0,
             w: 0.0,
             h: 0.0,
+            id: None,
         }
     }
 }
@@ -1083,6 +1086,7 @@ fn parse_zone_entities(
         } else {
             let mut pt = MapPoint::simple(x, y, script, model, "NPC");
             pt.rot = compass_deg_from_dir(dir_from_npc(face_dir, deg));
+            pt.id = Some(id);
             npcs.push(pt);
         }
     }
@@ -2784,6 +2788,7 @@ pub fn extract_zone_map_from_garcs_full(
                         rot: bm.rot_y_deg,
                         w: fw,
                         h: fh,
+                        id: None,
                     });
                 }
             }
@@ -2892,6 +2897,7 @@ pub fn extract_zone_map_from_garcs_full(
                     rot: bm.rot_y_deg,
                     w: fw,
                     h: fh,
+                    id: None,
                 });
             }
         }
@@ -3087,6 +3093,7 @@ pub fn extract_zone_map_from_garcs_full(
                     rot,
                     w: cw,
                     h: ch,
+                    id: None,
                 });
             }
         }
@@ -3127,6 +3134,7 @@ pub fn extract_zone_map_from_garcs_full(
                 rot,
                 w: cw,
                 h: ch,
+                id: None,
             });
         }
         // Sort indoor fixtures north-to-south so foreground props (e.g. PC at y=23.5) draw over background desks (y=22.0)

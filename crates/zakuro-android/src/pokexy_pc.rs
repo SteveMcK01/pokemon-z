@@ -3,9 +3,13 @@
 //! when swapping a Box Pokémon into an active Party slot.
 
 use crate::pokexy_dex::{species_base_stats, species_growth_rate};
-use crate::pokexy_live::{addr_with_delta, live_ram_delta, refresh_party_only, STRIDE_PARTY_RAM};
+use crate::pokexy_live::{
+    addr_with_delta, live_ram_delta, locate_live_poke_party_in_mem, refresh_party_only,
+    STRIDE_PARTY_RAM,
+};
 use crate::pokexy_save::{
-    self, build_live_party_slot_from_stored, LIVE_PARTY_SLOT_LEN, SIZE_6STORED,
+    self, build_empty_live_party_buffers, build_live_party_slot_from_stored, LIVE_PARTY_SLOT_LEN,
+    LIVE_STATS_LEN, LIVE_STATS_OFFSET, SIZE_6STORED,
 };
 use serde::Serialize;
 use std::sync::{Mutex, RwLock};
@@ -226,6 +230,155 @@ fn summarize_box_slot(slot: usize, raw: &[u8]) -> Option<PcSlotSummary> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartyBoxTransferResult {
+    Swapped { outgoing: String, incoming: String },
+    Deposited { name: String, new_party_count: usize },
+    Withdrawn { name: String, new_party_count: usize },
+}
+
+fn parse_party_pair(
+    idx: usize,
+    pair: &([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]),
+) -> Option<pokexy_save::PartyMonSummary> {
+    let mut combined = [0u8; LIVE_PARTY_SLOT_LEN];
+    combined[..SIZE_6STORED].copy_from_slice(&pair.0);
+    combined[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].copy_from_slice(&pair.1);
+    pokexy_save::parse_live_ram_party_slot(idx + 1, &combined)
+}
+
+fn build_pair_from_stored(
+    stored: &[u8],
+    species: u16,
+) -> Result<([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]), String> {
+    let base_stats = species_base_stats(species);
+    let growth = species_growth_rate(species);
+    let mut combined = [0u8; LIVE_PARTY_SLOT_LEN];
+    build_live_party_slot_from_stored(stored, base_stats, growth, &mut combined)?;
+    let mut core = [0u8; SIZE_6STORED];
+    let mut calc = [0u8; LIVE_STATS_LEN];
+    core.copy_from_slice(&combined[..SIZE_6STORED]);
+    calc.copy_from_slice(&combined[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN]);
+    Ok((core, calc))
+}
+
+fn box_slot_is_cleanly_empty(box_slot_buf: &[u8]) -> bool {
+    if box_slot_buf.iter().all(|&b| b == 0) {
+        return true;
+    }
+    let (empty_core, _) = build_empty_live_party_buffers();
+    box_slot_buf == empty_core
+}
+
+pub fn first_non_egg_party_idx(
+    party_slots: &[([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]); 6],
+    party_count: usize,
+) -> u8 {
+    for (i, pair) in party_slots.iter().take(party_count.min(6)).enumerate() {
+        if parse_party_pair(i, pair).is_some_and(|m| !m.is_egg) {
+            return i as u8;
+        }
+    }
+    0
+}
+
+/// Pure buffer-level transfer supporting:
+/// 1) Occupied Party <-> Occupied Box (Swap)
+/// 2) Occupied Party -> Empty Box (Deposit, compacting remaining party slots left)
+/// 3) Occupied Box -> Empty Party (Withdraw into `party_slots[party_count]`)
+pub fn transfer_party_and_box_slot(
+    party_slots: &mut [([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]); 6],
+    party_count: &mut usize,
+    party_idx: usize,
+    box_slot_buf: &mut [u8],
+) -> Result<PartyBoxTransferResult, String> {
+    if party_idx >= 6 || *party_count > 6 || box_slot_buf.len() != SIZE_6STORED {
+        return Err("Invalid party or box slot index".to_owned());
+    }
+    let outgoing = if party_idx < *party_count {
+        Some(
+            parse_party_pair(party_idx, &party_slots[party_idx])
+                .ok_or_else(|| "Selected party slot is empty or invalid".to_owned())?,
+        )
+    } else {
+        None
+    };
+    let incoming = if box_slot_is_cleanly_empty(box_slot_buf) {
+        None
+    } else {
+        Some(
+            pokexy_save::parse_live_ram_party_slot(1, box_slot_buf)
+                .ok_or_else(|| "Selected PC slot is invalid or corrupted".to_owned())?,
+        )
+    };
+
+    let has_other_conscious = |slots: &[([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]); 6],
+                               cnt: usize,
+                               skip: usize|
+     -> bool {
+        (0..cnt).any(|i| {
+            i != skip
+                && parse_party_pair(i, &slots[i]).is_some_and(|m| !m.is_egg && m.hp > 0)
+        })
+    };
+
+    match (outgoing, incoming) {
+        (Some(out_mon), Some(in_mon)) => {
+            if !out_mon.is_egg
+                && out_mon.hp > 0
+                && in_mon.is_egg
+                && !has_other_conscious(party_slots, *party_count, party_idx)
+            {
+                return Err("Cannot swap out your last conscious Pokémon for an Egg".to_owned());
+            }
+            let out_stored = party_slots[party_idx].0;
+            let in_pair = build_pair_from_stored(box_slot_buf, in_mon.species)?;
+            party_slots[party_idx] = in_pair;
+            box_slot_buf.copy_from_slice(&out_stored);
+            Ok(PartyBoxTransferResult::Swapped {
+                outgoing: out_mon.nickname,
+                incoming: in_mon.nickname,
+            })
+        }
+        (Some(out_mon), None) => {
+            if *party_count <= 1 {
+                return Err("Cannot deposit your last Pokémon".to_owned());
+            }
+            if !out_mon.is_egg
+                && out_mon.hp > 0
+                && !has_other_conscious(party_slots, *party_count, party_idx)
+            {
+                return Err("Cannot deposit your last conscious Pokémon".to_owned());
+            }
+            box_slot_buf.copy_from_slice(&party_slots[party_idx].0);
+            for i in party_idx..(*party_count - 1) {
+                party_slots[i] = party_slots[i + 1];
+            }
+            *party_count -= 1;
+            party_slots[*party_count] = build_empty_live_party_buffers();
+            Ok(PartyBoxTransferResult::Deposited {
+                name: out_mon.nickname,
+                new_party_count: *party_count,
+            })
+        }
+        (None, Some(in_mon)) => {
+            if *party_count >= 6 {
+                return Err("Your Party is full (6/6)".to_owned());
+            }
+            let dst = *party_count;
+            let in_pair = build_pair_from_stored(box_slot_buf, in_mon.species)?;
+            party_slots[dst] = in_pair;
+            box_slot_buf.fill(0);
+            *party_count += 1;
+            Ok(PartyBoxTransferResult::Withdrawn {
+                name: in_mon.nickname,
+                new_party_count: *party_count,
+            })
+        }
+        (None, None) => Err("Select a Pokémon to move, swap, deposit, or withdraw".to_owned()),
+    }
+}
+
 /// Pure buffer-level swap between a `0x174`-byte live party slot and a `232`-byte box slot.
 pub fn swap_party_and_box_slot(
     party_slots: &mut [Vec<u8>],
@@ -345,7 +498,73 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
             let party_base = addr_with_delta(PARTY_BASE_V15, delta);
             let box_addr = addr_with_delta(PC_BOXES_BASE_V15, delta)
                 .wrapping_add((box_index * BOX_STRIDE + box_slot * SIZE_6STORED) as u32);
+            if !mem.is_readable(box_addr, SIZE_6STORED as u32)
+                || !mem.is_writable(box_addr, SIZE_6STORED as u32)
+            {
+                return Some("PC Box RAM unavailable".to_owned());
+            }
+            let mut box_buf = vec![0u8; SIZE_6STORED];
+            mem.read_bytes(box_addr, &mut box_buf);
 
+            if let Some(layout) = locate_live_poke_party_in_mem(mem, delta, true) {
+                if !mem.is_writable(layout.party_addr.wrapping_add(0x18), 2) {
+                    return Some("Party RAM unavailable".to_owned());
+                }
+                let mut slots = [([0u8; SIZE_6STORED], [0u8; LIVE_STATS_LEN]); 6];
+                for (i, sp) in layout.slots.iter().enumerate() {
+                    if !mem.is_readable(sp.core_addr, SIZE_6STORED as u32)
+                        || !mem.is_writable(sp.core_addr, SIZE_6STORED as u32)
+                        || !mem.is_readable(sp.calc_addr, LIVE_STATS_LEN as u32)
+                        || !mem.is_writable(sp.calc_addr, LIVE_STATS_LEN as u32)
+                        || !mem.is_writable(sp.acc_addr.wrapping_add(0x0C), 2)
+                    {
+                        return Some("Party RAM unavailable".to_owned());
+                    }
+                    mem.read_bytes(sp.core_addr, &mut slots[i].0);
+                    mem.read_bytes(sp.calc_addr, &mut slots[i].1);
+                }
+                let mut count = (layout.member_count as usize).min(6);
+                return match transfer_party_and_box_slot(
+                    &mut slots,
+                    &mut count,
+                    party_slot,
+                    &mut box_buf,
+                ) {
+                    Ok(res) => {
+                        for (i, sp) in layout.slots.iter().enumerate() {
+                            mem.write_bytes(sp.core_addr, &slots[i].0);
+                            mem.write_bytes(sp.calc_addr, &slots[i].1);
+                            mem.write_bytes(sp.acc_addr.wrapping_add(0x0C), &[1, 0]);
+                        }
+                        let lead = first_non_egg_party_idx(&slots, count);
+                        mem.write_bytes(layout.party_addr.wrapping_add(0x18), &[count as u8, lead]);
+                        mem.write_bytes(box_addr, &box_buf);
+                        crate::pokexy_live::mark_pc_boxes_dirty();
+                        refresh_party_only(mem);
+                        if let Some(snap) = read_box_snapshot(mem, box_index, in_battle, zone_id) {
+                            *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                        }
+                        Some(match res {
+                            PartyBoxTransferResult::Swapped { outgoing, incoming } => {
+                                format!("Swapped {} ↔ {} (Box {})", outgoing, incoming, box_index + 1)
+                            }
+                            PartyBoxTransferResult::Deposited { name, .. } => {
+                                format!("Deposited {} → Box {}", name, box_index + 1)
+                            }
+                            PartyBoxTransferResult::Withdrawn { name, .. } => {
+                                format!("Withdrew {} to Party", name)
+                            }
+                        })
+                    }
+                    Err(msg) => Some(msg),
+                };
+            }
+
+            if box_slot_is_cleanly_empty(&box_buf) {
+                return Some(
+                    "Deposit unavailable right now (party header not located)".to_owned(),
+                );
+            }
             let mut party_slots = Vec::with_capacity(6);
             for i in 0..6usize {
                 let p_addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
@@ -358,13 +577,13 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
                 mem.read_bytes(p_addr, &mut buf);
                 party_slots.push(buf);
             }
-            if !mem.is_readable(box_addr, SIZE_6STORED as u32)
-                || !mem.is_writable(box_addr, SIZE_6STORED as u32)
+            if pokexy_save::parse_live_ram_party_slot(party_slot + 1, &party_slots[party_slot])
+                .is_none()
             {
-                return Some("PC Box RAM unavailable".to_owned());
+                return Some(
+                    "Withdraw unavailable right now (party header not located)".to_owned(),
+                );
             }
-            let mut box_buf = vec![0u8; SIZE_6STORED];
-            mem.read_bytes(box_addr, &mut box_buf);
 
             match swap_party_and_box_slot(&mut party_slots, party_slot, &mut box_buf) {
                 Ok((out_name, in_name)) => {
@@ -572,5 +791,70 @@ mod tests {
         assert_eq!(sort_box_slice(&mut buf, 6, 2).unwrap(), 3);
         assert_eq!(summarize_box_slot(0, &buf[0..SIZE_6STORED]).unwrap().species, 4);
         assert_eq!(summarize_box_slot(1, &buf[SIZE_6STORED..2 * SIZE_6STORED]).unwrap().species, 653);
+    }
+
+    #[test]
+    fn deposits_to_empty_box_and_withdraws_to_empty_party_preserving_count_and_guards() {
+        let mut party_slots = [build_empty_live_party_buffers(); 6];
+        party_slots[0] = build_pair_from_stored(&make_encrypted_mon(653, 125_000, false, "Fennekin"), 653).unwrap();
+        party_slots[1] = build_pair_from_stored(&make_encrypted_mon(656, 8_000, false, "Froakie"), 656).unwrap();
+        party_slots[2] = build_pair_from_stored(&make_encrypted_mon(133, 0, true, "Egg"), 133).unwrap();
+        let mut party_count = 3usize;
+
+        // Guardrail: cannot deposit Fennekin when remaining party (Froakie) is conscious -> actually allowed!
+        // First check guardrail: if Froakie is removed or Fennekin is only conscious after Froakie fainted:
+        // Deposit Fennekin (slot 0) into empty box slot
+        let mut empty_box = vec![0u8; SIZE_6STORED];
+        let res = transfer_party_and_box_slot(&mut party_slots, &mut party_count, 0, &mut empty_box)
+            .expect("deposit Fennekin");
+        assert_eq!(
+            res,
+            PartyBoxTransferResult::Deposited {
+                name: "Fennekin".to_owned(),
+                new_party_count: 2,
+            }
+        );
+        assert_eq!(party_count, 2);
+        assert_eq!(parse_party_pair(0, &party_slots[0]).unwrap().species, 656); // Froakie shifted to 0
+        assert!(parse_party_pair(1, &party_slots[1]).unwrap().is_egg); // Egg shifted to 1
+        assert!(parse_party_pair(2, &party_slots[2]).is_none()); // Vacated slot 2 is cleanly encrypted empty!
+        assert_eq!(party_slots[2], build_empty_live_party_buffers());
+        assert_eq!(summarize_box_slot(0, &empty_box).unwrap().species, 653);
+
+        // Guardrail: remaining party has only Froakie (conscious) + Egg -> cannot deposit Froakie!
+        let mut empty_box_2 = vec![0u8; SIZE_6STORED];
+        let err = transfer_party_and_box_slot(&mut party_slots, &mut party_count, 0, &mut empty_box_2)
+            .unwrap_err();
+        assert!(err.contains("last conscious"));
+        assert_eq!(party_count, 2);
+
+        // Withdraw Fennekin back into empty Party slot (index 4 tapped -> placed contiguously at index 2)
+        let res2 = transfer_party_and_box_slot(&mut party_slots, &mut party_count, 4, &mut empty_box)
+            .expect("withdraw Fennekin");
+        assert_eq!(
+            res2,
+            PartyBoxTransferResult::Withdrawn {
+                name: "Fennekin".to_owned(),
+                new_party_count: 3,
+            }
+        );
+        assert_eq!(party_count, 3);
+        let withdrawn = parse_party_pair(2, &party_slots[2]).unwrap();
+        assert_eq!(withdrawn.species, 653);
+        assert_eq!(withdrawn.level, 50);
+        assert!(withdrawn.hp_max > 10);
+        assert!(empty_box.iter().all(|&b| b == 0));
+
+        // Guardrail: depositing Egg (slot 1), then another -> single Pokémon cannot be deposited
+        let mut egg_box = vec![0u8; SIZE_6STORED];
+        assert!(transfer_party_and_box_slot(&mut party_slots, &mut party_count, 1, &mut egg_box).is_ok());
+        assert_eq!(party_count, 2);
+        let mut fen_box = vec![0u8; SIZE_6STORED];
+        assert!(transfer_party_and_box_slot(&mut party_slots, &mut party_count, 1, &mut fen_box).is_ok());
+        assert_eq!(party_count, 1);
+        let mut last_box = vec![0u8; SIZE_6STORED];
+        let last_err = transfer_party_and_box_slot(&mut party_slots, &mut party_count, 0, &mut last_box)
+            .unwrap_err();
+        assert!(last_err.contains("last Pokémon"));
     }
 }

@@ -69,6 +69,31 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLivePl
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeLiveNpcPoses(
+    env: JNIEnv<'_>,
+    _: JObject<'_>,
+    expected_zone_id: jint,
+    out: JFloatArray<'_>,
+) -> jint {
+    if out.is_null() {
+        return 0;
+    }
+    let Ok(out_len) = env.get_array_length(&out) else {
+        return 0;
+    };
+    let max_floats = usize::try_from(out_len).unwrap_or(0).min(64 * 6);
+    if max_floats < 6 {
+        return 0;
+    }
+    let mut tmp = [0.0f32; 64 * 6];
+    let n = pokexy_live::live_field_npcs_fast(expected_zone_id, &mut tmp[..max_floats]);
+    if n > 0 && env.set_float_array_region(&out, 0, &tmp[..n * 6]).is_err() {
+        return 0;
+    }
+    n as jint
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeMoveEffectiveness(
     _: JNIEnv<'_>,
     _: JObject<'_>,

@@ -27,8 +27,8 @@ const BOX_LEN: usize = 0x34AD0; // 31 * 30 * 232
 pub const SIZE_6STORED: usize = 0xE8; // 232
 const SIZE_6PARTY: usize = 0x104; // 260
 pub const LIVE_PARTY_SLOT_LEN: usize = 0x174;
-const LIVE_STATS_OFFSET: usize = 0x158;
-const LIVE_STATS_LEN: usize = 0x1C;
+pub const LIVE_STATS_OFFSET: usize = 0x158;
+pub const LIVE_STATS_LEN: usize = 0x1C;
 const BOX_COUNT: usize = 31;
 const BOX_SLOTS: usize = 30;
 const TOTAL_BOX_SLOTS: usize = BOX_COUNT * BOX_SLOTS; // 930
@@ -677,6 +677,16 @@ pub fn build_live_party_slot_from_stored(
     out_slot[SIZE_6STORED..LIVE_STATS_OFFSET].fill(0);
     out_slot[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].copy_from_slice(&enc_tail);
     Ok(())
+}
+
+/// Builds the exact encrypted empty-slot core (232B) and party-stats calc (28B) buffers
+/// matching XY's `Pokemon::Clear` (`0x39bb18`) + `PokemonAccessor::Encrypt` (`0x1685f0`).
+pub fn build_empty_live_party_buffers() -> ([u8; SIZE_6STORED], [u8; LIVE_STATS_LEN]) {
+    let mut core = [0u8; SIZE_6STORED];
+    pk6_encrypt(&mut core);
+    let mut calc = [0u8; LIVE_STATS_LEN];
+    crypt_array(&mut calc, 0);
+    (core, calc)
 }
 
 /// Snapshot of a single move slot before temporarily borrowing a Kalos field move.
@@ -1863,5 +1873,25 @@ mod tests {
             0
         );
         assert_eq!(sync_pc_and_party_to_zukan(&mut raw).unwrap(), 0);
+    }
+
+    #[test]
+    fn build_empty_live_party_buffers_matches_clear_and_fails_slot_parse() {
+        let (core, calc) = build_empty_live_party_buffers();
+        assert_ne!(core[8..], [0u8; SIZE_6STORED - 8]);
+        assert_ne!(calc, [0u8; LIVE_STATS_LEN]);
+
+        let mut combined = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        combined[..SIZE_6STORED].copy_from_slice(&core);
+        combined[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].copy_from_slice(&calc);
+        assert!(parse_live_ram_party_slot(1, &combined).is_none());
+
+        let mut dec_core = core.to_vec();
+        pk6_decrypt_if_needed(&mut dec_core);
+        assert!(dec_core.iter().all(|&b| b == 0));
+
+        let mut dec_calc = calc;
+        crypt_array(&mut dec_calc, 0);
+        assert!(dec_calc.iter().all(|&b| b == 0));
     }
 }

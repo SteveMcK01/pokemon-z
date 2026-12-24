@@ -60,6 +60,7 @@ final class PokeZCompanion {
     static native int nativeLiveZoneId();
     static native String nativeLiveHudJson();
     static native boolean nativeLivePlayerPose(float[] out5);
+    static native int nativeLiveNpcPoses(int expectedZoneId, float[] out);
     static native float nativeMoveEffectiveness(int moveType, int defType1, int defType2, int defAbility, boolean inverse);
     static native float nativeMoveEffectivenessEx(int moveType, int moveId, int atkAbility, int defType1, int defType2, int defType3, int defAbility, boolean inverse);
     static native String nativeTypeMatchupJson(int type1, int type2, int abilityId, boolean inverse);
@@ -188,12 +189,43 @@ final class PokeZCompanion {
 
     private JSONObject liveHudObj;
     private JSONObject zoneMapObj;
-    private boolean mapFilterExits = true, mapFilterTrainers = true, mapFilterItems = true, mapFilterNpcs = false;
+    private boolean mapFilterExits = true, mapFilterTrainers = true, mapFilterItems = true, mapFilterNpcs = true;
     private float mapWpX = -1f, mapWpY = -1f;
     private String mapWpLabel = "";
 
     private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     private final PokeZDexPanel dexPanel;
+    private PokeZMapView activeCompanionMapView;
+    private final float[] companionPoseBuf = new float[5];
+    private final float[] companionNpcBuf = new float[64 * 6];
+    private boolean mapLiveTickerRunning = false;
+    private final Runnable mapLiveTicker = new Runnable() {
+        @Override public void run() {
+            PokeZMapView mv = activeCompanionMapView;
+            if (mv == null || activeTab != TAB_MAP || !gameRunning || activity.isFinishing()) {
+                mapLiveTickerRunning = false;
+                return;
+            }
+            if (nativeLivePlayerPose(companionPoseBuf)) {
+                int zId = Math.round(companionPoseBuf[3]);
+                if (zId >= 0) {
+                    mv.updatePlayer(companionPoseBuf[0], companionPoseBuf[1],
+                            Math.round(companionPoseBuf[2]), true);
+                    int npcCnt = nativeLiveNpcPoses(zId, companionNpcBuf);
+                    if (npcCnt > 0) {
+                        mv.updateLiveNpcs(companionNpcBuf, npcCnt);
+                    }
+                }
+            }
+            uiHandler.postDelayed(this, 160);
+        }
+    };
+
+    private void stopCompanionMapTicker() {
+        activeCompanionMapView = null;
+        mapLiveTickerRunning = false;
+        uiHandler.removeCallbacks(mapLiveTicker);
+    }
 
     private final Button[] tabButtons = new Button[4];
     private LinearLayout lcdViewport;
@@ -400,6 +432,7 @@ final class PokeZCompanion {
         dialog.setOnDismissListener(d -> {
             PokeZCompanion cur = sActiveCompanion != null ? sActiveCompanion.get() : null;
             if (cur == this) sActiveCompanion = null;
+            stopCompanionMapTicker();
             dexPanel.stopAnimations();
             PokeZFashionDialog.setOnSmImportCompleted(null);
             if (onDismiss != null) onDismiss.run();
@@ -640,6 +673,7 @@ final class PokeZCompanion {
 
     private void renderTab() {
         if (lcdViewport == null || bodyHost == null) return;
+        stopCompanionMapTicker();
         dexPanel.stopAnimations();
 
         lcdViewport.removeAllViews();
@@ -740,11 +774,23 @@ final class PokeZCompanion {
         mapView.setFilters(mapFilterExits, mapFilterTrainers, mapFilterItems, mapFilterNpcs);
         mapView.setMapData(zoneMapObj);
         if (liveHudObj != null) {
+            int zId = liveHudObj.optInt("zone_id", -1);
             mapView.updatePlayer(
                     (float) liveHudObj.optDouble("player_tx"),
                     (float) liveHudObj.optDouble("player_ty"),
                     liveHudObj.optInt("player_rot"),
-                    liveHudObj.optInt("zone_id", -1) >= 0);
+                    zId >= 0);
+            if (zId >= 0) {
+                int npcCnt = nativeLiveNpcPoses(zId, companionNpcBuf);
+                if (npcCnt > 0) {
+                    mapView.updateLiveNpcs(companionNpcBuf, npcCnt);
+                }
+            }
+        }
+        activeCompanionMapView = mapView;
+        if (!mapLiveTickerRunning) {
+            mapLiveTickerRunning = true;
+            uiHandler.postDelayed(mapLiveTicker, 160);
         }
         if (mapWpX >= 0f && mapWpY >= 0f) {
             mapView.setWaypoint(mapWpX, mapWpY, mapWpLabel);

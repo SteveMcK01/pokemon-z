@@ -2893,9 +2893,9 @@ final class PokeZMenuHub {
             moveBanner.setPadding(dp(12), dp(6), dp(10), dp(6));
 
             String bannerText = pcSwapPartySourceIdx >= 0
-                    ? ("Swapping Party #" + (pcSwapPartySourceIdx + 1) + " — tap any occupied Box slot to swap")
+                    ? ("Moving Party #" + (pcSwapPartySourceIdx + 1) + " — tap any Box slot (occupied or empty) to swap or deposit")
                     : ("Moving from Box " + (pcMoveSourceBox + 1) + " #" + (pcMoveSourceSlot + 1)
-                            + " — tap any Box or Party slot");
+                            + " — tap any Box or Party slot (occupied or empty)");
             TextView mvMsg = txt(bannerText, 11.5f, 0xff1e3a8a, true);
             mvMsg.setSingleLine(true);
             mvMsg.setEllipsize(TextUtils.TruncateAt.END);
@@ -2981,19 +2981,14 @@ final class PokeZMenuHub {
 
                     cell.setOnClickListener(v -> {
                         if (pcSwapPartySourceIdx >= 0) {
-                            if (mon != null) {
-                                PokeZSfx.playDecide2();
-                                PokeZCompanion.nativePcSwapParty(pcSwapPartySourceIdx, pcBoxIdx, slotIdx);
-                                pcSwapPartySourceIdx = -1;
-                                pcSelectedPartyIdx = -1;
-                                pcSelectedSlot = slotIdx;
-                                refreshLiveHudLater(140L);
-                                PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                                pollPcAsync(1);
-                            } else {
-                                PokeZSfx.playBeep();
-                                Toast.makeText(activity, "Tap an occupied Box slot to swap with Party", Toast.LENGTH_SHORT).show();
-                            }
+                            PokeZSfx.playDecide2();
+                            PokeZCompanion.nativePcSwapParty(pcSwapPartySourceIdx, pcBoxIdx, slotIdx);
+                            pcSwapPartySourceIdx = -1;
+                            pcSelectedPartyIdx = -1;
+                            pcSelectedSlot = slotIdx;
+                            refreshLiveHudLater(140L);
+                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
+                            pollPcAsync(1);
                         } else if (pcMoveSourceSlot >= 0) {
                             PokeZSfx.playDecide2();
                             if (pcMoveSourceBox == pcBoxIdx && pcMoveSourceSlot == slotIdx) {
@@ -3059,19 +3054,15 @@ final class PokeZMenuHub {
                                 }
                                 int partyDragIdx = parseDragPartySlot(ev.getClipData());
                                 if (partyDragIdx >= 0) {
-                                    if (occupied) {
-                                        PokeZCompanion.nativePcSwapParty(partyDragIdx, pcBoxIdx, slotIdx);
-                                        pcMoveSourceBox = -1;
-                                        pcMoveSourceSlot = -1;
-                                        pcSwapPartySourceIdx = -1;
-                                        pcSelectedPartyIdx = -1;
-                                        pcSelectedSlot = slotIdx;
-                                        refreshLiveHudLater(140L);
-                                        PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                                        pollPcAsync(1);
-                                    } else {
-                                        Toast.makeText(activity, "Drop onto an occupied Box Pokémon to swap with Party", Toast.LENGTH_SHORT).show();
-                                    }
+                                    PokeZCompanion.nativePcSwapParty(partyDragIdx, pcBoxIdx, slotIdx);
+                                    pcMoveSourceBox = -1;
+                                    pcMoveSourceSlot = -1;
+                                    pcSwapPartySourceIdx = -1;
+                                    pcSelectedPartyIdx = -1;
+                                    pcSelectedSlot = slotIdx;
+                                    refreshLiveHudLater(140L);
+                                    PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
+                                    pollPcAsync(1);
                                 }
                                 return true;
                             default:
@@ -3108,7 +3099,7 @@ final class PokeZMenuHub {
             dockWrap.setBackgroundColor(0xffe4ecf5);
             dockWrap.setPadding(dp(8), dp(5), dp(8), dp(7));
 
-            TextView dockHdr = txt("Party Dock · Tap to preview · Long-press & drag to swap with a Box Pokémon",
+            TextView dockHdr = txt("Party Dock · Tap to preview · Long-press & drag to swap, deposit, or withdraw",
                     9.5f, 0xff475569, true);
             dockHdr.setSingleLine(true);
             dockHdr.setEllipsize(TextUtils.TruncateAt.END);
@@ -3163,7 +3154,23 @@ final class PokeZMenuHub {
                         return true;
                     });
                 } else {
-                    pCell.addView(new View(activity), new LinearLayout.LayoutParams(dp(26), dp(34)));
+                    FrameLayout emptySlotBox = new FrameLayout(activity);
+                    View dot = new View(activity);
+                    dot.setBackground(boxBg(0xffcbd5e1, 0, 0, 4));
+                    emptySlotBox.addView(dot, new FrameLayout.LayoutParams(dp(6), dp(6), Gravity.CENTER));
+                    pCell.addView(emptySlotBox, new LinearLayout.LayoutParams(dp(26), dp(34)));
+                    pCell.setOnClickListener(v -> {
+                        if (pcMoveSourceSlot >= 0) {
+                            PokeZSfx.playDecide2();
+                            PokeZCompanion.nativePcSwapParty(pIdx, pcMoveSourceBox, pcMoveSourceSlot);
+                            pcMoveSourceBox = -1;
+                            pcMoveSourceSlot = -1;
+                            pcSwapPartySourceIdx = -1;
+                            refreshLiveHudLater(140L);
+                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
+                            pollPcAsync(1);
+                        }
+                    });
                 }
 
                 pCell.setOnDragListener((v, ev) -> {
@@ -3179,7 +3186,7 @@ final class PokeZMenuHub {
                             return true;
                         case DragEvent.ACTION_DROP:
                             int[] parsed = parseDragPcSlot(ev.getClipData());
-                            if (parsed != null && pm != null) {
+                            if (parsed != null) {
                                 PokeZCompanion.nativePcSwapParty(pIdx, parsed[0], parsed[1]);
                                 pcMoveSourceBox = -1;
                                 pcMoveSourceSlot = -1;
@@ -3441,7 +3448,7 @@ final class PokeZMenuHub {
 
             if (previewingParty) {
                 boolean isSwapSrc = (pcSwapPartySourceIdx == pcSelectedPartyIdx);
-                TextView swBtn = txt(isSwapSrc ? "CANCEL SWAP" : "SWAP WITH BOX", 13f,
+                TextView swBtn = txt(isSwapSrc ? "CANCEL MOVE" : "MOVE / SWAP TO BOX", 13f,
                         isSwapSrc ? 0xff1d4ed8 : 0xff0f172a, true);
                 swBtn.setGravity(Gravity.CENTER);
                 swBtn.setMinimumHeight(dp(42));
