@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 10;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 11;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -77,6 +77,10 @@ pub struct DexSpecies {
     pub form_count: u8,
     #[serde(default)]
     pub gender_ratio: u8,
+    #[serde(default)]
+    pub kalos_region: u8,
+    #[serde(default)]
+    pub kalos_num: u16,
     pub evos: Vec<DexEvo>,
     pub learnset: Vec<[u16; 2]>, // [level, move_id]
     pub zones: Vec<u16>,
@@ -660,6 +664,50 @@ pub struct RawRomGarcs<'a> {
     pub levelup: &'a [u8],
     pub moves: &'a [u8],
     pub encdata: Option<&'a [u8]>,
+    pub pokedex: Option<&'a [u8]>,
+}
+
+/// Parses Pokémon X/Y's `a/1/3/9` entry `1` (`"TM"` container) to extract `(kalos_region, kalos_num)`
+/// indexed by National Dex ID (`1..=721`), where `kalos_region` is `1=Central`, `2=Coastal`,
+/// `3=Mountain`, or `0` for National-only Pokémon.
+pub fn parse_kalos_regional_dex(raw_garc: &[u8]) -> Option<Vec<(u8, u16)>> {
+    let idx = GarcIndex::parse(raw_garc).ok()?;
+    let raw = entry_decoded(raw_garc, &idx, 1)?;
+    if raw.len() < 24 || raw.get(0..2) != Some(b"TM".as_slice()) {
+        return None;
+    }
+    let cnt = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+    if cnt < 4 {
+        return None;
+    }
+    let read_off = |slot: usize| -> Option<usize> {
+        let base = 4 + slot * 4;
+        let b = raw.get(base..base + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let off2 = read_off(2)?;
+    let off3 = read_off(3)?;
+    let off4 = read_off(4)?;
+    if !(off2 < off3 && off3 < off4 && off4 <= raw.len()) {
+        return None;
+    }
+    let nums = &raw[off2..off3];
+    let regs = &raw[off3..off4];
+    let mut out = vec![(0u8, 0u16); MAX_XY_SPECIES + 1];
+    for sp in 1..=MAX_XY_SPECIES {
+        let Some(nb) = nums.get(sp * 2..sp * 2 + 2) else {
+            break;
+        };
+        let Some(rb) = regs.get(sp * 2..sp * 2 + 2) else {
+            break;
+        };
+        let num = u16::from_le_bytes([nb[0], nb[1]]);
+        let reg = u16::from_le_bytes([rb[0], rb[1]]);
+        if (1..=3).contains(&reg) && num > 0 && num != 0xFFFF {
+            out[sp] = (reg as u8, num);
+        }
+    }
+    Some(out)
 }
 
 fn resolve_parent_loc_name(zd: &[u8], ind: usize, loc_names: &[String], zone_id: usize) -> String {
@@ -830,6 +878,7 @@ pub fn extract_dex_cache_from_buffers(
     let evo_idx = GarcIndex::parse(rom.evolution)?;
     let lvl_idx = GarcIndex::parse(rom.levelup)?;
     let move_idx = GarcIndex::parse(rom.moves)?;
+    let kalos_map = rom.pokedex.and_then(parse_kalos_regional_dex);
 
     let max_species = MAX_XY_SPECIES.min(
         combined_personal
@@ -1025,6 +1074,11 @@ pub fn extract_dex_cache_from_buffers(
             .map(|s| clean_dex_line(s))
             .unwrap_or_default();
 
+        let (kalos_region, kalos_num) = kalos_map
+            .as_ref()
+            .and_then(|m| m.get(sp).copied())
+            .unwrap_or((0, 0));
+
         species_out.push(DexSpecies {
             id: sp as u16,
             name,
@@ -1049,6 +1103,8 @@ pub fn extract_dex_cache_from_buffers(
             weight_hg,
             form_count,
             gender_ratio,
+            kalos_region,
+            kalos_num,
             evos,
             learnset,
             zones: species_zones.remove(&(sp as u16)).unwrap_or_default(),
@@ -1110,6 +1166,7 @@ pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &Poke
         return;
     };
     let encdata = title.read_romfs_file("a/0/1/2");
+    let pokedex = title.read_romfs_file("a/1/3/9");
     let raw = RawRomGarcs {
         gametext: &gametext,
         personal: &personal,
@@ -1117,6 +1174,7 @@ pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &Poke
         levelup: &levelup,
         moves: &moves,
         encdata: encdata.as_deref(),
+        pokedex: pokedex.as_deref(),
     };
 
     let cache = match extract_dex_cache_from_buffers(pid, language, cfg, &raw) {
@@ -1258,6 +1316,7 @@ mod tests {
                 levelup: &levelup,
                 moves: &moves,
                 encdata: Some(&encdata),
+                pokedex: None,
             },
         )
         .expect("extract dex cache");
@@ -1349,5 +1408,37 @@ mod tests {
                 | FIELD_BIT_SWEET_SCENT
         );
         assert_eq!(extract_field_hm_mask(&[0u8; PERSONAL_SIZE], &[[5, 52]]), 0);
+    }
+
+    #[test]
+    fn real_rom_a139_parses_kalos_central_coastal_mountain_dex_numbers() {
+        let rom_path = Path::new(
+            "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds",
+        );
+        if !rom_path.is_file() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("open Pokemon X ROM");
+        let a139 = title.read_romfs_file("a/1/3/9").expect("read a/1/3/9");
+        let map = parse_kalos_regional_dex(&a139).expect("parse Kalos regional dex");
+        assert_eq!(map.len(), MAX_XY_SPECIES + 1);
+
+        let mut counts = [0usize; 4];
+        for &(reg, _) in &map[1..=MAX_XY_SPECIES] {
+            counts[reg as usize] += 1;
+        }
+        assert_eq!(counts[0], 264, "National-only count");
+        assert_eq!(counts[1], 153, "Central Kalos count");
+        assert_eq!(counts[2], 153, "Coastal Kalos count");
+        assert_eq!(counts[3], 151, "Mountain Kalos count");
+
+        assert_eq!(map[650], (1, 1)); // Chespin
+        assert_eq!(map[1], (1, 80)); // Bulbasaur
+        assert_eq!(map[721], (1, 153)); // Volcanion
+        assert_eq!(map[425], (2, 1)); // Drifloon
+        assert_eq!(map[146], (2, 153)); // Moltres
+        assert_eq!(map[50], (3, 1)); // Diglett
+        assert_eq!(map[150], (3, 151)); // Mewtwo
+        assert_eq!(map[495], (0, 0)); // Snivy (National-only)
     }
 }

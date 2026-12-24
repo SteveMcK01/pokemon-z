@@ -123,6 +123,8 @@ final class PokeZDexPanel {
     private int yawDeg = -22;
     private String focusedZone = null;
     private int filterMode = 0; // gated: 0=All Recorded,1=Caught,2=Seen; ungated: 0=All,1=Caught,2=Seen,3=Missing
+    private boolean regionalMode = false; // gated X-Menu: false=National Dex, true=Kalos Regional Dex
+    private int kalosSubDex = 0; // 0=All Kalos, 1=Central, 2=Coastal, 3=Mountain
     private int typeFilter = -1;
     private String query = "";
 
@@ -208,6 +210,65 @@ final class PokeZDexPanel {
 
     private boolean isCaught(int sid) {
         return caughtSet.contains(sid);
+    }
+
+    private static String kalosRegionShort(int region) {
+        switch (region) {
+            case 1: return "Cen";
+            case 2: return "Cst";
+            case 3: return "Mtn";
+            default: return "";
+        }
+    }
+
+    private static String kalosRegionFull(int region) {
+        switch (region) {
+            case 1: return "Central Kalos";
+            case 2: return "Coastal Kalos";
+            case 3: return "Mountain Kalos";
+            default: return "Kalos";
+        }
+    }
+
+    private String formatDexListLabel(JSONObject s) {
+        int sid = s.optInt("id");
+        String nm = s.optString("name", "#" + sid);
+        if (progressionGated && regionalMode) {
+            int reg = s.optInt("kalos_region", 0);
+            int kNum = s.optInt("kalos_num", 0);
+            if (reg > 0 && kNum > 0) {
+                if (kalosSubDex == 0) {
+                    return String.format(Locale.ROOT, " %s #%03d %s", kalosRegionShort(reg), kNum, nm);
+                }
+                return String.format(Locale.ROOT, " #%03d %s", kNum, nm);
+            }
+        }
+        return String.format(Locale.ROOT, " #%03d %s", sid, nm);
+    }
+
+    private String formatDexHeroTitle(JSONObject sp) {
+        int sid = sp.optInt("id");
+        String name = sp.optString("name", "#" + sid);
+        if (progressionGated && regionalMode) {
+            int reg = sp.optInt("kalos_region", 0);
+            int kNum = sp.optInt("kalos_num", 0);
+            if (reg > 0 && kNum > 0) {
+                return String.format(Locale.ROOT, "%s #%03d %s (Nat #%03d)",
+                        kalosRegionShort(reg), kNum, name, sid);
+            }
+        }
+        return String.format(Locale.ROOT, "#%03d %s", sid, name);
+    }
+
+    private String formatDexNavNumber(JSONObject sp, int fallbackSid) {
+        int sid = sp != null ? sp.optInt("id", fallbackSid) : fallbackSid;
+        if (progressionGated && regionalMode && sp != null) {
+            int kNum = sp.optInt("kalos_num", 0);
+            if (kNum > 0) {
+                return String.format(Locale.ROOT, "#%03d", kNum);
+            }
+        }
+        return String.format(Locale.ROOT, "#%03d", sid);
     }
 
     static int xySlotWeight(String method, int slotPosInMethod) {
@@ -431,14 +492,18 @@ final class PokeZDexPanel {
         }
 
         // Gather visible species respecting progression gating
-        List<JSONObject> accessible = new ArrayList<>();
+        List<JSONObject> allRecorded = new ArrayList<>();
+        boolean hasRegionalData = false;
         for (JSONObject s : allSpecies) {
+            if (s.optInt("kalos_region", 0) > 0) {
+                hasRegionalData = true;
+            }
             int sid = s.optInt("id");
             if (!progressionGated || isRecorded(sid)) {
-                accessible.add(s);
+                allRecorded.add(s);
             }
         }
-        if (progressionGated && accessible.isEmpty()) {
+        if (progressionGated && allRecorded.isEmpty()) {
             entrySummaryMode = false;
             LinearLayout c = cardPanel(16);
             c.addView(txt("No Pokémon Recorded Yet", 16, 0xffffffff, true));
@@ -450,13 +515,41 @@ final class PokeZDexPanel {
             return;
         }
 
-        boolean selectedAccessible = speciesById.get(selectedSpeciesId) != null
-                && (!progressionGated || isRecorded(selectedSpeciesId));
-        if (!selectedAccessible) {
-            selectedSpeciesId = accessible.get(0).optInt("id", 1);
+        List<JSONObject> accessible = new ArrayList<>();
+        if (progressionGated && regionalMode) {
+            for (JSONObject s : allRecorded) {
+                int reg = s.optInt("kalos_region", 0);
+                if (reg > 0 && (kalosSubDex == 0 || reg == kalosSubDex)) {
+                    accessible.add(s);
+                }
+            }
+            accessible.sort((a, b) -> {
+                int rc = Integer.compare(a.optInt("kalos_region", 0), b.optInt("kalos_region", 0));
+                if (rc != 0) return rc;
+                int nc = Integer.compare(a.optInt("kalos_num", 0), b.optInt("kalos_num", 0));
+                if (nc != 0) return nc;
+                return Integer.compare(a.optInt("id", 0), b.optInt("id", 0));
+            });
+        } else {
+            accessible.addAll(allRecorded);
         }
 
-        if (entrySummaryMode) {
+        boolean selectedAccessible = false;
+        for (JSONObject s : accessible) {
+            if (s.optInt("id") == selectedSpeciesId) {
+                selectedAccessible = true;
+                break;
+            }
+        }
+        if (!selectedAccessible) {
+            if (!accessible.isEmpty()) {
+                selectedSpeciesId = accessible.get(0).optInt("id", 1);
+            } else {
+                entrySummaryMode = false;
+            }
+        }
+
+        if (entrySummaryMode && !accessible.isEmpty()) {
             renderEntrySummary(host, wide, accessible);
             return;
         }
@@ -464,7 +557,24 @@ final class PokeZDexPanel {
         // Top Filter & Search Bar
         LinearLayout topBar = new LinearLayout(activity);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setPadding(0, 0, 0, dp(8));
+        topBar.setPadding(0, 0, 0, dp(progressionGated && regionalMode ? 6 : 8));
+
+        if (progressionGated) {
+            TextView dexModeBtn = glossBtn(
+                    regionalMode ? "Regional ⇄" : "National ⇄",
+                    regionalMode ? 0xff059669 : 0xff1d4ed8,
+                    regionalMode ? 0xff047857 : 0xff1e3a8a,
+                    regionalMode ? 0xff34d399 : KALOS_CYAN,
+                    () -> {
+                        regionalMode = !regionalMode;
+                        focusedZone = null;
+                        requestRender();
+                    });
+            dexModeBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            LinearLayout.LayoutParams dmlp = new LinearLayout.LayoutParams(-2, -2);
+            dmlp.setMarginEnd(dp(6));
+            topBar.addView(dexModeBtn, dmlp);
+        }
 
         String[] fLabels = progressionGated
                 ? new String[]{"All", "Caught", "Seen"}
@@ -514,6 +624,53 @@ final class PokeZDexPanel {
         tslp.setMarginStart(dp(6));
         topBar.addView(typeSpin, tslp);
         host.addView(topBar);
+
+        if (progressionGated && regionalMode) {
+            LinearLayout subBar = new LinearLayout(activity);
+            subBar.setGravity(Gravity.CENTER_VERTICAL);
+            subBar.setPadding(0, 0, 0, dp(8));
+            String[] subLabels = {"All Kalos", "Central", "Coastal", "Mountain"};
+            for (int r = 0; r < subLabels.length; r++) {
+                final int ri = r;
+                TextView sb = glossBtn(subLabels[r],
+                        kalosSubDex == r ? 0xff059669 : PokeZTheme.BG_CARD_TOP,
+                        kalosSubDex == r ? 0xff047857 : PokeZTheme.BG_CARD_BOT,
+                        kalosSubDex == r ? 0xff34d399 : STROKE_SUB,
+                        () -> {
+                            if (kalosSubDex != ri) {
+                                kalosSubDex = ri;
+                                requestRender();
+                            }
+                        });
+                sb.setPadding(dp(10), dp(5), dp(10), dp(5));
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+                slp.setMarginEnd(dp(5));
+                subBar.addView(sb, slp);
+            }
+            host.addView(subBar);
+        }
+
+        if (accessible.isEmpty()) {
+            LinearLayout emptyCard = cardPanel(16);
+            if (!hasRegionalData) {
+                emptyCard.addView(txt("Kalos Regional Data Pending", 15.5f, 0xffffffff, true));
+                TextView msg = txt("Boot Pokémon X/Y once to refresh the Kalos Regional Pokédex cache.",
+                        12.5f, 0xffcbd5e1, false);
+                msg.setPadding(0, dp(6), 0, 0);
+                emptyCard.addView(msg);
+            } else {
+                String scope = kalosSubDex == 0 ? "Kalos Regional Dex" : kalosRegionFull(kalosSubDex);
+                emptyCard.addView(txt("No Pokémon Recorded in " + scope, 15.5f, 0xffffffff, true));
+                TextView msg = txt("Switch back to National ⇄ or choose another Kalos sub-dex above.",
+                        12.5f, 0xffcbd5e1, false);
+                msg.setPadding(0, dp(6), 0, 0);
+                emptyCard.addView(msg);
+            }
+            host.addView(emptyCard);
+            PokeZTheme.applyTreeFont(activity, host);
+            PokeZTheme.makeClickablesInteractive(host);
+            return;
+        }
 
         LinearLayout columns = new LinearLayout(activity);
         columns.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
@@ -570,7 +727,7 @@ final class PokeZDexPanel {
                         sel ? 0xff122454 : PokeZTheme.BG_CARD_BOT,
                         sel ? KALOS_CYAN : 0xff1e293b, 1, 8));
                 PokeZSprites.bindPokemonIcon(vh.icon, sid, tc);
-                vh.label.setText(String.format(Locale.ROOT, " #%03d %s", sid, nm));
+                vh.label.setText(formatDexListLabel(s));
                 vh.label.setTypeface(PokeZTheme.font(activity, sel ? 800 : 600));
                 if (caught) {
                     vh.statusIcon.setVisibility(View.VISIBLE);
@@ -618,26 +775,38 @@ final class PokeZDexPanel {
             filteredSpecies.clear();
             String q = query.trim().toLowerCase(Locale.ROOT);
             int selPos = -1;
+            int caughtInPool = 0;
             for (JSONObject s : accessible) {
                 int sid = s.optInt("id");
                 String nm = s.optString("name", "#" + sid);
                 int t1 = s.optInt("t1", 0);
                 int t2 = s.optInt("t2", 255);
-                if (typeFilter >= 0 && t1 != typeFilter && t2 != typeFilter) continue;
+                int kNum = s.optInt("kalos_num", 0);
                 boolean caught = isCaught(sid);
+                if (caught) caughtInPool++;
+                if (typeFilter >= 0 && t1 != typeFilter && t2 != typeFilter) continue;
                 boolean seen = isRecorded(sid);
                 if (filterMode == 1 && !caught) continue;
                 if (filterMode == 2 && !(seen && !caught) && (progressionGated || !seen)) continue;
                 if (!progressionGated && filterMode == 3 && caught) continue;
-                if (!q.isEmpty() && !nm.toLowerCase(Locale.ROOT).contains(q) && !String.valueOf(sid).equals(q)) continue;
+                boolean matchesNum = String.valueOf(sid).equals(q)
+                        || (progressionGated && regionalMode && kNum > 0 && String.valueOf(kNum).equals(q));
+                if (!q.isEmpty() && !nm.toLowerCase(Locale.ROOT).contains(q) && !matchesNum) continue;
 
                 if (sid == selectedSpeciesId) selPos = filteredSpecies.size();
                 filteredSpecies.add(s);
             }
             dexAdapter.notifyDataSetChanged();
-            countLabel.setText(progressionGated
-                    ? String.format(Locale.ROOT, "Recorded %d · %d Caught", accessible.size(), caughtSet.size())
-                    : String.format(Locale.ROOT, "Showing %d / %d Species", filteredSpecies.size(), allSpecies.size()));
+            if (progressionGated) {
+                String scope = regionalMode
+                        ? (kalosSubDex == 0 ? "Kalos Regional" : kalosRegionFull(kalosSubDex))
+                        : "National";
+                countLabel.setText(String.format(Locale.ROOT, "%s · Recorded %d · %d Caught",
+                        scope, accessible.size(), caughtInPool));
+            } else {
+                countLabel.setText(String.format(Locale.ROOT, "Showing %d / %d Species",
+                        filteredSpecies.size(), allSpecies.size()));
+            }
             if (selPos >= 0) {
                 final int jumpIdx = selPos;
                 dexListView.post(() -> dexListView.setSelection(jumpIdx));
@@ -708,7 +877,7 @@ final class PokeZDexPanel {
 
         LinearLayout heroTop = new LinearLayout(activity);
         heroTop.setGravity(Gravity.CENTER_VERTICAL);
-        TextView heroTitle = txt(String.format(Locale.ROOT, "#%03d %s", sid, name), 17f, 0xffffffff, true);
+        TextView heroTitle = txt(formatDexHeroTitle(sp), 17f, 0xffffffff, true);
         heroTitle.setSingleLine(true);
         heroTitle.setEllipsize(TextUtils.TruncateAt.END);
         heroTop.addView(heroTitle, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -1018,7 +1187,7 @@ final class PokeZDexPanel {
         });
         topHdr.addView(backDexBtn);
 
-        TextView idNameTv = txt(String.format(Locale.ROOT, "  #%03d %s ", sid, name), 19, 0xffffffff, true);
+        TextView idNameTv = txt("  " + formatDexHeroTitle(sp) + " ", 19, 0xffffffff, true);
         idNameTv.setSingleLine(true);
         idNameTv.setEllipsize(TextUtils.TruncateAt.END);
         topHdr.addView(idNameTv);
@@ -1045,13 +1214,15 @@ final class PokeZDexPanel {
 
         topHdr.addView(new View(activity), new LinearLayout.LayoutParams(dp(8), 1, 1f));
 
-        TextView prevBtn = pillBtn(String.format(Locale.ROOT, "◀ #%03d", prevSid), KALOS_NAVY, STROKE_SUB, () -> {
+        TextView prevBtn = pillBtn("◀ " + formatDexNavNumber(speciesById.get(prevSid), prevSid),
+                KALOS_NAVY, STROKE_SUB, () -> {
             selectedSpeciesId = prevSid;
             formIdx = 0;
             focusedZone = null;
             requestRender();
         });
-        TextView nextBtn = pillBtn(String.format(Locale.ROOT, "#%03d ▶", nextSid), KALOS_NAVY, STROKE_SUB, () -> {
+        TextView nextBtn = pillBtn(formatDexNavNumber(speciesById.get(nextSid), nextSid) + " ▶",
+                KALOS_NAVY, STROKE_SUB, () -> {
             selectedSpeciesId = nextSid;
             formIdx = 0;
             focusedZone = null;
