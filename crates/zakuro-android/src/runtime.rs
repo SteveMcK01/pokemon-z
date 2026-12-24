@@ -2011,6 +2011,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 &pz_cfg,
                 suppress_overworld_3d,
                 a_pressed,
+                player_input_xz,
             ) {
                 instances.push(f_inst);
             }

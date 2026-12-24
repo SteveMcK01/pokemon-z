@@ -33,6 +33,7 @@ static LIVE_HUD: RwLock<Option<LiveHudSnapshot>> = RwLock::new(None);
 static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
 static LIVE_POS_SRC: AtomicU8 = AtomicU8::new(0);
+static LIVE_PLAYER_MM_ROT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
 static LIVE_NPCS: RwLock<(i32, Vec<LiveFieldNpc>)> = RwLock::new((-1, Vec::new()));
 static LIVE_POKE_PARTY_ADDR: AtomicU32 = AtomicU32::new(0);
@@ -1089,6 +1090,7 @@ pub fn clear_live_zone() {
     *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_POS_SRC.store(0, Ordering::Release);
+    LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
     *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = None;
     *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
     *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1863,6 +1865,61 @@ fn read_live_event_flags<R: RamRead>(
         return None;
     }
     Some(buf)
+}
+
+pub fn has_live_player_facing_rot() -> bool {
+    LIVE_PLAYER_MM_ROT_ACTIVE.load(Ordering::Acquire)
+}
+
+fn read_player_move_model_rot<R: RamRead>(
+    ram: &mut R,
+    delta: i32,
+    hook_field_map: u32,
+    cached_mm: &mut Option<u32>,
+) -> Option<u16> {
+    let field_map = resolve_live_field_map(ram, delta, hook_field_map)?;
+    let is_valid_dir = |v: [f32; 3]| -> bool {
+        v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
+    };
+    let try_read_player_mm = |ram: &mut R, mm: u32| -> Option<u16> {
+        if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
+            return None;
+        }
+        if (ram.read_u32_checked(mm.wrapping_add(0x04)).unwrap_or(0) & 1) == 0 {
+            return None;
+        }
+        if ram.read_u16_checked(mm.wrapping_add(0x0C)) != Some(0xFF) {
+            return None;
+        }
+        let dir_vec = ram
+            .read_vec3_checked(mm.wrapping_add(0x28))
+            .filter(|&v| is_valid_dir(v))
+            .or_else(|| {
+                ram.read_vec3_checked(mm.wrapping_add(0x1C))
+                    .filter(|&v| is_valid_dir(v))
+            })?;
+        let rad = dir_vec[0].atan2(dir_vec[2]).rem_euclid(std::f32::consts::TAU);
+        Some((rad * 65536.0 / std::f32::consts::TAU).round() as u16)
+    };
+    if let Some(mm) = *cached_mm {
+        if let Some(rot) = try_read_player_mm(ram, mm) {
+            return Some(rot);
+        }
+        *cached_mm = None;
+    }
+    let mm_arr = ram
+        .read_u32_checked(field_map.wrapping_add(0x1490))
+        .filter(|&p| is_3ds_ram_ptr(p))?;
+    let mm_cnt = ram.read_u16_checked(field_map.wrapping_add(0x1494))?;
+    let count = (mm_cnt as u32).min(128);
+    for idx in 0..count {
+        let mm = mm_arr.wrapping_add(idx * 0xAA8);
+        if let Some(rot) = try_read_player_mm(ram, mm) {
+            *cached_mm = Some(mm);
+            return Some(rot);
+        }
+    }
+    None
 }
 
 fn read_live_field_npcs<R: RamRead>(
@@ -2683,6 +2740,7 @@ impl FieldPosTracker {
 pub struct LiveZoneTracker {
     situation_base: Option<u32>,
     field_pos: FieldPosTracker,
+    player_mm_addr: Option<u32>,
     was_in_battle: bool,
     frame_counter: u32,
     scan_cooldown: u32,
@@ -3011,9 +3069,12 @@ impl LiveZoneTracker {
             || (allow_battle_flag && read_u32(mem, BATTLE_FLAG_ADDR) == Some(0x0004_0001));
         if in_battle_now {
             self.was_in_battle = true;
+            self.player_mm_addr = None;
+            LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
         } else if self.was_in_battle {
             self.was_in_battle = false;
             self.field_pos.reset_zone(-1);
+            self.player_mm_addr = None;
         }
 
         if let Some((addr, mut pose)) = read_live_situation_direct(mem, delta) {
@@ -3035,8 +3096,17 @@ impl LiveZoneTracker {
                     pose.rot = rot;
                     pos_src = src;
                 }
+                let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+                if let Some(mm_rot) =
+                    read_player_move_model_rot(mem, delta, hook_fm, &mut self.player_mm_addr)
+                {
+                    pose.rot = mm_rot;
+                    self.field_pos.last_rot = mm_rot;
+                    LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
+                } else {
+                    LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
+                }
                 if self.frame_counter.is_multiple_of(2) {
-                    let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
                     let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
                     let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
                     if guard.0 != pose.zone_id as i32 || (guard.1.is_empty() && !npcs.is_empty()) {
@@ -3050,7 +3120,6 @@ impl LiveZoneTracker {
                     *guard = (pose.zone_id as i32, npcs);
                 }
                 if self.frame_counter.is_multiple_of(4) {
-                    let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
                     if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
                         *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = Some(flags);
                     }
@@ -3080,8 +3149,17 @@ impl LiveZoneTracker {
                         pose.rot = rot;
                         pos_src = src;
                     }
+                    let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+                    if let Some(mm_rot) =
+                        read_player_move_model_rot(mem, delta, hook_fm, &mut self.player_mm_addr)
+                    {
+                        pose.rot = mm_rot;
+                        self.field_pos.last_rot = mm_rot;
+                        LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
+                    } else {
+                        LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
+                    }
                     if self.frame_counter.is_multiple_of(2) {
-                        let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
                         let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
                         let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
                         if guard.0 != pose.zone_id as i32
@@ -3097,7 +3175,6 @@ impl LiveZoneTracker {
                         *guard = (pose.zone_id as i32, npcs);
                     }
                     if self.frame_counter.is_multiple_of(4) {
-                        let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
                         if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
                             *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) =
                                 Some(flags);
@@ -5565,5 +5642,73 @@ mod tests {
             assert_eq!(found.slots[i].calc_addr, found.slots[i].core_addr + 0x158);
         }
         clear_live_zone();
+    }
+
+    #[test]
+    fn reads_player_move_model_cardinal_facing_and_manages_cache() {
+        let mut ram = MockRam(vec![
+            (0x1480_0000, vec![0u8; 0x2000]),
+            (0x1490_0000, vec![0u8; 4 * 0xAA8]),
+        ]);
+        let write_u16_local = |r: &mut MockRam, addr: u32, v: u16| {
+            let b = v.to_le_bytes();
+            r.write_u32(
+                addr & !3,
+                if (addr & 2) == 0 {
+                    u32::from_le_bytes([b[0], b[1], 0, 0])
+                } else {
+                    u32::from_le_bytes([0, 0, b[0], b[1]])
+                },
+            );
+        };
+        ram.write_u32(0x1480_1490, 0x1490_0000);
+        write_u16_local(&mut ram, 0x1480_1494, 3);
+        // Slot 0: NPC (entity_id 1)
+        let s0 = 0x1490_0000u32;
+        ram.write_u32(s0 + 0x8AC, 0x1480_0000);
+        ram.write_u32(s0 + 0x04, 1);
+        write_u16_local(&mut ram, s0 + 0x0C, 1);
+        ram.write_vec3(s0 + 0x28, [0.0, 0.0, 1.0]);
+
+        // Slot 1: Player (entity_id 0xFF)
+        let s1 = 0x1490_0000u32 + 0xAA8;
+        ram.write_u32(s1 + 0x8AC, 0x1480_0000);
+        ram.write_u32(s1 + 0x04, 1);
+        write_u16_local(&mut ram, s1 + 0x0C, 0xFF);
+
+        let mut cached = None;
+        for &(vec, expected_rot) in &[
+            ([0.0f32, 0.0, 1.0], 0u16),      // South (+Z)
+            ([1.0f32, 0.0, 0.0], 16384u16),  // East (+X)
+            ([0.0f32, 0.0, -1.0], 32768u16), // North (-Z)
+            ([-1.0f32, 0.0, 0.0], 49152u16), // West (-X)
+        ] {
+            ram.write_vec3(s1 + 0x28, vec);
+            let rot = read_player_move_model_rot(&mut ram, 0, 0x1480_0000, &mut cached)
+                .expect("player rot");
+            assert_eq!(rot, expected_rot, "vec={vec:?}");
+            assert_eq!(cached, Some(s1));
+        }
+
+        // +0x1C fallback when +0x28 is zeroed
+        ram.write_vec3(s1 + 0x28, [0.0, 0.0, 0.0]);
+        ram.write_vec3(s1 + 0x1C, [1.0, 0.0, 0.0]);
+        assert_eq!(
+            read_player_move_model_rot(&mut ram, 0, 0x1480_0000, &mut cached),
+            Some(16384)
+        );
+
+        // Cache invalidation & re-discovery when player moves to Slot 2
+        ram.write_u32(s1 + 0x04, 0);
+        let s2 = 0x1490_0000u32 + 2 * 0xAA8;
+        ram.write_u32(s2 + 0x8AC, 0x1480_0000);
+        ram.write_u32(s2 + 0x04, 1);
+        write_u16_local(&mut ram, s2 + 0x0C, 0xFF);
+        ram.write_vec3(s2 + 0x28, [0.0, 0.0, -1.0]);
+        assert_eq!(
+            read_player_move_model_rot(&mut ram, 0, 0x1480_0000, &mut cached),
+            Some(32768)
+        );
+        assert_eq!(cached, Some(s2));
     }
 }

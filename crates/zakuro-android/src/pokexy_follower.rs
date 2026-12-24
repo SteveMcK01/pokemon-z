@@ -18,6 +18,8 @@ const TRAIL_CAP: usize = 64;
 const FOLLOW_ARC_DIST: f32 = 24.0;
 const MIN_SEPARATION: f32 = 19.0;
 const BREADCRUMB_STEP: f32 = 2.0;
+const INTERACT_MAX_DIST: f32 = 32.0;
+const INTERACT_MIN_FACING_DOT: f32 = 0.5; // cos(60°) forward cone toward follower
 
 static FOLLOWER_STATUS: RwLock<String> = RwLock::new(String::new());
 
@@ -49,6 +51,7 @@ pub struct FollowerController {
     prev_a_pressed: bool,
     pending_interact_cry: Option<(u16, u8)>,
     interact_cry_cooldown: u16,
+    fallback_facing_rot: Option<u16>,
     active_key: Option<(u16, u8, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
     active_animator: Option<PokemonAnimator>,
@@ -80,6 +83,7 @@ impl FollowerController {
             prev_a_pressed: false,
             pending_interact_cry: None,
             interact_cry_cooldown: 0,
+            fallback_facing_rot: None,
             active_key: None,
             active_model: None,
             active_animator: None,
@@ -117,6 +121,7 @@ impl FollowerController {
         self.interact_hop = 0.0;
         self.pending_interact_cry = None;
         self.interact_cry_cooldown = 0;
+        self.fallback_facing_rot = None;
         self.active_key = None;
         self.active_model = None;
         self.active_animator = None;
@@ -142,6 +147,7 @@ impl FollowerController {
         cfg: &PokeZConfig,
         in_battle: bool,
         a_pressed: bool,
+        player_input_xz: Option<[f32; 2]>,
     ) -> Option<Scene3DInstance> {
         self.last_visible = false;
         self.interact_cry_cooldown = self.interact_cry_cooldown.saturating_sub(1);
@@ -225,7 +231,25 @@ impl FollowerController {
         let a_just_pressed = a_pressed && !self.prev_a_pressed;
         self.prev_a_pressed = a_pressed;
 
-        if self.step_pose(&pose, a_just_pressed) {
+        let effective_pose = if pokexy_live::has_live_player_facing_rot() {
+            self.fallback_facing_rot = None;
+            pose
+        } else {
+            if let Some([ix, iz]) = player_input_xz {
+                if ix * ix + iz * iz >= 1e-4 {
+                    let rad = ix.atan2(iz).rem_euclid(std::f32::consts::TAU);
+                    self.fallback_facing_rot =
+                        Some((rad * 65536.0 / std::f32::consts::TAU).round() as u16);
+                }
+            }
+            let mut p = pose;
+            if let Some(r) = self.fallback_facing_rot {
+                p.rot = r;
+            }
+            p
+        };
+
+        if self.step_pose(&effective_pose, a_just_pressed) {
             if let Some(anim) = self.active_animator.as_mut() {
                 anim.trigger_cheer();
             }
@@ -466,8 +490,8 @@ impl FollowerController {
         let mut triggered_interact = false;
         if self.interact_hop > 0.0 {
             self.interact_hop = (self.interact_hop - 0.05).max(0.0);
-        } else if a_just_pressed && dist_xz(p_pos, self.current_pos) <= 28.0 {
-            // Hop cheerfully when player interacts nearby
+        } else if a_just_pressed && is_facing_follower(p_pos, player_yaw, self.current_pos) {
+            // Hop cheerfully only when the player is nearby AND facing the follower
             self.interact_hop = 1.0;
             triggered_interact = true;
         }
@@ -482,6 +506,21 @@ impl FollowerController {
         }
         triggered_interact
     }
+}
+
+#[inline]
+fn is_facing_follower(p_pos: [f32; 3], player_yaw: f32, follower_pos: [f32; 3]) -> bool {
+    let dx = follower_pos[0] - p_pos[0];
+    let dz = follower_pos[2] - p_pos[2];
+    let dist = (dx * dx + dz * dz).sqrt();
+    if dist > INTERACT_MAX_DIST {
+        return false;
+    }
+    if dist <= 1e-3 {
+        return true;
+    }
+    let dot = (dx * player_yaw.sin() + dz * player_yaw.cos()) / dist;
+    dot >= INTERACT_MIN_FACING_DOT
 }
 
 #[inline]
@@ -579,8 +618,14 @@ mod tests {
         }
         assert!(fc.current_pos[0] > 105.0 && fc.current_pos[0] < 138.0);
 
-        // Interact hop near follower
-        pose.world_x = fc.current_pos[0] + 5.0;
+        // Keep player ~24 units East (+X) of trailing follower within INTERACT_MAX_DIST (32.0)
+        // Facing away (+X = 16384) must NOT trigger follower interact even when close
+        pose.rot = 16384;
+        assert!(!fc.step_pose(&pose, true));
+        assert_eq!(fc.interact_hop, 0.0);
+
+        // Turn to face follower (-X = 49152) -> triggers interact hop + cooldown
+        pose.rot = 49152;
         assert!(fc.step_pose(&pose, true));
         assert!(fc.interact_hop > 0.0);
         // Pressing A again mid-hop respects the hop cooldown before re-triggering.
@@ -592,6 +637,7 @@ mod tests {
 
         // Teleport to a different zone -> snaps cleanly behind player
         pose.zone_id = 42;
+        pose.rot = 0;
         pose.world_x = 500.0;
         pose.world_z = 500.0;
         fc.step_pose(&pose, false);
@@ -701,5 +747,54 @@ mod tests {
             "follower must stay behind player across seamless zone border, not jump in front ({})",
             fc.current_pos[2]
         );
+    }
+
+    #[test]
+    fn follower_interact_requires_facing_within_cone() {
+        let mut fc = FollowerController::new();
+        let mut pose = SituationPose {
+            zone_id: 53,
+            tile_x: 10.0,
+            tile_y: 10.0,
+            world_x: 200.0,
+            world_y: 0.0,
+            world_z: 200.0,
+            rot: 0, // South (+Z)
+        };
+        fc.step_pose(&pose, false);
+        // Walk South (+Z) so follower trails behind at North (-Z)
+        for i in 1..=20 {
+            pose.world_z = 200.0 + (i as f32) * 2.0;
+            fc.step_pose(&pose, false);
+        }
+        assert!(fc.current_pos[2] < pose.world_z - 15.0);
+
+        // Facing South (+Z, rot=0, away 180°) or East (+X, rot=16384, 90° perpendicular) must not trigger
+        for bad_rot in [0u16, 16384, 49152] {
+            pose.rot = bad_rot;
+            assert!(
+                !fc.step_pose(&pose, true),
+                "should not interact when rot={bad_rot} away/perpendicular from follower"
+            );
+            assert_eq!(fc.interact_hop, 0.0);
+        }
+
+        // Facing diagonally toward follower (~45° = NE, rot ≈ 24576) -> triggers!
+        pose.rot = 24576;
+        assert!(fc.step_pose(&pose, true));
+        for _ in 0..25 {
+            fc.step_pose(&pose, false);
+        }
+
+        // Facing directly North (-Z, rot=32768) -> triggers!
+        pose.rot = 32768;
+        assert!(fc.step_pose(&pose, true));
+        for _ in 0..25 {
+            fc.step_pose(&pose, false);
+        }
+
+        // Facing directly toward follower from > INTERACT_MAX_DIST (32.0 units) must not trigger
+        fc.current_pos[2] = pose.world_z - 36.0;
+        assert!(!fc.step_pose(&pose, true));
     }
 }
