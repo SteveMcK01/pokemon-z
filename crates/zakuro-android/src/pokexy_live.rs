@@ -1065,6 +1065,7 @@ pub fn has_pending_menu_command() -> bool {
 }
 
 pub fn clear_live_zone() {
+    crate::pokexy_field_hook::clear_live_field_map_addr();
     LIVE_ZONE_ID.store(-1, Ordering::Release);
     LIVE_3DS_DAY_SECS.store(-1, Ordering::Release);
     LIVE_ZONE_SOURCE.store(0, Ordering::Release);
@@ -1755,47 +1756,80 @@ impl RamRead for zakuro_core::memory::Memory {
     }
 }
 
-fn read_live_field_npcs<R: RamRead>(ram: &mut R, delta: i32) -> Vec<LiveFieldNpc> {
-    let Some(field_root) = ram
-        .read_u32_checked(FIELD_ROOT_ADDR)
-        .filter(|&p| is_field_heap_ptr(p))
-        .or_else(|| {
-            ram.read_u32_checked(addr_with_delta(FIELD_ROOT_ADDR, delta))
-                .filter(|&p| is_field_heap_ptr(p))
-        })
-    else {
-        return Vec::new();
+fn is_3ds_ram_ptr(addr: u32) -> bool {
+    (addr & 3) == 0 && (0x0800_0000..0x3800_0000).contains(&addr)
+}
+
+fn resolve_fmap_from_root<R: RamRead>(ram: &mut R, root: u32) -> Option<u32> {
+    if !is_3ds_ram_ptr(root) {
+        return None;
+    }
+    let fsys_candidates = [
+        ram.read_u32_checked(root.wrapping_add(0xD8)).filter(|&p| is_3ds_ram_ptr(p)),
+        Some(root),
+    ];
+    for fsys in fsys_candidates.into_iter().flatten() {
+        let fm = ram
+            .read_u32_checked(fsys.wrapping_add(0x50))
+            .filter(|&p| is_3ds_ram_ptr(p))
+            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
+            .filter(|&p| is_3ds_ram_ptr(p))
+            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
+            .filter(|&p| is_3ds_ram_ptr(p))
+            .or_else(|| {
+                ram.read_u32_checked(fsys.wrapping_add(0x8AC))
+                    .filter(|&p| is_3ds_ram_ptr(p))
+            });
+        if let Some(field_map) = fm {
+            if let (Some(mm_arr), Some(mm_cnt)) = (
+                ram.read_u32_checked(field_map.wrapping_add(0x1490))
+                    .filter(|&p| is_3ds_ram_ptr(p)),
+                ram.read_u16_checked(field_map.wrapping_add(0x1494)),
+            ) {
+                if mm_arr != 0 && (1..=256).contains(&mm_cnt) {
+                    return Some(field_map);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_live_field_npcs<R: RamRead>(
+    ram: &mut R,
+    delta: i32,
+    hook_field_map: u32,
+) -> Vec<LiveFieldNpc> {
+    let field_map = if is_3ds_ram_ptr(hook_field_map)
+        && ram
+            .read_u32_checked(hook_field_map.wrapping_add(0x1490))
+            .is_some_and(is_3ds_ram_ptr)
+        && ram
+            .read_u16_checked(hook_field_map.wrapping_add(0x1494))
+            .is_some_and(|c| (1..=256).contains(&c))
+    {
+        Some(hook_field_map)
+    } else {
+        ram.read_u32_checked(FIELD_ROOT_ADDR)
+            .and_then(|r| resolve_fmap_from_root(ram, r))
+            .or_else(|| {
+                ram.read_u32_checked(addr_with_delta(FIELD_ROOT_ADDR, delta))
+                    .and_then(|r| resolve_fmap_from_root(ram, r))
+            })
     };
-    let Some(fsys) = ram
-        .read_u32_checked(field_root.wrapping_add(0xD8))
-        .filter(|&p| is_field_heap_ptr(p))
-    else {
-        return Vec::new();
-    };
-    let Some(field_map) = ram
-        .read_u32_checked(fsys.wrapping_add(0x50))
-        .filter(|&p| is_field_heap_ptr(p))
-        .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
-        .filter(|&p| is_field_heap_ptr(p))
-        .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
-        .filter(|&p| is_field_heap_ptr(p))
-        .or_else(|| {
-            ram.read_u32_checked(fsys.wrapping_add(0x8AC))
-                .filter(|&p| is_field_heap_ptr(p))
-        })
-    else {
+    let Some(field_map) = field_map else {
         return Vec::new();
     };
     let Some(mm_arr) = ram
         .read_u32_checked(field_map.wrapping_add(0x1490))
-        .filter(|&p| is_field_heap_ptr(p))
+        .filter(|&p| is_3ds_ram_ptr(p))
     else {
         return Vec::new();
     };
     let Some(mm_cnt) = ram.read_u16_checked(field_map.wrapping_add(0x1494)) else {
         return Vec::new();
     };
-    let count = (mm_cnt as u32).min(64);
+    let count = (mm_cnt as u32).min(128);
     let mut out = Vec::new();
     for idx in 1..count {
         let mm = mm_arr.wrapping_add(idx * 0xAA8);
@@ -1851,7 +1885,7 @@ fn read_live_field_npcs<R: RamRead>(ram: &mut R, delta: i32) -> Vec<LiveFieldNpc
 }
 
 fn is_aligned_3ds_heap_ptr(addr: u32) -> bool {
-    (addr & 3) == 0 && (0x0800_0000..0x1000_0000).contains(&addr)
+    is_3ds_ram_ptr(addr)
 }
 
 fn validate_poke_party_at<R: RamRead>(
@@ -2930,9 +2964,18 @@ impl LiveZoneTracker {
                     pos_src = src;
                 }
                 if self.frame_counter.is_multiple_of(2) {
-                    let npcs = read_live_field_npcs(mem, delta);
-                    *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) =
-                        (pose.zone_id as i32, npcs);
+                    let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+                    let npcs = read_live_field_npcs(mem, delta, hook_fm);
+                    let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.0 != pose.zone_id as i32 || (guard.1.is_empty() && !npcs.is_empty()) {
+                        log::info!(
+                            "LiveNPCs: zone={} hook_fm=0x{:08X} active={}",
+                            pose.zone_id,
+                            hook_fm,
+                            npcs.len()
+                        );
+                    }
+                    *guard = (pose.zone_id as i32, npcs);
                 }
             } else {
                 *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
@@ -2960,9 +3003,20 @@ impl LiveZoneTracker {
                         pos_src = src;
                     }
                     if self.frame_counter.is_multiple_of(2) {
-                        let npcs = read_live_field_npcs(mem, delta);
-                        *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) =
-                            (pose.zone_id as i32, npcs);
+                        let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+                        let npcs = read_live_field_npcs(mem, delta, hook_fm);
+                        let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
+                        if guard.0 != pose.zone_id as i32
+                            || (guard.1.is_empty() && !npcs.is_empty())
+                        {
+                            log::info!(
+                                "LiveNPCs: zone={} hook_fm=0x{:08X} active={}",
+                                pose.zone_id,
+                                hook_fm,
+                                npcs.len()
+                            );
+                        }
+                        *guard = (pose.zone_id as i32, npcs);
                     }
                 } else {
                     *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
@@ -5240,7 +5294,7 @@ mod tests {
         ram.write_vec3(m4 + 0x1C, [1.0, 0.0, -1.0]);
         ram.write_vec3(m4 + 0x114, [1.0 * 18.0 + 9.0, 0.0, 2.0 * 18.0 + 9.0]);
 
-        let npcs = read_live_field_npcs(&mut ram, 0);
+        let npcs = read_live_field_npcs(&mut ram, 0, 0);
         assert_eq!(npcs.len(), 3);
         assert_eq!(npcs[0].entity_id, 7);
         assert_eq!(npcs[0].model_id, 42);
@@ -5255,6 +5309,28 @@ mod tests {
 
         assert_eq!(npcs[2].entity_id, 21);
         assert!((npcs[2].facing_deg - 45.0).abs() < 1e-3);
+
+        // Verify high 3DS heap addresses (>= 0x0E00_0000) & direct hook_field_map (when FIELD_ROOT_ADDR == 0)
+        let mut high_ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x10]),
+            (0x1480_0000, vec![0u8; 0x1500]), // high heap FieldMap
+            (0x1490_0000, vec![0u8; 2 * 0xAA8]), // high heap mm_arr
+        ]);
+        high_ram.write_u32(0x1480_0000 + 0x1490, 0x1490_0000);
+        high_ram.write_u32(0x1480_0000 + 0x1494, 2);
+        let hm1 = 0x1490_0000u32 + 0xAA8;
+        high_ram.write_u32(hm1 + 0x8AC, 0x1480_0000);
+        high_ram.write_u32(hm1 + 0x04, 1);
+        write_u16(&mut high_ram, hm1 + 0x0C, 33);
+        write_u16(&mut high_ram, hm1 + 0x10, 125);
+        high_ram.write_vec3(hm1 + 0x1C, [0.0, 0.0, 1.0]);
+        high_ram.write_vec3(hm1 + 0x114, [20.0 * 18.0 + 9.0, 0.0, 14.0 * 18.0 + 9.0]);
+        let high_npcs = read_live_field_npcs(&mut high_ram, 0, 0x1480_0000);
+        assert_eq!(high_npcs.len(), 1);
+        assert_eq!(high_npcs[0].entity_id, 33);
+        assert!((high_npcs[0].tile_x - 20.0).abs() < 1e-4);
+        assert!((high_npcs[0].tile_y - 14.0).abs() < 1e-4);
+        assert!((high_npcs[0].facing_deg - 180.0).abs() < 1e-3);
 
         // Verify live_field_npcs_fast packs 6 floats/actor and enforces zone filter
         *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (142, npcs);

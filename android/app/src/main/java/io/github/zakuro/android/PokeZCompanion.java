@@ -197,7 +197,7 @@ final class PokeZCompanion {
     private final PokeZDexPanel dexPanel;
     private PokeZMapView activeCompanionMapView;
     private final float[] companionPoseBuf = new float[5];
-    private final float[] companionNpcBuf = new float[64 * 6];
+    private final float[] companionNpcBuf = new float[128 * 6];
     private boolean mapLiveTickerRunning = false;
     private final Runnable mapLiveTicker = new Runnable() {
         @Override public void run() {

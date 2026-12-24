@@ -178,6 +178,7 @@ final class PokeZMenuHub {
     private boolean pcFilterOpen = false;
     private int pcFilterPreset = 0; // 0=All, 1=Shiny, 2=Eggs
     private int pcMoveSourceBox = -1;
+    private int pcLastToastSeq = -1;
     private int pcMoveSourceSlot = -1;
     private int pcYawDeg = -22;
 
@@ -879,6 +880,16 @@ final class PokeZMenuHub {
             try {
                 JSONObject pc = new JSONObject(PokeZCompanion.nativeLivePcBoxJson());
                 livePcBoxObj = pc;
+                int toastSeq = pc.optInt("last_toast_seq", 0);
+                if (pcLastToastSeq < 0) {
+                    pcLastToastSeq = toastSeq;
+                } else if (toastSeq > pcLastToastSeq) {
+                    pcLastToastSeq = toastSeq;
+                    String msg = pc.optString("last_toast", "");
+                    if (!msg.isEmpty()) {
+                        Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show();
+                    }
+                }
                 if (activeTab == 3) renderTab();
                 JSONArray slots = pc.optJSONArray("slots");
                 if ((slots == null || slots.length() == 0) && attempt < 5) pollPcAsync(attempt + 1);
@@ -2987,8 +2998,7 @@ final class PokeZMenuHub {
                             pcSelectedPartyIdx = -1;
                             pcSelectedSlot = slotIdx;
                             refreshLiveHudLater(140L);
-                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                            pollPcAsync(1);
+                            pollPcAsync(0);
                         } else if (pcMoveSourceSlot >= 0) {
                             PokeZSfx.playDecide2();
                             if (pcMoveSourceBox == pcBoxIdx && pcMoveSourceSlot == slotIdx) {
@@ -3002,13 +3012,11 @@ final class PokeZMenuHub {
                             pcMoveSourceSlot = -1;
                             pcSelectedPartyIdx = -1;
                             pcSelectedSlot = slotIdx;
-                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
                             pollPcAsync(0);
                         } else if (mon == null && pcSelectedPartyIdx < 0 && pcSelectedSlot >= 0 && slots.optJSONObject(pcSelectedSlot) != null) {
                             PokeZCompanion.nativePcMoveSlot(pcBoxIdx, pcSelectedSlot, pcBoxIdx, slotIdx);
                             pcSelectedPartyIdx = -1;
                             pcSelectedSlot = slotIdx;
-                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
                             pollPcAsync(0);
                         } else {
                             pcSelectedPartyIdx = -1;
@@ -3048,7 +3056,6 @@ final class PokeZMenuHub {
                                     pcSwapPartySourceIdx = -1;
                                     pcSelectedPartyIdx = -1;
                                     pcSelectedSlot = slotIdx;
-                                    PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
                                     pollPcAsync(0);
                                     return true;
                                 }
@@ -3061,8 +3068,7 @@ final class PokeZMenuHub {
                                     pcSelectedPartyIdx = -1;
                                     pcSelectedSlot = slotIdx;
                                     refreshLiveHudLater(140L);
-                                    PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                                    pollPcAsync(1);
+                                    pollPcAsync(0);
                                 }
                                 return true;
                             default:
@@ -3139,8 +3145,7 @@ final class PokeZMenuHub {
                             pcMoveSourceSlot = -1;
                             pcSwapPartySourceIdx = -1;
                             refreshLiveHudLater(140L);
-                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                            pollPcAsync(1);
+                            pollPcAsync(0);
                         } else {
                             pcSelectedPartyIdx = pIdx;
                             pcSelectedSlot = -1;
@@ -3167,8 +3172,7 @@ final class PokeZMenuHub {
                             pcMoveSourceSlot = -1;
                             pcSwapPartySourceIdx = -1;
                             refreshLiveHudLater(140L);
-                            PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                            pollPcAsync(1);
+                            pollPcAsync(0);
                         }
                     });
                 }
@@ -3192,8 +3196,7 @@ final class PokeZMenuHub {
                                 pcMoveSourceSlot = -1;
                                 pcSwapPartySourceIdx = -1;
                                 refreshLiveHudLater(140L);
-                                PokeZCompanion.nativeRequestPcBox(pcBoxIdx);
-                                pollPcAsync(1);
+                                pollPcAsync(0);
                             }
                             return true;
                         default:

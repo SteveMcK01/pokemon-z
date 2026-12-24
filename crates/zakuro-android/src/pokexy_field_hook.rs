@@ -7,7 +7,7 @@
 use crate::pokexy_battle_hook::{encode_arm_branch, encode_arm_cond_branch, DirectResult};
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
@@ -40,6 +40,7 @@ const KA_POS_X: u32 = 0x04;
 const KA_LIVE_ATTR: u32 = 0x10;
 
 static CAMERA3D_STATE: AtomicU8 = AtomicU8::new(0);
+static LIVE_FIELD_MAP_ADDR: AtomicU32 = AtomicU32::new(0);
 
 /// Returns live Photo Spots mode from `DllField.cro` (`app::camera3d`):
 /// `0` = inactive, `1` = Viewfinder (`Camera3DMain`), `2` = Shooting/Review (`Shooting`).
@@ -49,6 +50,36 @@ pub fn camera3d_state() -> u8 {
 
 pub fn reset_camera3d_state() {
     CAMERA3D_STATE.store(0, Ordering::Release);
+}
+
+pub fn live_field_map_addr() -> u32 {
+    LIVE_FIELD_MAP_ADDR.load(Ordering::Acquire)
+}
+
+pub fn clear_live_field_map_addr() {
+    LIVE_FIELD_MAP_ADDR.store(0, Ordering::Release);
+}
+
+fn resolve_field_map_from_fsys(mem: &mut Memory, fsys: u32) -> Option<u32> {
+    let is_heap_ptr = |p: u32| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0;
+    let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
+        if !is_heap_ptr(addr) || !m.is_readable(addr, 4) {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        m.read_bytes(addr, &mut b);
+        Some(u32::from_le_bytes(b))
+    };
+    if !is_heap_ptr(fsys) {
+        return None;
+    }
+    rd32(mem, fsys.wrapping_add(0x50))
+        .filter(|&p| is_heap_ptr(p))
+        .and_then(|p| rd32(mem, p.wrapping_add(0x1C)))
+        .filter(|&p| is_heap_ptr(p))
+        .and_then(|p| rd32(mem, p.wrapping_add(0x20)))
+        .filter(|&p| is_heap_ptr(p))
+        .or_else(|| rd32(mem, fsys.wrapping_add(0x8AC)).filter(|&p| is_heap_ptr(p)))
 }
 
 // Mailbox offsets (bytes relative to `mailbox_addr`):
@@ -1391,6 +1422,7 @@ impl FieldHook {
     pub fn reset(&mut self) {
         *self = Self::default();
         reset_camera3d_state();
+        clear_live_field_map_addr();
     }
 
     pub fn is_installed(&self) -> bool {
@@ -1793,6 +1825,18 @@ impl FieldHook {
             self.last_cur_tab = (state_pack & 0xFF) as u8;
             self.last_cur_state = ((state_pack >> 8) & 0xFF) as u8;
             self.last_unlocked_tabs = ((state_pack >> 16) & 0xFF) as u8;
+            if LIVE_FIELD_MAP_ADDR.load(Ordering::Acquire) == 0
+                && (0x0800_0000..0x3800_0000).contains(&fm_ptr)
+                && (fm_ptr & 3) == 0
+                && mem.is_readable(fm_ptr.wrapping_add(0x3C), 4)
+            {
+                if let Some(fmap) =
+                    Self::read_u32(mem, fm_ptr.wrapping_add(0x3C))
+                        .and_then(|fsys| resolve_field_map_from_fsys(mem, fsys))
+                {
+                    LIVE_FIELD_MAP_ADDR.store(fmap, Ordering::Release);
+                }
+            }
         } else {
             self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
         }
@@ -2178,6 +2222,7 @@ impl FieldHook {
         self.kusa_eff_hb = eff_hb;
 
         if in_battle || !overworld_ready || !is_heap_ptr(eff_mgr) {
+            clear_live_field_map_addr();
             let _ = mem.write32_privileged(mb + KMB_READY, 0);
             for i in 0..MAX_KUSA_ACTORS {
                 let a_off = mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
@@ -2193,6 +2238,12 @@ impl FieldHook {
                 self.note_kusa_fail("no-eff-mgr", in_battle, overworld_ready);
             }
             return false;
+        }
+
+        if let Some(fsys) = rd32_heap(mem, eff_mgr.wrapping_add(0x10)).filter(|&p| is_heap_ptr(p)) {
+            if let Some(fmap) = resolve_field_map_from_fsys(mem, fsys) {
+                LIVE_FIELD_MAP_ADDR.store(fmap, Ordering::Release);
+            }
         }
 
         if eff_mgr != self.kusa_last_eff_mgr || !self.kusa_ready {

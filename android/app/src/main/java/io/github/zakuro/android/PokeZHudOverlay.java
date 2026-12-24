@@ -133,7 +133,7 @@ final class PokeZHudOverlay {
     private int lastPipRepelBadge = -1;
     private int fastMapTickCount = 0;
     private final float[] fastPoseBuf = new float[5];
-    private final float[] fastNpcBuf = new float[64 * 6];
+    private final float[] fastNpcBuf = new float[128 * 6];
 
     private int lastUiBits = 0;
     private boolean uiInBattle = false;

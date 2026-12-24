@@ -697,7 +697,6 @@ final class PokeZMapView extends View {
             for (Poi poi : pois) {
                 if (poi.entityId != id) continue;
                 if (!"NPC".equals(poi.kind) && !"Trainer".equals(poi.kind)) continue;
-                if (poi.model != 0 && model != 0 && poi.model != model) continue;
                 boolean wasVis = poi.liveVisible;
                 boolean first = !poi.hasLivePose;
                 boolean jump = Math.hypot(tx - poi.drawX, ty - poi.drawY) > 4.0;

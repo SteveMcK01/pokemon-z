@@ -12,6 +12,8 @@ use crate::pokexy_save::{
     LIVE_STATS_LEN, LIVE_STATS_OFFSET, SIZE_6STORED,
 };
 use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock};
 use zakuro_core::memory::Memory;
 
@@ -22,9 +24,11 @@ pub const BOX_SLOTS: usize = 30;
 pub const BOX_STRIDE: usize = BOX_SLOTS * SIZE_6STORED; // 6960 bytes
 
 static LIVE_PC_BOX: RwLock<Option<PcBoxSnapshot>> = RwLock::new(None);
-static PENDING_CMD: Mutex<Option<PcCommand>> = Mutex::new(None);
+static PENDING_CMDS: Mutex<VecDeque<PcCommand>> = Mutex::new(VecDeque::new());
+static LAST_TOAST_SEQ: AtomicU32 = AtomicU32::new(0);
+static LAST_TOAST_MSG: RwLock<String> = RwLock::new(String::new());
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PcCommand {
     RefreshBox(usize),
     SwapPartyWithBox {
@@ -70,11 +74,15 @@ pub struct PcBoxSnapshot {
     pub safe_to_edit: bool,
     pub slots: Vec<Option<PcSlotSummary>>,
     pub occupied_counts: Vec<u8>,
+    pub last_toast: String,
+    pub last_toast_seq: u32,
 }
 
 pub fn clear() {
-    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    PENDING_CMDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *LIVE_PC_BOX.write().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_TOAST_SEQ.store(0, Ordering::Release);
+    LAST_TOAST_MSG.write().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub fn live_pc_box_json() -> String {
@@ -88,6 +96,8 @@ pub fn live_pc_box_json() -> String {
             "safe_to_edit": false,
             "slots": [],
             "occupied_counts": [],
+            "last_toast": LAST_TOAST_MSG.read().unwrap_or_else(|e| e.into_inner()).as_str(),
+            "last_toast_seq": LAST_TOAST_SEQ.load(Ordering::Acquire),
         })
         .to_string(),
     }
@@ -95,34 +105,47 @@ pub fn live_pc_box_json() -> String {
 
 pub fn request_box(box_index: usize) {
     let clamped = box_index.min(BOX_COUNT - 1);
-    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::RefreshBox(clamped));
+    let mut q = PENDING_CMDS.lock().unwrap_or_else(|e| e.into_inner());
+    let req = PcCommand::RefreshBox(clamped);
+    if q.back() != Some(&req) {
+        q.push_back(req);
+    }
 }
 
 pub fn request_swap_party(party_slot: usize, box_index: usize, box_slot: usize) {
-    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::SwapPartyWithBox {
-        party_slot,
-        box_index,
-        box_slot,
-    });
+    PENDING_CMDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(PcCommand::SwapPartyWithBox {
+            party_slot,
+            box_index,
+            box_slot,
+        });
 }
 
 pub fn request_move_slot(src_box: usize, src_slot: usize, dst_box: usize, dst_slot: usize) {
-    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::MoveBoxSlot {
-        src_box,
-        src_slot,
-        dst_box,
-        dst_slot,
-    });
+    PENDING_CMDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(PcCommand::MoveBoxSlot {
+            src_box,
+            src_slot,
+            dst_box,
+            dst_slot,
+        });
 }
 
 pub fn request_sort_pc(scope_box: Option<usize>, active_box: usize, mode: u8) {
     let clamped_active = active_box.min(BOX_COUNT - 1);
     let clamped_scope = scope_box.map(|b| b.min(BOX_COUNT - 1));
-    *PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcCommand::SortBoxes {
-        scope_box: clamped_scope,
-        active_box: clamped_active,
-        mode,
-    });
+    PENDING_CMDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(PcCommand::SortBoxes {
+            scope_box: clamped_scope,
+            active_box: clamped_active,
+            mode,
+        });
 }
 
 /// Losslessly compacts & sorts `slot_count` consecutive 232-byte `PK6` slots in RAM.
@@ -463,19 +486,51 @@ fn read_box_snapshot(
         safe_to_edit: !in_battle && zone_id >= 0,
         slots,
         occupied_counts,
+        last_toast: LAST_TOAST_MSG.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        last_toast_seq: LAST_TOAST_SEQ.load(Ordering::Acquire),
     })
 }
 
 pub fn has_pending_command() -> bool {
-    PENDING_CMD
+    !PENDING_CMDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_some()
+        .is_empty()
 }
 
-/// Processes any queued PC Box inspection, party-box swap, or box-slot move in `runtime.rs`.
+/// Processes all queued PC Box inspections, party-box transfers, or box-slot moves in FIFO order.
 pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> Option<String> {
-    let cmd = PENDING_CMD.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let cmds: Vec<PcCommand> = PENDING_CMDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    if cmds.is_empty() {
+        return None;
+    }
+    let mut last_msg = None;
+    for cmd in cmds {
+        if let Some(msg) = execute_pc_command(mem, cmd, in_battle, zone_id) {
+            let seq = LAST_TOAST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            *LAST_TOAST_MSG.write().unwrap_or_else(|e| e.into_inner()) = msg.clone();
+            if let Ok(mut guard) = LIVE_PC_BOX.write() {
+                if let Some(snap) = guard.as_mut() {
+                    snap.last_toast = msg.clone();
+                    snap.last_toast_seq = seq;
+                }
+            }
+            last_msg = Some(msg);
+        }
+    }
+    last_msg
+}
+
+fn execute_pc_command(
+    mem: &mut Memory,
+    cmd: PcCommand,
+    in_battle: bool,
+    zone_id: i32,
+) -> Option<String> {
     match cmd {
         PcCommand::RefreshBox(box_index) => {
             if let Some(snap) = read_box_snapshot(mem, box_index, in_battle, zone_id) {
@@ -558,6 +613,10 @@ pub fn process_pc_commands(mem: &mut Memory, in_battle: bool, zone_id: i32) -> O
                     }
                     Err(msg) => Some(msg),
                 };
+            } else {
+                log::warn!(
+                    "PC transfer: locate_live_poke_party_in_mem returned None (party_base=0x{party_base:08X}, delta={delta})"
+                );
             }
 
             if box_slot_is_cleanly_empty(&box_buf) {
@@ -856,5 +915,30 @@ mod tests {
         let last_err = transfer_party_and_box_slot(&mut party_slots, &mut party_count, 0, &mut last_box)
             .unwrap_err();
         assert!(last_err.contains("last Pokémon"));
+    }
+
+    #[test]
+    fn request_queue_preserves_swap_followed_by_refresh() {
+        clear();
+        request_swap_party(2, 21, 14);
+        request_box(21);
+        request_box(21); // duplicate trailing refresh deduplicated, swap intact!
+        let cmds: Vec<PcCommand> = PENDING_CMDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                PcCommand::SwapPartyWithBox {
+                    party_slot: 2,
+                    box_index: 21,
+                    box_slot: 14,
+                },
+                PcCommand::RefreshBox(21),
+            ]
+        );
+        clear();
     }
 }
