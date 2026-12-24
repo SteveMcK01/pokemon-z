@@ -108,9 +108,8 @@ pub(crate) struct CapturedCamera {
 pub(crate) struct Scene3DState {
     pub(crate) hint: Scene3DCameraHint,
     pub(crate) prev_player_world_pos: Option<[f32; 3]>,
-    pub(crate) player_moved_this_frame: bool,
-    pub(crate) prev_locked_view: Option<(usize, usize, [[f32; 4]; 4])>,
-    pub(crate) stale_frozen_slots: Option<(usize, usize)>,
+    pub(crate) lock_anchor: Option<(usize, usize, [f32; 3], [f32; 3])>,
+    pub(crate) frozen_slots: Vec<((usize, usize), [f32; 3])>,
     pub(crate) instances: Vec<Scene3DInstance>,
     pub(crate) last_slots: Option<(usize, usize, u8)>,
     pub(crate) clusters: Vec<CapturedCamera>,
@@ -159,9 +158,8 @@ impl Default for Scene3DState {
         Self {
             hint: Scene3DCameraHint::default(),
             prev_player_world_pos: None,
-            player_moved_this_frame: false,
-            prev_locked_view: None,
-            stale_frozen_slots: None,
+            lock_anchor: None,
+            frozen_slots: Vec::with_capacity(8),
             instances: Vec::new(),
             last_slots: None,
             clusters: Vec::with_capacity(24),
@@ -189,14 +187,10 @@ impl Scene3DState {
         hint: Scene3DCameraHint,
         instances: Vec<Scene3DInstance>,
     ) {
-        let move_dist = self.prev_player_world_pos.map(|prev| {
-            ((hint.player_world_pos[0] - prev[0]).powi(2)
-                + (hint.player_world_pos[2] - prev[2]).powi(2))
-            .sqrt()
-        });
-        let teleported = hint.enabled && move_dist.is_some_and(|d| d > 120.0);
-        self.player_moved_this_frame =
-            hint.enabled && move_dist.is_some_and(|d| (2.0..=120.0).contains(&d));
+        let teleported = hint.enabled
+            && self
+                .prev_player_world_pos
+                .is_some_and(|prev| dist_xz_3(hint.player_world_pos, prev) > 120.0);
         self.prev_player_world_pos = if hint.enabled {
             Some(hint.player_world_pos)
         } else {
@@ -211,9 +205,8 @@ impl Scene3DState {
             self.last_slots = None;
             self.captured = None;
             self.clusters.clear();
-            self.player_moved_this_frame = false;
-            self.prev_locked_view = None;
-            self.stale_frozen_slots = None;
+            self.lock_anchor = None;
+            self.frozen_slots.clear();
         } else {
             for (_, age) in &mut self.injected_targets {
                 *age = age.saturating_add(1);
@@ -321,14 +314,58 @@ impl Scene3DState {
         self.view_seen = 0;
     }
 
+    fn is_slot_frozen(&self, ps: usize, vs: usize, view: &[[f32; 4]; 4]) -> bool {
+        slot_is_frozen(&self.frozen_slots, ps, vs, view)
+    }
+
+    fn mark_slot_frozen(&mut self, ps: usize, vs: usize, cam_pos: [f32; 3]) {
+        if let Some((_, existing_cam)) = self
+            .frozen_slots
+            .iter_mut()
+            .find(|(slots, _)| *slots == (ps, vs))
+        {
+            *existing_cam = cam_pos;
+        } else {
+            if self.frozen_slots.len() >= 8 {
+                self.frozen_slots.remove(0);
+            }
+            self.frozen_slots.push(((ps, vs), cam_pos));
+        }
+    }
+
+    fn clear_if_slot_moved(&mut self, ps: usize, vs: usize, view: &[[f32; 4]; 4]) {
+        let cam_pos = view_camera_world_pos(view);
+        self.frozen_slots
+            .retain(|&(slots, fcam)| slots != (ps, vs) || dist_3(cam_pos, fcam) <= 0.5);
+    }
+
+    fn clear_moved_frozen_slots(
+        &mut self,
+        uniforms: &[[f32; 4]],
+        player_pos: [f32; 3],
+        target: CapturedTarget,
+    ) {
+        if self.frozen_slots.is_empty() {
+            return;
+        }
+        self.frozen_slots.retain(|&((fps, fvs), fcam)| {
+            if let Some(cap) = eval_slot_pair(uniforms, fps, fvs, player_pos, target) {
+                dist_3(view_camera_world_pos(&cap.view), fcam) <= 0.5
+            } else {
+                true
+            }
+        });
+    }
+
     fn record_capture(&mut self, cap: CapturedCamera) {
         let same_view = |a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]| -> bool {
             (0..3).all(|r| (0..4).all(|c| (a[r][c] - b[r][c]).abs() <= 1e-2))
         };
+        let frozen_slots = &self.frozen_slots;
         let rank_key = |c: &CapturedCamera| {
-            let not_frozen = self.stale_frozen_slots != Some((c.proj_slot, c.view_slot));
-            let centered = c.mode == 1 && c.score <= 0.08;
-            (std::cmp::Reverse(c.mode), not_frozen, c.fresh, centered)
+            let not_frozen = !slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view);
+            let in_frame = c.mode == 1 && c.score <= 0.30;
+            (std::cmp::Reverse(c.mode), not_frozen, c.fresh, in_frame)
         };
         let cmp_cluster = |a: &CapturedCamera, b: &CapturedCamera| {
             rank_key(a)
@@ -371,21 +408,26 @@ impl Scene3DState {
             }
         }
         // Pick the shared uninjected live world-space ViewMtx cluster
+        let injected_targets = &self.injected_targets;
+        let was_injected = |addr: u32| injected_targets.iter().any(|&(t, _)| t == addr);
         self.captured = self
             .clusters
             .iter()
-            .filter(|c| !self.was_target_injected(c.target.registers_target_addr))
+            .filter(|c| !was_injected(c.target.registers_target_addr))
             .max_by(|a, b| cmp_cluster(a, b))
             .or_else(|| self.clusters.iter().max_by(|a, b| cmp_cluster(a, b)))
             .copied();
         if let Some(c) = self.captured {
-            if !self.was_target_injected(c.target.registers_target_addr) {
+            if !was_injected(c.target.registers_target_addr) {
                 let keep_better_pending = self.pending_camera.as_ref().is_some_and(|p| {
                     p.target
                         .registers_target_addr
                         .abs_diff(c.target.registers_target_addr)
                         <= 0x1000
-                        && rank_key(p) > rank_key(&c)
+                        && (p.mode < c.mode
+                            || (p.mode == c.mode
+                                && !slot_is_frozen(frozen_slots, p.proj_slot, p.view_slot, &p.view)
+                                && slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view)))
                 });
                 if !keep_better_pending {
                     self.pending_camera = Some(c);
@@ -400,7 +442,7 @@ impl Scene3DState {
         if self.draws_scanned == 0 && self.captured.is_none() {
             return;
         }
-        if let Some(cap) = &self.captured {
+        if let Some(cap) = self.captured {
             let instances_drawn = if drawn == 0
                 && (self.was_target_injected(cap.target.registers_target_addr)
                     || self.pending_camera.is_some())
@@ -410,12 +452,32 @@ impl Scene3DState {
                 drawn
             };
             if cap.mode == 1 {
-                self.prev_locked_view = Some((cap.proj_slot, cap.view_slot, cap.view));
+                let cam_pos = view_camera_world_pos(&cap.view);
+                let p = self.hint.player_world_pos;
+                self.clear_if_slot_moved(cap.proj_slot, cap.view_slot, &cap.view);
+                if self.is_slot_frozen(cap.proj_slot, cap.view_slot, &cap.view) {
+                    // No other non-frozen mode-1 camera existed in this frame (e.g. fixed-camera interior)
+                    self.frozen_slots
+                        .retain(|&(s, _)| s != (cap.proj_slot, cap.view_slot));
+                    self.lock_anchor = Some((cap.proj_slot, cap.view_slot, p, cam_pos));
+                } else if let Some((aps, avs, anchor_p, anchor_cam)) = self.lock_anchor {
+                    if aps == cap.proj_slot && avs == cap.view_slot {
+                        if dist_3(cam_pos, anchor_cam) > 0.35 {
+                            self.lock_anchor = Some((aps, avs, p, cam_pos));
+                        } else if dist_xz_3(p, anchor_p) >= 10.0 {
+                            self.mark_slot_frozen(aps, avs, anchor_cam);
+                            self.lock_anchor = None;
+                        }
+                    } else {
+                        self.lock_anchor = Some((cap.proj_slot, cap.view_slot, p, cam_pos));
+                    }
+                } else {
+                    self.lock_anchor = Some((cap.proj_slot, cap.view_slot, p, cam_pos));
+                }
             }
             self.last_slots =
-                if cap.mode == 1 && self.stale_frozen_slots != Some((cap.proj_slot, cap.view_slot))
-                {
-                    Some((cap.proj_slot, cap.view_slot, cap.mode))
+                if cap.mode == 1 && !self.is_slot_frozen(cap.proj_slot, cap.view_slot, &cap.view) {
+                    Some((cap.proj_slot, cap.view_slot, 1))
                 } else {
                     None
                 };
@@ -466,8 +528,8 @@ impl Scene3DState {
         let locked_m1 = self.captured.is_some_and(|c| {
             c.mode == 1
                 && c.fresh
-                && c.score <= 0.08
-                && self.stale_frozen_slots != Some((c.proj_slot, c.view_slot))
+                && c.score <= 0.30
+                && !self.is_slot_frozen(c.proj_slot, c.view_slot, &c.view)
                 && c.hits >= 6
                 && !self.was_target_injected(c.target.registers_target_addr)
         });
@@ -486,19 +548,35 @@ impl Scene3DState {
                     eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
                         .filter(|c| c.mode == 1)
                 {
-                    cap.fresh = view_is_fresh(vs);
-                    let frozen = self.player_moved_this_frame
-                        && self.prev_locked_view.is_some_and(|(lps, lvs, lv)| {
-                            lps == ps && lvs == vs && same_view_translation(&lv, &cap.view)
-                        });
-                    if frozen {
-                        self.stale_frozen_slots = Some((ps, vs));
+                    let cam_pos = view_camera_world_pos(&cap.view);
+                    self.clear_if_slot_moved(ps, vs, &cap.view);
+                    let went_frozen =
+                        self.lock_anchor
+                            .is_some_and(|(aps, avs, anchor_p, anchor_cam)| {
+                                aps == ps
+                                    && avs == vs
+                                    && dist_3(cam_pos, anchor_cam) <= 0.35
+                                    && dist_xz_3(self.hint.player_world_pos, anchor_p) >= 10.0
+                            });
+                    if went_frozen {
+                        self.mark_slot_frozen(ps, vs, cam_pos);
+                        self.last_slots = None;
+                        self.lock_anchor = None;
                     } else {
-                        if self.stale_frozen_slots == Some((ps, vs)) {
-                            self.stale_frozen_slots = None;
+                        if let Some((aps, avs, _, anchor_cam)) = self.lock_anchor {
+                            if aps == ps && avs == vs && dist_3(cam_pos, anchor_cam) > 0.35 {
+                                self.lock_anchor =
+                                    Some((ps, vs, self.hint.player_world_pos, cam_pos));
+                            }
                         }
+                        cap.fresh = view_is_fresh(vs);
                         self.record_capture(cap);
-                        if cap.fresh && cap.score <= 0.08 {
+                        if !self.is_slot_frozen(ps, vs, &cap.view) && cap.score <= 0.30 {
+                            self.clear_moved_frozen_slots(
+                                uniforms,
+                                self.hint.player_world_pos,
+                                target,
+                            );
                             return;
                         }
                     }
@@ -539,13 +617,7 @@ impl Scene3DState {
                     if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
                         cap.target.rotated_90 = rot90;
                         cap.fresh = fresh;
-                        if self.stale_frozen_slots == Some((ps, vs))
-                            && self.prev_locked_view.is_some_and(|(lps, lvs, lv)| {
-                                lps == ps && lvs == vs && !same_view_translation(&lv, &cap.view)
-                            })
-                        {
-                            self.stale_frozen_slots = None;
-                        }
+                        self.clear_if_slot_moved(ps, vs, &cap.view);
                         self.record_capture(cap);
                     }
                 }
@@ -602,8 +674,32 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn same_view_translation(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
-    (0..3).all(|r| (a[r][3] - b[r][3]).abs() < 0.05)
+fn view_camera_world_pos(v: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        -(v[0][0] * v[0][3] + v[1][0] * v[1][3] + v[2][0] * v[2][3]),
+        -(v[0][1] * v[0][3] + v[1][1] * v[1][3] + v[2][1] * v[2][3]),
+        -(v[0][2] * v[0][3] + v[1][2] * v[1][3] + v[2][2] * v[2][3]),
+    ]
+}
+
+fn dist_xz_3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn dist_3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn slot_is_frozen(
+    frozen_slots: &[((usize, usize), [f32; 3])],
+    ps: usize,
+    vs: usize,
+    view: &[[f32; 4]; 4],
+) -> bool {
+    let cam_pos = view_camera_world_pos(view);
+    frozen_slots
+        .iter()
+        .any(|&(slots, fcam)| slots == (ps, vs) && dist_3(cam_pos, fcam) <= 0.5)
 }
 
 pub fn is_orthonormal_view(rows: &[[f32; 4]]) -> bool {
@@ -1529,7 +1625,6 @@ mod tests {
             rotated_90: true,
         };
         let p0 = [8811.0f32, 74.0, 10971.0];
-        let p1 = [8829.0f32, 74.0, 10953.0]; // 1 tile SE
         let p2 = [8865.0f32, 74.0, 10935.0]; // 3 tiles E / 2 tiles N -> ndc_r2 ~ 0.175 > 0.08 relative to View(p0)
 
         let dummy_model = Arc::new(Scene3DModel {
@@ -1587,9 +1682,51 @@ mod tests {
         assert!(cap_a.fresh);
         st.end_list(1);
 
-        // Case B: Suppose V:c4 was locked at p0 with full write mask; when player steps to p1,
-        // V:c4 stays frozen at View(p0) while V:c90 updates to View(p1). Observe_draw must break
-        // out of fast path and switch to live V:c90 immediately!
+        // Case B: 30 FPS cadence + realistic XY feet offset (ndc_y ≈ -0.35 -> score ≈ 0.12 <= 0.30).
+        // Player moves 2.5u per 60 Hz frame across 6 frames while V:c90 updates only on even frames
+        // and stale V:c4 sits nearby -> V:c90 stays locked on every frame with zero blacklisting!
+        let mut st_fps = Scene3DState::default();
+        let mut cam_anchor = p0;
+        let stale_c4_pos = [p0[0], p0[1], p0[2] - 4.0];
+        for f in 0..6usize {
+            let p_cur = [p0[0] + (f as f32) * 2.5, p0[1], p0[2]];
+            if f % 2 == 0 {
+                // Keep camera ~0.146 NDC below screen center (score ≈ 0.12) matching XY feet framing
+                cam_anchor = [p_cur[0], p_cur[1], p_cur[2] - 22.0];
+            }
+            let u_f = make_bank(stale_c4_pos, cam_anchor);
+            let mask_f = if f % 2 == 0 {
+                0b111u128 << 90
+            } else {
+                // On 60 Hz off-frames before display_transfer, V:c90 still holds the previous frame's write bit
+                0b111u128 << 90
+            };
+            st_fps.on_frame_begin(
+                Scene3DCameraHint {
+                    player_world_pos: p_cur,
+                    enabled: true,
+                },
+                vec![inst.clone()],
+            );
+            st_fps.begin_list();
+            for _ in 0..8 {
+                st_fps.observe_draw(&u_f, mask_f, target);
+            }
+            let cap_f = st_fps.captured.expect("V:c90 stays locked across 30 FPS cadence");
+            assert_eq!(cap_f.view_slot, 90, "frame {f} switched away from V:c90");
+            assert!(
+                st_fps.frozen_slots.is_empty(),
+                "frame {f} must not blacklist V:c90"
+            );
+            st_fps.end_list(1);
+            assert_eq!(st_fps.last_slots, Some((86, 90, 1)));
+            if f % 2 == 0 {
+                st_fps.on_buffer_presented(target.registers_target_addr, true);
+            }
+        }
+
+        // Case C: Cumulative drift >= 10u breaks frozen startup lock on V:c4 and switches to V:c90;
+        // then if V:c4 later updates its translation, V:c4 automatically clears from frozen_slots.
         let mut st_b = Scene3DState::default();
         let u_b0 = make_bank(p0, p0);
         st_b.on_frame_begin(
@@ -1605,32 +1742,90 @@ mod tests {
         assert_eq!(st_b.captured.expect("initial V:c4").view_slot, 4);
         st_b.end_list(1);
 
-        let u_b1 = make_bank(p0, p1);
+        let p_far = [p0[0] + 12.0, p0[1], p0[2]];
+        let u_b1 = make_bank(p0, p_far);
         st_b.on_buffer_presented(target.registers_target_addr, true);
         st_b.on_frame_begin(
             Scene3DCameraHint {
-                player_world_pos: p1,
+                player_world_pos: p_far,
                 enabled: true,
             },
             vec![inst.clone()],
         );
         st_b.begin_list();
         st_b.observe_draw(&u_b1, u128::MAX, target);
-        assert_eq!(st_b.stale_frozen_slots, Some((86, 4)));
+        assert!(!st_b.frozen_slots.is_empty());
         let cap_b = st_b.captured.expect("live moving V:c90 replaces frozen V:c4");
         assert_eq!(cap_b.view_slot, 90);
         st_b.end_list(1);
         assert_eq!(st_b.last_slots, Some((86, 90, 1)));
 
-        // Case C: Off-center drifted V:c4 (ndc_r2 > 0.08 at p2 relative to View(p0)) loses to
-        // centered V:c90 (ndc_r2 == 0) even if V:c4 has more hits and no last_slots history.
+        // When V:c4 updates to p_far on the next frame, frozen_slots clears (86, 4) automatically
+        let u_b2 = make_bank(p_far, p_far);
+        st_b.on_buffer_presented(target.registers_target_addr, true);
+        st_b.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p_far,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_b.begin_list();
+        st_b.observe_draw(&u_b2, u128::MAX, target);
+        st_b.end_list(1);
+        assert!(
+            st_b.frozen_slots.is_empty(),
+            "frozen V:c4 must clear as soon as its matrix moves"
+        );
+
+        // Case D: Fixed-camera interior (only V:c90 exists, camera pos stays at p0 as player walks 14u)
+        let mut st_d = Scene3DState::default();
+        let mut u_d0 = make_bank(p0, p0);
+        u_d0[4..7].fill([0.0; 4]);
+        st_d.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p0,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_d.begin_list();
+        st_d.observe_draw(&u_d0, 0b111u128 << 90, target);
+        assert_eq!(st_d.captured.expect("interior initial V:c90").view_slot, 90);
+        st_d.end_list(1);
+
+        let p_interior_walk = [p0[0] + 14.0, p0[1], p0[2]];
+        st_d.on_buffer_presented(target.registers_target_addr, true);
+        st_d.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: p_interior_walk,
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st_d.begin_list();
+        st_d.observe_draw(&u_d0, 0b111u128 << 90, target);
+        assert_eq!(
+            st_d.captured.expect("fixed-camera V:c90 still wins").view_slot,
+            90
+        );
+        st_d.end_list(1);
+        assert!(
+            st_d.frozen_slots.is_empty(),
+            "fixed-camera interior un-freezes V:c90"
+        );
+        assert_eq!(st_d.last_slots, Some((86, 90, 1)));
+
+        // Case E: Off-center drifted V:c4 (score > 0.30) loses to in-frame V:c90 (score <= 0.30)
+        // even if V:c4 has more hits and no last_slots history.
         let mut st_c = Scene3DState::default();
         let mut u_c_only_c4 = make_bank(p0, p0);
         u_c_only_c4[90..93].fill([0.0; 4]);
-        let u_c_both = make_bank(p0, p2);
+        let p_off = [p2[0] + 24.0, p2[1], p2[2]];
+        let u_c_both = make_bank(p0, p_off);
         st_c.on_frame_begin(
             Scene3DCameraHint {
-                player_world_pos: p2,
+                player_world_pos: p_off,
                 enabled: true,
             },
             vec![inst],
@@ -1642,7 +1837,7 @@ mod tests {
         for _ in 0..5 {
             st_c.observe_draw(&u_c_both, u128::MAX, target);
         }
-        let cap_c = st_c.captured.expect("centered V:c90 beats off-center V:c4");
+        let cap_c = st_c.captured.expect("in-frame V:c90 beats off-center V:c4");
         assert_eq!(cap_c.view_slot, 90);
     }
 }

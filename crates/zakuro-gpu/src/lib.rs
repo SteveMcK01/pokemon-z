@@ -281,7 +281,9 @@ impl Gpu {
         hint: scene3d::Scene3DCameraHint,
         instances: Vec<scene3d::Scene3DInstance>,
     ) {
-        self.vertex_shader.float_uniforms_written = 0;
+        if !hint.enabled || instances.is_empty() {
+            self.vertex_shader.float_uniforms_written = 0;
+        }
         self.scene3d.on_frame_begin(hint, instances);
     }
 
@@ -489,6 +491,9 @@ impl Gpu {
             self.scene3d.record_injected(injected);
         }
         self.scene3d.on_buffer_presented(input_base, is_top_screen);
+        if is_top_screen {
+            self.vertex_shader.float_uniforms_written = 0;
+        }
 
         log::debug!(
             "display transfer: 0x{input_paddr:08X} {input_width}x{input_height} \
@@ -2898,5 +2903,64 @@ mod tests {
         assert!(!gpu.scene3d.pending_matches_target(0x0010_0000));
         assert!(gpu.scene3d.was_target_injected(0x0010_0000));
         assert_eq!(gpu.scene3d.instances_drawn_for_test(), 1);
+    }
+
+    #[test]
+    fn set_scene3d_preserves_written_mask_until_top_screen_display_transfer() {
+        let mut gpu = Gpu::new();
+        let mut memory = FlatMemory(vec![0u8; 0x50_0000]);
+        let inst = scene3d::Scene3DInstance {
+            model: std::sync::Arc::new(scene3d::Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 2.0,
+                max_radius: 1.5,
+            }),
+            world_pos: [0.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 2.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        let hint_on = scene3d::Scene3DCameraHint {
+            player_world_pos: [10.0, 0.0, 10.0],
+            enabled: true,
+        };
+        gpu.set_scene3d(hint_on, vec![inst.clone()]);
+        gpu.vertex_shader.float_uniforms_written = 0b111u128 << 90;
+
+        // Next 60 Hz overworld frame (e.g. 30 FPS game off-frame) preserves the write mask
+        gpu.set_scene3d(hint_on, vec![inst.clone()]);
+        assert_eq!(gpu.vertex_shader.float_uniforms_written, 0b111u128 << 90);
+
+        // Non-top-screen transfer (e.g. bottom screen 320x240? no, downscale/tiled aux copy) preserves mask
+        gpu.display_transfer(
+            &mut memory,
+            0x0010_0000,
+            0x0020_0000,
+            240 | (400 << 16),
+            240 | (400 << 16),
+            1 << 5,
+        );
+        assert_eq!(gpu.vertex_shader.float_uniforms_written, 0b111u128 << 90);
+
+        // Top-screen display transfer clears float_uniforms_written for the new frame
+        gpu.display_transfer(
+            &mut memory,
+            0x0010_0000,
+            0x0020_0000,
+            240 | (400 << 16),
+            240 | (400 << 16),
+            0,
+        );
+        assert_eq!(gpu.vertex_shader.float_uniforms_written, 0);
+
+        // Leaving overworld (hint disabled / empty instances) also clears float_uniforms_written
+        gpu.vertex_shader.float_uniforms_written = 0b111u128 << 90;
+        gpu.set_scene3d(scene3d::Scene3DCameraHint::default(), Vec::new());
+        assert_eq!(gpu.vertex_shader.float_uniforms_written, 0);
     }
 }
