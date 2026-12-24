@@ -192,6 +192,25 @@ final class PokeZHudOverlay {
     private String lastMoveForgetKey = "";
     private int moveForgetSelectedIdx = 0;
     private long wazaForgetSentAtMs = 0L;
+    private boolean hudSoftPauseActive = false;
+    private boolean replacingOverlayDialog = false;
+
+    private void setHudSoftPause(boolean active) {
+        if (hudSoftPauseActive == active) return;
+        hudSoftPauseActive = active;
+        if (activity instanceof Game) {
+            ((Game) activity).setHudSoftPause(active);
+        }
+    }
+
+    private void syncOverlaySoftPause() {
+        if (replacingOverlayDialog) return;
+        boolean anyOpen = (battlePartyDialog != null && battlePartyDialog.isShowing())
+                || (battleBagDialog != null && battleBagDialog.isShowing())
+                || (battleMoveForgetDialog != null && battleMoveForgetDialog.isShowing())
+                || (facilityOverlayDialog != null && facilityOverlayDialog.isShowing());
+        setHudSoftPause(anyOpen);
+    }
 
     PokeZHudOverlay(Activity activity, String titleId, HostActions hostActions) {
         this.activity = activity;
@@ -6449,9 +6468,12 @@ final class PokeZHudOverlay {
             }
         }
         dismissBattlePartyOverlay();
+        syncOverlaySoftPause();
     }
 
     private void showFacilityFullscreenCard(View card) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        replacingOverlayDialog = true;
         Dialog prev = facilityOverlayDialog;
         facilityOverlayDialog = null;
         if (prev != null) {
@@ -6460,11 +6482,14 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
-        if (activity.isFinishing() || activity.isDestroyed()) return;
+        setHudSoftPause(true);
         Dialog d = PokeZTheme.createFullscreenDialog(activity, card, 0xee070f1d);
         d.setCancelable(false);
+        d.setOnDismissListener(dlg -> syncOverlaySoftPause());
         d.show();
         facilityOverlayDialog = d;
+        replacingOverlayDialog = false;
+        syncOverlaySoftPause();
     }
 
     private static boolean isHmMoveId(int mvId) {
@@ -7053,6 +7078,7 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        syncOverlaySoftPause();
     }
 
     void dismissBattleMoveForgetOverlay() {
@@ -7065,6 +7091,7 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        syncOverlaySoftPause();
     }
 
     /** Full-Screen Custom Move Forget Selector driven by DllBattle PollWazaSelect hook. */
@@ -7340,6 +7367,7 @@ final class PokeZHudOverlay {
         split.addView(rightCol, rclp);
         root.addView(split, slp);
 
+        replacingOverlayDialog = true;
         Dialog prev = battleMoveForgetDialog;
         battleMoveForgetDialog = null;
         if (prev != null) {
@@ -7348,8 +7376,10 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        setHudSoftPause(true);
         Dialog d = PokeZTheme.createFullscreenDialog(activity, root, 0xee070f1d);
         d.setCancelable(false);
+        d.setOnDismissListener(dlg -> syncOverlaySoftPause());
         d.setOnKeyListener((dlg, code, ev) -> {
             if (ev.getAction() == KeyEvent.ACTION_UP
                     && (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)) {
@@ -7363,6 +7393,8 @@ final class PokeZHudOverlay {
         });
         d.show();
         battleMoveForgetDialog = d;
+        replacingOverlayDialog = false;
+        syncOverlaySoftPause();
     }
 
     /** Screen 34: Full-Screen Adapted Battle Party Grid + Live Move/Item Inspector + Summary View. */
@@ -7805,6 +7837,7 @@ final class PokeZHudOverlay {
 
         root.addView(split, slp);
 
+        replacingOverlayDialog = true;
         Dialog prev = battlePartyDialog;
         battlePartyDialog = null;
         if (prev != null) {
@@ -7813,8 +7846,10 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        setHudSoftPause(true);
         Dialog d = PokeZTheme.createFullscreenDialog(activity, root, 0xee070f1d);
         d.setCancelable(uiBattlePromptState != 3);
+        d.setOnDismissListener(dlg -> syncOverlaySoftPause());
         d.setOnKeyListener((dlg, code, ev) -> {
             if (ev.getAction() == KeyEvent.ACTION_UP
                     && (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)) {
@@ -7828,6 +7863,8 @@ final class PokeZHudOverlay {
         });
         d.show();
         battlePartyDialog = d;
+        replacingOverlayDialog = false;
+        syncOverlaySoftPause();
     }
 
     private int getActiveBattlePartyIdx(JSONObject liveObj) {
@@ -7910,6 +7947,7 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        syncOverlaySoftPause();
     }
 
     /** Screen 35: Full-Screen 3-Column Adapted In-Battle Bag + Target Party & Move PP Pickers. */
@@ -8512,6 +8550,8 @@ final class PokeZHudOverlay {
     }
 
     private void showBattleBagFullscreenDialog(View root) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        replacingOverlayDialog = true;
         Dialog prev = battleBagDialog;
         battleBagDialog = null;
         if (prev != null) {
@@ -8520,8 +8560,10 @@ final class PokeZHudOverlay {
             } catch (Exception ignored) {
             }
         }
+        setHudSoftPause(true);
         Dialog d = PokeZTheme.createFullscreenDialog(activity, root, 0xee070f1d);
         d.setCancelable(true);
+        d.setOnDismissListener(dlg -> syncOverlaySoftPause());
         d.setOnKeyListener((dlg, code, ev) -> {
             if (ev.getAction() == KeyEvent.ACTION_UP
                     && (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK)) {
@@ -8542,5 +8584,7 @@ final class PokeZHudOverlay {
         });
         d.show();
         battleBagDialog = d;
+        replacingOverlayDialog = false;
+        syncOverlaySoftPause();
     }
 }

@@ -16,6 +16,14 @@ public final class Game extends NativeActivity {
     // Shared with bridge.rs.
     private static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, LEAVEROOM=8, JOINROOM=9, RELOADCHEATS=10, CYCLELAYOUT=11, SCREENSHOT=12, MENU_PAUSE=13, MENU_RESUME=14;
     private boolean softPauseMenuOpen = false;
+    private boolean hudSoftPauseOpen = false;
+
+    void setHudSoftPause(boolean active) {
+        if (hudSoftPauseOpen == active) return;
+        hudSoftPauseOpen = active;
+        if (menuOpen) return;
+        nativeCommand(active ? MENU_PAUSE : MENU_RESUME);
+    }
     public static native float nativeAudioGain();
     private native void nativeCommand(int command);
     private native void nativeButton(int keyCode, boolean pressed);
@@ -353,7 +361,7 @@ public final class Game extends NativeActivity {
                     menuOpen = false;
                     softPauseMenuOpen = false;
                     PokeZSfx.playClose();
-                    nativeCommand(MENU_RESUME);
+                    nativeCommand(hudSoftPauseOpen ? MENU_PAUSE : MENU_RESUME);
                 });
     }
 
@@ -368,7 +376,7 @@ public final class Game extends NativeActivity {
                     menuOpen = false;
                     softPauseMenuOpen = false;
                     PokeZSfx.playClose();
-                    nativeCommand(MENU_RESUME);
+                    nativeCommand(hudSoftPauseOpen ? MENU_PAUSE : MENU_RESUME);
                 });
     }
 
@@ -416,7 +424,7 @@ public final class Game extends NativeActivity {
                         softPauseMenuOpen = false;
                         PokeZSfx.playClose();
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
-                        nativeCommand(MENU_RESUME);
+                        nativeCommand(hudSoftPauseOpen ? MENU_PAUSE : MENU_RESUME);
                     }
                     @Override public void onOpenCompanion(int tab) {
                         if (openedByXButton) PokeZCompanion.nativeUiAction(46);
@@ -675,6 +683,8 @@ public final class Game extends NativeActivity {
             pokezHud.dismissStrInputOverlay();
             pokezHud.dismissIntroOverlay();
             pokezHud.dismissFacilityOverlay();
+            pokezHud.dismissBattleBagOverlay();
+            pokezHud.dismissBattleMoveForgetOverlay();
         }
         for (android.view.View view : panels) {
             try { getWindowManager().removeViewImmediate(view); } catch (RuntimeException e) { android.util.Log.w("Zakuro", "Removing a HUD window", e); }
@@ -716,7 +726,7 @@ public final class Game extends NativeActivity {
         playClock.postDelayed(playCheckpoint,60_000);
         updateSecondDisplay();
         fullscreen();
-        if (menuOpen && softPauseMenuOpen) {
+        if ((menuOpen && softPauseMenuOpen) || (!menuOpen && hudSoftPauseOpen)) {
             nativeCommand(MENU_PAUSE);
         }
     }

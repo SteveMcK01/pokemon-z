@@ -5,7 +5,13 @@ use jni::{
     sys::{jboolean, jfloat, jint, jstring},
     JNIEnv,
 };
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -60,9 +66,34 @@ static STATE: Mutex<State> = Mutex::new(State {
     keyboard: None,
 });
 
+static SOFT_PAUSE_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn soft_pause_pending() -> bool {
+    SOFT_PAUSE_PENDING.load(Ordering::Acquire)
+}
+
+fn enqueue_command(command: Command) {
+    match command {
+        Command::SoftPause => SOFT_PAUSE_PENDING.store(true, Ordering::Release),
+        Command::SoftResume | Command::Pause | Command::Resume | Command::Exit => {
+            SOFT_PAUSE_PENDING.store(false, Ordering::Release);
+        }
+        _ => {}
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.commands.len() >= 32 {
+        state.commands.pop_front();
+    }
+    state.commands.push_back(command);
+    if let Some(waker) = &state.waker {
+        waker.wake();
+    }
+}
+
 pub struct Session;
 impl Session {
     pub fn start(app: &AndroidApp) -> Self {
+        SOFT_PAUSE_PENDING.store(false, Ordering::Release);
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.commands.clear();
         state.input = VirtualInput::default();
@@ -73,6 +104,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        SOFT_PAUSE_PENDING.store(false, Ordering::Release);
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.waker = None;
         state.second_window = None;
@@ -163,14 +195,7 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeCommand(
     let Some(command) = decode(command) else {
         return;
     };
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if state.commands.len() >= 32 {
-        state.commands.pop_front();
-    }
-    state.commands.push_back(command);
-    if let Some(waker) = &state.waker {
-        waker.wake();
-    }
+    enqueue_command(command);
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeTouch(
@@ -322,5 +347,26 @@ mod tests {
         assert!(matches!(decode(14), Some(Command::SoftResume)));
         assert!(matches!(decode(8), Some(Command::LeaveRoom)) && matches!(decode(9), Some(Command::JoinRoom)));
         assert!(matches!(decode(7), Some(Command::Exit)));
+    }
+
+    #[test]
+    fn soft_pause_pending_tracks_queued_commands() {
+        enqueue_command(Command::SoftPause);
+        assert!(soft_pause_pending());
+        enqueue_command(Command::SoftResume);
+        assert!(!soft_pause_pending());
+        enqueue_command(Command::SoftPause);
+        assert!(soft_pause_pending());
+        enqueue_command(Command::Pause);
+        assert!(!soft_pause_pending());
+        enqueue_command(Command::SoftPause);
+        assert!(soft_pause_pending());
+        enqueue_command(Command::Resume);
+        assert!(!soft_pause_pending());
+        enqueue_command(Command::SoftPause);
+        assert!(soft_pause_pending());
+        enqueue_command(Command::Exit);
+        assert!(!soft_pause_pending());
+        let _ = pending();
     }
 }

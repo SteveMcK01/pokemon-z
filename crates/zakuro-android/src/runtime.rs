@@ -983,7 +983,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
                 MainEvent::LostFocus => {
                     focused = false;
-                    if !menu_soft_paused {
+                    if !menu_soft_paused && !bridge::soft_pause_pending() {
                         audio = None;
                     }
                     input = Input::default();
