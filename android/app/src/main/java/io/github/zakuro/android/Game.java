@@ -284,6 +284,9 @@ public final class Game extends NativeActivity {
         edit.requestFocus();
     }); }
     public void showNativeMessage(String text) { runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()); }
+    public void playNativePokemonCry(int speciesId, int form) {
+        PokeZSprites.playPokemonCry(this, speciesId, form, false);
+    }
     private static final int MICROPHONE=1;
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code,permissions,results);

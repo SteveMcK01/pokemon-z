@@ -2014,6 +2014,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             ) {
                 instances.push(f_inst);
             }
+            if let Some((cry_sp, cry_form)) = follower.take_pending_cry() {
+                platform::play_pokemon_cry(app, cry_sp, cry_form);
+            }
             wild_ctrl.step_frame(
                 follower.library_mut(),
                 pose,

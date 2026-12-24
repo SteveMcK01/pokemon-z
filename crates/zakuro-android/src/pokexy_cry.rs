@@ -121,56 +121,62 @@ fn parse_leading_species_form(s: &str) -> Option<(u16, u8)> {
 
 /// Mounts Pokémon cry archives from the active X/Y `Title` without modifying any ROM files.
 pub fn attach_title(title: &Title) {
-    let mut entries: HashMap<(u16, u8), CrySource> = HashMap::new();
-    let mut strategy = "none";
+    let mut entries = index_xy_pv_garc(title);
+    let mut strategy = if entries.is_empty() {
+        "none"
+    } else {
+        "xy_pv_garc"
+    };
 
     // Strategy 1 & 2: Scan sound/ (and root fallback) for BCSAR or direct BCGRP/BCWAR/BCWAV files.
-    let mut paths = title.list_romfs_files_recursive("sound", 5);
-    if paths.is_empty() {
-        paths = title.list_romfs_files_recursive("", 5);
-    }
-    paths.sort();
+    if entries.len() < 100 {
+        let mut paths = title.list_romfs_files_recursive("sound", 5);
+        if paths.is_empty() {
+            paths = title.list_romfs_files_recursive("", 5);
+        }
+        paths.sort();
 
-    let mut bcsar_paths = Vec::new();
-    for rel in &paths {
-        let low = rel.to_ascii_lowercase();
-        if low.ends_with(".bcsar") {
-            bcsar_paths.push(rel.clone());
-            continue;
-        }
-        if !(low.ends_with(".bcwav") || low.ends_with(".bcgrp") || low.ends_with(".bcwar")) {
-            continue;
-        }
-        if let Some((sp, form)) = parse_species_form_tag(rel) {
-            if let Some((image, start, len)) = title.romfs_file_location(rel) {
-                entries.entry((sp, form)).or_insert(CrySource {
-                    image,
-                    start,
-                    len,
-                    sub_index: None,
-                });
+        let mut bcsar_paths = Vec::new();
+        for rel in &paths {
+            let low = rel.to_ascii_lowercase();
+            if low.ends_with(".bcsar") {
+                bcsar_paths.push(rel.clone());
+                continue;
+            }
+            if !(low.ends_with(".bcwav") || low.ends_with(".bcgrp") || low.ends_with(".bcwar")) {
+                continue;
+            }
+            if let Some((sp, form)) = parse_species_form_tag(rel) {
+                if let Some((image, start, len)) = title.romfs_file_location(rel) {
+                    entries.entry((sp, form)).or_insert(CrySource {
+                        image,
+                        start,
+                        len,
+                        sub_index: None,
+                    });
+                }
             }
         }
-    }
-    if !entries.is_empty() {
-        strategy = "romfs_sound_files";
-    }
+        if !entries.is_empty() {
+            strategy = "romfs_sound_files";
+        }
 
-    // Parse BCSAR archives in sound/ to resolve internal FILE payloads and external wave refs.
-    for bcsar_rel in &bcsar_paths {
-        let Some((image, start, len)) = title.romfs_file_location(bcsar_rel) else {
-            continue;
-        };
-        let parent_dir = bcsar_rel
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .unwrap_or("");
-        let parsed = parse_bcsar_entries(title, image, start, len, parent_dir);
-        if !parsed.is_empty() {
-            for (k, v) in parsed {
-                entries.entry(k).or_insert(v);
+        // Parse BCSAR archives in sound/ to resolve internal FILE payloads and external wave refs.
+        for bcsar_rel in &bcsar_paths {
+            let Some((image, start, len)) = title.romfs_file_location(bcsar_rel) else {
+                continue;
+            };
+            let parent_dir = bcsar_rel
+                .rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("");
+            let parsed = parse_bcsar_entries(title, image, start, len, parent_dir);
+            if !parsed.is_empty() {
+                for (k, v) in parsed {
+                    entries.entry(k).or_insert(v);
+                }
+                strategy = "bcsar";
             }
-            strategy = "bcsar";
         }
     }
 
@@ -275,6 +281,251 @@ fn is_audio_container_or_lz11(slice: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Reads the first `LABL` symbol string inside a `CSEQ` entry (e.g. `"PV001"`, `"PVXY723"`).
+fn read_cseq_label(cseq: &[u8]) -> Option<String> {
+    let lpos = find_submagic_offset(cseq, b"LABL")?;
+    let count = u32_le(cseq, lpos + 8)?;
+    if count == 0 {
+        return None;
+    }
+    let rel = i32_le(cseq, lpos + 16)?;
+    if rel < 0 {
+        return None;
+    }
+    let e = (lpos + 8).checked_add(rel as usize)?;
+    let slen = u32_le(cseq, e + 8)? as usize;
+    let raw = cseq.get(e + 12..e + 12 + slen)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..end]).into_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Locates the 721-entry `20`-byte cry lookup table inside decompressed ExeFS `.code`,
+/// returning the byte offset of species `#1` (`Bulbasaur`).
+fn find_xy_cry_table_in_code(code: &[u8], cwar_base: u32, garc_len: u32) -> Option<usize> {
+    let s1 = cwar_base << 16; // PV001 -> CSEQ 0
+    let s2 = ((cwar_base + 1) << 16) | 5; // PV002 -> CSEQ 5
+    let s3 = ((cwar_base + 2) << 16) | 10; // PV003 -> CSEQ 10
+    let s4 = ((cwar_base + 4) << 16) | 17; // PV004 -> CSEQ 17
+    let s5 = ((cwar_base + 5) << 16) | 22; // PV005 -> CSEQ 22
+    let s6 = ((cwar_base + 6) << 16) | 27; // PV006 -> CSEQ 27
+    let table_bytes = usize::from(MAX_SPECIES) * 20;
+    if code.len() < table_bytes {
+        return None;
+    }
+    let limit = code.len() - table_bytes;
+    for off in (0..=limit).step_by(4) {
+        if u32_le(code, off) == Some(s1)
+            && u32_le(code, off + 20) == Some(s2)
+            && u32_le(code, off + 40) == Some(s3)
+            && u32_le(code, off + 60) == Some(s4)
+            && u32_le(code, off + 80) == Some(s5)
+            && u32_le(code, off + 100) == Some(s6)
+        {
+            if let Some(v_last) = u32_le(code, off + usize::from(MAX_SPECIES - 1) * 20) {
+                let cwar_last = v_last >> 16;
+                if cwar_last >= cwar_base && cwar_last < garc_len {
+                    return Some(off);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_form_cseq_label(
+    label: &str,
+    xy_dev_to_natdex: &HashMap<String, u16>,
+) -> Option<(u16, u8)> {
+    let (base, suffix) = label.split_once('_')?;
+    let form_digits = suffix.strip_prefix('M').or_else(|| suffix.strip_prefix('F'))?;
+    let parsed_form: u8 = form_digits.parse().ok()?;
+    if parsed_form == 0 || parsed_form > 31 {
+        return None;
+    }
+    if let Some(sp) = xy_dev_to_natdex.get(base).copied() {
+        let mapped = match (sp, parsed_form) {
+            (670, 1) => 5, // Eternal Flower Floette
+            (710, 1) => 3, // Super Size Pumpkaboo
+            (711, 1) => 3, // Super Size Gourgeist
+            _ => parsed_form,
+        };
+        return Some((sp, mapped));
+    }
+    let sp_str = base.strip_prefix("PV")?;
+    let sp: u16 = sp_str.parse().ok()?;
+    (1..=MAX_SPECIES).contains(&sp).then_some((sp, parsed_form))
+}
+
+/// Primary Pokémon X/Y cry indexer reading RomFS `a/1/0/1` (`CSEQ` + `CWAR`) using the exact
+/// National Dex + form mapping table in ExeFS `.code` (with `out2.txt` + `LABL` fallback).
+fn index_xy_pv_garc(title: &Title) -> HashMap<(u16, u8), CrySource> {
+    let mut out = HashMap::new();
+    let Some((image, garc_start, garc_len)) = title.romfs_file_location("a/1/0/1") else {
+        return out;
+    };
+    let Some(garc_slice) = image.data().get(garc_start..garc_start + garc_len) else {
+        return out;
+    };
+    let Ok(index) = GarcIndex::parse(garc_slice) else {
+        return out;
+    };
+    let garc_entries = index.entries();
+    let Some(cwar_base) = garc_entries.iter().position(|e| {
+        e.len >= 16
+            && garc_slice
+                .get(e.start..e.start + 4)
+                .is_some_and(|m| m == b"CWAR")
+    }) else {
+        return out;
+    };
+    if garc_entries.len().saturating_sub(cwar_base) < 700 {
+        return out;
+    }
+
+    let cwar_base_u32 = cwar_base as u32;
+    let garc_count_u32 = garc_entries.len() as u32;
+
+    if let Ok(code) = title.code() {
+        if let Some(table_off) = find_xy_cry_table_in_code(&code, cwar_base_u32, garc_count_u32) {
+            let mut xy_dev_to_natdex: HashMap<String, u16> = HashMap::new();
+            for sp in 1..=MAX_SPECIES {
+                let Some(v0) = u32_le(&code, table_off + usize::from(sp - 1) * 20) else {
+                    continue;
+                };
+                let cwar_idx = (v0 >> 16) as usize;
+                let cseq_idx = (v0 & 0xFFFF) as usize;
+                if cwar_idx < cwar_base {
+                    continue;
+                }
+                let Some(ge) = garc_entries.get(cwar_idx) else {
+                    continue;
+                };
+                if ge.len < 16
+                    || garc_slice.get(ge.start..ge.start + 4) != Some(b"CWAR".as_slice())
+                {
+                    continue;
+                }
+                out.insert(
+                    (sp, 0),
+                    CrySource {
+                        image: Arc::clone(&image),
+                        start: garc_start + ge.start,
+                        len: ge.len,
+                        sub_index: Some(0),
+                    },
+                );
+                if sp >= 650 {
+                    if let Some(cseq_bytes) = index.entry_slice(garc_slice, cseq_idx) {
+                        if let Some(label) = read_cseq_label(cseq_bytes) {
+                            xy_dev_to_natdex.insert(label, sp);
+                        }
+                    }
+                }
+            }
+
+            // Alternate forms & Megas sit immediately after species 721 in the same 20-byte array.
+            let forms_off = table_off + usize::from(MAX_SPECIES) * 20;
+            for i in 0..256usize {
+                let Some(v0) = u32_le(&code, forms_off + i * 20) else {
+                    break;
+                };
+                let cwar_idx = (v0 >> 16) as usize;
+                let cseq_idx = (v0 & 0xFFFF) as usize;
+                if cwar_idx < cwar_base
+                    || cwar_idx >= garc_entries.len()
+                    || cseq_idx >= cwar_base
+                {
+                    break;
+                }
+                let Some(cseq_bytes) = index.entry_slice(garc_slice, cseq_idx) else {
+                    continue;
+                };
+                let Some(label) = read_cseq_label(cseq_bytes) else {
+                    continue;
+                };
+                let Some((sp, form)) = parse_form_cseq_label(&label, &xy_dev_to_natdex) else {
+                    continue;
+                };
+                let Some(ge) = garc_entries.get(cwar_idx) else {
+                    continue;
+                };
+                if ge.len < 16
+                    || garc_slice.get(ge.start..ge.start + 4) != Some(b"CWAR".as_slice())
+                {
+                    continue;
+                }
+                out.entry((sp, form)).or_insert(CrySource {
+                    image: Arc::clone(&image),
+                    start: garc_start + ge.start,
+                    len: ge.len,
+                    sub_index: Some(0),
+                });
+            }
+            if out.len() >= 700 {
+                return out;
+            }
+        }
+    }
+
+    // Fallback when .code is stripped/unavailable: pair sounddebug/out2.txt with CSEQ LABLs.
+    if let Some(out2_raw) = title.read_romfs_file("sounddebug/out2.txt") {
+        if let Ok(text) = std::str::from_utf8(&out2_raw) {
+            let mut nums = text
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok());
+            while let (Some(packed), Some(_idx), Some(t), Some(n)) =
+                (nums.next(), nums.next(), nums.next(), nums.next())
+            {
+                if t != 3 {
+                    continue;
+                }
+                let cwar_idx = (packed >> 16) as usize;
+                let cseq_idx = (packed & 0xFFFF) as usize;
+                if cwar_idx < cwar_base || cseq_idx >= cwar_base {
+                    continue;
+                }
+                let Some(ge) = garc_entries.get(cwar_idx) else {
+                    continue;
+                };
+                if ge.len < 16
+                    || garc_slice.get(ge.start..ge.start + 4) != Some(b"CWAR".as_slice())
+                {
+                    continue;
+                }
+                let Some(cseq_bytes) = index.entry_slice(garc_slice, cseq_idx) else {
+                    continue;
+                };
+                let Some(label) = read_cseq_label(cseq_bytes) else {
+                    continue;
+                };
+                if label.ends_with("_BT") {
+                    continue;
+                }
+                let src = CrySource {
+                    image: Arc::clone(&image),
+                    start: garc_start + ge.start,
+                    len: ge.len,
+                    sub_index: Some(0),
+                };
+                if !label.contains('_') && n >= 1 && n <= u32::from(MAX_SPECIES) {
+                    if let Some(sp_str) = label.strip_prefix("PV") {
+                        if let Ok(sp) = sp_str.parse::<u16>() {
+                            if (1..=MAX_SPECIES).contains(&sp) {
+                                out.entry((sp, 0)).or_insert(src);
+                            }
+                        }
+                    }
+                } else if let Some((sp, form)) = parse_form_cseq_label(&label, &HashMap::new()) {
+                    out.entry((sp, form)).or_insert(src);
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Parses a CTR `CSAR` archive zero-copy, extracting `PV_*` / `PM_*` / `CRY_*` / `VOICE_*` cries.
@@ -1105,5 +1356,79 @@ mod tests {
         // Sample 0: nibble +1 * scale 2 -> 2; Sample 1: nibble -1 * scale 2 + (1024*2)>>11 (-1) -> -1
         assert_eq!(i16_le(&dsp_wav, 44), Some(2));
         assert_eq!(i16_le(&dsp_wav, 46), Some(-1));
+    }
+
+    #[test]
+    fn real_rom_xy_pv_garc_indexes_and_decodes_all_721_species_and_forms() {
+        let rom_path = std::path::Path::new(
+            "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds",
+        );
+        if !rom_path.is_file() {
+            return;
+        }
+        let title = Title::load(rom_path).expect("open Pokemon X ROM");
+        let entries = index_xy_pv_garc(&title);
+        assert!(
+            entries.len() >= 755,
+            "expected >= 755 XY cries (721 base + forms/Megas), got {}",
+            entries.len()
+        );
+
+        let mut charizard_base_wav = Vec::new();
+        let mut charizard_mega_x_wav = Vec::new();
+
+        for sp in 1..=MAX_SPECIES {
+            let src = entries
+                .get(&(sp, 0))
+                .unwrap_or_else(|| panic!("missing base cry for species #{sp}"));
+            let raw = src.slice().expect("cry source slice in bounds");
+            let wav = decode_audio_blob_to_wav(raw, src.sub_index)
+                .unwrap_or_else(|| panic!("failed to decode WAV for species #{sp}"));
+            assert!(wav.len() > 44, "WAV too small for species #{sp}");
+            assert_eq!(&wav[0..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert_eq!(u16_le(&wav, 22), Some(1)); // mono
+            assert_eq!(u16_le(&wav, 34), Some(16)); // 16-bit PCM
+            if sp == 6 {
+                charizard_base_wav = wav;
+            }
+        }
+
+        let spot_checks: &[(u16, u8, &str)] = &[
+            (1, 0, "Bulbasaur"),
+            (25, 0, "Pikachu"),
+            (650, 0, "Chespin"),
+            (653, 0, "Fennekin"),
+            (656, 0, "Froakie"),
+            (721, 0, "Volcanion"),
+            (6, 1, "Mega Charizard X"),
+            (6, 2, "Mega Charizard Y"),
+            (492, 1, "Shaymin Sky"),
+            (670, 5, "Floette Eternal"),
+            (710, 3, "Pumpkaboo Super"),
+        ];
+        for &(sp, form, label) in spot_checks {
+            let src = entries
+                .get(&(sp, form))
+                .unwrap_or_else(|| panic!("missing spot-check cry for {label} ({sp}, {form})"));
+            let raw = src.slice().expect("spot-check slice");
+            let wav = decode_audio_blob_to_wav(raw, src.sub_index)
+                .unwrap_or_else(|| panic!("decode failed for {label}"));
+            let sr = u32_le(&wav, 24).unwrap();
+            assert_eq!(sr, 32728, "{label} sample rate");
+            let peak = wav[44..]
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            assert!(peak > 5000, "{label} cry audio looks silent (peak={peak})");
+            if (sp, form) == (6, 1) {
+                charizard_mega_x_wav = wav;
+            }
+        }
+        assert_ne!(
+            charizard_base_wav, charizard_mega_x_wav,
+            "Mega Charizard X cry must differ from base Charizard"
+        );
     }
 }

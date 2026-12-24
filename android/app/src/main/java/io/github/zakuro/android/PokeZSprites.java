@@ -99,6 +99,10 @@ final class PokeZSprites {
     }
 
     static void playPokemonCry(Context ctx, int speciesId, int form) {
+        playPokemonCry(ctx, speciesId, form, true);
+    }
+
+    static void playPokemonCry(Context ctx, int speciesId, int form, boolean showMissingToast) {
         if (speciesId <= 0) return;
         final Context appCtx = ctx != null ? ctx.getApplicationContext() : null;
         final String key = speciesId + ":" + form;
@@ -115,11 +119,21 @@ final class PokeZSprites {
                 }
             }
             if (wav == null || wav.length <= 44) {
-                if (appCtx != null) {
+                if (showMissingToast && appCtx != null) {
                     MAIN.post(() -> Toast.makeText(appCtx, "Boot game to play Pokémon cries", Toast.LENGTH_SHORT).show());
                 }
                 return;
             }
+            float gain = 1.0f;
+            try {
+                gain = Game.nativeAudioGain();
+            } catch (UnsatisfiedLinkError ignored) {
+                gain = 1.0f;
+            }
+            if (Float.isNaN(gain) || gain <= 0.001f) {
+                return;
+            }
+            float vol = Math.min(1.0f, Math.max(0.0f, gain));
             int channels = (wav[22] & 0xFF) | ((wav[23] & 0xFF) << 8);
             int sampleRate = (wav[24] & 0xFF)
                     | ((wav[25] & 0xFF) << 8)
@@ -130,6 +144,8 @@ final class PokeZSprites {
             }
             int pcmBytes = wav.length - 44;
             int chanMask = channels == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+            int minBuf = AudioTrack.getMinBufferSize(sampleRate, chanMask, AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(pcmBytes, minBuf > 0 ? minBuf : pcmBytes);
             synchronized (CRY_LOCK) {
                 releaseActiveCryTrack();
                 try {
@@ -144,12 +160,20 @@ final class PokeZSprites {
                                     .setChannelMask(chanMask)
                                     .build())
                             .setTransferMode(AudioTrack.MODE_STATIC)
-                            .setBufferSizeInBytes(pcmBytes)
+                            .setBufferSizeInBytes(bufSize)
                             .build();
-                    track.write(wav, 44, pcmBytes);
+                    if (bufSize > pcmBytes) {
+                        byte[] padded = new byte[bufSize];
+                        System.arraycopy(wav, 44, padded, 0, pcmBytes);
+                        track.write(padded, 0, bufSize);
+                    } else {
+                        track.write(wav, 44, pcmBytes);
+                    }
+                    track.setVolume(vol);
                     track.play();
                     activeCryTrack = track;
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    android.util.Log.w("PokeZSprites", "Cry playback failed", e);
                 }
             }
         });

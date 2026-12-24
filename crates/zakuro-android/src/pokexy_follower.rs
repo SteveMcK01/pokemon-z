@@ -47,6 +47,8 @@ pub struct FollowerController {
     is_walking: bool,
     interact_hop: f32,
     prev_a_pressed: bool,
+    pending_interact_cry: Option<(u16, u8)>,
+    interact_cry_cooldown: u16,
     active_key: Option<(u16, u8, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
     active_animator: Option<PokemonAnimator>,
@@ -76,6 +78,8 @@ impl FollowerController {
             is_walking: false,
             interact_hop: 0.0,
             prev_a_pressed: false,
+            pending_interact_cry: None,
+            interact_cry_cooldown: 0,
             active_key: None,
             active_model: None,
             active_animator: None,
@@ -111,6 +115,8 @@ impl FollowerController {
         self.walk_bob_blend = 0.0;
         self.smooth_move_speed = 0.0;
         self.interact_hop = 0.0;
+        self.pending_interact_cry = None;
+        self.interact_cry_cooldown = 0;
         self.active_key = None;
         self.active_model = None;
         self.active_animator = None;
@@ -125,6 +131,11 @@ impl FollowerController {
         (self.last_visible && self.active_key.is_some()).then_some((self.current_pos, self.is_walking))
     }
 
+    /// Consumes a queued follower interaction cry `(species, form)` triggered by pressing `A`.
+    pub fn take_pending_cry(&mut self) -> Option<(u16, u8)> {
+        self.pending_interact_cry.take()
+    }
+
     pub fn step_frame(
         &mut self,
         gpu_stats: Scene3DCameraStats,
@@ -133,6 +144,7 @@ impl FollowerController {
         a_pressed: bool,
     ) -> Option<Scene3DInstance> {
         self.last_visible = false;
+        self.interact_cry_cooldown = self.interact_cry_cooldown.saturating_sub(1);
         self.status_tick = self.status_tick.wrapping_add(1);
         let update_diag = self.status_tick.is_multiple_of(30);
 
@@ -210,14 +222,16 @@ impl FollowerController {
             return None;
         };
 
-        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
         let a_just_pressed = a_pressed && !self.prev_a_pressed;
         self.prev_a_pressed = a_pressed;
 
-        self.step_pose(&pose, a_just_pressed);
-        if a_just_pressed && dist_xz(p_pos, self.current_pos) <= 28.0 {
+        if self.step_pose(&pose, a_just_pressed) {
             if let Some(anim) = self.active_animator.as_mut() {
                 anim.trigger_cheer();
+            }
+            if self.interact_cry_cooldown == 0 {
+                self.pending_interact_cry = Some((species, form));
+                self.interact_cry_cooldown = 36;
             }
         }
 
@@ -330,7 +344,8 @@ impl FollowerController {
     }
 
     /// Pure kinematics step for player trail tracking, warp reset, smooth yaw, and hop trigger.
-    pub(crate) fn step_pose(&mut self, pose: &SituationPose, a_just_pressed: bool) {
+    /// Returns `true` on the frame a follower interaction (`A` nearby) newly triggers.
+    pub(crate) fn step_pose(&mut self, pose: &SituationPose, a_just_pressed: bool) -> bool {
         let prev_follower_pos = self.current_pos;
         let p_pos = [pose.world_x, pose.world_y, pose.world_z];
         let zone = pose.zone_id as i32;
@@ -356,7 +371,7 @@ impl FollowerController {
             self.walk_bob_blend = 0.0;
             self.last_zone_id = zone;
             self.last_player_pos = Some(p_pos);
-            return;
+            return false;
         }
         self.last_zone_id = zone;
 
@@ -448,11 +463,13 @@ impl FollowerController {
             );
         }
 
+        let mut triggered_interact = false;
         if self.interact_hop > 0.0 {
             self.interact_hop = (self.interact_hop - 0.05).max(0.0);
         } else if a_just_pressed && dist_xz(p_pos, self.current_pos) <= 28.0 {
             // Hop cheerfully when player interacts nearby
             self.interact_hop = 1.0;
+            triggered_interact = true;
         }
         let inst_speed = if self.is_walking {
             dist_xz(prev_follower_pos, self.current_pos)
@@ -463,6 +480,7 @@ impl FollowerController {
         if !self.is_walking && self.smooth_move_speed < 0.02 {
             self.smooth_move_speed = 0.0;
         }
+        triggered_interact
     }
 }
 
@@ -563,8 +581,14 @@ mod tests {
 
         // Interact hop near follower
         pose.world_x = fc.current_pos[0] + 5.0;
-        fc.step_pose(&pose, true);
+        assert!(fc.step_pose(&pose, true));
         assert!(fc.interact_hop > 0.0);
+        // Pressing A again mid-hop respects the hop cooldown before re-triggering.
+        assert!(!fc.step_pose(&pose, true));
+        for _ in 0..25 {
+            fc.step_pose(&pose, false);
+        }
+        assert!(fc.step_pose(&pose, true));
 
         // Teleport to a different zone -> snaps cleanly behind player
         pose.zone_id = 42;

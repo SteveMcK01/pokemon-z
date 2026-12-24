@@ -330,6 +330,17 @@ pub fn message(app: &AndroidApp, text: &str) {
     log::info!("{text}");
     java_text(app, "showNativeMessage", text);
 }
+pub fn play_pokemon_cry(app: &AndroidApp, species: u16, form: u8) {
+    let _ = with_activity(app, |env, activity| {
+        env.call_method(
+            activity,
+            "playNativePokemonCry",
+            "(II)V",
+            &[JValue::Int(i32::from(species)), JValue::Int(i32::from(form))],
+        )
+        .map(|_| ())
+    });
+}
 /// hands Game the screenshot's RGBA pixels to store in Pictures/Zakuroishi.
 pub fn screenshot(app: &AndroidApp, pixels: &[u8], width: u32, height: u32) {
     let _ = with_activity(app, |env, activity| {
