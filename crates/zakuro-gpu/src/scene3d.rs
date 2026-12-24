@@ -106,6 +106,7 @@ pub(crate) struct CapturedCamera {
 
 pub(crate) struct Scene3DState {
     pub(crate) hint: Scene3DCameraHint,
+    pub(crate) prev_player_world_pos: Option<[f32; 3]>,
     pub(crate) instances: Vec<Scene3DInstance>,
     pub(crate) last_slots: Option<(usize, usize, u8)>,
     pub(crate) clusters: Vec<CapturedCamera>,
@@ -153,6 +154,7 @@ impl Default for Scene3DState {
         let white: Arc<[[u8; 4]]> = Arc::from(vec![[0xFF, 0xFF, 0xFF, 0xFF]; 64]);
         Self {
             hint: Scene3DCameraHint::default(),
+            prev_player_world_pos: None,
             instances: Vec::new(),
             last_slots: None,
             clusters: Vec::with_capacity(8),
@@ -180,9 +182,21 @@ impl Scene3DState {
         hint: Scene3DCameraHint,
         instances: Vec<Scene3DInstance>,
     ) {
+        let teleported = hint.enabled
+            && self.prev_player_world_pos.is_some_and(|prev| {
+                ((hint.player_world_pos[0] - prev[0]).powi(2)
+                    + (hint.player_world_pos[2] - prev[2]).powi(2))
+                .sqrt()
+                    > 120.0
+            });
+        self.prev_player_world_pos = if hint.enabled {
+            Some(hint.player_world_pos)
+        } else {
+            None
+        };
         self.hint = hint;
         self.instances = instances;
-        if !self.hint.enabled || self.instances.is_empty() {
+        if !self.hint.enabled || self.instances.is_empty() || teleported {
             self.pending_camera = None;
             self.pending_age = 0;
             self.injected_targets.clear();
@@ -202,6 +216,10 @@ impl Scene3DState {
                 }
             }
         }
+    }
+
+    pub(crate) fn on_target_switched(&mut self) {
+        self.draws_scanned = 0;
     }
 
     pub(crate) fn was_target_injected(&self, target_addr: u32) -> bool {
@@ -300,6 +318,10 @@ impl Scene3DState {
             c.proj_slot == cap.proj_slot
                 && c.view_slot == cap.view_slot
                 && c.mode == cap.mode
+                && c.target
+                    .registers_target_addr
+                    .abs_diff(cap.target.registers_target_addr)
+                    <= 0x1000
                 && (c.world_offset[0] - cap.world_offset[0]).abs() <= 1e-2
                 && (c.world_offset[2] - cap.world_offset[2]).abs() <= 1e-2
                 && same_view(&c.view, &cap.view)
@@ -321,11 +343,17 @@ impl Scene3DState {
                 self.clusters[idx] = CapturedCamera { hits: 1, ..cap };
             }
         }
-        // Pick the shared scene ViewMtx cluster with the most draw calls (tie-break by best score)
+        // Pick the shared uninjected scene ViewMtx cluster with the most draw calls (tie-break by best score)
         self.captured = self
             .clusters
             .iter()
+            .filter(|c| !self.was_target_injected(c.target.registers_target_addr))
             .max_by(|a, b| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
+            .or_else(|| {
+                self.clusters
+                    .iter()
+                    .max_by(|a, b| a.hits.cmp(&b.hits).then_with(|| b.score.total_cmp(&a.score)))
+            })
             .copied();
         if let Some(c) = self.captured {
             if !self.was_target_injected(c.target.registers_target_addr) {
@@ -349,7 +377,11 @@ impl Scene3DState {
             } else {
                 drawn
             };
-            self.last_slots = Some((cap.proj_slot, cap.view_slot, cap.mode));
+            self.last_slots = if cap.mode != 3 {
+                Some((cap.proj_slot, cap.view_slot, cap.mode))
+            } else {
+                None
+            };
             self.stats = Scene3DCameraStats {
                 locked: true,
                 draws_scanned: self.draws_scanned,
@@ -393,7 +425,12 @@ impl Scene3DState {
             return;
         }
         self.draws_scanned += 1;
-        if self.draws_scanned > 160 || (self.draws_scanned > 48 && self.captured.is_some()) {
+        if self.draws_scanned > 160
+            || (self.draws_scanned > 48
+                && self.captured.is_some_and(|c| {
+                    c.hits >= 6 && !self.was_target_injected(c.target.registers_target_addr)
+                }))
+        {
             return;
         }
 
@@ -1113,5 +1150,159 @@ mod tests {
         st.on_frame_begin(Scene3DCameraHint::default(), Vec::new());
         assert!(st.last_slots.is_none());
         assert!(!st.was_target_injected(0x0030_0000));
+    }
+
+    #[test]
+    fn separates_clusters_by_render_target_and_arms_main_target_after_prepass_flush() {
+        let mut uniforms = vec![[0.0f32; 4]; 40];
+        uniforms[20] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[21] = [-1.44, 0.0, 0.0, 0.0];
+        uniforms[22] = [0.0, 0.0, 1.005, 2.0];
+        uniforms[23] = [0.0, 0.0, -1.0, 0.0];
+        uniforms[10] = [1.0, 0.0, 0.0, -180.0];
+        uniforms[11] = [0.0, 0.8, 0.6, -144.0];
+        uniforms[12] = [0.0, -0.6, 0.8, -342.0];
+
+        let mut st = Scene3DState::default();
+        let hint_on = Scene3DCameraHint {
+            player_world_pos: [180.0, 0.0, 240.0],
+            enabled: true,
+        };
+        let inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 16.0,
+                max_radius: 8.0,
+            }),
+            world_pos: [180.0, 0.0, 224.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        st.on_frame_begin(hint_on, vec![inst]);
+        st.begin_list();
+
+        let target_pre = CapturedTarget {
+            registers_target_addr: 0x0010_0000,
+            registers_depth_addr: 0x0020_0000,
+            color_format_reg: 0x0000_0004,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        let target_main = CapturedTarget {
+            registers_target_addr: 0x0040_0000,
+            registers_depth_addr: 0x0050_0000,
+            ..target_pre
+        };
+
+        // 2 pre-pass draws to target_pre (even if > 48 prior draws don't block main target)
+        st.observe_draw(&uniforms, target_pre);
+        st.observe_draw(&uniforms, target_pre);
+        assert!(st.pending_matches_target(target_pre.registers_target_addr));
+
+        // Simulate flushing pre-pass on target switch and switching to target_main
+        st.mark_target_injected(target_pre.registers_target_addr);
+        st.record_injected(1);
+        st.on_target_switched();
+
+        // Main scene draws to target_main with exact same camera matrices -> must form separate
+        // cluster and arm pending_camera for target_main instead of merging into target_pre!
+        st.observe_draw(&uniforms, target_main);
+        assert_eq!(st.clusters.len(), 2);
+        assert!(st.pending_matches_target(target_main.registers_target_addr));
+        assert_eq!(
+            st.captured.expect("main cluster selected").target.registers_target_addr,
+            target_main.registers_target_addr
+        );
+    }
+
+    #[test]
+    fn resets_camera_slots_and_targets_on_world_teleport() {
+        let mut st = Scene3DState::default();
+        let inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 10.0,
+                max_radius: 5.0,
+            }),
+            world_pos: [369.0, 0.0, 729.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 5.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: [369.0, 0.0, 729.0],
+                enabled: true,
+            },
+            vec![inst.clone()],
+        );
+        st.last_slots = Some((20, 10, 1));
+        st.mark_target_injected(0x0010_0000);
+        st.pending_camera = Some(CapturedCamera {
+            proj: [[0.0; 4]; 4],
+            view: [[0.0; 4]; 4],
+            world_offset: [0.0; 3],
+            target: CapturedTarget {
+                registers_target_addr: 0x0010_0000,
+                registers_depth_addr: 0x0020_0000,
+                color_format_reg: 0,
+                depth_format_reg: 0,
+                depth_color_mask_reg: 0,
+                depthmap_enable_reg: 0,
+                depth_range_reg: 0,
+                depth_near_reg: 0,
+                viewport_xy_reg: 0,
+                viewport_w_reg: 0,
+                viewport_h_reg: 0,
+                fb_dims_reg: 0,
+                width: 240,
+                height: 400,
+                viewport: (0.0, 0.0, 240.0, 400.0),
+                upside_down: false,
+                rotated_90: true,
+            },
+            score: 0.0,
+            hits: 1,
+            mode: 1,
+            proj_slot: 20,
+            view_slot: 10,
+        });
+
+        // Warp from Santalune Forest (369, 729) back to Route 3 (9000, 10080) with enabled=true
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: [9000.0, 0.0, 10080.0],
+                enabled: true,
+            },
+            vec![inst],
+        );
+        assert!(st.last_slots.is_none());
+        assert!(st.pending_camera.is_none());
+        assert!(st.captured.is_none());
+        assert!(st.clusters.is_empty());
+        assert!(!st.was_target_injected(0x0010_0000));
     }
 }

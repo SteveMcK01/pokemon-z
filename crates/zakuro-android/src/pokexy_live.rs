@@ -1584,6 +1584,7 @@ struct PosCandidate {
 struct FieldPosTracker {
     last_zone_id: i32,
     last_discover_frame: u32,
+    last_heap_cam_frame: Option<u32>,
     did_heap_cam_scan: bool,
     locked_addr: Option<u32>,
     locked_is_camera: bool,
@@ -1710,6 +1711,7 @@ impl FieldPosTracker {
     fn reset_zone(&mut self, zone_id: i32) {
         self.last_zone_id = zone_id;
         self.last_discover_frame = 0;
+        self.last_heap_cam_frame = None;
         self.did_heap_cam_scan = false;
         self.locked_addr = None;
         self.locked_is_camera = false;
@@ -1788,7 +1790,10 @@ impl FieldPosTracker {
                 }
                 if let Some(cam_target_va) = scan_drawn_camera_in_buf(caddr, &cam_buf, expected_aspect) {
                     if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
-                        if !self.candidates.iter().any(|c| c.addr == cam_target_va) {
+                        let far_stale = sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
+                            ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt() > 250.0
+                        });
+                        if !far_stale && !self.candidates.iter().any(|c| c.addr == cam_target_va) {
                             let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
                                 Some(sref) => {
                                     let xz = ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt();
@@ -1881,37 +1886,48 @@ impl FieldPosTracker {
                 }
             }
         }
-        // Fallback: one-shot per-zone scan across XY field heap if pointer BFS didn't hit DrawnCamera
-        if !self.candidates.iter().any(|c| c.is_camera) && !self.did_heap_cam_scan {
-            self.did_heap_cam_scan = true;
+        // Fallback: per-zone throttled scan across XY field heap if pointer BFS didn't hit DrawnCamera
+        if !self.candidates.iter().any(|c| c.is_camera)
+            && !self.did_heap_cam_scan
+            && self
+                .last_heap_cam_frame
+                .is_none_or(|f| frame.saturating_sub(f) >= 30)
+        {
+            self.last_heap_cam_frame = Some(frame);
             let mut chunk = vec![0u8; 0x4000];
             let mut base = 0x0840_0000u32;
             while base < 0x0868_0000 {
                 if mem.read_bytes_checked(base, &mut chunk) {
                     if let Some(cam_target_va) = scan_drawn_camera_in_buf(base, &chunk, expected_aspect) {
                         if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
-                            let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
-                                Some(sref) => {
-                                    let xz = ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt();
-                                    let ye = (init[1] - sref[1]).abs();
-                                    let yb = if xz <= 40.0 && init[1] > sref[1] + 3.0 {
-                                        (init[1] - sref[1]).clamp(0.0, 28.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    (ye, yb)
-                                }
-                                None => (0.0, 0.0),
-                            };
-                            self.candidates.push(PosCandidate {
-                                addr: cam_target_va,
-                                init,
-                                is_camera: true,
-                                exact_dist: y_err * 4.0,
-                                y_err,
-                                y_bias,
+                            let far_stale = sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
+                                ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt() > 250.0
                             });
-                            break;
+                            if !far_stale {
+                                self.did_heap_cam_scan = true;
+                                let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
+                                    Some(sref) => {
+                                        let xz = ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt();
+                                        let ye = (init[1] - sref[1]).abs();
+                                        let yb = if xz <= 40.0 && init[1] > sref[1] + 3.0 {
+                                            (init[1] - sref[1]).clamp(0.0, 28.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        (ye, yb)
+                                    }
+                                    None => (0.0, 0.0),
+                                };
+                                self.candidates.push(PosCandidate {
+                                    addr: cam_target_va,
+                                    init,
+                                    is_camera: true,
+                                    exact_dist: y_err * 4.0,
+                                    y_err,
+                                    y_bias,
+                                });
+                                break;
+                            }
                         }
                     }
                     base = base.wrapping_add(0x3F80);
@@ -1995,35 +2011,41 @@ impl FieldPosTracker {
         self.last_sit_pos = Some(sit_xyz);
         if let Some(addr) = self.locked_addr {
             if let Some(mut p) = mem.read_vec3_checked(addr).filter(|&v| is_valid_world_pos(v)) {
+                let mut drifted_from_cam = false;
                 if !self.locked_is_camera {
                     if let Some(cam_addr) = self.cam_probe_addr {
                         if let Some(cam) = mem.read_vec3_checked(cam_addr).filter(|&v| is_valid_world_pos(v)) {
-                            let cam_dy = cam[1] - self.cam_probe_init_y;
-                            let field_dy = p[1] - self.locked_init_y;
-                            if cam_dy.abs() >= 1.25 && field_dy.abs() < 0.25 {
-                                let mut best_upgrade: Option<(f32, u32, f32, f32, f32)> = None;
-                                for alt in &self.alt_grounded {
-                                    let Some(ap) = mem.read_vec3_checked(alt.addr).filter(|&v| is_valid_world_pos(v)) else {
-                                        continue;
-                                    };
-                                    let xz_match = ((ap[0] - p[0]).powi(2) + (ap[2] - p[2]).powi(2)).sqrt() <= 2.5;
-                                    let ady = ap[1] - alt.init[1];
-                                    let abs_ady = ady.abs();
-                                    if xz_match && (0.5..=14.0).contains(&abs_ady) && ady * cam_dy > 0.0 {
-                                        let replace = match best_upgrade {
-                                            None => true,
-                                            Some((b_ady, _, _, _, _)) => abs_ady < b_ady,
+                            let cam_xz_dist = ((cam[0] - p[0]).powi(2) + (cam[2] - p[2]).powi(2)).sqrt();
+                            if cam_xz_dist > 220.0 {
+                                drifted_from_cam = true;
+                            } else {
+                                let cam_dy = cam[1] - self.cam_probe_init_y;
+                                let field_dy = p[1] - self.locked_init_y;
+                                if cam_dy.abs() >= 1.25 && field_dy.abs() < 0.25 {
+                                    let mut best_upgrade: Option<(f32, u32, f32, f32, f32)> = None;
+                                    for alt in &self.alt_grounded {
+                                        let Some(ap) = mem.read_vec3_checked(alt.addr).filter(|&v| is_valid_world_pos(v)) else {
+                                            continue;
                                         };
-                                        if replace {
-                                            best_upgrade = Some((abs_ady, alt.addr, alt.init[1], alt.y_bias, ap[1]));
+                                        let xz_match = ((ap[0] - p[0]).powi(2) + (ap[2] - p[2]).powi(2)).sqrt() <= 2.5;
+                                        let ady = ap[1] - alt.init[1];
+                                        let abs_ady = ady.abs();
+                                        if xz_match && (0.5..=64.0).contains(&abs_ady) && ady * cam_dy > 0.0 {
+                                            let replace = match best_upgrade {
+                                                None => true,
+                                                Some((b_ady, _, _, _, _)) => abs_ady < b_ady,
+                                            };
+                                            if replace {
+                                                best_upgrade = Some((abs_ady, alt.addr, alt.init[1], alt.y_bias, ap[1]));
+                                            }
                                         }
                                     }
-                                }
-                                if let Some((_, new_addr, new_init_y, new_y_bias, new_y)) = best_upgrade {
-                                    self.locked_addr = Some(new_addr);
-                                    self.locked_init_y = new_init_y;
-                                    self.locked_y_bias = new_y_bias;
-                                    p[1] = new_y;
+                                    if let Some((_, new_addr, new_init_y, new_y_bias, new_y)) = best_upgrade {
+                                        self.locked_addr = Some(new_addr);
+                                        self.locked_init_y = new_init_y;
+                                        self.locked_y_bias = new_y_bias;
+                                        p[1] = new_y;
+                                    }
                                 }
                             }
                         }
@@ -2067,17 +2089,23 @@ impl FieldPosTracker {
                         p = cur;
                     }
                 }
-                p[1] -= self.locked_y_bias;
-                let src = if self.locked_is_camera { "Cam" } else { "Field" };
-                let rot = self.update_rot(p, sit_pose.rot);
-                self.last_src = src;
-                return Some((p, rot, src));
+                if !drifted_from_cam {
+                    p[1] -= self.locked_y_bias;
+                    let src = if self.locked_is_camera { "Cam" } else { "Field" };
+                    let rot = self.update_rot(p, sit_pose.rot);
+                    self.last_src = src;
+                    return Some((p, rot, src));
+                }
             }
             self.locked_addr = None;
             self.locked_y_bias = 0.0;
             self.candidates.clear();
         }
-        if self.candidates.is_empty() || frame.saturating_sub(self.last_discover_frame) >= 60 {
+        let need_rediscover = self.candidates.is_empty()
+            || (self.candidates.iter().all(|c| c.is_camera)
+                && frame.saturating_sub(self.last_discover_frame) >= 10)
+            || frame.saturating_sub(self.last_discover_frame) >= 60;
+        if need_rediscover {
             self.discover_candidates(
                 mem,
                 delta,
@@ -4130,6 +4158,74 @@ mod tests {
             .poll_live_pos(&mut ram, 0, sit_adjacent, 6, 1.17)
             .expect("adjacent zone keeps lock");
         assert!((p_adj[0] - 405.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn field_pos_tracker_ignores_stale_prewarp_camera_and_recovers_after_warp() {
+        let mut cam_sys = vec![0u8; 0xC00];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        };
+        let dc = 0x800usize;
+        // Frame 0 right after warping back to Route 3 (9000, 10080): CameraSystem still holds
+        // stale Santalune Forest DrawnCamera at (369, 0, 729)!
+        write_f(&mut cam_sys, dc, 369.0);
+        write_f(&mut cam_sys, dc + 4, 120.0);
+        write_f(&mut cam_sys, dc + 8, 849.0);
+        write_f(&mut cam_sys, dc + 0x0C, 369.0);
+        write_f(&mut cam_sys, dc + 0x10, 0.0);
+        write_f(&mut cam_sys, dc + 0x14, 729.0);
+        write_f(&mut cam_sys, dc + 0x30, 169.7);
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 1.17);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]),
+            (0x0849_0000, vec![0u8; 0x300]),
+            (0x084B_0000, vec![0u8; 0x200]),
+            (0x0850_0000, cam_sys),
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+
+        let sit_r3 = SituationPose {
+            zone_id: 260,
+            tile_x: 500.0,
+            tile_y: 560.0,
+            world_x: 9000.0,
+            world_y: 0.0,
+            world_z: 10080.0,
+            rot: 0,
+        };
+        let mut tracker = FieldPosTracker::default();
+        // Frame 1: stale camera (369, 729) is >250u away from sit_r3 (9000, 10080) -> must be rejected
+        assert!(tracker.poll_live_pos(&mut ram, 0, sit_r3, 1, 1.17).is_none());
+        assert!(tracker.candidates.is_empty());
+
+        // Route 3 actors and camera now finish spawning at (9000, 10080) before frame 11
+        ram.write_u32(0x0849_0000 + 0x40, 0x084B_0000);
+        ram.write_vec3(0x084B_0040, [9000.0, 0.0, 10080.0]);
+        ram.write_vec3(0x0850_0800, [9000.0, 120.0, 10200.0]);
+        ram.write_vec3(0x0850_080C, [9000.0, 0.0, 10080.0]);
+
+        // Within 10 frames (frame 11), re-discovery picks up Route 3's Cam & Field actor
+        let (p_cam, _, src_cam) = tracker.poll_live_pos(&mut ram, 0, sit_r3, 11, 1.17).expect("rediscovered within 10 frames");
+        assert_eq!(src_cam, "Cam");
+        assert!((p_cam[0] - 9000.0).abs() < 0.01);
+
+        // Player steps West -> locks onto grounded Route 3 Field actor 0x084B_0040
+        ram.write_vec3(0x084B_0040, [8982.0, 0.0, 10080.0]);
+        let (p_field, _, src_field) = tracker.poll_live_pos(&mut ram, 0, sit_r3, 12, 1.17).expect("field locked");
+        assert_eq!(src_field, "Field");
+        assert_eq!(tracker.locked_addr, Some(0x084B_0040));
+        assert!((p_field[0] - 8982.0).abs() < 0.01);
+
+        // Now simulate locked_addr holding a drifted object while cam_probe moves >220u away
+        ram.write_vec3(0x0850_080C, [9500.0, 0.0, 10080.0]);
+        assert!(tracker.poll_live_pos(&mut ram, 0, sit_r3, 13, 1.17).is_none());
+        assert!(tracker.locked_addr.is_none(), "drifted Field lock (>220u from cam) must self-heal");
     }
 
     #[test]

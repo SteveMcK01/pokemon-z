@@ -3511,6 +3511,25 @@ pub(crate) fn current_color_target<M: GpuMemory>(registers: &[u32], memory: &M) 
 }
 
 #[cfg(feature = "vulkan")]
+pub(crate) fn any_bound_texture_matches<M: GpuMemory, F: Fn(u32) -> bool>(
+    registers: &[u32],
+    memory: &M,
+    predicate: F,
+) -> bool {
+    let cfg = registers[REG_TEXTURE_CONFIG];
+    for (unit, &base) in TEXTURE_UNIT_BASES.iter().enumerate() {
+        if (cfg & (1 << unit)) == 0 {
+            continue;
+        }
+        let raw_addr = loc_register(registers, base + 4);
+        if raw_addr != 0 && predicate(memory.translate(raw_addr)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "vulkan")]
 #[inline]
 fn mapped_depth(ndc_z: f32, w: f32, depth_map: DepthMap) -> f32 {
     let d = ndc_z * depth_map.scale + depth_map.offset;
