@@ -212,6 +212,8 @@ final class PokeZMapView extends View {
         float drawX, drawY, drawRotDeg;
         boolean liveVisible = true;
         boolean hasLivePose = false;
+        boolean isDynamicLive = false;
+        boolean liveSeen = false;
 
         Poi(float x, float y, String kind, String label, int color) {
             this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f, -1);
@@ -704,8 +706,13 @@ final class PokeZMapView extends View {
     }
 
     void updateLiveNpcs(float[] packed, int count) {
-        if (packed == null || count <= 0 || mapZoneId < 0) return;
-        int limit = Math.min(count, packed.length / 6);
+        if (mapZoneId < 0) return;
+        for (Poi poi : pois) {
+            if (poi.isDynamicLive) {
+                poi.liveSeen = false;
+            }
+        }
+        int limit = packed == null ? 0 : Math.min(Math.max(0, count), packed.length / 6);
         boolean changed = false;
         for (int i = 0; i < limit; i++) {
             int off = i * 6;
@@ -722,9 +729,11 @@ final class PokeZMapView extends View {
                     || ty < originY - 8f || ty > originY + mapH + 8f)) {
                 continue;
             }
+            boolean matched = false;
             for (Poi poi : pois) {
-                if (poi.entityId != id) continue;
+                if (poi.isDynamicLive || poi.entityId != id) continue;
                 if (!"NPC".equals(poi.kind) && !"Trainer".equals(poi.kind)) continue;
+                matched = true;
                 boolean wasVis = poi.liveVisible;
                 boolean first = !poi.hasLivePose;
                 boolean jump = Math.hypot(tx - poi.drawX, ty - poi.drawY) > 4.0;
@@ -745,6 +754,7 @@ final class PokeZMapView extends View {
             }
             for (TrainerCone tc : trainers) {
                 if (tc.id != id) continue;
+                matched = true;
                 boolean wasVis = tc.liveVisible;
                 boolean first = !tc.hasLivePose;
                 boolean jump = Math.hypot(tx - tc.drawX, ty - tc.drawY) > 4.0;
@@ -762,6 +772,60 @@ final class PokeZMapView extends View {
                     tc.drawY = ty;
                     tc.drawRotDeg = deg;
                 }
+            }
+            if (!matched) {
+                Poi dynBest = null;
+                double dynBestDist2 = Double.MAX_VALUE;
+                for (Poi poi : pois) {
+                    if (!poi.isDynamicLive || poi.liveSeen || poi.entityId != id || poi.model != model) {
+                        continue;
+                    }
+                    double dx = poi.liveX - tx;
+                    double dy = poi.liveY - ty;
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < dynBestDist2) {
+                        dynBestDist2 = d2;
+                        dynBest = poi;
+                    }
+                }
+                if (dynBest != null) {
+                    dynBest.liveSeen = true;
+                    boolean wasVis = dynBest.liveVisible;
+                    boolean jump = Math.hypot(tx - dynBest.drawX, ty - dynBest.drawY) > 4.0;
+                    if (Math.abs(tx - dynBest.liveX) > 0.002f || Math.abs(ty - dynBest.liveY) > 0.002f
+                            || Math.abs(deg - dynBest.liveRotDeg) > 0.5f || wasVis != vis) {
+                        changed = true;
+                    }
+                    dynBest.liveX = tx;
+                    dynBest.liveY = ty;
+                    dynBest.liveRotDeg = deg;
+                    dynBest.liveVisible = vis;
+                    dynBest.hasLivePose = true;
+                    if (jump) {
+                        dynBest.drawX = tx;
+                        dynBest.drawY = ty;
+                        dynBest.drawRotDeg = deg;
+                    }
+                } else if (vis && model > 0 && model < 0x1000) {
+                    warmNpcHeadBitmap(model);
+                    if (getCachedNpcHeadBitmap(model) != null) {
+                        Poi dynPoi = new Poi(tx, ty, tx, ty, "NPC", "NPC #" + id, 0xffcbd5e1,
+                                1, model, Math.round(deg), 0f, 0f, id);
+                        dynPoi.isDynamicLive = true;
+                        dynPoi.hasLivePose = true;
+                        dynPoi.liveVisible = true;
+                        dynPoi.liveSeen = true;
+                        pois.add(dynPoi);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (int i = pois.size() - 1; i >= 0; i--) {
+            Poi poi = pois.get(i);
+            if (poi.isDynamicLive && !poi.liveSeen) {
+                pois.remove(i);
+                changed = true;
             }
         }
         if (changed) {

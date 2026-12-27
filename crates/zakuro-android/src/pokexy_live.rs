@@ -1880,6 +1880,76 @@ fn read_player_move_model_rot<R: RamRead>(
     read_player_move_model_state(ram, delta, hook_field_map, cached_mm).map(|(_, rot)| rot)
 }
 
+const RAIL_DIR_XZ: [[f32; 2]; 8] = [
+    [0.0, -1.0],
+    [0.0, 1.0],
+    [-1.0, 0.0],
+    [1.0, 0.0],
+    [-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2],
+    [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2],
+    [-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+    [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+];
+
+fn lumiose_matrix_group(zone_id: u16) -> Option<u8> {
+    match zone_id {
+        63 | 64 => Some(0), // South Blvd (MM[128])
+        65 | 66 => Some(1), // North Blvd (MM[129])
+        67 | 68 => Some(2), // Avenues & Plazas (MM[130])
+        69 => Some(3),      // Centrico Plaza (MM[131])
+        _ => None,
+    }
+}
+
+/// Reads a `FieldMoveModel`'s world-space facing vector: uses visual display dir (`+0x1C`)
+/// when `(flags0 & 8) == 0` so standing/camera turns update live, or `+0x28` when locked,
+/// and applies `GetRailBasisMatrix` (`+0xF0` rail_dir_code, `+0xFC` rail_fwd) on `pos_mode == 1`.
+fn read_move_model_world_dir<R: RamRead>(
+    ram: &mut R,
+    mm: u32,
+    flags0: u32,
+    pos_mode: u16,
+) -> Option<[f32; 3]> {
+    let is_valid_dir = |v: [f32; 3]| -> bool {
+        v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
+    };
+    let (primary_off, secondary_off) = if (flags0 & 8) == 0 {
+        (0x1Cu32, 0x28u32)
+    } else {
+        (0x28u32, 0x1Cu32)
+    };
+    let local = ram
+        .read_vec3_checked(mm.wrapping_add(primary_off))
+        .filter(|&v| is_valid_dir(v))
+        .or_else(|| {
+            ram.read_vec3_checked(mm.wrapping_add(secondary_off))
+                .filter(|&v| is_valid_dir(v))
+        })?;
+    if pos_mode == 1 {
+        let rail_dir_code = ram.read_u32_checked(mm.wrapping_add(0xF0)).unwrap_or(9);
+        if rail_dir_code != 9 {
+            if let Some(fwd) = ram.read_vec3_checked(mm.wrapping_add(0xFC)) {
+                let len = (fwd[0] * fwd[0] + fwd[2] * fwd[2]).sqrt();
+                if fwd[0].is_finite() && fwd[2].is_finite() && len >= 1e-4 {
+                    let a = RAIL_DIR_XZ
+                        .get((rail_dir_code & 0xFF) as usize)
+                        .copied()
+                        .unwrap_or(RAIL_DIR_XZ[1]);
+                    let b = [fwd[0] / len, fwd[2] / len];
+                    let cos_t = a[0] * b[0] + a[1] * b[1];
+                    let sin_t = a[1] * b[0] - a[0] * b[1];
+                    return Some([
+                        cos_t * local[0] + sin_t * local[2],
+                        0.0,
+                        -sin_t * local[0] + cos_t * local[2],
+                    ]);
+                }
+            }
+        }
+    }
+    Some(local)
+}
+
 fn read_player_move_model_state<R: RamRead>(
     ram: &mut R,
     delta: i32,
@@ -1887,29 +1957,21 @@ fn read_player_move_model_state<R: RamRead>(
     cached_mm: &mut Option<u32>,
 ) -> Option<(Option<[f32; 3]>, u16)> {
     let field_map = resolve_live_field_map(ram, delta, hook_field_map)?;
-    let is_valid_dir = |v: [f32; 3]| -> bool {
-        v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
-    };
     let try_read_player_mm = |ram: &mut R, mm: u32| -> Option<(Option<[f32; 3]>, u16)> {
         if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
             return None;
         }
-        if (ram.read_u32_checked(mm.wrapping_add(0x04)).unwrap_or(0) & 1) == 0 {
+        let flags0 = ram.read_u32_checked(mm.wrapping_add(0x04)).unwrap_or(0);
+        if (flags0 & 1) == 0 {
             return None;
         }
         if ram.read_u16_checked(mm.wrapping_add(0x0C)) != Some(0xFF) {
             return None;
         }
-        let dir_vec = ram
-            .read_vec3_checked(mm.wrapping_add(0x28))
-            .filter(|&v| is_valid_dir(v))
-            .or_else(|| {
-                ram.read_vec3_checked(mm.wrapping_add(0x1C))
-                    .filter(|&v| is_valid_dir(v))
-            })?;
+        let pos_mode = ram.read_u16_checked(mm.wrapping_add(0xE8)).unwrap_or(0xFFFF);
+        let dir_vec = read_move_model_world_dir(ram, mm, flags0, pos_mode)?;
         let rad = dir_vec[0].atan2(dir_vec[2]).rem_euclid(std::f32::consts::TAU);
         let rot = (rad * 65536.0 / std::f32::consts::TAU).round() as u16;
-        let pos_mode = ram.read_u16_checked(mm.wrapping_add(0xE8)).unwrap_or(0xFFFF);
         let pos_e8 = if pos_mode == 0 {
             ram.read_vec3_checked(mm.wrapping_add(0xEC))
                 .filter(|&p| is_valid_world_pos(p))
@@ -1982,15 +2044,13 @@ fn read_live_field_npcs<R: RamRead>(
             && p[2].abs() <= 100_000.0
             && (p[0].abs() > 0.01 || p[2].abs() > 0.01)
     };
-    let is_valid_dir = |v: [f32; 3]| -> bool {
-        v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
-    };
     for idx in 0..count {
         let mm = mm_arr.wrapping_add(idx * 0xAA8);
         if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
             continue;
         }
-        if (ram.read_u32_checked(mm.wrapping_add(0x04)).unwrap_or(0) & 1) == 0 {
+        let flags0 = ram.read_u32_checked(mm.wrapping_add(0x04)).unwrap_or(0);
+        if (flags0 & 1) == 0 {
             continue;
         }
         let Some(entity_id) = ram.read_u16_checked(mm.wrapping_add(0x0C)) else {
@@ -2004,7 +2064,15 @@ fn read_live_field_npcs<R: RamRead>(
         }
         if let Some(want_zone) = expected_zone_id {
             let npc_zone = ram.read_u16_checked(mm.wrapping_add(0x0E)).unwrap_or(0xFFFF);
-            if npc_zone != want_zone {
+            let zone_ok = if let Some(want_grp) = lumiose_matrix_group(want_zone) {
+                npc_zone == want_zone
+                    || npc_zone == 0xFFFF
+                    || npc_zone == 0
+                    || lumiose_matrix_group(npc_zone) == Some(want_grp)
+            } else {
+                npc_zone == want_zone
+            };
+            if !zone_ok {
                 continue;
             }
         }
@@ -2023,14 +2091,7 @@ fn read_live_field_npcs<R: RamRead>(
         let Some(pos) = pos_e8.or(pos_114) else {
             continue;
         };
-        let dir_vec = ram
-            .read_vec3_checked(mm.wrapping_add(0x28))
-            .filter(|&v| is_valid_dir(v))
-            .or_else(|| {
-                ram.read_vec3_checked(mm.wrapping_add(0x1C))
-                    .filter(|&v| is_valid_dir(v))
-            });
-        let facing_deg = match dir_vec {
+        let facing_deg = match read_move_model_world_dir(ram, mm, flags0, pos_mode) {
             Some(v) => v[0].atan2(-v[2]).to_degrees().rem_euclid(360.0),
             None => 180.0,
         };
@@ -6004,5 +6065,97 @@ mod tests {
         assert!((pose2.tile_y - (real_pos[2] - 9.0) / 18.0).abs() < 0.01);
         assert_eq!(pose2.rot, 32768);
         clear_live_zone();
+    }
+
+    #[test]
+    fn rail_map_world_dir_and_lumiose_npcs_transform_and_filter_correctly() {
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x10]),
+            (0x0848_0000, vec![0u8; 0x100]),
+            (0x0849_0000, vec![0u8; 0x900]),
+            (0x084A_0000, vec![0u8; 0x1500]),
+            (0x084B_0000, vec![0u8; 4 * 0xAA8]),
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x8AC, 0x084A_0000);
+        ram.write_u32(0x084A_0000 + 0x1490, 0x084B_0000);
+        ram.write_u32(0x084A_0000 + 0x1494, 4);
+
+        let write_u16 = |r: &mut MockRam, addr: u32, v: u16| {
+            for (base, buf) in &mut r.0 {
+                if addr >= *base && (addr - *base) as usize + 2 <= buf.len() {
+                    let off = (addr - *base) as usize;
+                    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+                    return;
+                }
+            }
+        };
+
+        // Slot 0: Player on rail map (pos_mode=1), standing turn in +0x1C while +0x28 is stale.
+        // rail_dir_code=1 (S=[0,0,+1]), rail_fwd=[1,0,0] (East): M rotates +Z to +X (local -Z -> -X West = 49152).
+        let p = 0x084B_0000u32;
+        ram.write_u32(p + 0x8AC, 0x084A_0000);
+        ram.write_u32(p + 0x04, 1); // bit 3 clear -> prefers +0x1C
+        write_u16(&mut ram, p + 0x0C, 0xFF);
+        write_u16(&mut ram, p + 0xE8, 1);
+        ram.write_u32(p + 0xF0, 1);
+        ram.write_vec3(p + 0xFC, [1.0, 0.0, 0.0]);
+        ram.write_vec3(p + 0x1C, [0.0, 0.0, -1.0]); // rail-local -Z
+        ram.write_vec3(p + 0x28, [0.0, 0.0, 1.0]);  // stale +0x28
+        ram.write_vec3(p + 0x114, [2250.0, 0.0, 3600.0]);
+
+        let mut cached = None;
+        let (pos_opt, rot) =
+            read_player_move_model_state(&mut ram, 0, 0x084A_0000, &mut cached).expect("player state");
+        assert_eq!(pos_opt, Some([2250.0, 0.0, 3600.0]));
+        assert!((rot as i32 - 49152).abs() <= 2, "expected West (49152), got {rot}");
+
+        // rail_dir_code=0 (N=[0,0,-1]), rail_fwd=[1,0,0] (East): local -Z maps directly to world +X (East = 16384)
+        ram.write_u32(p + 0xF0, 0);
+        let (_, rot_e) =
+            read_player_move_model_state(&mut ram, 0, 0x084A_0000, &mut cached).expect("player state 2");
+        assert!((rot_e as i32 - 16384).abs() <= 2, "expected East (16384), got {rot_e}");
+
+        // Slot 1: Dynamic Lumiose pedestrian with npc_zone=0xFFFF, pos_mode=1, rail_dir_code=1, fwd=[1,0,0], local=[0,0,-1] -> West (270 deg)
+        let n1 = 0x084B_0000u32 + 0xAA8;
+        ram.write_u32(n1 + 0x8AC, 0x084A_0000);
+        ram.write_u32(n1 + 0x04, 1);
+        write_u16(&mut ram, n1 + 0x0C, 50);
+        write_u16(&mut ram, n1 + 0x0E, 0xFFFF);
+        write_u16(&mut ram, n1 + 0x10, 42);
+        write_u16(&mut ram, n1 + 0xE8, 1);
+        ram.write_u32(n1 + 0xF0, 1);
+        ram.write_vec3(n1 + 0xFC, [1.0, 0.0, 0.0]);
+        ram.write_vec3(n1 + 0x1C, [0.0, 0.0, -1.0]);
+        ram.write_vec3(n1 + 0x114, [2300.0, 0.0, 3600.0]);
+
+        // Slot 2: Paired South Blvd zone 64 NPC (included when player is in zone 63)
+        let n2 = 0x084B_0000u32 + 2 * 0xAA8;
+        ram.write_u32(n2 + 0x8AC, 0x084A_0000);
+        ram.write_u32(n2 + 0x04, 1);
+        write_u16(&mut ram, n2 + 0x0C, 51);
+        write_u16(&mut ram, n2 + 0x0E, 64);
+        write_u16(&mut ram, n2 + 0x10, 43);
+        write_u16(&mut ram, n2 + 0xE8, 0);
+        ram.write_vec3(n2 + 0x1C, [1.0, 0.0, 0.0]); // East -> 90 deg
+        ram.write_vec3(n2 + 0xEC, [2400.0, 0.0, 3600.0]);
+
+        // Slot 3: Route 3 zone 260 NPC (excluded from Lumiose zone 63)
+        let n3 = 0x084B_0000u32 + 3 * 0xAA8;
+        ram.write_u32(n3 + 0x8AC, 0x084A_0000);
+        ram.write_u32(n3 + 0x04, 1);
+        write_u16(&mut ram, n3 + 0x0C, 52);
+        write_u16(&mut ram, n3 + 0x0E, 260);
+        write_u16(&mut ram, n3 + 0x10, 44);
+        ram.write_vec3(n3 + 0x1C, [0.0, 0.0, 1.0]);
+        ram.write_vec3(n3 + 0xEC, [9000.0, 0.0, 9000.0]);
+
+        let npcs = read_live_field_npcs(&mut ram, 0, 0x084A_0000, Some(63));
+        assert_eq!(npcs.len(), 2);
+        assert_eq!(npcs[0].entity_id, 50);
+        assert!((npcs[0].facing_deg - 270.0).abs() < 0.5, "got {}", npcs[0].facing_deg);
+        assert_eq!(npcs[1].entity_id, 51);
+        assert!((npcs[1].facing_deg - 90.0).abs() < 0.5);
     }
 }

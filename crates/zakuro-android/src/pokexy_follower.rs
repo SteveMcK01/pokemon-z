@@ -52,6 +52,8 @@ pub struct FollowerController {
     pending_interact_cry: Option<(u16, u8)>,
     interact_cry_cooldown: u16,
     fallback_facing_rot: Option<u16>,
+    warp_awaiting_facing: bool,
+    warp_init_rot: u16,
     active_key: Option<(u16, u8, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
     active_animator: Option<PokemonAnimator>,
@@ -84,6 +86,8 @@ impl FollowerController {
             pending_interact_cry: None,
             interact_cry_cooldown: 0,
             fallback_facing_rot: None,
+            warp_awaiting_facing: false,
+            warp_init_rot: 0,
             active_key: None,
             active_model: None,
             active_animator: None,
@@ -122,6 +126,8 @@ impl FollowerController {
         self.pending_interact_cry = None;
         self.interact_cry_cooldown = 0;
         self.fallback_facing_rot = None;
+        self.warp_awaiting_facing = false;
+        self.warp_init_rot = 0;
         self.active_key = None;
         self.active_model = None;
         self.active_animator = None;
@@ -380,30 +386,64 @@ impl FollowerController {
             .map(|prev| dist_xz(prev, p_pos))
             .unwrap_or(999.0);
         if self.last_player_pos.is_none() || jump_dist > 90.0 {
+            let spawn = pick_warp_spawn_pos(p_pos, player_yaw, zone);
             self.trail.clear();
-            let back = [
-                p_pos[0] - player_yaw.sin() * FOLLOW_ARC_DIST,
-                p_pos[1],
-                p_pos[2] - player_yaw.cos() * FOLLOW_ARC_DIST,
-            ];
-            self.trail.push_front(back);
+            self.trail.push_front(spawn);
             self.trail.push_front(p_pos);
-            self.current_pos = back;
+            self.current_pos = spawn;
             self.current_yaw = player_yaw;
             self.is_walking = false;
             self.smooth_move_speed = 0.0;
             self.walk_bob_blend = 0.0;
             self.last_zone_id = zone;
             self.last_player_pos = Some(p_pos);
+            self.warp_awaiting_facing = true;
+            self.warp_init_rot = pose.rot;
             return false;
         }
         self.last_zone_id = zone;
 
-        let moved = self
-            .last_player_pos
-            .map(|prev| dist_xz(prev, p_pos))
-            .unwrap_or(0.0);
+        let prev_p_pos = self.last_player_pos;
+        let moved = prev_p_pos.map(|prev| dist_xz(prev, p_pos)).unwrap_or(0.0);
+        if self.warp_awaiting_facing {
+            if moved > 0.35 {
+                self.warp_awaiting_facing = false;
+            } else if pose.rot != self.warp_init_rot {
+                // Player's live FieldMoveModel spawned 1-2 frames after warp with true facing yaw:
+                // re-anchor behind the player so stale frame-0 Situation6 rot never strands us in front.
+                let spawn = pick_warp_spawn_pos(p_pos, player_yaw, zone);
+                self.trail.clear();
+                self.trail.push_front(spawn);
+                self.trail.push_front(p_pos);
+                self.current_pos = spawn;
+                self.current_yaw = player_yaw;
+                self.warp_init_rot = pose.rot;
+                self.warp_awaiting_facing = false;
+                self.last_player_pos = Some(p_pos);
+                return false;
+            }
+        }
         self.last_player_pos = Some(p_pos);
+
+        let move_dir = if moved > 0.25 {
+            prev_p_pos.map(|prev| [(p_pos[0] - prev[0]) / moved, (p_pos[2] - prev[2]) / moved])
+        } else {
+            None
+        };
+
+        if let Some([mx, mz]) = move_dir {
+            while self.trail.len() > 1 {
+                let Some(&back_pt) = self.trail.back() else {
+                    break;
+                };
+                let fwd = (back_pt[0] - p_pos[0]) * mx + (back_pt[2] - p_pos[2]) * mz;
+                if fwd > 2.0 {
+                    self.trail.pop_back();
+                } else {
+                    break;
+                }
+            }
+        }
 
         if let Some(&front) = self.trail.front() {
             if dist_xz(front, p_pos) >= BREADCRUMB_STEP {
@@ -417,12 +457,31 @@ impl FollowerController {
         }
 
         let mut target = sample_trail_at_distance(&self.trail, FOLLOW_ARC_DIST).unwrap_or(self.current_pos);
-        // Never allow breadcrumb target to collapse onto player's heels during U-turns or loops
+        // Never allow breadcrumb target to collapse onto player's heels or keep pushing ahead in front
         if dist_xz(target, p_pos) < MIN_SEPARATION {
             let away_x = self.current_pos[0] - p_pos[0];
             let away_z = self.current_pos[2] - p_pos[2];
             let away_len = (away_x * away_x + away_z * away_z).sqrt();
-            let (ux, uz) = if away_len > 1e-3 {
+            let (ux, uz) = if let Some([mx, mz]) = move_dir {
+                let ahead = away_x * mx + away_z * mz;
+                if away_len <= 1e-3 {
+                    (-mx, -mz)
+                } else if ahead > 0.20 * away_len {
+                    // Steer laterally & backward out of the player's walk line instead of snowplowing
+                    let mut sx = -mz;
+                    let mut sz = mx;
+                    if away_x * sx + away_z * sz < -0.5 {
+                        sx = -sx;
+                        sz = -sz;
+                    }
+                    let ex = sx * 0.85 - mx * 0.52;
+                    let ez = sz * 0.85 - mz * 0.52;
+                    let el = (ex * ex + ez * ez).sqrt().max(1e-4);
+                    (ex / el, ez / el)
+                } else {
+                    (away_x / away_len, away_z / away_len)
+                }
+            } else if away_len > 1e-3 {
                 (away_x / away_len, away_z / away_len)
             } else {
                 (-player_yaw.sin(), -player_yaw.cos())
@@ -469,7 +528,7 @@ impl FollowerController {
         let sep = dist_xz(self.current_pos, p_pos);
         let min_floor = MIN_SEPARATION * 0.92;
         if sep < min_floor {
-            let (ux, uz) = if sep > 1e-3 {
+            let (mut ux, mut uz) = if sep > 1e-3 {
                 (
                     (self.current_pos[0] - p_pos[0]) / sep,
                     (self.current_pos[2] - p_pos[2]) / sep,
@@ -477,6 +536,21 @@ impl FollowerController {
             } else {
                 (-player_yaw.sin(), -player_yaw.cos())
             };
+            if let Some([mx, mz]) = move_dir {
+                if ux * mx + uz * mz > 0.30 {
+                    let mut sx = -mz;
+                    let mut sz = mx;
+                    if ux * sx + uz * sz < -0.05 {
+                        sx = -sx;
+                        sz = -sz;
+                    }
+                    let ex = sx * 0.85 - mx * 0.52;
+                    let ez = sz * 0.85 - mz * 0.52;
+                    let el = (ex * ex + ez * ez).sqrt().max(1e-4);
+                    ux = ex / el;
+                    uz = ez / el;
+                }
+            }
             self.current_pos[0] = p_pos[0] + ux * min_floor;
             self.current_pos[2] = p_pos[2] + uz * min_floor;
             self.current_pos[1] = sample_trail_ground_y(
@@ -506,6 +580,47 @@ impl FollowerController {
         }
         triggered_interact
     }
+}
+
+fn pick_warp_spawn_pos(p_pos: [f32; 3], player_yaw: f32, zone: i32) -> [f32; 3] {
+    let candidates = [
+        (player_yaw + std::f32::consts::PI, FOLLOW_ARC_DIST),
+        (player_yaw + 3.0 * std::f32::consts::FRAC_PI_4, MIN_SEPARATION),
+        (player_yaw - 3.0 * std::f32::consts::FRAC_PI_4, MIN_SEPARATION),
+        (player_yaw + std::f32::consts::FRAC_PI_2, MIN_SEPARATION),
+        (player_yaw - std::f32::consts::FRAC_PI_2, MIN_SEPARATION),
+    ];
+    let pt_at = |ang: f32, dist: f32| -> [f32; 3] {
+        [
+            p_pos[0] + ang.sin() * dist,
+            p_pos[1],
+            p_pos[2] + ang.cos() * dist,
+        ]
+    };
+    let mut walkable_flags = [None; 5];
+    let has_map = crate::pokexy_map::with_live_zone_map(|m| {
+        if m.zone_id as i32 != zone {
+            return false;
+        }
+        for (i, &(ang, dist)) in candidates.iter().enumerate() {
+            let c = pt_at(ang, dist);
+            let tx = ((c[0] - 9.0) / 18.0).round() as i32;
+            let ty = ((c[2] - 9.0) / 18.0).round() as i32;
+            let tid = m.tile_at(tx, ty);
+            walkable_flags[i] = Some(!matches!(tid, 0 | 2 | 19 | 24 | 25 | 28 | 29 | 30 | 45));
+        }
+        true
+    })
+    .unwrap_or(false);
+    if has_map {
+        for (i, &(ang, dist)) in candidates.iter().enumerate() {
+            if walkable_flags[i] == Some(true) {
+                return pt_at(ang, dist);
+            }
+        }
+        return pt_at(player_yaw + std::f32::consts::PI, MIN_SEPARATION * 0.95);
+    }
+    pt_at(candidates[0].0, candidates[0].1)
 }
 
 #[inline]
@@ -796,5 +911,54 @@ mod tests {
         // Facing directly toward follower from > INTERACT_MAX_DIST (32.0 units) must not trigger
         fc.current_pos[2] = pose.world_z - 36.0;
         assert!(!fc.step_pose(&pose, true));
+    }
+
+    #[test]
+    fn follower_reanchors_on_late_warp_facing_and_escapes_front_snowplow() {
+        let mut fc = FollowerController::new();
+        // Frame 0 on indoor warp: stale Situation6 rot=0 (South, +Z) spawns follower at -Z
+        let mut pose = SituationPose {
+            zone_id: 54,
+            tile_x: 10.0,
+            tile_y: 12.0,
+            world_x: 200.0,
+            world_y: 0.0,
+            world_z: 200.0,
+            rot: 0,
+        };
+        fc.step_pose(&pose, false);
+        assert!(fc.current_pos[2] < pose.world_z);
+
+        // Frame 1 (stationary): true FieldMoveModel facing North (-Z, rot=32768) arrives -> re-anchors behind player at +Z!
+        pose.rot = 32768;
+        fc.step_pose(&pose, false);
+        assert!(
+            fc.current_pos[2] > pose.world_z + 15.0,
+            "expected re-anchored follower behind player (+Z), got {}",
+            fc.current_pos[2]
+        );
+
+        // Even if follower starts directly in front (-Z) of a player walking straight North (-Z),
+        // it must sidestep out of the path and settle behind (+Z) without zero lateral player input.
+        fc.current_pos = [pose.world_x, 0.0, pose.world_z - 20.0];
+        fc.trail.clear();
+        fc.trail.push_front([pose.world_x, 0.0, pose.world_z - 20.0]);
+        fc.trail.push_front([pose.world_x, 0.0, pose.world_z]);
+        fc.warp_awaiting_facing = false;
+        for i in 1..=25 {
+            pose.world_z = 200.0 - (i as f32) * 2.0;
+            fc.step_pose(&pose, false);
+            let sep = dist_xz([pose.world_x, pose.world_y, pose.world_z], fc.current_pos);
+            assert!(
+                sep >= MIN_SEPARATION * 0.90,
+                "snowplow step {i} violated min separation: {sep}"
+            );
+        }
+        assert!(
+            fc.current_pos[2] > pose.world_z,
+            "expected follower to escape in front and move behind player (+Z), got fz={} pz={}",
+            fc.current_pos[2],
+            pose.world_z
+        );
     }
 }
