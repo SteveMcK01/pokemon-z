@@ -1254,7 +1254,7 @@ pub fn parse_live_situation_head(buf: &[u8]) -> Option<SituationPose> {
     {
         return None;
     }
-    if x.abs() < 1.0 && z.abs() < 1.0 {
+    if m1 == 0 && x.abs() < 1.0 && z.abs() < 1.0 {
         return None;
     }
     Some(SituationPose {
@@ -2419,9 +2419,11 @@ impl FieldPosTracker {
                 }
                 if let Some(cam_target_va) = scan_drawn_camera_in_buf(caddr, &cam_buf, expected_aspect) {
                     if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
-                        let far_stale = sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
-                            ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt() > 250.0
-                        });
+                        let is_rail_zone = matches!(self.last_zone_id, 63..=69);
+                        let far_stale = !is_rail_zone
+                            && sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
+                                ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt() > 250.0
+                            });
                         if !far_stale && !self.candidates.iter().any(|c| c.addr == cam_target_va) {
                             let (y_err, y_bias) = match sit_ref.filter(|&p| is_valid_world_pos(p)) {
                                 Some(sref) => {
@@ -3131,9 +3133,9 @@ impl LiveZoneTracker {
         clear_live_zone();
     }
 
-    fn sync_overworld_pose(
+    fn sync_overworld_pose<R: RamRead>(
         &mut self,
-        mem: &mut zakuro_core::memory::Memory,
+        mem: &mut R,
         delta: i32,
         in_battle_now: bool,
         pose: &mut SituationPose,
@@ -3161,18 +3163,13 @@ impl LiveZoneTracker {
                 self.field_pos.last_rot = mm_rot;
                 LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
                 if let Some(mm_pos) = mm_pos_opt {
-                    let xz_dist = ((mm_pos[0] - pose.world_x).powi(2)
-                        + (mm_pos[2] - pose.world_z).powi(2))
-                    .sqrt();
-                    if xz_dist <= 220.0 {
-                        pose.world_x = mm_pos[0];
-                        pose.world_y = mm_pos[1];
-                        pose.world_z = mm_pos[2];
-                        pose.tile_x = (mm_pos[0] - 9.0) / 18.0;
-                        pose.tile_y = (mm_pos[2] - 9.0) / 18.0;
-                        pos_src = "Field";
-                        self.field_pos.last_src = "Field";
-                    }
+                    pose.world_x = mm_pos[0];
+                    pose.world_y = mm_pos[1];
+                    pose.world_z = mm_pos[2];
+                    pose.tile_x = (mm_pos[0] - 9.0) / 18.0;
+                    pose.tile_y = (mm_pos[2] - 9.0) / 18.0;
+                    pos_src = "Field";
+                    self.field_pos.last_src = "Field";
                 }
             } else {
                 LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
@@ -4492,6 +4489,12 @@ mod tests {
         vani[0x18..0x1C].copy_from_slice(&0.25f32.to_le_bytes());
         assert_eq!(parse_live_situation_head(&vani), None);
         assert_eq!(match_situation_slice(&vani), None);
+
+        // Non-zero rail zone (e.g. Lumiose City zone 63) at rail 0 / offset 0 still parses
+        let mut lum = [0u8; 0x100];
+        lum[0x02..0x04].copy_from_slice(&63u16.to_le_bytes());
+        let lum_head = parse_live_situation_head(&lum).expect("lumiose rail head at 0,0");
+        assert_eq!(lum_head.zone_id, 63);
     }
 
     #[test]
@@ -5902,5 +5905,104 @@ mod tests {
         let (y_err2, y_bias2) = ground_adjusted_y_bias(28.0, 10.0, Some(10.0), false);
         assert!((y_err2 - 18.0).abs() < 0.01);
         assert!((y_bias2 - 18.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn lumiose_rail_map_overrides_bogus_sit6_with_field_move_model_and_distant_camera() {
+        clear_live_zone();
+        let write_u16 = |r: &mut MockRam, addr: u32, v: u16| {
+            let b = v.to_le_bytes();
+            r.write_u32(
+                addr & !3,
+                if (addr & 2) == 0 {
+                    u32::from_le_bytes([b[0], b[1], 0, 0])
+                } else {
+                    u32::from_le_bytes([0, 0, b[0], b[1]])
+                },
+            );
+        };
+        let mut cam_sys = vec![0u8; 0xC00];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        };
+        // Lumiose South Blvd real world position far from bogus rail Situation6 (9, 0, 189)
+        let real_pos = [2250.0f32, 0.0, 3600.0];
+        let dc = 0x800usize;
+        write_f(&mut cam_sys, dc, real_pos[0]);
+        write_f(&mut cam_sys, dc + 4, 30.0);
+        write_f(&mut cam_sys, dc + 8, real_pos[2] + 90.0);
+        write_f(&mut cam_sys, dc + 0x0C, real_pos[0]);
+        write_f(&mut cam_sys, dc + 0x10, 12.0);
+        write_f(&mut cam_sys, dc + 0x14, real_pos[2]);
+        write_f(&mut cam_sys, dc + 0x30, 95.0);
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 1.17);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]),   // Field root
+            (0x0849_0000, vec![0u8; 0x900]),   // FieldSys
+            (0x0850_0000, cam_sys),            // CameraSystem
+            (0x1480_0000, vec![0u8; 0x2000]),  // FieldMap
+            (0x1490_0000, vec![0u8; 2 * 0xAA8]), // MoveModels
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+        ram.write_u32(0x1480_1490, 0x1490_0000);
+        write_u16(&mut ram, 0x1480_1494, 1);
+
+        // Player FieldMoveModel (entity_id=0xFF, pos_mode=1 Rail, +0x114 = live world coords)
+        let mm = 0x1490_0000u32;
+        ram.write_u32(mm + 0x8AC, 0x1480_0000);
+        ram.write_u32(mm + 0x04, 1);
+        write_u16(&mut ram, mm + 0x0C, 0xFF);
+        write_u16(&mut ram, mm + 0xE8, 1);
+        ram.write_vec3(mm + 0x28, [0.0, 0.0, -1.0]); // North
+        ram.write_vec3(mm + 0x114, real_pos);
+
+        let sit_rail_bogus = SituationPose {
+            zone_id: 63,
+            tile_x: 0.0,
+            tile_y: 10.0,
+            world_x: 9.0,
+            world_y: 0.0,
+            world_z: 189.0,
+            rot: 0,
+        };
+
+        // 1. FieldPosTracker::discover_candidates retains CameraSystem DrawnCamera even when sit_ref > 250 units away
+        let mut fpt = FieldPosTracker::default();
+        fpt.last_zone_id = 63;
+        fpt.discover_candidates(&mut ram, 0, Some([9.0, 0.0, 189.0]), 1, 1.17);
+        assert!(
+            fpt.candidates.iter().any(|c| c.is_camera && (c.init[0] - real_pos[0]).abs() < 0.01),
+            "expected distant DrawnCamera candidate to survive far_stale on rail map"
+        );
+
+        // 2. LiveZoneTracker::sync_overworld_pose accepts CameraSystem fallback even >250 units away
+        crate::pokexy_field_hook::clear_live_field_map_addr();
+        let mut tracker = LiveZoneTracker::default();
+        let mut pose = sit_rail_bogus;
+        let src_cam = tracker.sync_overworld_pose(&mut ram, 0, false, &mut pose, 1.17);
+        assert_eq!(src_cam, "Cam");
+        assert!((pose.world_x - real_pos[0]).abs() < 1.0);
+        assert!((pose.world_z - real_pos[2]).abs() < 1.0);
+
+        // 3. With FieldMap linked via FieldSys+0x8AC and no CameraSystem/FieldPosTracker match,
+        // sync_overworld_pose must STILL override bogus rail Situation6 (0, 10) with distant FieldMoveModel m_pos!
+        ram.write_u32(0x0849_0000 + 0x21C, 0);
+        ram.write_u32(0x0849_0000 + 0x8AC, 0x1480_0000);
+        let mut pose2 = sit_rail_bogus;
+        let mut tracker2 = LiveZoneTracker::default();
+        let src_field = tracker2.sync_overworld_pose(&mut ram, 0, false, &mut pose2, 1.17);
+
+        assert_eq!(src_field, "Field");
+        assert!((pose2.world_x - real_pos[0]).abs() < 0.01);
+        assert!((pose2.world_z - real_pos[2]).abs() < 0.01);
+        assert!((pose2.tile_x - (real_pos[0] - 9.0) / 18.0).abs() < 0.01);
+        assert!((pose2.tile_y - (real_pos[2] - 9.0) / 18.0).abs() < 0.01);
+        assert_eq!(pose2.rot, 32768);
+        clear_live_zone();
     }
 }

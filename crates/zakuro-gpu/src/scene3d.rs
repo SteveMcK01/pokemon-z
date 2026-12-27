@@ -379,7 +379,7 @@ impl Scene3DState {
         let frozen_slots = &self.frozen_slots;
         let rank_key = |c: &CapturedCamera| {
             let not_frozen = !slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view);
-            let in_frame = c.mode == 1 && c.score <= 0.50;
+            let in_frame = c.mode == 1 && c.score <= 0.70;
             let adjacent_block = c.mode == 1 && is_adjacent_proj_view(c.proj_slot, c.view_slot);
             (
                 std::cmp::Reverse(c.mode),
@@ -568,7 +568,7 @@ impl Scene3DState {
         let locked_m1 = self.captured.is_some_and(|c| {
             c.mode == 1
                 && c.fresh
-                && c.score <= 0.50
+                && c.score <= 0.70
                 && is_adjacent_proj_view(c.proj_slot, c.view_slot)
                 && !self.is_slot_frozen(c.proj_slot, c.view_slot, &c.view)
                 && c.hits >= 6
@@ -614,7 +614,7 @@ impl Scene3DState {
                         self.record_capture(cap);
                         if cap.fresh
                             && !self.is_slot_frozen(ps, vs, &cap.view)
-                            && cap.score <= 0.50
+                            && cap.score <= 0.70
                             && (is_adjacent_proj_view(ps, vs) || self.draws_scanned > 32)
                         {
                             self.clear_moved_frozen_slots(
@@ -851,52 +851,58 @@ fn eval_slot_pair(
         [0.0, 0.0, 0.0, 1.0],
     ];
     let sign_z = proj[3][2];
+    let probe_points = [
+        player_pos,
+        [player_pos[0], player_pos[1] + 12.0, player_pos[2]],
+    ];
     let mut best: Option<CapturedCamera> = None;
     for (mode, offset) in candidate_world_offsets(player_pos) {
-        let rel = [
-            player_pos[0] - offset[0],
-            player_pos[1] - offset[1],
-            player_pos[2] - offset[2],
-            1.0,
-        ];
-        let eye = mul_mat4_vec4(&view, rel);
-        if !eye[2].is_finite() {
-            continue;
-        }
-        let depth_ok = if sign_z < 0.0 {
-            eye[2] <= -2.0 && eye[2] >= -100_000.0
-        } else {
-            eye[2] >= 2.0 && eye[2] <= 100_000.0
-        };
-        if !depth_ok {
-            continue;
-        }
-        let clip = mul_mat4_vec4(&proj, eye);
-        let w = clip[3];
-        if !w.is_finite() || w <= 1.0 {
-            continue;
-        }
-        let ndc_x = clip[0] / w;
-        let ndc_y = clip[1] / w;
-        let ndc_z = clip[2] / w;
-        if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
-            continue;
-        }
-        target.rotated_90 = rot90;
-        let score = (mode as f32 - 1.0) * 0.25 + ndc_x * ndc_x + ndc_y * ndc_y;
-        if best.is_none_or(|b| score < b.score) {
-            best = Some(CapturedCamera {
-                proj,
-                view,
-                world_offset: offset,
-                target,
-                score,
-                hits: 1,
-                mode,
-                fresh: false,
-                proj_slot: ps,
-                view_slot: vs,
-            });
+        for &probe in &probe_points {
+            let rel = [
+                probe[0] - offset[0],
+                probe[1] - offset[1],
+                probe[2] - offset[2],
+                1.0,
+            ];
+            let eye = mul_mat4_vec4(&view, rel);
+            if !eye[2].is_finite() {
+                continue;
+            }
+            let depth_ok = if sign_z < 0.0 {
+                eye[2] <= -2.0 && eye[2] >= -100_000.0
+            } else {
+                eye[2] >= 2.0 && eye[2] <= 100_000.0
+            };
+            if !depth_ok {
+                continue;
+            }
+            let clip = mul_mat4_vec4(&proj, eye);
+            let w = clip[3];
+            if !w.is_finite() || w <= 1.0 {
+                continue;
+            }
+            let ndc_x = clip[0] / w;
+            let ndc_y = clip[1] / w;
+            let ndc_z = clip[2] / w;
+            if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
+                continue;
+            }
+            target.rotated_90 = rot90;
+            let score = (mode as f32 - 1.0) * 0.25 + ndc_x * ndc_x + ndc_y * ndc_y;
+            if best.is_none_or(|b| score < b.score) {
+                best = Some(CapturedCamera {
+                    proj,
+                    view,
+                    world_offset: offset,
+                    target,
+                    score,
+                    hits: 1,
+                    mode,
+                    fresh: false,
+                    proj_slot: ps,
+                    view_slot: vs,
+                });
+            }
         }
     }
     best
@@ -920,44 +926,50 @@ fn eval_combined_vp(
     if !(0.85..=1.18).contains(&len2) {
         return None;
     }
+    let probe_points = [
+        player_pos,
+        [player_pos[0], player_pos[1] + 12.0, player_pos[2]],
+    ];
     let mut best: Option<CapturedCamera> = None;
     for (_, offset) in candidate_world_offsets(player_pos) {
-        let rel = [
-            player_pos[0] - offset[0],
-            player_pos[1] - offset[1],
-            player_pos[2] - offset[2],
-            1.0,
-        ];
-        let clip = mul_mat4_vec4(&m, rel);
-        let w = clip[3];
-        if !w.is_finite() || !(2.0..=100_000.0).contains(&w) {
-            continue;
-        }
-        let ndc_x = clip[0] / w;
-        let ndc_y = clip[1] / w;
-        let ndc_z = clip[2] / w;
-        if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
-            continue;
-        }
-        let score = 0.6 + ndc_x * ndc_x + ndc_y * ndc_y;
-        if best.is_none_or(|b| score < b.score) {
-            best = Some(CapturedCamera {
-                proj: m,
-                view: [
-                    [1.0, 0.0, 0.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0],
-                ],
-                world_offset: offset,
-                target,
-                score,
-                hits: 1,
-                mode: 3,
-                fresh: false,
-                proj_slot: ps,
-                view_slot: ps,
-            });
+        for &probe in &probe_points {
+            let rel = [
+                probe[0] - offset[0],
+                probe[1] - offset[1],
+                probe[2] - offset[2],
+                1.0,
+            ];
+            let clip = mul_mat4_vec4(&m, rel);
+            let w = clip[3];
+            if !w.is_finite() || !(2.0..=100_000.0).contains(&w) {
+                continue;
+            }
+            let ndc_x = clip[0] / w;
+            let ndc_y = clip[1] / w;
+            let ndc_z = clip[2] / w;
+            if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
+                continue;
+            }
+            let score = 0.6 + ndc_x * ndc_x + ndc_y * ndc_y;
+            if best.is_none_or(|b| score < b.score) {
+                best = Some(CapturedCamera {
+                    proj: m,
+                    view: [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    world_offset: offset,
+                    target,
+                    score,
+                    hits: 1,
+                    mode: 3,
+                    fresh: false,
+                    proj_slot: ps,
+                    view_slot: ps,
+                });
+            }
         }
     }
     best
@@ -2140,5 +2152,69 @@ mod tests {
         st.begin_list();
         st.observe_draw(&u, u128::MAX, target);
         assert!(st.captured.is_some());
+    }
+
+    #[test]
+    fn locks_lumiose_behind_shoulder_camera_when_feet_clip_bottom_edge() {
+        // Behind-the-shoulder Lumiose camera where player feet (y=0) sit below bottom screen edge
+        // (eye_y = -21, eye_z = -46 -> with fy=2.4, ndc = 2.4*(-21)/46 = -1.096, rejected!),
+        // whereas torso probe (y+12 -> eye_y = -9 -> ndc = -0.470) projects cleanly in-frame.
+        let player = [2250.0f32, 0.0, 3600.0];
+        let mut u = vec![[0.0f32; 4]; 40];
+        u[20] = [0.0, 2.4, 0.0, 0.0];
+        u[21] = [-1.44, 0.0, 0.0, 0.0];
+        u[22] = [0.0, 0.0, 1.005, 2.0];
+        u[23] = [0.0, 0.0, -1.0, 0.0];
+        u[10] = [1.0, 0.0, 0.0, -player[0]];
+        u[11] = [0.0, 1.0, 0.0, -21.0];
+        u[12] = [0.0, 0.0, 1.0, -(player[2] + 46.0)];
+
+        let mut st = Scene3DState::default();
+        let dummy_inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 16.0,
+                max_radius: 8.0,
+            }),
+            world_pos: player,
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: player,
+                enabled: true,
+            },
+            vec![dummy_inst],
+        );
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        st.observe_draw(&u, u128::MAX, target);
+        let cap = st.captured.expect("Lumiose over-the-shoulder camera must lock via torso probe");
+        assert_eq!(cap.mode, 1);
+        assert!(cap.score <= 0.70, "expected score <= 0.70, got {}", cap.score);
     }
 }

@@ -1817,6 +1817,130 @@ fn point_to_segment_dist_sq(px: f32, pz: f32, x0: f32, z0: f32, x1: f32, z1: f32
     (px - qx) * (px - qx) + (pz - qz) * (pz - qz)
 }
 
+fn populate_rail_grid_from_bch(
+    bch: &[u8],
+    cx: usize,
+    cy: usize,
+    base_tile_x: usize,
+    base_tile_y: usize,
+    grid: &mut [u8],
+    height_grid: &mut [f32],
+    gw: usize,
+    gh: usize,
+) {
+    if bch.len() < 12_000 || !bch.starts_with(b"BCH\0") {
+        return;
+    }
+    let meshes = crate::pokexy_bch::extract_bch_map_meshes(bch);
+    if meshes.is_empty() {
+        return;
+    }
+    let coord_off = crate::pokexy_map_render::detect_chunk_coord_offset(&meshes);
+    let wx_off = (cx as f32) * 720.0 + coord_off;
+    let wz_off = (cy as f32) * 720.0 + coord_off;
+
+    for m in &meshes {
+        if crate::pokexy_map_render::should_skip_fx_mesh(m) {
+            continue;
+        }
+        let tex_l = m.material_tex_name.to_ascii_lowercase();
+        let mat_l = m.material_name.to_ascii_lowercase();
+        let non_ground_asset = [
+            "build", "mado", "kanban", "lightbord", "lamp", "plant", "taxi", "chara", "tree",
+        ]
+        .iter()
+        .any(|kw| tex_l.contains(kw) || mat_l.contains(kw));
+        let is_greenery = tex_l.contains("flower") || mat_l.contains("garetto");
+
+        for tri in m.indices.chunks_exact(3) {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                m.positions.get(tri[0] as usize),
+                m.positions.get(tri[1] as usize),
+                m.positions.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let p0 = [v0[0] + wx_off, v0[1], v0[2] + wz_off];
+            let p1 = [v1[0] + wx_off, v1[1], v1[2] + wz_off];
+            let p2 = [v2[0] + wx_off, v2[1], v2[2] + wz_off];
+            if !(p0[0].is_finite()
+                && p0[1].is_finite()
+                && p0[2].is_finite()
+                && p1[0].is_finite()
+                && p1[1].is_finite()
+                && p1[2].is_finite()
+                && p2[0].is_finite()
+                && p2[1].is_finite()
+                && p2[2].is_finite())
+            {
+                continue;
+            }
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            let ln = (nx * nx + ny * ny + nz * nz).sqrt();
+            if ln < 1e-3 || !ln.is_finite() {
+                continue;
+            }
+            let avg_y = (p0[1] + p1[1] + p2[1]) / 3.0;
+            let is_floor =
+                !non_ground_asset && (ny / ln) > 0.65 && (-25.0..=65.0).contains(&avg_y);
+
+            let minx = p0[0].min(p1[0]).min(p2[0]);
+            let maxx = p0[0].max(p1[0]).max(p2[0]);
+            let minz = p0[2].min(p1[2]).min(p2[2]);
+            let maxz = p0[2].max(p1[2]).max(p2[2]);
+
+            let lx0 = ((minx / 18.0).floor() as isize - base_tile_x as isize).max(0);
+            let lx1 = ((maxx / 18.0).floor() as isize - base_tile_x as isize).min(gw as isize - 1);
+            let lz0 = ((minz / 18.0).floor() as isize - base_tile_y as isize).max(0);
+            let lz1 = ((maxz / 18.0).floor() as isize - base_tile_y as isize).min(gh as isize - 1);
+            if lx0 > lx1 || lz0 > lz1 {
+                continue;
+            }
+
+            let (ax, az) = (p0[0], p0[2]);
+            let (bx, bz) = (p1[0], p1[2]);
+            let (cx_v, cz) = (p2[0], p2[2]);
+            let area2 = (bx - ax) * (cz - az) - (cx_v - ax) * (bz - az);
+
+            for lz in lz0..=lz1 {
+                let gz = lz as usize;
+                let pz = ((base_tile_y + gz) as f32 + 0.5) * 18.0;
+                for lx in lx0..=lx1 {
+                    let gx = lx as usize;
+                    let px = ((base_tile_x + gx) as f32 + 0.5) * 18.0;
+                    let inside = if area2.abs() > 1e-2 {
+                        let s0 = (bx - ax) * (pz - az) - (px - ax) * (bz - az);
+                        let s1 = (cx_v - bx) * (pz - bz) - (px - bx) * (cz - bz);
+                        let s2 = (ax - cx_v) * (pz - cz) - (px - cx_v) * (az - cz);
+                        let sign = area2.signum();
+                        let eps = area2.abs() * 0.02;
+                        s0 * sign >= -eps && s1 * sign >= -eps && s2 * sign >= -eps
+                    } else {
+                        lx == lx0 && lz == lz0
+                    };
+                    if !inside {
+                        continue;
+                    }
+                    let idx = gz * gw + gx;
+                    if is_floor {
+                        grid[idx] = if is_greenery { 27 } else { 31 };
+                        let cur_h = height_grid[idx];
+                        if !cur_h.is_finite() || avg_y > cur_h {
+                            height_grid[idx] = avg_y;
+                        }
+                    } else if grid[idx] == 0 {
+                        grid[idx] = 2;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn rasterize_bch_materials(
     bch: &[u8],
     grid: &mut [u8],
@@ -2198,6 +2322,7 @@ pub fn extract_zone_map_from_garcs_full(
         return None;
     }
 
+    let is_rail_matrix = matches!(matrix_id, 128..=131);
     let max_tile_x = (real_mw * 40) as f32;
     let max_tile_y = (real_mh * 40) as f32;
     let (cx0, cx1, cy0, cy1) = if real_mw <= 5 && real_mh <= 5 {
@@ -2206,9 +2331,9 @@ pub fn extract_zone_map_from_garcs_full(
         let valid_player = player_tile.filter(|(px, py)| {
             px.is_finite()
                 && py.is_finite()
-                && *px >= 0.0
+                && *px >= -20.0
                 && *px < max_tile_x
-                && *py >= 0.0
+                && *py >= -20.0
                 && *py < max_tile_y
         });
         let focus = if let Some((px, py)) = valid_player {
@@ -2217,54 +2342,78 @@ pub fn extract_zone_map_from_garcs_full(
             let mut sum_x = 0.0f32;
             let mut sum_y = 0.0f32;
             let mut cnt = 0usize;
-            for w in &warps {
-                if (0.0..max_tile_x).contains(&w.x) && (0.0..max_tile_y).contains(&w.y) {
-                    sum_x += w.x;
-                    sum_y += w.y;
-                    cnt += 1;
+            if !is_rail_matrix {
+                for w in &warps {
+                    if (0.0..max_tile_x).contains(&w.x) && (0.0..max_tile_y).contains(&w.y) {
+                        sum_x += w.x;
+                        sum_y += w.y;
+                        cnt += 1;
+                    }
                 }
-            }
-            for t in &trainers {
-                let (tx, ty) = (t.x as f32, t.y as f32);
-                if tx < max_tile_x && ty < max_tile_y {
-                    sum_x += tx;
-                    sum_y += ty;
-                    cnt += 1;
+                for t in &trainers {
+                    let (tx, ty) = (t.x as f32, t.y as f32);
+                    if tx < max_tile_x && ty < max_tile_y {
+                        sum_x += tx;
+                        sum_y += ty;
+                        cnt += 1;
+                    }
                 }
-            }
-            for it in &items {
-                let (ix, iy) = (it.x as f32, it.y as f32);
-                if ix < max_tile_x && iy < max_tile_y {
-                    sum_x += ix;
-                    sum_y += iy;
-                    cnt += 1;
+                for it in &items {
+                    let (ix, iy) = (it.x as f32, it.y as f32);
+                    if ix < max_tile_x && iy < max_tile_y {
+                        sum_x += ix;
+                        sum_y += iy;
+                        cnt += 1;
+                    }
                 }
-            }
-            for n in &npcs {
-                let (nx, ny) = (n.x as f32, n.y as f32);
-                if nx < max_tile_x && ny < max_tile_y {
-                    sum_x += nx;
-                    sum_y += ny;
-                    cnt += 1;
+                for n in &npcs {
+                    let (nx, ny) = (n.x as f32, n.y as f32);
+                    if nx < max_tile_x && ny < max_tile_y {
+                        sum_x += nx;
+                        sum_y += ny;
+                        cnt += 1;
+                    }
                 }
             }
             if cnt > 0 {
                 (sum_x / cnt as f32, sum_y / cnt as f32)
             } else {
-                let mut first_valid = (20.0f32, 20.0f32);
-                'outer: for cy in 0..real_mh {
+                let gr_scan_idx = GarcIndex::parse(map_gr).ok();
+                let mut first_valid: Option<(f32, f32)> = None;
+                let mut bch_sum_x = 0.0f32;
+                let mut bch_sum_y = 0.0f32;
+                let mut bch_cnt = 0usize;
+                for cy in 0..real_mh {
                     for cx in 0..real_mw {
                         let pos = 8 + (cy * real_mw + cx) * 2;
                         if let Some(id_bytes) = mm0.get(pos..pos + 2) {
                             let gr_id = u16::from_le_bytes([id_bytes[0], id_bytes[1]]);
                             if gr_id != 0xFFFF {
-                                first_valid = (cx as f32 * 40.0 + 20.0, cy as f32 * 40.0 + 20.0);
-                                break 'outer;
+                                let tile_cx = cx as f32 * 40.0 + 20.0;
+                                let tile_cy = cy as f32 * 40.0 + 20.0;
+                                if first_valid.is_none() {
+                                    first_valid = Some((tile_cx, tile_cy));
+                                }
+                                if let Some(ref g_idx) = gr_scan_idx {
+                                    if let Some(gr_raw) = entry_decoded(map_gr, g_idx, gr_id as usize) {
+                                        if let Some(gr) = unpack_mini(&gr_raw, *b"GR") {
+                                            if gr.get(1).is_some_and(|b| b.len() >= 16_000) {
+                                                bch_sum_x += tile_cx;
+                                                bch_sum_y += tile_cy;
+                                                bch_cnt += 1;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                first_valid
+                if bch_cnt > 0 {
+                    (bch_sum_x / bch_cnt as f32, bch_sum_y / bch_cnt as f32)
+                } else {
+                    first_valid.unwrap_or((20.0, 20.0))
+                }
             }
         };
         let pcx = ((focus.0.max(0.0) as usize) / 40).min(real_mw - 1);
@@ -2288,6 +2437,8 @@ pub fn extract_zone_map_from_garcs_full(
 
     let mut bm_placements: Vec<BmPlacement> = Vec::new();
     let mut bch_chunks: Vec<(usize, usize, u16)> = Vec::new();
+    let mut empty_sub0_chunks: Vec<(usize, usize, u16)> = Vec::new();
+    let mut sub0_non_void = 0usize;
     let gr_idx = GarcIndex::parse(map_gr).ok()?;
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
@@ -2313,6 +2464,7 @@ pub fn extract_zone_map_from_garcs_full(
             }
             let tw = (u16::from_le_bytes([tile_hdr[0], tile_hdr[1]]) as usize).min(40);
             let th = (u16::from_le_bytes([tile_hdr[2], tile_hdr[3]]) as usize).min(40);
+            let mut chunk_non_void = 0usize;
             for ty in 0..th {
                 for tx in 0..tw {
                     let t_off = 4 + (ty * tw + tx) * 4;
@@ -2330,9 +2482,13 @@ pub fn extract_zone_map_from_garcs_full(
                             _ => tid,
                         };
                     }
+                    if tid != 0 {
+                        chunk_non_void += 1;
+                    }
                     grid[gy * gw + gx] = tid;
                 }
             }
+            sub0_non_void += chunk_non_void;
             if let Some(coll) = gr.get(2) {
                 mark_coll_stairs(
                     coll,
@@ -2352,7 +2508,10 @@ pub fn extract_zone_map_from_garcs_full(
                     (cy - cy0) * 40,
                 );
             }
-            if gr.get(1).is_some() {
+            if let Some(bch) = gr.get(1) {
+                if chunk_non_void == 0 && bch.len() >= 12_000 {
+                    empty_sub0_chunks.push((cx, cy, gr_id));
+                }
                 bch_chunks.push(((cx - cx0) * 40, (cy - cy0) * 40, gr_id));
             }
             if let Some(sub3) = gr.get(3) {
@@ -2361,24 +2520,84 @@ pub fn extract_zone_map_from_garcs_full(
         }
     }
 
-    // Border & outdoor forest/cliff dilation pass BEFORE BCH rasterization so town walls,
-    // rose hedges, and wrought-iron fences around walkable ground already occupy Wall (`2`) slots.
-    let rings = if cur_is_indoor { 1 } else { 5 };
-    for _ in 0..rings {
-        let snap_grid = grid.clone();
-        for y in 0..gh {
-            for x in 0..gw {
-                if snap_grid[y * gw + x] != 0 {
+    // For rail maps (e.g., Lumiose City MM[128..=131]) whose GR chunks extend beyond a single 40x40 slot,
+    // also gather any margin chunks with empty sub[0] whose 3D BCH protrudes into this window.
+    if is_rail_matrix {
+        for cy in 0..real_mh {
+            for cx in 0..real_mw {
+                if (cx0..=cx1).contains(&cx) && (cy0..=cy1).contains(&cy) {
                     continue;
                 }
-                let has_neighbor = (x > 0 && snap_grid[y * gw + x - 1] != 0)
-                    || (x + 1 < gw && snap_grid[y * gw + x + 1] != 0)
-                    || (y > 0 && snap_grid[(y - 1) * gw + x] != 0)
-                    || (y + 1 < gh && snap_grid[(y + 1) * gw + x] != 0);
-                if has_neighbor {
-                    grid[y * gw + x] = 2;
+                let pos = 8 + (cy * real_mw + cx) * 2;
+                let Some(id_bytes) = mm0.get(pos..pos + 2) else {
+                    continue;
+                };
+                let gr_id = u16::from_le_bytes([id_bytes[0], id_bytes[1]]);
+                if gr_id == 0xFFFF {
+                    continue;
+                }
+                if let Some(gr_raw) = entry_decoded(map_gr, &gr_idx, gr_id as usize) {
+                    if let Some(gr) = unpack_mini(&gr_raw, *b"GR") {
+                        if gr.get(1).is_some_and(|b| b.len() >= 12_000) {
+                            empty_sub0_chunks.push((cx, cy, gr_id));
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    let is_rail_bch_only = matches!(matrix_id, 128 | 129 | 131) || (sub0_non_void == 0 && !empty_sub0_chunks.is_empty());
+    if is_rail_bch_only {
+        // Rail-mode zones store `(rail_id, front, side)` in ZO entities instead of grid `(x, y)` tiles.
+        warps.clear();
+        trainers.clear();
+        items.clear();
+        npcs.clear();
+    }
+
+    // Border & outdoor forest/cliff dilation pass BEFORE BCH rasterization so town walls,
+    // rose hedges, and wrought-iron fences around walkable ground already occupy Wall (`2`) slots.
+    if sub0_non_void > 0 {
+        let rings = if cur_is_indoor { 1 } else { 5 };
+        for _ in 0..rings {
+            let snap_grid = grid.clone();
+            for y in 0..gh {
+                for x in 0..gw {
+                    if snap_grid[y * gw + x] != 0 {
+                        continue;
+                    }
+                    let has_neighbor = (x > 0 && snap_grid[y * gw + x - 1] != 0)
+                        || (x + 1 < gw && snap_grid[y * gw + x + 1] != 0)
+                        || (y > 0 && snap_grid[(y - 1) * gw + x] != 0)
+                        || (y + 1 < gh && snap_grid[(y + 1) * gw + x] != 0);
+                    if has_neighbor {
+                        grid[y * gw + x] = 2;
+                    }
+                }
+            }
+        }
+    }
+
+    for (chunk_cx, chunk_cy, gr_id) in empty_sub0_chunks {
+        let Some(gr_raw) = entry_decoded(map_gr, &gr_idx, gr_id as usize) else {
+            continue;
+        };
+        let Some(gr) = unpack_mini(&gr_raw, *b"GR") else {
+            continue;
+        };
+        if let Some(bch) = gr.get(1) {
+            populate_rail_grid_from_bch(
+                bch,
+                chunk_cx,
+                chunk_cy,
+                base_tile_x,
+                base_tile_y,
+                &mut grid,
+                &mut height_grid,
+                gw,
+                gh,
+            );
         }
     }
 
@@ -3401,9 +3620,9 @@ pub fn sync_zone_map(title: &zakuro_fs::Title, active_zone: i32, player_tile: Op
         return;
     }
     let chunk_key = match player_tile {
-        Some((px, py)) if px.is_finite() && py.is_finite() && px >= 0.0 && py >= 0.0 => {
-            let cx = ((px as i32) / 40).clamp(0, 255);
-            let cy = ((py as i32) / 40).clamp(0, 255);
+        Some((px, py)) if px.is_finite() && py.is_finite() && px >= -20.0 && py >= -20.0 => {
+            let cx = ((px.max(0.0) as i32) / 40).clamp(0, 255);
+            let cy = ((py.max(0.0) as i32) / 40).clamp(0, 255);
             (cx << 8) | cy
         }
         _ => -1,

@@ -167,7 +167,7 @@ fn load_bm_model(bm_garc: &[u8], bm_idx: &GarcIndex, model_id: u32) -> Option<Ar
     Some(built)
 }
 
-fn should_skip_fx_mesh(mesh: &ExtractedMapBchMesh) -> bool {
+pub(crate) fn should_skip_fx_mesh(mesh: &ExtractedMapBchMesh) -> bool {
     if mesh.is_additive || mesh.is_subtractive {
         return true;
     }
@@ -396,7 +396,7 @@ struct PreparedMesh<'a> {
     is_foliage_canopy: bool,
 }
 
-fn detect_chunk_coord_offset(meshes: &[ExtractedMapBchMesh]) -> f32 {
+pub(crate) fn detect_chunk_coord_offset(meshes: &[ExtractedMapBchMesh]) -> f32 {
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut min_z = f32::INFINITY;
@@ -557,10 +557,11 @@ pub fn render_zone_map_orthographic(
         }
     };
 
-    let cx0 = ((snap.origin_x as usize) / 40).saturating_sub(1);
-    let cy0 = ((snap.origin_y as usize) / 40).saturating_sub(1);
-    let cx1 = (((snap.origin_x + snap.width) as usize) / 40 + 1).min(real_mw - 1);
-    let cy1 = (((snap.origin_y + snap.height) as usize) / 40 + 1).min(real_mh - 1);
+    let chunk_margin = if matches!(snap.map_matrix, 128..=131) { 2 } else { 1 };
+    let cx0 = ((snap.origin_x as usize) / 40).saturating_sub(chunk_margin);
+    let cy0 = ((snap.origin_y as usize) / 40).saturating_sub(chunk_margin);
+    let cx1 = (((snap.origin_x + snap.width) as usize) / 40 + chunk_margin).min(real_mw - 1);
+    let cy1 = (((snap.origin_y + snap.height) as usize) / 40 + chunk_margin).min(real_mh - 1);
 
     let gr_idx = GarcIndex::parse(map_gr).ok()?;
     let bm_parsed_idx = bm_garc.and_then(|g| GarcIndex::parse(g).ok());
@@ -1251,6 +1252,68 @@ mod tests {
                 img.px_h,
                 elapsed_ms,
                 non_void,
+                img.argb.len()
+            );
+        }
+    }
+
+    #[test]
+    fn renders_real_lumiose_city_rail_zones_orthographic() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let ad = title.romfs_file_slice("a/0/1/3");
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let bm = title.romfs_file_slice("a/0/2/4");
+
+        for (tag, zone_id, focus) in [
+            ("lumiose_south", 63u16, Some((100.0f32, 180.0f32))),
+            ("lumiose_north", 65u16, Some((100.0f32, 100.0f32))),
+            ("lumiose_avenues", 67u16, None),
+            ("lumiose_centrico", 69u16, Some((60.0f32, 60.0f32))),
+        ] {
+            let snap = extract_zone_map_from_garcs_full(zone_id, enc, mm, gr, bm, &[], focus)
+                .unwrap_or_else(|| panic!("extract {tag}"));
+            assert!(
+                snap.width >= 40 && snap.height >= 40,
+                "{tag} unexpectedly tiny: {}x{} (origin={}, {})",
+                snap.width,
+                snap.height,
+                snap.origin_x,
+                snap.origin_y
+            );
+            let t0 = std::time::Instant::now();
+            let img = render_zone_map_orthographic(&snap, enc, mm, gr, ad, bm)
+                .unwrap_or_else(|| panic!("render {tag}"));
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(img.argb.len(), (img.px_w * img.px_h) as usize);
+            if std::env::var_os("PZ_DUMP_ORTHO_MAPS").is_some() {
+                let out_path = std::path::PathBuf::from(format!("/tmp/pz_ortho_{tag}.png"));
+                write_argb_png(&out_path, img.px_w, img.px_h, &img.argb);
+            }
+            let non_void = img.argb.iter().filter(|&&p| p != 0xFF0B_1324).count();
+            let cov = non_void as f64 / img.argb.len().max(1) as f64;
+            eprintln!(
+                "Rendered {tag}: origin=({}, {}) {}x{} tiles -> {}x{} px in {:.1} ms (non_void={}/{} = {:.1}%)",
+                img.origin_x,
+                img.origin_y,
+                img.tile_w,
+                img.tile_h,
+                img.px_w,
+                img.px_h,
+                elapsed_ms,
+                non_void,
+                img.argb.len(),
+                cov * 100.0
+            );
+            assert!(
+                cov >= 0.20,
+                "{tag} too blank: coverage {:.1}% ({non_void}/{})",
+                cov * 100.0,
                 img.argb.len()
             );
         }
