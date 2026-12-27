@@ -3549,8 +3549,16 @@ pub(crate) fn extract_scene3d_target<M: GpuMemory>(
     if registers[REG_COLOR_BUFFER_WRITE] == 0 {
         return None;
     }
+    // Reject alpha-only passes (e.g. Depth-of-Field blur mask written into `C_main.a`) so
+    // pending 3D injections flush BEFORE DOF mask/composite passes mutate `C_main`.
+    if ((registers[REG_DEPTH_COLOR_MASK] >> 8) & 0x7) == 0 {
+        return None;
+    }
     let depth = DepthStencil::read(registers, memory)?;
-    depth.test?;
+    let test = depth.test?;
+    if matches!(test, Compare::Always | Compare::Never) {
+        return None;
+    }
     let color_addr = memory.translate(loc_register(registers, REG_COLOR_BUFFER_ADDRESS));
     Some(crate::scene3d::CapturedTarget {
         registers_target_addr: color_addr,
@@ -3610,7 +3618,16 @@ fn project_and_draw_placed<M: GpuMemory>(
         _ => 4u32,
     };
 
-    let mut mask_reg = (t.depth_color_mask_reg & !(0x7 << 4)) | 1 | (5 << 4) | (0xF << 8);
+    let scene_rgba = (t.depth_color_mask_reg >> 8) & 0xF;
+    let write_rgba = if scene_rgba == 0 {
+        0xF
+    } else {
+        0x7 | (scene_rgba & 0x8)
+    };
+    let mut mask_reg = (t.depth_color_mask_reg & !((0x7 << 4) | (0xF << 8)))
+        | 1
+        | (5 << 4)
+        | (write_rgba << 8);
     if depth_write {
         mask_reg |= 1 << 12;
     } else {

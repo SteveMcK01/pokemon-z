@@ -254,11 +254,26 @@ impl Scene3DState {
     }
 
     pub(crate) fn pending_matches_target(&self, addr: u32) -> bool {
-        !self.instances.is_empty()
-            && self
-                .pending_camera
-                .as_ref()
-                .is_some_and(|p| p.target.registers_target_addr.abs_diff(addr) <= 0x1000)
+        if self.instances.is_empty() {
+            return false;
+        }
+        let Some(p) = self.pending_camera.as_ref() else {
+            return false;
+        };
+        let ((c_start, c_len), _) = target_color_and_depth_ranges(&p.target);
+        addr_in_buffer_range(addr, c_start, c_len)
+    }
+
+    pub(crate) fn pending_matches_texture_addr(&self, addr: u32) -> bool {
+        if self.instances.is_empty() {
+            return false;
+        }
+        let Some(p) = self.pending_camera.as_ref() else {
+            return false;
+        };
+        let ((c_start, c_len), depth_range) = target_color_and_depth_ranges(&p.target);
+        addr_in_buffer_range(addr, c_start, c_len)
+            || depth_range.is_some_and(|(d_start, d_len)| addr_in_buffer_range(addr, d_start, d_len))
     }
 
     pub(crate) fn record_injected(&mut self, drawn: u32) {
@@ -364,7 +379,7 @@ impl Scene3DState {
         let frozen_slots = &self.frozen_slots;
         let rank_key = |c: &CapturedCamera| {
             let not_frozen = !slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view);
-            let in_frame = c.mode == 1 && c.score <= 0.30;
+            let in_frame = c.mode == 1 && c.score <= 0.50;
             let adjacent_block = c.mode == 1 && is_adjacent_proj_view(c.proj_slot, c.view_slot);
             (
                 std::cmp::Reverse(c.mode),
@@ -553,7 +568,7 @@ impl Scene3DState {
         let locked_m1 = self.captured.is_some_and(|c| {
             c.mode == 1
                 && c.fresh
-                && c.score <= 0.30
+                && c.score <= 0.50
                 && is_adjacent_proj_view(c.proj_slot, c.view_slot)
                 && !self.is_slot_frozen(c.proj_slot, c.view_slot, &c.view)
                 && c.hits >= 6
@@ -599,7 +614,7 @@ impl Scene3DState {
                         self.record_capture(cap);
                         if cap.fresh
                             && !self.is_slot_frozen(ps, vs, &cap.view)
-                            && cap.score <= 0.30
+                            && cap.score <= 0.50
                             && (is_adjacent_proj_view(ps, vs) || self.draws_scanned > 32)
                         {
                             self.clear_moved_frozen_slots(
@@ -686,18 +701,42 @@ pub fn classify_projection(m: &[[f32; 4]]) -> Option<bool> {
     if !finite {
         return None;
     }
-    let std_diag = (0.08..=32.0).contains(&r0[0].abs())
-        && (0.08..=32.0).contains(&r1[1].abs())
+    let std_diag = (0.05..=256.0).contains(&r0[0].abs())
+        && (0.05..=256.0).contains(&r1[1].abs())
         && r0[1].abs() < 0.05
         && r1[0].abs() < 0.05;
     if std_diag {
         return Some(false);
     }
-    let rot_anti = (0.08..=32.0).contains(&r0[1].abs())
-        && (0.08..=32.0).contains(&r1[0].abs())
+    let rot_anti = (0.05..=256.0).contains(&r0[1].abs())
+        && (0.05..=256.0).contains(&r1[0].abs())
         && r0[0].abs() < 0.05
         && r1[1].abs() < 0.05;
     rot_anti.then_some(true)
+}
+
+fn target_color_and_depth_ranges(t: &CapturedTarget) -> ((u32, u32), Option<(u32, u32)>) {
+    let color_bpp = match (t.color_format_reg >> 16) & 7 {
+        0 => 4u32,
+        1 => 3u32,
+        _ => 2u32,
+    };
+    let pixels = t.width.saturating_mul(t.height);
+    let color_len = pixels.saturating_mul(color_bpp).max(0x1000);
+    let depth_bpp = match t.depth_format_reg & 3 {
+        0 => 2u32,
+        2 => 3u32,
+        _ => 4u32,
+    };
+    let depth_len = pixels.saturating_mul(depth_bpp).max(0x1000);
+    let depth = (t.registers_depth_addr != 0).then_some((t.registers_depth_addr, depth_len));
+    ((t.registers_target_addr, color_len), depth)
+}
+
+#[inline]
+fn addr_in_buffer_range(addr: u32, start: u32, len: u32) -> bool {
+    let end = start.saturating_add(len);
+    (addr >= start && addr < end) || start.abs_diff(addr) <= 0x1000
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -825,9 +864,9 @@ fn eval_slot_pair(
             continue;
         }
         let depth_ok = if sign_z < 0.0 {
-            eye[2] <= -2.0 && eye[2] >= -12_000.0
+            eye[2] <= -2.0 && eye[2] >= -100_000.0
         } else {
-            eye[2] >= 2.0 && eye[2] <= 12_000.0
+            eye[2] >= 2.0 && eye[2] <= 100_000.0
         };
         if !depth_ok {
             continue;
@@ -840,7 +879,7 @@ fn eval_slot_pair(
         let ndc_x = clip[0] / w;
         let ndc_y = clip[1] / w;
         let ndc_z = clip[2] / w;
-        if ndc_x.abs() > 0.85 || ndc_y.abs() > 0.85 || ndc_z < -1.05 || ndc_z > 0.05 {
+        if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
             continue;
         }
         target.rotated_90 = rot90;
@@ -891,13 +930,13 @@ fn eval_combined_vp(
         ];
         let clip = mul_mat4_vec4(&m, rel);
         let w = clip[3];
-        if !w.is_finite() || !(2.0..=12_000.0).contains(&w) {
+        if !w.is_finite() || !(2.0..=100_000.0).contains(&w) {
             continue;
         }
         let ndc_x = clip[0] / w;
         let ndc_y = clip[1] / w;
         let ndc_z = clip[2] / w;
-        if ndc_x.abs() > 0.85 || ndc_y.abs() > 0.85 || ndc_z < -1.05 || ndc_z > 0.05 {
+        if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
             continue;
         }
         let score = 0.6 + ndc_x * ndc_x + ndc_y * ndc_y;
@@ -1959,5 +1998,147 @@ mod tests {
         assert_eq!(cap_adj.view_slot, 90);
         st_f.end_list(1);
         assert_eq!(st_f.last_slots, Some((86, 90, 1)));
+    }
+
+    #[test]
+    fn matches_depth_buffer_and_color_subrow_strips_for_dof_postproc() {
+        let mut st = Scene3DState::default();
+        let inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 10.0,
+                max_radius: 5.0,
+            }),
+            world_pos: [100.0, 0.0, 100.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 5.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: [100.0, 0.0, 100.0],
+                enabled: true,
+            },
+            vec![inst],
+        );
+        st.pending_camera = Some(CapturedCamera {
+            proj: [[0.0; 4]; 4],
+            view: [[0.0; 4]; 4],
+            world_offset: [0.0; 3],
+            target: CapturedTarget {
+                registers_target_addr: 0x0010_0000,
+                registers_depth_addr: 0x0020_0000,
+                color_format_reg: 0, // Rgba8 -> 240*400*4 = 384,000 bytes (0x5DC00)
+                depth_format_reg: 3, // Depth24Stencil8 -> 384,000 bytes (0x5DC00)
+                depth_color_mask_reg: 0x0000_1F61,
+                depthmap_enable_reg: 1,
+                depth_range_reg: 0,
+                depth_near_reg: 0,
+                viewport_xy_reg: 0,
+                viewport_w_reg: 0,
+                viewport_h_reg: 0,
+                fb_dims_reg: 0,
+                width: 240,
+                height: 400,
+                viewport: (0.0, 0.0, 240.0, 400.0),
+                upside_down: true,
+                rotated_90: true,
+            },
+            score: 0.0,
+            hits: 1,
+            mode: 1,
+            fresh: true,
+            proj_slot: 0,
+            view_slot: 4,
+        });
+
+        // Color sub-row strip mid-framebuffer (e.g. half-buffer DOF blur read) matches both helpers
+        assert!(st.pending_matches_target(0x0013_C000));
+        assert!(st.pending_matches_texture_addr(0x0013_C000));
+        // Depth buffer and depth sub-row strip match texture helper so DOF depth reads flush scene3d
+        assert!(!st.pending_matches_target(0x0020_0000));
+        assert!(st.pending_matches_texture_addr(0x0020_0000));
+        assert!(st.pending_matches_texture_addr(0x0023_C000));
+        // Unrelated buffer does not match
+        assert!(!st.pending_matches_texture_addr(0x0030_0000));
+    }
+
+    #[test]
+    fn captures_route4_birdseye_and_telephoto_cameras() {
+        // Route 4 hedge-maze bird's-eye camera (`AD[3] sub[6]` 0x08C0: pitch=-81.64 deg, dist=272.5)
+        let pitch = (-81.64f32).to_radians();
+        let (sp, cp) = pitch.sin_cos();
+        let player = [8300.0f32, 0.0, 9600.0];
+        let mut u = vec![[0.0f32; 4]; 40];
+        u[20] = [0.0, 3.73, 0.0, 0.0];
+        u[21] = [-2.24, 0.0, 0.0, 0.0];
+        u[22] = [0.0, 0.0, 1.016, 32.0];
+        u[23] = [0.0, 0.0, -1.0, 0.0];
+        // Right-handed View looking almost straight down onto `player` at eye_z = -272.5
+        let r0 = [1.0f32, 0.0, 0.0];
+        let r1 = [0.0f32, cp, -sp];
+        let r2 = [0.0f32, sp, cp];
+        u[10] = [r0[0], r0[1], r0[2], -dot3(r0, player)];
+        u[11] = [r1[0], r1[1], r1[2], -dot3(r1, player)];
+        u[12] = [r2[0], r2[1], r2[2], -dot3(r2, player) - 272.5];
+
+        let mut st = Scene3DState::default();
+        let dummy_inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 16.0,
+                max_radius: 8.0,
+            }),
+            world_pos: player,
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: player,
+                enabled: true,
+            },
+            vec![dummy_inst],
+        );
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        st.observe_draw(&u, u128::MAX, target);
+        let cap = st.captured.expect("bird's-eye Route 4 camera must capture cleanly");
+        assert_eq!(cap.mode, 1);
+
+        // Ultra-telephoto projection (focal > 32.0) also classifies cleanly
+        u[20] = [0.0, 60.0, 0.0, 0.0];
+        u[21] = [-36.0, 0.0, 0.0, 0.0];
+        st.begin_list();
+        st.observe_draw(&u, u128::MAX, target);
+        assert!(st.captured.is_some());
     }
 }

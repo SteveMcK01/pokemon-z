@@ -486,11 +486,13 @@ impl Gpu {
             && copy_width.max(copy_height) >= 360;
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
         #[cfg(feature = "vulkan")]
-        if self.scene3d.pending_matches_target(input_base) {
+        if self.scene3d.pending_matches_texture_addr(input_base) {
             let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
             self.scene3d.record_injected(injected);
         }
-        self.scene3d.on_buffer_presented(input_base, is_top_screen);
+        if is_top_screen || (!output_tiled && downscale == 0) {
+            self.scene3d.on_buffer_presented(input_base, is_top_screen);
+        }
         if is_top_screen {
             self.vertex_shader.float_uniforms_written = 0;
         }
@@ -638,11 +640,10 @@ impl Gpu {
         let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
         #[cfg(feature = "vulkan")]
-        if self.scene3d.pending_matches_target(input) {
+        if self.scene3d.pending_matches_texture_addr(input) {
             let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
             self.scene3d.record_injected(injected);
         }
-        self.scene3d.on_buffer_presented(input, false);
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
 
@@ -1257,7 +1258,7 @@ impl Gpu {
         if !self.scouting && !self.scene3d.instances.is_empty() {
             if self.scene3d.pending_camera.is_some()
                 && raster::any_bound_texture_matches(&self.internal, memory, |addr| {
-                    self.scene3d.pending_matches_target(addr)
+                    self.scene3d.pending_matches_texture_addr(addr)
                 })
             {
                 let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
@@ -2962,5 +2963,117 @@ mod tests {
         gpu.vertex_shader.float_uniforms_written = 0b111u128 << 90;
         gpu.set_scene3d(scene3d::Scene3DCameraHint::default(), Vec::new());
         assert_eq!(gpu.vertex_shader.float_uniforms_written, 0);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn dof_depth_read_and_alpha_mask_passes_flush_pending_scene3d() {
+        let Ok(hardware) = raster::hardware::Hardware::new() else { return };
+        let mut gpu = Gpu::new();
+        gpu.resources.hardware = Some(hardware);
+        let mut memory = FlatMemory(vec![0u8; 0x60_0000]);
+        let mut renderer = SoftwareRenderer::default();
+
+        let make_inst = || scene3d::Scene3DInstance {
+            model: std::sync::Arc::new(scene3d::Scene3DModel {
+                submeshes: vec![scene3d::Scene3DSubMesh {
+                    positions: vec![[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 2.0, 1.0]],
+                    normals: Vec::new(),
+                    uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                    colors: Vec::new(),
+                    indices: vec![0, 1, 2],
+                    texture: None,
+                    alpha_blend: false,
+                    wrap_s: 0,
+                    wrap_t: 0,
+                    alpha_mask_texture: None,
+                    alpha_mask_uvs: Vec::new(),
+                    alpha_mask_wrap_s: 0,
+                    alpha_mask_wrap_t: 0,
+                }],
+                min_y: 0.0,
+                height: 2.0,
+                max_radius: 1.5,
+            }),
+            world_pos: [0.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 2.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        let mut uniforms = [[0.0f32; 4]; 40];
+        uniforms[0] = [0.0, 2.4, 0.0, 0.0];
+        uniforms[1] = [-1.44, 0.0, 0.0, 0.0];
+        uniforms[2] = [0.0, 0.0, 1.005, 2.0];
+        uniforms[3] = [0.0, 0.0, -1.0, 0.0];
+        uniforms[4] = [1.0, 0.0, 0.0, 0.0];
+        uniforms[5] = [0.0, 1.0, 0.0, 0.0];
+        uniforms[6] = [0.0, 0.0, 1.0, -10.0];
+        let target_main = scene3d::CapturedTarget {
+            registers_target_addr: 0x0010_0000,
+            registers_depth_addr: 0x0020_0000,
+            color_format_reg: 0,
+            depth_format_reg: 3,
+            depth_color_mask_reg: (0xF << 8) | 1 | (5 << 4) | (1 << 12),
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0xBF80_0000,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0x4370_0000,
+            viewport_h_reg: 0x43C8_0000,
+            fb_dims_reg: 240 | (399 << 12),
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+
+        // 1. Sampling D_main via TEX0 flushes pending_camera BEFORE DOF reads depth
+        gpu.set_scene3d(
+            scene3d::Scene3DCameraHint {
+                player_world_pos: [0.0, 0.0, 0.0],
+                enabled: true,
+            },
+            vec![make_inst()],
+        );
+        gpu.scene3d.begin_list();
+        gpu.scene3d.observe_draw(&uniforms, u128::MAX, target_main);
+        assert!(gpu.scene3d.pending_matches_texture_addr(0x0020_0000));
+        gpu.internal[REG_COLOR_BUFFER_WRITE] = 1;
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x0030_0000 >> 3;
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
+        gpu.internal[REG_TEXTURE_CONFIG] = 0x1;
+        gpu.internal[REG_TEXTURE0_ADDRESS] = 0x0020_0000 >> 3;
+        gpu.draw(&mut memory, &mut renderer, false);
+        assert!(!gpu.scene3d.pending_matches_target(0x0010_0000));
+        assert!(gpu.scene3d.was_target_injected(0x0010_0000));
+
+        // 2. Alpha-only DOF mask pass onto C_main flushes pending_camera BEFORE mutating C_main.a
+        let mut gpu2 = Gpu::new();
+        let Ok(hw2) = raster::hardware::Hardware::new() else { return };
+        gpu2.resources.hardware = Some(hw2);
+        gpu2.set_scene3d(
+            scene3d::Scene3DCameraHint {
+                player_world_pos: [0.0, 0.0, 0.0],
+                enabled: true,
+            },
+            vec![make_inst()],
+        );
+        gpu2.scene3d.begin_list();
+        gpu2.scene3d.observe_draw(&uniforms, u128::MAX, target_main);
+        gpu2.internal[REG_COLOR_BUFFER_WRITE] = 1;
+        gpu2.internal[REG_COLOR_BUFFER_ADDRESS] = 0x0010_0000 >> 3;
+        gpu2.internal[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
+        gpu2.internal[REG_VIEWPORT_WIDTH] = 0x4370_0000;
+        gpu2.internal[REG_VIEWPORT_HEIGHT] = 0x43C8_0000;
+        gpu2.internal[REG_DEPTH_COLOR_MASK] = (0x8 << 8) | 1 | (6 << 4); // Alpha-only write + Greater depth test
+        gpu2.internal[REG_TEXTURE_CONFIG] = 0;
+        gpu2.draw(&mut memory, &mut renderer, false);
+        assert!(!gpu2.scene3d.pending_matches_target(0x0010_0000));
+        assert!(gpu2.scene3d.was_target_injected(0x0010_0000));
     }
 }

@@ -1877,11 +1877,20 @@ fn read_player_move_model_rot<R: RamRead>(
     hook_field_map: u32,
     cached_mm: &mut Option<u32>,
 ) -> Option<u16> {
+    read_player_move_model_state(ram, delta, hook_field_map, cached_mm).map(|(_, rot)| rot)
+}
+
+fn read_player_move_model_state<R: RamRead>(
+    ram: &mut R,
+    delta: i32,
+    hook_field_map: u32,
+    cached_mm: &mut Option<u32>,
+) -> Option<(Option<[f32; 3]>, u16)> {
     let field_map = resolve_live_field_map(ram, delta, hook_field_map)?;
     let is_valid_dir = |v: [f32; 3]| -> bool {
         v[0].is_finite() && v[2].is_finite() && (v[0] * v[0] + v[2] * v[2]) >= 1e-4
     };
-    let try_read_player_mm = |ram: &mut R, mm: u32| -> Option<u16> {
+    let try_read_player_mm = |ram: &mut R, mm: u32| -> Option<(Option<[f32; 3]>, u16)> {
         if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
             return None;
         }
@@ -1899,11 +1908,35 @@ fn read_player_move_model_rot<R: RamRead>(
                     .filter(|&v| is_valid_dir(v))
             })?;
         let rad = dir_vec[0].atan2(dir_vec[2]).rem_euclid(std::f32::consts::TAU);
-        Some((rad * 65536.0 / std::f32::consts::TAU).round() as u16)
+        let rot = (rad * 65536.0 / std::f32::consts::TAU).round() as u16;
+        let pos_mode = ram.read_u16_checked(mm.wrapping_add(0xE8)).unwrap_or(0xFFFF);
+        let pos_e8 = if pos_mode == 0 {
+            ram.read_vec3_checked(mm.wrapping_add(0xEC))
+                .filter(|&p| is_valid_world_pos(p))
+        } else {
+            None
+        };
+        let pos_114 = ram
+            .read_vec3_checked(mm.wrapping_add(0x114))
+            .filter(|&p| is_valid_world_pos(p));
+        let pos = match (pos_e8, pos_114) {
+            (Some(pe), Some(p1)) => {
+                let xz = ((pe[0] - p1[0]).powi(2) + (pe[2] - p1[2]).powi(2)).sqrt();
+                if xz <= 36.0 && pe[1].abs() < 0.01 && p1[1].abs() >= 0.5 {
+                    Some([pe[0], p1[1], pe[2]])
+                } else {
+                    Some(pe)
+                }
+            }
+            (Some(pe), None) => Some(pe),
+            (None, Some(p1)) => Some(p1),
+            (None, None) => None,
+        };
+        Some((pos, rot))
     };
     if let Some(mm) = *cached_mm {
-        if let Some(rot) = try_read_player_mm(ram, mm) {
-            return Some(rot);
+        if let Some(state) = try_read_player_mm(ram, mm) {
+            return Some(state);
         }
         *cached_mm = None;
     }
@@ -1914,9 +1947,9 @@ fn read_player_move_model_rot<R: RamRead>(
     let count = (mm_cnt as u32).min(128);
     for idx in 0..count {
         let mm = mm_arr.wrapping_add(idx * 0xAA8);
-        if let Some(rot) = try_read_player_mm(ram, mm) {
+        if let Some(state) = try_read_player_mm(ram, mm) {
             *cached_mm = Some(mm);
-            return Some(rot);
+            return Some(state);
         }
     }
     None
@@ -2234,6 +2267,30 @@ fn read_buf_vec3(buf: &[u8], off: usize) -> [f32; 3] {
     ]
 }
 
+fn ground_adjusted_y_bias(
+    raw_y: f32,
+    sref_y: f32,
+    map_ground_y: Option<f32>,
+    is_camera: bool,
+) -> (f32, f32) {
+    if !is_camera {
+        if let Some(gy) = map_ground_y {
+            let gy_err = (raw_y - gy).abs();
+            if gy_err <= 4.0 {
+                // Candidate already stands on the map's true 3D ground (e.g. elevated doorways/stairs)
+                return (gy_err, 0.0);
+            }
+        }
+    }
+    let y_err = (raw_y - sref_y).abs();
+    let y_bias = if raw_y > sref_y + 3.0 {
+        (raw_y - sref_y).clamp(0.0, 28.0)
+    } else {
+        0.0
+    };
+    (y_err, y_bias)
+}
+
 /// Scans an in-memory object buffer for XY's live `DrawnCamera` structure (matching vanilla `5/3`
 /// or the Fold/phone patched `expected_aspect`, `fov` in `15..=60`, `distance` at `+0x30` matching
 /// `|pos - target|`) and returns the live target `vec3` VA.
@@ -2427,12 +2484,12 @@ impl FieldPosTracker {
                                 && (p[2] - sref[2]).abs() <= 20.0
                             {
                                 let xz = ((p[0] - sref[0]).powi(2) + (p[2] - sref[2]).powi(2)).sqrt();
-                                let y_err = (p[1] - sref[1]).abs();
-                                let y_bias = if p[1] > sref[1] + 3.0 {
-                                    (p[1] - sref[1]).clamp(0.0, 28.0)
-                                } else {
-                                    0.0
-                                };
+                                let map_gy = crate::pokexy_map::with_live_zone_map(|m| {
+                                    m.ground_y_at_world(p[0], p[2])
+                                })
+                                .flatten();
+                                let (y_err, y_bias) =
+                                    ground_adjusted_y_bias(p[1], sref[1], map_gy, false);
                                 let d = xz + y_err * 4.0;
                                 if !self.candidates.iter().any(|c| c.addr == va) {
                                     self.candidates.push(PosCandidate {
@@ -2662,6 +2719,19 @@ impl FieldPosTracker {
                     }
                 }
                 if !drifted_from_cam {
+                    if !self.locked_is_camera && self.locked_y_bias > 0.0 {
+                        if let Some(gy) = crate::pokexy_map::with_live_zone_map(|m| {
+                            m.ground_y_at_world(p[0], p[2])
+                        })
+                        .flatten()
+                        {
+                            if (p[1] - gy).abs() <= 3.5
+                                && ((p[1] - self.locked_y_bias) - gy).abs() > 3.5
+                            {
+                                self.locked_y_bias = 0.0;
+                            }
+                        }
+                    }
                     p[1] -= self.locked_y_bias;
                     let src = if self.locked_is_camera { "Cam" } else { "Field" };
                     let rot = self.update_rot(p, sit_pose.rot);
@@ -3061,6 +3131,76 @@ impl LiveZoneTracker {
         clear_live_zone();
     }
 
+    fn sync_overworld_pose(
+        &mut self,
+        mem: &mut zakuro_core::memory::Memory,
+        delta: i32,
+        in_battle_now: bool,
+        pose: &mut SituationPose,
+        expected_aspect: f32,
+    ) -> &'static str {
+        let mut pos_src = "Sit6";
+        if !in_battle_now {
+            if let Some((xyz, rot, src)) =
+                self.field_pos
+                    .poll_live_pos(mem, delta, *pose, self.frame_counter, expected_aspect)
+            {
+                pose.world_x = xyz[0];
+                pose.world_y = xyz[1];
+                pose.world_z = xyz[2];
+                pose.tile_x = (xyz[0] - 9.0) / 18.0;
+                pose.tile_y = (xyz[2] - 9.0) / 18.0;
+                pose.rot = rot;
+                pos_src = src;
+            }
+            let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
+            if let Some((mm_pos_opt, mm_rot)) =
+                read_player_move_model_state(mem, delta, hook_fm, &mut self.player_mm_addr)
+            {
+                pose.rot = mm_rot;
+                self.field_pos.last_rot = mm_rot;
+                LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
+                if let Some(mm_pos) = mm_pos_opt {
+                    let xz_dist = ((mm_pos[0] - pose.world_x).powi(2)
+                        + (mm_pos[2] - pose.world_z).powi(2))
+                    .sqrt();
+                    if xz_dist <= 220.0 {
+                        pose.world_x = mm_pos[0];
+                        pose.world_y = mm_pos[1];
+                        pose.world_z = mm_pos[2];
+                        pose.tile_x = (mm_pos[0] - 9.0) / 18.0;
+                        pose.tile_y = (mm_pos[2] - 9.0) / 18.0;
+                        pos_src = "Field";
+                        self.field_pos.last_src = "Field";
+                    }
+                }
+            } else {
+                LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
+            }
+            if self.frame_counter.is_multiple_of(2) {
+                let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
+                let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
+                if guard.0 != pose.zone_id as i32 || (guard.1.is_empty() && !npcs.is_empty()) {
+                    log::info!(
+                        "LiveNPCs: zone={} hook_fm=0x{:08X} active={}",
+                        pose.zone_id,
+                        hook_fm,
+                        npcs.len()
+                    );
+                }
+                *guard = (pose.zone_id as i32, npcs);
+            }
+            if self.frame_counter.is_multiple_of(4) {
+                if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
+                    *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = Some(flags);
+                }
+            }
+        } else {
+            *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+        }
+        pos_src
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
@@ -3140,51 +3280,13 @@ impl LiveZoneTracker {
                 log::info!("Radar: locked live Situation6 at 0x{addr:08X} (zone {})", pose.zone_id);
                 self.situation_base = Some(addr);
             }
-            let mut pos_src = "Sit6";
-            if !in_battle_now {
-                if let Some((xyz, rot, src)) =
-                    self.field_pos
-                        .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
-                {
-                    pose.world_x = xyz[0];
-                    pose.world_y = xyz[1];
-                    pose.world_z = xyz[2];
-                    pose.tile_x = (xyz[0] - 9.0) / 18.0;
-                    pose.tile_y = (xyz[2] - 9.0) / 18.0;
-                    pose.rot = rot;
-                    pos_src = src;
-                }
-                let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
-                if let Some(mm_rot) =
-                    read_player_move_model_rot(mem, delta, hook_fm, &mut self.player_mm_addr)
-                {
-                    pose.rot = mm_rot;
-                    self.field_pos.last_rot = mm_rot;
-                    LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
-                } else {
-                    LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
-                }
-                if self.frame_counter.is_multiple_of(2) {
-                    let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
-                    let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
-                    if guard.0 != pose.zone_id as i32 || (guard.1.is_empty() && !npcs.is_empty()) {
-                        log::info!(
-                            "LiveNPCs: zone={} hook_fm=0x{:08X} active={}",
-                            pose.zone_id,
-                            hook_fm,
-                            npcs.len()
-                        );
-                    }
-                    *guard = (pose.zone_id as i32, npcs);
-                }
-                if self.frame_counter.is_multiple_of(4) {
-                    if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
-                        *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = Some(flags);
-                    }
-                }
-            } else {
-                *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
-            }
+            let pos_src = self.sync_overworld_pose(
+                mem,
+                delta,
+                in_battle_now,
+                &mut pose,
+                expected_aspect,
+            );
             LIVE_POS_SRC.store(encode_pos_src(pos_src), Ordering::Release);
             self.last_pose = Some(pose);
             *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
@@ -3193,54 +3295,13 @@ impl LiveZoneTracker {
             }
         } else if let Some(base) = self.situation_base {
             if let Some(mut pose) = check_situation_addr(mem, base) {
-                let mut pos_src = "Sit6";
-                if !in_battle_now {
-                    if let Some((xyz, rot, src)) =
-                        self.field_pos
-                            .poll_live_pos(mem, delta, pose, self.frame_counter, expected_aspect)
-                    {
-                        pose.world_x = xyz[0];
-                        pose.world_y = xyz[1];
-                        pose.world_z = xyz[2];
-                        pose.tile_x = (xyz[0] - 9.0) / 18.0;
-                        pose.tile_y = (xyz[2] - 9.0) / 18.0;
-                        pose.rot = rot;
-                        pos_src = src;
-                    }
-                    let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
-                    if let Some(mm_rot) =
-                        read_player_move_model_rot(mem, delta, hook_fm, &mut self.player_mm_addr)
-                    {
-                        pose.rot = mm_rot;
-                        self.field_pos.last_rot = mm_rot;
-                        LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
-                    } else {
-                        LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
-                    }
-                    if self.frame_counter.is_multiple_of(2) {
-                        let npcs = read_live_field_npcs(mem, delta, hook_fm, Some(pose.zone_id));
-                        let mut guard = LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner());
-                        if guard.0 != pose.zone_id as i32
-                            || (guard.1.is_empty() && !npcs.is_empty())
-                        {
-                            log::info!(
-                                "LiveNPCs: zone={} hook_fm=0x{:08X} active={}",
-                                pose.zone_id,
-                                hook_fm,
-                                npcs.len()
-                            );
-                        }
-                        *guard = (pose.zone_id as i32, npcs);
-                    }
-                    if self.frame_counter.is_multiple_of(4) {
-                        if let Some(flags) = read_live_event_flags(mem, delta, hook_fm) {
-                            *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) =
-                                Some(flags);
-                        }
-                    }
-                } else {
-                    *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
-                }
+                let pos_src = self.sync_overworld_pose(
+                    mem,
+                    delta,
+                    in_battle_now,
+                    &mut pose,
+                    expected_aspect,
+                );
                 LIVE_POS_SRC.store(encode_pos_src(pos_src), Ordering::Release);
                 self.last_pose = Some(pose);
                 *LIVE_POSE.write().unwrap_or_else(|e| e.into_inner()) = Some(pose);
@@ -5804,5 +5865,42 @@ mod tests {
             Some(32768)
         );
         assert_eq!(cached, Some(s2));
+
+        // Direct player feet position from +0xEC (pos_mode==0), +0x114 Y override, and +0x114 fallback
+        write_u16_local(&mut ram, s2 + 0xE8, 0);
+        ram.write_vec3(s2 + 0xEC, [1719.0, 44.0, 2889.0]);
+        ram.write_vec3(s2 + 0x114, [1719.0, 44.0, 2889.0]);
+        assert_eq!(
+            read_player_move_model_state(&mut ram, 0, 0x1480_0000, &mut cached),
+            Some((Some([1719.0, 44.0, 2889.0]), 32768))
+        );
+
+        // If +0xEC has zero Y while +0x114 carries true step/stair elevation, keep +0x114.y
+        ram.write_vec3(s2 + 0xEC, [1719.0, 0.0, 2889.0]);
+        assert_eq!(
+            read_player_move_model_state(&mut ram, 0, 0x1480_0000, &mut cached),
+            Some((Some([1719.0, 44.0, 2889.0]), 32768))
+        );
+
+        // If pos_mode != 0, fall back to +0x114 directly
+        write_u16_local(&mut ram, s2 + 0xE8, 1);
+        assert_eq!(
+            read_player_move_model_state(&mut ram, 0, 0x1480_0000, &mut cached),
+            Some((Some([1719.0, 44.0, 2889.0]), 32768))
+        );
+    }
+
+    #[test]
+    fn ground_adjusted_y_bias_ignores_stair_offset_and_keeps_head_debias() {
+        // Exiting Santalune Gym: player stands on y=44 stairs while Situation6 reports flat street y=36.
+        // Map terrain ground height at stairs is ~44 -> zero bogus y_bias!
+        let (y_err, y_bias) = ground_adjusted_y_bias(44.0, 36.0, Some(44.0), false);
+        assert!(y_err < 0.01);
+        assert_eq!(y_bias, 0.0);
+
+        // Elevated head/look-at actor at y=28 while map ground is y=10 -> retains y_bias=18.
+        let (y_err2, y_bias2) = ground_adjusted_y_bias(28.0, 10.0, Some(10.0), false);
+        assert!((y_err2 - 18.0).abs() < 0.01);
+        assert!((y_bias2 - 18.0).abs() < 0.01);
     }
 }
