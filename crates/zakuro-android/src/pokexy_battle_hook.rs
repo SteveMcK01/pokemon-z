@@ -249,6 +249,76 @@ const YESNO_REPLACED_WORD: u32 = 0xE1B0_6000; // movs r6, r0
 const POKELIST_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
 const WAZASEL_REPLACED_WORD: u32 = 0xE590_0190; // ldr r0, [r0, #0x190]
 
+// ── DllShinkaDemo.cro (Evolution Move-Learn Yes/No & 5-Move Forget) ──────────
+const SHINKA_CAVE_YESNO_OFF: usize = 0x000;
+const SHINKA_CAVE_YESNO_SIZE: usize = 0x080;
+const SHINKA_CAVE_WAZA_OFF: usize = SHINKA_CAVE_YESNO_OFF + SHINKA_CAVE_YESNO_SIZE;
+const SHINKA_CAVE_WAZA_SIZE: usize = 0x080;
+const SHINKA_MAILBOX_OFF: usize = SHINKA_CAVE_WAZA_OFF + SHINKA_CAVE_WAZA_SIZE;
+const SHINKA_MAILBOX_SIZE: usize = 0x040;
+const SHINKA_TOTAL_CAVE_BYTES: usize = SHINKA_MAILBOX_OFF + SHINKA_MAILBOX_SIZE; // 0x140
+
+const SHINKA_MB_YN_HB: u32 = 0x00;
+const SHINKA_MB_YN_LR: u32 = 0x04;
+const SHINKA_MB_NEW_MOVE: u32 = 0x08;
+const SHINKA_MB_YN_CMD: u32 = 0x0C;
+const SHINKA_MB_WAZA_HB: u32 = 0x10;
+const SHINKA_MB_SHINKA_PTR: u32 = 0x14;
+const SHINKA_MB_BTLPOKE_PTR: u32 = 0x18;
+const SHINKA_MB_WAZA_CMD: u32 = 0x1C;
+const SHINKA_MB_ACK_SEQ: u32 = 0x20;
+
+const SHINKA_YESNO_REPLACED_WORD: u32 = 0xE1A0_5001; // mov r5, r1
+const SHINKA_WAZA_REPLACED_WORD: u32 = 0xE350_0000; // cmp r0, #0
+
+const SHINKA_POLL_YESNO_SIG: [(u32, u32); 9] = [
+    (0xE92D_40F8, 0xFFFF_FFFF), // push {r3, r4, r5, r6, r7, lr}
+    (0xE1A0_4000, 0xFFFF_FFFF), // mov r4, r0
+    (SHINKA_YESNO_REPLACED_WORD, 0xFFFF_FFFF), // mov r5, r1 <-- hook (+0x08)
+    (0xE591_0008, 0xFFFF_FFFF), // ldr r0, [r1, #0x8]
+    (0xE590_6004, 0xFFFF_FFFF), // ldr r6, [r0, #0x4]
+    (0xE596_0014, 0xFFFF_FFFF), // ldr r0, [r6, #0x14]
+    (0xEB00_0000, 0xFF00_0000), // bl ...
+    (0xE350_0005, 0xFFFF_FFFF), // cmp r0, #5
+    (0x379F_F100, 0xFFFF_FFFF), // ldrlo pc, [pc, r0, lsl #2]
+];
+
+const SHINKA_LEARN_YESNO_CALL_SIG: [(u32, u32); 8] = [
+    (0xE1A0_0005, 0xFFFF_FFFF), // mov r0, r5
+    (0xEB00_0000, 0xFF00_0000), // bl PollYesNo
+    (0xE350_0001, 0xFFFF_FFFF), // cmp r0, #1 <-- ret (+0x08)
+    (0x03A0_0003, 0xFFFF_FFFF), // moveq r0, #3
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE350_0005, 0xFFFF_FFFF), // cmp r0, #5
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE8BD_83F8, 0xFFFF_FFFF), // pop {r3..r9, pc}
+];
+
+const SHINKA_GIVEUP_YESNO_CALL_SIG: [(u32, u32); 8] = [
+    (0xE1A0_0005, 0xFFFF_FFFF), // mov r0, r5
+    (0xEB00_0000, 0xFF00_0000), // bl PollYesNo
+    (0xE350_0001, 0xFFFF_FFFF), // cmp r0, #1 <-- ret (+0x08)
+    (0x03A0_0003, 0xFFFF_FFFF), // moveq r0, #3
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE350_0005, 0xFFFF_FFFF), // cmp r0, #5
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE8BD_8FF8, 0xFFFF_FFFF), // pop {r3..r11, pc}
+];
+
+const SHINKA_WAZASEL_SIG: [(u32, u32); 11] = [
+    (0xE594_0048, 0xFFFF_FFFF), // ldr r0, [r4, #0x48]
+    (0xE320_F000, 0xFFFF_FFFF), // nop
+    (0xEB00_0000, 0xFF00_0000), // bl WazaWasure::IsDecided
+    (SHINKA_WAZA_REPLACED_WORD, 0xFFFF_FFFF), // cmp r0, #0 <-- hook (+0x0C)
+    (0xE320_F000, 0xFFFF_FFFF), // nop
+    (0x0A00_0000, 0xFF00_0000), // beq ...
+    (0xE594_0048, 0xFFFF_FFFF), // ldr r0, [r4, #0x48]
+    (0xEB00_0000, 0xFF00_0000), // bl WazaWasure::GetResult
+    (0xE350_0006, 0xFFFF_FFFF), // cmp r0, #6
+    (0xE3A0_1004, 0xFFFF_FFFF), // mov r1, #4
+    (0x379F_F100, 0xFFFF_FFFF), // ldrlo pc, [pc, r0, lsl #2]
+];
+
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
 }
@@ -383,6 +453,145 @@ impl BattleHookSites {
     pub fn wazasel_cave_addr(&self) -> u32 {
         self.cave_addr.wrapping_add(CAVE_WAZASEL_OFF as u32)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShinkaDemoHookSites {
+    pub yesno_hook_addr: u32,
+    pub yesno_resume_addr: u32,
+    pub learn_yesno_ret_addr: u32,
+    pub giveup_yesno_ret_addr: u32,
+    pub waza_hook_addr: u32,
+    pub waza_resume_addr: u32,
+    pub cave_addr: u32,
+    pub mailbox_addr: u32,
+}
+
+impl ShinkaDemoHookSites {
+    pub fn yesno_cave_addr(&self) -> u32 {
+        self.cave_addr.wrapping_add(SHINKA_CAVE_YESNO_OFF as u32)
+    }
+
+    pub fn waza_cave_addr(&self) -> u32 {
+        self.cave_addr.wrapping_add(SHINKA_CAVE_WAZA_OFF as u32)
+    }
+}
+
+/// Scans `DllShinkaDemo.cro` for its evolution move-learn Yes/No (`PollYesNo`) and
+/// 5-move replacement (`WazaWasure::IsDecided`) hook sites plus `.text` trailing zero cave.
+pub fn scan_shinkademo_hook_diag(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Result<ShinkaDemoHookSites, &'static str> {
+    if read_u32_le(cro_buf, 0x80) != Some(CRO_MAGIC) {
+        return Err("no-magic");
+    }
+    let code_field = read_u32_le(cro_buf, 0xB0).ok_or("bad-cro")?;
+    let code_size = read_u32_le(cro_buf, 0xB4).ok_or("bad-cro")? as usize;
+    let code_rel = code_field.checked_sub(cro_base).unwrap_or(code_field) as usize;
+    let code_end = code_rel.checked_add(code_size).ok_or("bad-cro")?;
+    if code_size < 0x100 || code_end > cro_buf.len() {
+        return Err("bad-cro");
+    }
+
+    let mut text_limit = seg1_addr
+        .and_then(|a| a.checked_sub(cro_base))
+        .map(|d| d as usize)
+        .filter(|&d| d > code_rel && d <= cro_buf.len());
+
+    if text_limit.is_none() {
+        if let (Some(seg_tbl_field), Some(seg_num)) =
+            (read_u32_le(cro_buf, 0xC8), read_u32_le(cro_buf, 0xCC))
+        {
+            if seg_num >= 2 {
+                let seg_tbl_rel = seg_tbl_field
+                    .checked_sub(cro_base)
+                    .unwrap_or(seg_tbl_field) as usize;
+                if let Some(seg1_field) = seg_tbl_rel
+                    .checked_add(12)
+                    .and_then(|o| read_u32_le(cro_buf, o))
+                {
+                    let seg1_rel = seg1_field.checked_sub(cro_base).unwrap_or(seg1_field) as usize;
+                    if seg1_rel > code_rel && seg1_rel <= cro_buf.len() {
+                        text_limit = Some(seg1_rel);
+                    }
+                }
+            }
+        }
+    }
+
+    let text_limit = text_limit.unwrap_or(code_end).min(cro_buf.len());
+    if text_limit <= code_rel {
+        return Err("bad-cro");
+    }
+
+    let yesno_sig_rel = find_masked_sig(cro_buf, code_rel, text_limit, &SHINKA_POLL_YESNO_SIG)
+        .ok_or("sig-yesno")?;
+    let learn_ret_rel =
+        find_masked_sig(cro_buf, code_rel, text_limit, &SHINKA_LEARN_YESNO_CALL_SIG)
+            .ok_or("sig-learn-ret")?;
+    let giveup_ret_rel =
+        find_masked_sig(cro_buf, code_rel, text_limit, &SHINKA_GIVEUP_YESNO_CALL_SIG)
+            .ok_or("sig-giveup-ret")?;
+    let waza_sig_rel =
+        find_masked_sig(cro_buf, code_rel, text_limit, &SHINKA_WAZASEL_SIG).ok_or("sig-waza")?;
+
+    let scan_floor = text_limit.saturating_sub(0x800).max(code_rel);
+    let mut last_nz = scan_floor.saturating_sub(1);
+    let mut idx = text_limit;
+    while idx > scan_floor {
+        idx -= 1;
+        if cro_buf[idx] != 0 {
+            last_nz = idx;
+            break;
+        }
+    }
+    let cave_rel = align_up(last_nz + 1, 0x20);
+    if cave_rel + SHINKA_TOTAL_CAVE_BYTES > text_limit
+        || !cro_buf[cave_rel..cave_rel + SHINKA_TOTAL_CAVE_BYTES]
+            .iter()
+            .all(|&b| b == 0)
+    {
+        return Err("no-cave");
+    }
+
+    let yesno_hook_addr = cro_base.wrapping_add((yesno_sig_rel + 0x08) as u32);
+    let yesno_resume_addr = yesno_hook_addr.wrapping_add(4);
+    let learn_yesno_ret_addr = cro_base.wrapping_add((learn_ret_rel + 0x08) as u32);
+    let giveup_yesno_ret_addr = cro_base.wrapping_add((giveup_ret_rel + 0x08) as u32);
+    let waza_hook_addr = cro_base.wrapping_add((waza_sig_rel + 0x0C) as u32);
+    let waza_resume_addr = waza_hook_addr.wrapping_add(4);
+    let cave_addr = cro_base.wrapping_add(cave_rel as u32);
+    let mailbox_addr = cave_addr.wrapping_add(SHINKA_MAILBOX_OFF as u32);
+
+    encode_arm_branch(yesno_hook_addr, cave_addr.wrapping_add(SHINKA_CAVE_YESNO_OFF as u32), false)
+        .ok_or("branch-range")?;
+    encode_arm_branch(cave_addr.wrapping_add(SHINKA_CAVE_YESNO_OFF as u32), yesno_resume_addr, false)
+        .ok_or("branch-range")?;
+    encode_arm_branch(waza_hook_addr, cave_addr.wrapping_add(SHINKA_CAVE_WAZA_OFF as u32), false)
+        .ok_or("branch-range")?;
+    encode_arm_branch(cave_addr.wrapping_add(SHINKA_CAVE_WAZA_OFF as u32), waza_resume_addr, false)
+        .ok_or("branch-range")?;
+
+    Ok(ShinkaDemoHookSites {
+        yesno_hook_addr,
+        yesno_resume_addr,
+        learn_yesno_ret_addr,
+        giveup_yesno_ret_addr,
+        waza_hook_addr,
+        waza_resume_addr,
+        cave_addr,
+        mailbox_addr,
+    })
+}
+
+pub fn scan_shinkademo_hook(
+    cro_base: u32,
+    cro_buf: &[u8],
+    seg1_addr: Option<u32>,
+) -> Option<ShinkaDemoHookSites> {
+    scan_shinkademo_hook_diag(cro_base, cro_buf, seg1_addr).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1108,6 +1317,337 @@ pub fn build_wazasel_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     finalize_trampoline(base, CAVE_WAZASEL_SIZE, insns, &labels, fixups)
 }
 
+/// Assembles the `DllShinkaDemo.cro` `PollYesNo` ARM32 trampoline placed at `sites.yesno_cave_addr()`.
+///
+/// Captures `lr`, pending `new_move_id` (`[r4, #0x38]`), and injects YES (`1` -> `[r4, #0x2c]=0`)
+/// or NO (`2` -> `[r4, #0x2c]=1`) by returning `r0 = 5` directly from `PollYesNo`.
+pub fn build_shinka_yesno_trampoline(sites: &ShinkaDemoHookSites) -> Option<Vec<u32>> {
+    let base = sites.yesno_cave_addr();
+
+    const L_PASS: usize = 0;
+    const L_LIT_MAILBOX: usize = 1;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(28);
+    let mut labels = [0usize; 2];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(4);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+
+    insns.push(SHINKA_YESNO_REPLACED_WORD); // mov r5, r1 (must preserve r0, r1, r4, r5!)
+    fixups.push((insns.len(), FixupKind::LdrLiteral(12, L_LIT_MAILBOX)));
+    insns.push(0); // ldr r12, [pc, #lit_mb]
+    insns.push(0xE59C_2000); // ldr r2, [r12, #0x00] (SHINKA_MB_YN_HB)
+    insns.push(0xE282_2001); // add r2, r2, #1
+    insns.push(0xE58C_2000); // str r2, [r12, #0x00]
+    insns.push(0xE59D_2014); // ldr r2, [sp, #20] (caller lr from push {r3..r7, lr})
+    insns.push(0xE58C_2004); // str r2, [r12, #0x04] (SHINKA_MB_YN_LR)
+    insns.push(0xE1D4_23B8); // ldrh r2, [r4, #0x38] (pending new move ID)
+    insns.push(0xE58C_2008); // str r2, [r12, #0x08] (SHINKA_MB_NEW_MOVE)
+    insns.push(0xE59C_200C); // ldr r2, [r12, #0x0c] (SHINKA_MB_YN_CMD)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE3A0_3000); // mov r3, #0
+    insns.push(0xE58C_300C); // str r3, [r12, #0x0c]
+    insns.push(0xE59C_3020); // ldr r3, [r12, #0x20] (SHINKA_MB_ACK_SEQ)
+    insns.push(0xE283_3001); // add r3, r3, #1
+    insns.push(0xE58C_3020); // str r3, [r12, #0x20]
+    insns.push(0xE242_2001); // sub r2, r2, #1 (1->0 YES, 2->1 NO)
+    insns.push(0xE352_0001); // cmp r2, #1
+    insns.push(0x83A0_2001); // movhi r2, #1
+    insns.push(0xE584_202C); // str r2, [r4, #0x2c] (ShinkaDemo yes/no choice)
+    insns.push(0xE3A0_0005); // mov r0, #5
+    insns.push(0xE8BD_80F8); // pop {r3, r4, r5, r6, r7, pc}
+
+    labels[L_PASS] = insns.len();
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.yesno_resume_addr, false)));
+    insns.push(0);
+
+    labels[L_LIT_MAILBOX] = insns.len();
+    insns.push(sites.mailbox_addr);
+
+    finalize_trampoline(base, SHINKA_CAVE_YESNO_SIZE, insns, &labels, fixups)
+}
+
+/// Assembles the `DllShinkaDemo.cro` `WazaWasure::IsDecided` ARM32 trampoline at `sites.waza_cave_addr()`.
+pub fn build_shinka_waza_trampoline(sites: &ShinkaDemoHookSites) -> Option<Vec<u32>> {
+    let base = sites.waza_cave_addr();
+
+    const L_PASS: usize = 0;
+    const L_LIT_MAILBOX: usize = 1;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(32);
+    let mut labels = [0usize; 2];
+    let mut fixups: Vec<(usize, FixupKind)> = Vec::with_capacity(6);
+
+    let emit_b_lbl = |insns: &mut Vec<u32>, fixups: &mut Vec<(usize, FixupKind)>, cond, lbl| {
+        fixups.push((insns.len(), FixupKind::CondBranch(cond, lbl)));
+        insns.push(0);
+    };
+
+    insns.push(SHINKA_WAZA_REPLACED_WORD); // cmp r0, #0 (IsDecided result)
+    emit_b_lbl(&mut insns, &mut fixups, 0x1, L_PASS); // bne L_PASS
+    fixups.push((insns.len(), FixupKind::LdrLiteral(12, L_LIT_MAILBOX)));
+    insns.push(0); // ldr r12, [pc, #lit_mb]
+    insns.push(0xE59C_2010); // ldr r2, [r12, #0x10] (SHINKA_MB_WAZA_HB)
+    insns.push(0xE282_2001); // add r2, r2, #1
+    insns.push(0xE58C_2010); // str r2, [r12, #0x10]
+    insns.push(0xE58C_4014); // str r4, [r12, #0x14] (SHINKA_MB_SHINKA_PTR)
+    insns.push(0xE594_2040); // ldr r2, [r4, #0x40] (BtlPoke*)
+    insns.push(0xE58C_2018); // str r2, [r12, #0x18] (SHINKA_MB_BTLPOKE_PTR)
+    insns.push(0xE1D4_23B8); // ldrh r2, [r4, #0x38] (new_move_id)
+    insns.push(0xE58C_2008); // str r2, [r12, #0x08] (SHINKA_MB_NEW_MOVE)
+    insns.push(0xE59C_201C); // ldr r2, [r12, #0x1c] (SHINKA_MB_WAZA_CMD)
+    insns.push(0xE352_0000); // cmp r2, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE3A0_3000); // mov r3, #0
+    insns.push(0xE58C_301C); // str r3, [r12, #0x1c]
+    insns.push(0xE59C_3020); // ldr r3, [r12, #0x20] (SHINKA_MB_ACK_SEQ)
+    insns.push(0xE283_3001); // add r3, r3, #1
+    insns.push(0xE58C_3020); // str r3, [r12, #0x20]
+    insns.push(0xE594_3048); // ldr r3, [r4, #0x48] (WazaWasure*)
+    insns.push(0xE353_0000); // cmp r3, #0
+    emit_b_lbl(&mut insns, &mut fixups, 0x0, L_PASS); // beq L_PASS
+    insns.push(0xE242_2001); // sub r2, r2, #1 (0..3 forget slot, 4 cancel)
+    insns.push(0xE352_0004); // cmp r2, #4
+    insns.push(0x83A0_2004); // movhi r2, #4
+    insns.push(0xE5C3_2019); // strb r2, [r3, #0x19] (WazaWasure->result)
+    insns.push(0xE3A0_0001); // mov r0, #1
+    insns.push(0xE5C3_0018); // strb r0, [r3, #0x18] (WazaWasure->is_decided = 1)
+
+    labels[L_PASS] = insns.len();
+    insns.push(SHINKA_WAZA_REPLACED_WORD); // cmp r0, #0
+    fixups.push((insns.len(), FixupKind::AbsBranch(sites.waza_resume_addr, false)));
+    insns.push(0);
+
+    labels[L_LIT_MAILBOX] = insns.len();
+    insns.push(sites.mailbox_addr);
+
+    finalize_trampoline(base, SHINKA_CAVE_WAZA_SIZE, insns, &labels, fixups)
+}
+
+#[derive(Debug, Clone)]
+pub struct ShinkaDemoHook {
+    cro_base: Option<u32>,
+    sites: Option<ShinkaDemoHookSites>,
+    installed: bool,
+    last_yn_hb: u32,
+    frames_since_yn_hb: u8,
+    last_yn_lr: u32,
+    last_waza_hb: u32,
+    frames_since_waza_hb: u8,
+    last_btlpoke_ptr: u32,
+    last_new_move: u16,
+}
+
+impl Default for ShinkaDemoHook {
+    fn default() -> Self {
+        Self {
+            cro_base: None,
+            sites: None,
+            installed: false,
+            last_yn_hb: 0,
+            frames_since_yn_hb: 255,
+            last_yn_lr: 0,
+            last_waza_hb: 0,
+            frames_since_waza_hb: 255,
+            last_btlpoke_ptr: 0,
+            last_new_move: 0,
+        }
+    }
+}
+
+impl ShinkaDemoHook {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_yesno_live(&self) -> bool {
+        self.installed && self.frames_since_yn_hb <= 24
+    }
+
+    pub fn is_waza_live(&self) -> bool {
+        self.installed
+            && self.frames_since_waza_hb <= 24
+            && (0x0010_0000..0x4000_0000).contains(&self.last_btlpoke_ptr)
+    }
+
+    pub fn sync_before_frame(&mut self, system: &mut System) -> Option<(String, u32)> {
+        let shinka = system
+            .cro
+            .modules
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("DllShinkaDemo"))
+            .map(|m| (m.base, m.size, m.segments.get(1).copied()));
+        let Some((cro_base, cro_size, seg1_addr)) = shinka else {
+            self.clear();
+            return None;
+        };
+        if self.cro_base == Some(cro_base) {
+            return None;
+        }
+        self.clear();
+        self.cro_base = Some(cro_base);
+
+        let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
+        let sites = match scan_shinkademo_hook_diag(cro_base, &cro_buf, seg1_addr) {
+            Ok(s) => s,
+            Err(reason) => {
+                log::info!("PokeZPatcher: DllShinkaDemo scan failed ({reason})");
+                return None;
+            }
+        };
+        let Some(yn_code) = build_shinka_yesno_trampoline(&sites) else {
+            return None;
+        };
+        let Some(wz_code) = build_shinka_waza_trampoline(&sites) else {
+            return None;
+        };
+        let Some(yn_branch) =
+            encode_arm_branch(sites.yesno_hook_addr, sites.yesno_cave_addr(), false)
+        else {
+            return None;
+        };
+        let Some(wz_branch) =
+            encode_arm_branch(sites.waza_hook_addr, sites.waza_cave_addr(), false)
+        else {
+            return None;
+        };
+        if !system
+            .memory
+            .is_writable(sites.cave_addr, SHINKA_TOTAL_CAVE_BYTES as u32)
+            || BattleHook::read_u32(&mut system.memory, sites.yesno_hook_addr)
+                != Some(SHINKA_YESNO_REPLACED_WORD)
+            || BattleHook::read_u32(&mut system.memory, sites.waza_hook_addr)
+                != Some(SHINKA_WAZA_REPLACED_WORD)
+        {
+            return None;
+        }
+        let mut ok = true;
+        for (i, &w) in yn_code.iter().enumerate() {
+            ok &= system
+                .memory
+                .write32_privileged(sites.yesno_cave_addr().wrapping_add((i * 4) as u32), w);
+        }
+        for (i, &w) in wz_code.iter().enumerate() {
+            ok &= system
+                .memory
+                .write32_privileged(sites.waza_cave_addr().wrapping_add((i * 4) as u32), w);
+        }
+        for i in 0..(SHINKA_MAILBOX_SIZE / 4) {
+            ok &= system
+                .memory
+                .write32_privileged(sites.mailbox_addr.wrapping_add((i * 4) as u32), 0);
+        }
+        ok &= system
+            .memory
+            .write32_privileged(sites.yesno_hook_addr, yn_branch);
+        ok &= system
+            .memory
+            .write32_privileged(sites.waza_hook_addr, wz_branch);
+        if !ok {
+            return None;
+        }
+        self.sites = Some(sites);
+        self.installed = true;
+        log::info!(
+            "PokeZPatcher: installed DllShinkaDemo hooks at yesno=0x{:08X}, waza=0x{:08X} (cave=0x{:08X}, mb=0x{:08X})",
+            sites.yesno_hook_addr,
+            sites.waza_hook_addr,
+            sites.cave_addr,
+            sites.mailbox_addr
+        );
+        Some(("DllShinkaDemo".to_owned(), cro_base))
+    }
+
+    pub fn sync_after_frame(&mut self, mem: &mut Memory) {
+        if !self.installed {
+            return;
+        }
+        let Some(sites) = self.sites else {
+            return;
+        };
+        if !mem.is_readable(sites.mailbox_addr, SHINKA_MAILBOX_SIZE as u32) {
+            return;
+        }
+        let mut raw = [0u8; SHINKA_MAILBOX_SIZE];
+        mem.read_bytes(sites.mailbox_addr, &mut raw);
+        let rd = |off: u32| -> u32 {
+            let o = off as usize;
+            u32::from_le_bytes(raw[o..o + 4].try_into().unwrap())
+        };
+
+        let yn_hb = rd(SHINKA_MB_YN_HB);
+        if yn_hb != self.last_yn_hb {
+            self.last_yn_hb = yn_hb;
+            self.frames_since_yn_hb = 0;
+            self.last_yn_lr = rd(SHINKA_MB_YN_LR);
+            self.frames_since_waza_hb = 255;
+            let mv = rd(SHINKA_MB_NEW_MOVE) as u16;
+            if (1..=621).contains(&mv) {
+                self.last_new_move = mv;
+            }
+        } else {
+            self.frames_since_yn_hb = self.frames_since_yn_hb.saturating_add(1);
+        }
+
+        let waza_hb = rd(SHINKA_MB_WAZA_HB);
+        if waza_hb != self.last_waza_hb {
+            self.last_waza_hb = waza_hb;
+            self.frames_since_waza_hb = 0;
+            self.frames_since_yn_hb = 255;
+            self.last_btlpoke_ptr = rd(SHINKA_MB_BTLPOKE_PTR);
+            let mv = rd(SHINKA_MB_NEW_MOVE) as u16;
+            if (1..=621).contains(&mv) {
+                self.last_new_move = mv;
+            }
+        } else {
+            self.frames_since_waza_hb = self.frames_since_waza_hb.saturating_add(1);
+        }
+    }
+
+    pub fn resolve_learn_slot(&self, mem: &mut Memory) -> Option<u8> {
+        if !self.is_waza_live() {
+            return None;
+        }
+        let bpp = self.last_btlpoke_ptr;
+        if let Some(poke_param_ptr) = BattleHook::read_u32(mem, bpp) {
+            let party_base = addr_with_delta(PARTY_BASE_ADDR, live_ram_delta());
+            if poke_param_ptr >= party_base {
+                let delta = poke_param_ptr - party_base;
+                if delta < 6 * STRIDE_PARTY_RAM && (delta % STRIDE_PARTY_RAM) == 0 {
+                    return Some((delta / STRIDE_PARTY_RAM) as u8);
+                }
+            }
+        }
+        let bpp_species = BattleHook::read_u16(mem, bpp.wrapping_add(0x0C)).unwrap_or(0);
+        if bpp_species == 0 {
+            return None;
+        }
+        let mut bpp_moves = [0u16; 4];
+        for (i, mv) in bpp_moves.iter_mut().enumerate() {
+            *mv = BattleHook::read_u16(mem, bpp.wrapping_add(0x11C + (i as u32) * 14)).unwrap_or(0);
+        }
+        let mut species_match: Option<u8> = None;
+        for slot0 in 0..6u8 {
+            let Some(mon) = BattleHook::read_live_party_mon(mem, slot0) else {
+                continue;
+            };
+            if mon.species == bpp_species {
+                if mon.moves == bpp_moves {
+                    return Some(slot0);
+                }
+                if species_match.is_none() {
+                    species_match = Some(slot0);
+                }
+            }
+        }
+        species_match
+    }
+}
+
 pub struct BattleHook {
     dllbattle_base: Option<u32>,
     sites: Option<BattleHookSites>,
@@ -1131,6 +1671,7 @@ pub struct BattleHook {
     last_wazasel_uimgr: u32,
     mega_used_in_battle: bool,
     last_move_was_multi_target: bool,
+    shinka: ShinkaDemoHook,
 }
 
 impl Default for BattleHook {
@@ -1158,6 +1699,7 @@ impl Default for BattleHook {
             last_wazasel_uimgr: 0,
             mega_used_in_battle: false,
             last_move_was_multi_target: false,
+            shinka: ShinkaDemoHook::default(),
         }
     }
 }
@@ -1431,10 +1973,15 @@ impl BattleHook {
         Self::read_u16(mem, bpp0.wrapping_add(0x10)) == Some(0)
     }
 
+    pub fn is_shinka_prompt_live(&self) -> bool {
+        self.shinka.is_yesno_live() || self.shinka.is_waza_live()
+    }
+
     pub fn is_yesno_live(&self) -> bool {
-        self.installed
-            && self.sites.and_then(|s| s.yesno_hook_addr).is_some()
-            && self.frames_since_yesno_hb <= 24
+        self.shinka.is_yesno_live()
+            || (self.installed
+                && self.sites.and_then(|s| s.yesno_hook_addr).is_some()
+                && self.frames_since_yesno_hb <= 24)
     }
 
     pub fn is_pokelist_live(&self) -> bool {
@@ -1445,15 +1992,27 @@ impl BattleHook {
     }
 
     pub fn is_waza_forget_live(&self) -> bool {
-        self.installed
-            && self.sites.and_then(|s| s.wazasel_hook_addr).is_some()
-            && self.frames_since_wazasel_hb <= 24
-            && (0x0010_0000..0x4000_0000).contains(&self.last_wazasel_uimgr)
+        self.shinka.is_waza_live()
+            || (self.installed
+                && self.sites.and_then(|s| s.wazasel_hook_addr).is_some()
+                && self.frames_since_wazasel_hb <= 24
+                && (0x0010_0000..0x4000_0000).contains(&self.last_wazasel_uimgr))
     }
 
     /// Current live sub-prompt state exposed in `ui_state_bits` bits `16..=18`:
     /// `0=none, 1=Shift Yes/No, 2=Other Yes/No, 3=Forced Switch, 4=Shift Switch, 5=Voluntary PokeList, 6=Move Learn Yes/No, 7=Give Up Learn Yes/No`.
     pub fn prompt_state_code(&self) -> u8 {
+        if self.shinka.is_waza_live() {
+            return 0;
+        }
+        if self.shinka.is_yesno_live() {
+            if let Some(s_sites) = self.shinka.sites {
+                if self.shinka.last_yn_lr == s_sites.giveup_yesno_ret_addr {
+                    return 7;
+                }
+            }
+            return 6;
+        }
         let Some(sites) = self.sites else {
             return 0;
         };
@@ -1485,9 +2044,15 @@ impl BattleHook {
         }
     }
 
+    pub fn sync_shinka_before_frame(&mut self, system: &mut System) -> Option<(String, u32)> {
+        self.shinka.sync_before_frame(system)
+    }
+
     fn clear_module(&mut self) {
-        PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
-        PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+        if !self.is_shinka_prompt_live() {
+            PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
+            PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+        }
         self.dllbattle_base = None;
         self.sites = None;
         self.installed = false;
@@ -1787,10 +2352,38 @@ impl BattleHook {
 
     /// Reads the trampoline heartbeats and async status (e.g., move blocked by Taunt/Choice/Disable).
     pub fn sync_after_frame(&mut self, mem: &mut Memory) -> Option<String> {
+        self.shinka.sync_after_frame(mem);
+        let shinka_waza_live = self.shinka.is_waza_live();
+        let shinka_yn_live = self.shinka.is_yesno_live();
+        if shinka_waza_live {
+            let mv = if (1..=621).contains(&self.shinka.last_new_move) {
+                self.shinka.last_new_move
+            } else {
+                0
+            };
+            let slot = self.shinka.resolve_learn_slot(mem).unwrap_or(0xFF);
+            PENDING_LEARN_MOVE_ID.store(mv, Ordering::Release);
+            PENDING_LEARN_SLOT.store(slot, Ordering::Release);
+        } else if shinka_yn_live {
+            let mv = if (1..=621).contains(&self.shinka.last_new_move) {
+                self.shinka.last_new_move
+            } else {
+                0
+            };
+            PENDING_LEARN_MOVE_ID.store(mv, Ordering::Release);
+            PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+        }
+
         if !self.installed {
+            if !shinka_waza_live && !shinka_yn_live {
+                PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
+                PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+            }
             return None;
         }
-        let sites = self.sites?;
+        let Some(sites) = self.sites else {
+            return None;
+        };
         if !mem.is_readable(sites.mailbox_addr, MAILBOX_SIZE as u32) {
             return None;
         }
@@ -1863,38 +2456,40 @@ impl BattleHook {
             self.frames_since_wazasel_hb = self.frames_since_wazasel_hb.saturating_add(1);
         }
 
-        let is_learn_yn = self.is_yesno_live()
-            && (Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr
-                || Some(self.last_yesno_lr) == sites.giveup_yesno_ret_addr);
-        let (live_learn_mv, live_learn_slot) = if self.is_waza_forget_live() {
-            let mv = Self::read_u16(mem, self.last_wazasel_uimgr.wrapping_add(0x27C))
-                .filter(|&m| m > 0 && m <= 621)
-                .or_else(|| {
-                    sites
-                        .learn_rec_lit_addr
-                        .and_then(|lit| Self::read_u32(mem, lit))
-                        .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
-                        .filter(|&m| m > 0 && m <= 621)
-                })
-                .unwrap_or(0);
-            let slot = Self::read_u32(mem, self.last_wazasel_uimgr.wrapping_add(0x278))
-                .and_then(|bpp| Self::read_u8(mem, bpp.wrapping_add(0x19)))
-                .filter(|&s| s < 6)
-                .unwrap_or(0xFF);
-            (mv, slot)
-        } else if is_learn_yn {
-            let mv = sites
-                .learn_rec_lit_addr
-                .and_then(|lit| Self::read_u32(mem, lit))
-                .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
-                .filter(|&mv| mv <= 621)
-                .unwrap_or(0);
-            (mv, 0xFF)
-        } else {
-            (0, 0xFF)
-        };
-        PENDING_LEARN_MOVE_ID.store(live_learn_mv, Ordering::Release);
-        PENDING_LEARN_SLOT.store(live_learn_slot, Ordering::Release);
+        if !shinka_waza_live && !shinka_yn_live {
+            let is_learn_yn = self.is_yesno_live()
+                && (Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr
+                    || Some(self.last_yesno_lr) == sites.giveup_yesno_ret_addr);
+            let (live_learn_mv, live_learn_slot) = if self.is_waza_forget_live() {
+                let mv = Self::read_u16(mem, self.last_wazasel_uimgr.wrapping_add(0x27C))
+                    .filter(|&m| m > 0 && m <= 621)
+                    .or_else(|| {
+                        sites
+                            .learn_rec_lit_addr
+                            .and_then(|lit| Self::read_u32(mem, lit))
+                            .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
+                            .filter(|&m| m > 0 && m <= 621)
+                    })
+                    .unwrap_or(0);
+                let slot = Self::read_u32(mem, self.last_wazasel_uimgr.wrapping_add(0x278))
+                    .and_then(|bpp| Self::read_u8(mem, bpp.wrapping_add(0x19)))
+                    .filter(|&s| s < 6)
+                    .unwrap_or(0xFF);
+                (mv, slot)
+            } else if is_learn_yn {
+                let mv = sites
+                    .learn_rec_lit_addr
+                    .and_then(|lit| Self::read_u32(mem, lit))
+                    .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
+                    .filter(|&mv| mv <= 621)
+                    .unwrap_or(0);
+                (mv, 0xFF)
+            } else {
+                (0, 0xFF)
+            };
+            PENDING_LEARN_MOVE_ID.store(live_learn_mv, Ordering::Release);
+            PENDING_LEARN_SLOT.store(live_learn_slot, Ordering::Release);
+        }
 
         if ack_seq != self.last_ack_seq {
             self.last_ack_seq = ack_seq;
@@ -2232,6 +2827,31 @@ impl BattleHook {
     }
 
     pub fn try_battle_yesno(&mut self, mem: &mut Memory, yes: bool) -> DirectResult {
+        if self.shinka.is_yesno_live() {
+            let Some(sites) = self.shinka.sites else {
+                self.last_fallback_reason = "no-cro";
+                return DirectResult::Fallback;
+            };
+            if !mem.is_readable(sites.mailbox_addr, SHINKA_MAILBOX_SIZE as u32) {
+                self.last_fallback_reason = "mb-read";
+                return DirectResult::Fallback;
+            }
+            if Self::read_u32(mem, sites.mailbox_addr + SHINKA_MB_YN_CMD) != Some(0) {
+                self.last_fallback_reason = "cmd-busy";
+                return DirectResult::Fallback;
+            }
+            if mem.write32_privileged(sites.mailbox_addr + SHINKA_MB_YN_CMD, if yes { 1 } else { 2 })
+            {
+                self.shinka.frames_since_yn_hb = 255;
+                return DirectResult::Handled(Some(if yes {
+                    "[HOOK] Battle Prompt → YES"
+                } else {
+                    "[HOOK] Battle Prompt → NO"
+                }));
+            }
+            self.last_fallback_reason = "mb-write";
+            return DirectResult::Fallback;
+        }
         if !self.is_yesno_live() {
             self.last_fallback_reason = "yesno-idle";
             return DirectResult::Fallback;
@@ -2272,6 +2892,31 @@ impl BattleHook {
             }
             None => 5,
         };
+        if self.shinka.is_waza_live() {
+            let Some(sites) = self.shinka.sites else {
+                self.last_fallback_reason = "no-cro";
+                return DirectResult::Fallback;
+            };
+            if !mem.is_readable(sites.mailbox_addr, SHINKA_MAILBOX_SIZE as u32) {
+                self.last_fallback_reason = "mb-read";
+                return DirectResult::Fallback;
+            }
+            if Self::read_u32(mem, sites.mailbox_addr + SHINKA_MB_WAZA_CMD) != Some(0) {
+                self.last_fallback_reason = "cmd-busy";
+                return DirectResult::Fallback;
+            }
+            if mem.write32_privileged(sites.mailbox_addr + SHINKA_MB_WAZA_CMD, cmd) {
+                self.shinka.frames_since_waza_hb = 255;
+                return match forget_slot {
+                    Some(s) => {
+                        DirectResult::HandledMsg(format!("[HOOK] Forget Move Slot #{}", s + 1))
+                    }
+                    None => DirectResult::Handled(Some("[HOOK] Cancel Move Learn")),
+                };
+            }
+            self.last_fallback_reason = "mb-write";
+            return DirectResult::Fallback;
+        }
         if !self.is_waza_forget_live() {
             self.last_fallback_reason = "waza-idle";
             return DirectResult::Fallback;
@@ -3204,5 +3849,152 @@ mod tests {
             sites.wazasel_hook_addr,
             Some(base.wrapping_add(s0_off).wrapping_add(0x0003_C964))
         );
+    }
+
+    #[test]
+    fn scans_synthetic_shinkademo_and_dispatches_move_learn_and_forget() {
+        let base = 0x0800_0000u32;
+        let seg1 = 0x0000_4000usize;
+        let mut buf = vec![0u8; 0x5000];
+        write_u32_le(&mut buf, 0x80, CRO_MAGIC);
+        write_u32_le(&mut buf, 0xB0, base + 0x180);
+        write_u32_le(&mut buf, 0xB4, (seg1 - 0x180) as u32);
+
+        let write_sig = |buf: &mut [u8], off: usize, sig: &[(u32, u32)]| {
+            for (i, &(w, _)) in sig.iter().enumerate() {
+                write_u32_le(buf, off + i * 4, w);
+            }
+        };
+        write_sig(&mut buf, 0x19B0, &SHINKA_POLL_YESNO_SIG);
+        write_sig(&mut buf, 0x2DC4, &SHINKA_LEARN_YESNO_CALL_SIG);
+        write_sig(&mut buf, 0x30CC, &SHINKA_GIVEUP_YESNO_CALL_SIG);
+        write_sig(&mut buf, 0x1E24, &SHINKA_WAZASEL_SIG);
+
+        let sites = scan_shinkademo_hook_diag(base, &buf, Some(base + seg1 as u32))
+            .expect("synthetic DllShinkaDemo must scan cleanly");
+        assert_eq!(sites.yesno_hook_addr, base + 0x19B8);
+        assert_eq!(sites.learn_yesno_ret_addr, base + 0x2DCC);
+        assert_eq!(sites.giveup_yesno_ret_addr, base + 0x30D4);
+        assert_eq!(sites.waza_hook_addr, base + 0x1E30);
+
+        let yn = build_shinka_yesno_trampoline(&sites).expect("shinka yesno trampoline");
+        assert!(yn.len() * 4 <= SHINKA_CAVE_YESNO_SIZE);
+        assert!(!contains_armv7_only(&yn));
+        assert_eq!(yn[0], SHINKA_YESNO_REPLACED_WORD);
+        assert_eq!(yn[yn.len() - 1], sites.mailbox_addr);
+
+        let wz = build_shinka_waza_trampoline(&sites).expect("shinka waza trampoline");
+        assert!(wz.len() * 4 <= SHINKA_CAVE_WAZA_SIZE);
+        assert!(!contains_armv7_only(&wz));
+        assert_eq!(wz[0], SHINKA_WAZA_REPLACED_WORD);
+        assert_eq!(wz[wz.len() - 1], sites.mailbox_addr);
+
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem.phys.allocate(MemoryRegion::Application, 0x10_000).unwrap();
+        mem.map(
+            0x08E0_0000,
+            heap.addr,
+            0x10_000,
+            Permission::RW,
+            MemoryState::Static,
+        );
+        let mb = 0x08E0_1000u32;
+        let bpp = 0x08E0_2000u32;
+        let poke_param = addr_with_delta(PARTY_BASE_ADDR, live_ram_delta()) + 2 * STRIDE_PARTY_RAM;
+        mem.write32_privileged(bpp, poke_param);
+
+        let mut hook = BattleHook::default();
+        hook.shinka.sites = Some(ShinkaDemoHookSites {
+            mailbox_addr: mb,
+            ..sites
+        });
+        hook.shinka.installed = true;
+
+        // Move Learn Yes/No -> prompt_state_code() == 6 and Ember (52)
+        mem.write32_privileged(mb + SHINKA_MB_YN_HB, 1);
+        mem.write32_privileged(mb + SHINKA_MB_YN_LR, sites.learn_yesno_ret_addr);
+        mem.write32_privileged(mb + SHINKA_MB_NEW_MOVE, 52);
+        hook.sync_after_frame(&mut mem);
+        assert!(hook.is_yesno_live());
+        assert!(hook.is_shinka_prompt_live());
+        assert_eq!(hook.prompt_state_code(), 6);
+        assert_eq!(pending_learn_move_id(), 52);
+        assert!(matches!(
+            hook.try_battle_yesno(&mut mem, true),
+            DirectResult::Handled(_)
+        ));
+        assert_eq!(BattleHook::read_u32(&mut mem, mb + SHINKA_MB_YN_CMD), Some(1));
+
+        // Give Up Yes/No -> prompt_state_code() == 7
+        mem.write32_privileged(mb + SHINKA_MB_YN_CMD, 0);
+        mem.write32_privileged(mb + SHINKA_MB_YN_HB, 2);
+        mem.write32_privileged(mb + SHINKA_MB_YN_LR, sites.giveup_yesno_ret_addr);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.prompt_state_code(), 7);
+        assert!(matches!(
+            hook.try_battle_yesno(&mut mem, false),
+            DirectResult::Handled(_)
+        ));
+        assert_eq!(BattleHook::read_u32(&mut mem, mb + SHINKA_MB_YN_CMD), Some(2));
+
+        // 5-Move Forget -> resolves PokeParam* party slot 2 & dispatches slot 1 / cancel
+        mem.write32_privileged(mb + SHINKA_MB_WAZA_HB, 1);
+        mem.write32_privileged(mb + SHINKA_MB_BTLPOKE_PTR, bpp);
+        mem.write32_privileged(mb + SHINKA_MB_NEW_MOVE, 52);
+        hook.sync_after_frame(&mut mem);
+        assert!(hook.is_waza_forget_live());
+        assert_eq!(hook.prompt_state_code(), 0);
+        assert_eq!(pending_learn_move_id(), 52);
+        assert_eq!(pending_learn_slot(), Some(2));
+        assert!(matches!(
+            hook.try_waza_forget(&mut mem, Some(1)),
+            DirectResult::HandledMsg(_)
+        ));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, mb + SHINKA_MB_WAZA_CMD),
+            Some(2)
+        );
+        mem.write32_privileged(mb + SHINKA_MB_WAZA_CMD, 0);
+        mem.write32_privileged(mb + SHINKA_MB_WAZA_HB, 2);
+        hook.sync_after_frame(&mut mem);
+        assert!(matches!(
+            hook.try_waza_forget(&mut mem, None),
+            DirectResult::Handled(_)
+        ));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, mb + SHINKA_MB_WAZA_CMD),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn real_rom_dllshinkademo_cro_scans_and_builds_trampolines() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let cro = title
+            .romfs_file_slice("DllShinkaDemo.cro")
+            .or_else(|| title.romfs_file_slice("cro/DllShinkaDemo.cro"))
+            .expect("DllShinkaDemo.cro in RomFS");
+        let base = 0x0070_0000u32;
+        let mut mapped = cro.to_vec();
+        let seg_table_off = u32::from_le_bytes(mapped[0xC8..0xCC].try_into().unwrap()) as usize;
+        let seg_count = u32::from_le_bytes(mapped[0xCC..0xD0].try_into().unwrap()) as usize;
+        assert!(seg_count >= 2);
+        let s0_off = u32::from_le_bytes(mapped[seg_table_off..seg_table_off + 4].try_into().unwrap());
+        let s0_sz = u32::from_le_bytes(mapped[seg_table_off + 4..seg_table_off + 8].try_into().unwrap());
+        let s1_off = u32::from_le_bytes(mapped[seg_table_off + 12..seg_table_off + 16].try_into().unwrap());
+        write_u32_le(&mut mapped, 0xB0, base.wrapping_add(s0_off));
+        write_u32_le(&mut mapped, 0xB4, s0_sz);
+        let sites = scan_shinkademo_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
+            .expect("real DllShinkaDemo.cro must scan cleanly with 0x140 cave");
+        let yn = build_shinka_yesno_trampoline(&sites).expect("real ShinkaDemo yesno trampoline");
+        assert!(yn.len() * 4 <= SHINKA_CAVE_YESNO_SIZE);
+        assert!(!contains_armv7_only(&yn));
+        let wz = build_shinka_waza_trampoline(&sites).expect("real ShinkaDemo waza trampoline");
+        assert!(wz.len() * 4 <= SHINKA_CAVE_WAZA_SIZE);
+        assert!(!contains_armv7_only(&wz));
     }
 }

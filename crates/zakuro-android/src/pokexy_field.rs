@@ -1162,7 +1162,7 @@ impl FieldAndBattleController {
                         }
                     }
                 }
-                77 if in_battle => {
+                77 if in_battle || battle_hook.is_shinka_prompt_live() => {
                     match battle_hook.try_battle_yesno(mem, true) {
                         DirectResult::Handled(msg) => {
                             self.battle_needs_b_reset = false;
@@ -1182,7 +1182,7 @@ impl FieldAndBattleController {
                         }
                     }
                 }
-                78 if in_battle => {
+                78 if in_battle || battle_hook.is_shinka_prompt_live() => {
                     match battle_hook.try_battle_yesno(mem, false) {
                         DirectResult::Handled(msg) => {
                             self.battle_needs_b_reset = false;
@@ -1222,7 +1222,7 @@ impl FieldAndBattleController {
                         }
                     }
                 }
-                85..=88 if in_battle => {
+                85..=88 if in_battle || battle_hook.is_waza_forget_live() => {
                     let slot = (ui_act - 85) as u8;
                     match battle_hook.try_waza_forget(mem, Some(slot)) {
                         DirectResult::Handled(msg) => {
@@ -1242,7 +1242,7 @@ impl FieldAndBattleController {
                         }
                     }
                 }
-                89 if in_battle => {
+                89 if in_battle || battle_hook.is_waza_forget_live() => {
                     match battle_hook.try_waza_forget(mem, None) {
                         DirectResult::Handled(msg) => {
                             self.battle_needs_b_reset = false;

@@ -386,20 +386,25 @@ final class PokeZHudOverlay {
                 lastTownTouchSeq = -1;
             }
             uiInTownMap = nextTownMap;
+            boolean moveLearnScene = nextInBattle || sceneCode == 18;
             if (!nextInBattle || uiRawBottomVisible || sceneCode == 12 || sceneCode == 19) {
                 megaArmed = false;
                 battlePartyOpen = false;
                 dismissBattlePartyOverlay();
                 dismissBattleBagOverlay();
+            }
+            if (!moveLearnScene || uiRawBottomVisible || sceneCode == 12 || sceneCode == 19) {
                 dismissBattleMoveForgetOverlay();
             }
             if (!nextInBattle) {
                 battleDeckCollapsed = false;
                 battleTickCount = 0;
-                uiBattlePromptState = 0;
-                uiWazaForgetLive = false;
                 dismissBattlePartyOverlay();
                 dismissBattleBagOverlay();
+            }
+            if (!moveLearnScene) {
+                uiBattlePromptState = 0;
+                uiWazaForgetLive = false;
                 dismissBattleMoveForgetOverlay();
             }
             if (!nextXMenu) {
@@ -417,7 +422,7 @@ final class PokeZHudOverlay {
             renderPip();
             renderBattleTopBar();
             renderBattleDock();
-            if (nextInBattle && !uiRawBottomVisible && sceneCode != 12 && sceneCode != 19
+            if (moveLearnScene && !uiRawBottomVisible && sceneCode != 12 && sceneCode != 19
                     && (nextWazaForget || battleMoveForgetDialog != null)) {
                 showBattleMoveForgetOverlay();
             } else if (nextInBattle && !uiRawBottomVisible && sceneCode != 12 && sceneCode != 19
@@ -438,7 +443,10 @@ final class PokeZHudOverlay {
             pollFacilityOverlay();
         } else if (uiSceneCode >= 13 && uiSceneCode <= 15 || introOverlayDialog != null) {
             pollIntroOverlay();
-        } else if (uiInBattle && !uiRawBottomVisible && uiSceneCode != 19) {
+        } else if ((uiInBattle || (uiSceneCode == 18 && (uiWazaForgetLive
+                || uiBattlePromptState == 6 || uiBattlePromptState == 7
+                || (battleMoveForgetDialog != null && battleMoveForgetDialog.isShowing()))))
+                && !uiRawBottomVisible && uiSceneCode != 19) {
             if (uiWazaForgetLive
                     && (battleMoveForgetDialog == null || !battleMoveForgetDialog.isShowing())
                     && (SystemClock.uptimeMillis() - wazaForgetSentAtMs >= 700L)) {
@@ -446,7 +454,7 @@ final class PokeZHudOverlay {
                 dismissBattleBagOverlay();
                 dismissBattlePartyOverlay();
                 showBattleMoveForgetOverlay();
-            } else if (!uiWazaForgetLive && (uiBattlePromptState == 3 || uiBattlePromptState == 4)
+            } else if (uiInBattle && !uiWazaForgetLive && (uiBattlePromptState == 3 || uiBattlePromptState == 4)
                     && (battlePartyDialog == null || !battlePartyDialog.isShowing())) {
                 battlePartyOpen = true;
                 battleDeckCollapsed = false;
@@ -1475,10 +1483,13 @@ final class PokeZHudOverlay {
 
     private void renderBattleDock() {
         battleRoot.removeAllViews();
+        boolean evolutionMoveLearnPrompt = uiSceneCode == 18
+                && !uiRawBottomVisible
+                && (uiBattlePromptState == 6 || uiBattlePromptState == 7);
         boolean battleAllowedScene = uiSceneCode == 3 || uiSceneCode == 1 || uiSceneCode == 4;
         boolean inBattle = battleAllowedScene
                 && (uiInBattle || (lastLiveObj != null && lastLiveObj.optBoolean("in_battle")));
-        if (!inBattle || uiFacilityKind == 1) {
+        if ((!inBattle && !evolutionMoveLearnPrompt) || uiFacilityKind == 1) {
             battleRoot.setBackground(null);
             syncBattleDockWindow(false, false, 0);
             battleRoot.setVisibility(View.GONE);
@@ -1490,6 +1501,11 @@ final class PokeZHudOverlay {
         if (!eidosMode) {
             battleRoot.setBackground(null);
             syncBattleDockWindow(false, false, 0);
+            if (!inBattle) {
+                battleRoot.setVisibility(View.GONE);
+                syncTouchable(battleRoot, false);
+                return;
+            }
             renderLegacyBattleDock();
             return;
         }
@@ -1605,7 +1621,7 @@ final class PokeZHudOverlay {
             return;
         }
 
-        if (!uiRawBottomVisible && uiWazaForgetLive) {
+        if (!inBattle || (!uiRawBottomVisible && uiWazaForgetLive)) {
             battleRoot.setBackground(null);
             syncBattleDockWindow(false, false, 0);
             battleRoot.setVisibility(View.GONE);
@@ -2793,6 +2809,11 @@ final class PokeZHudOverlay {
             return;
         }
         if (uiSceneCode == 17 || uiSceneCode == 18 || uiSceneCode == 19) {
+            if (uiSceneCode == 18 && !uiRawBottomVisible
+                    && (uiBattlePromptState == 6 || uiBattlePromptState == 7 || uiWazaForgetLive)) {
+                hideAllSheet3Panels();
+                return;
+            }
             renderArchetypeACinematicOverlay(uiSceneCode == 17 || uiSceneCode == 19, dm.widthPixels, dm.heightPixels);
             return;
         }

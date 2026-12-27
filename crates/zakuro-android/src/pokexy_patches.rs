@@ -1302,6 +1302,14 @@ impl PokeZPatcher {
                 cro_dirty.push(dirty);
             }
         }
+        if let Some(dirty) = self.battle_hook.sync_shinka_before_frame(system) {
+            if !cro_dirty
+                .iter()
+                .any(|(n, b)| *b == dirty.1 && *n == dirty.0)
+            {
+                cro_dirty.push(dirty);
+            }
+        }
         if let Some(dirty) = self.field_hook.sync_before_frame(system) {
             if !cro_dirty
                 .iter()

@@ -674,14 +674,14 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::Intro
     } else if has_starter {
         SceneKind::StarterSelect
-    } else if has_battle {
-        SceneKind::Battle
-    } else if has_amie_minigame {
-        SceneKind::AmieMinigame
     } else if has_egg_hatch {
         SceneKind::EggHatch
     } else if has_evolution {
         SceneKind::Evolution
+    } else if has_battle {
+        SceneKind::Battle
+    } else if has_amie_minigame {
+        SceneKind::AmieMinigame
     } else if has_st_arena {
         SceneKind::SuperTrainingArena
     } else if has_town_map && !has_zukan {
@@ -1242,7 +1242,8 @@ pub fn effective_display(
         return out;
     }
 
-    let in_battle = scene == SceneKind::Battle || crate::pokexy_live::live_in_battle();
+    let in_battle = scene == SceneKind::Battle
+        || (scene.allows_battle_flag() && crate::pokexy_live::live_in_battle());
 
     if scene == SceneKind::StrInput && cfg.native_gen6_ui && !sub_visible {
         let aspect = (ww.max(1) as f32) / (wh.max(1) as f32);
@@ -1738,6 +1739,18 @@ mod tests {
         assert_eq!(
             classify_scene(["DllShinkaDemo"]),
             SceneKind::Evolution
+        );
+        assert_eq!(
+            classify_scene(["DllBattle", "DllShinkaDemo"]),
+            SceneKind::Evolution
+        );
+        assert_eq!(
+            classify_scene(["DllBattle", "DllShinkaDemo", "DllField"]),
+            SceneKind::Evolution
+        );
+        assert_eq!(
+            classify_scene(["DllBattle", "DllEggDemo"]),
+            SceneKind::EggHatch
         );
 
         let mini = effective_display(&Advanced::default(), 2208, 1768, &PokeZConfig::default(), true, None, SceneKind::AmieMinigame, false);
