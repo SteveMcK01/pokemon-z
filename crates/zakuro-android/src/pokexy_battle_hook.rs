@@ -1881,7 +1881,7 @@ impl BattleHook {
                     }
                 }
                 let mut first_owned: Option<u32> = None;
-                for i in 0..(count as u32) {
+                for i in 0..(active_count as u32) {
                     let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
                         continue;
                     };
@@ -1955,18 +1955,24 @@ impl BattleHook {
     }
 
     /// Reads live in-battle `(hp, hp_max)` per original 0..5 party slot plus the active battler's
-    /// original party slot from `BtlParty` (`[BtlClient + 0xB8]`).
+    /// original party slot and a bitmask of currently conscious on-field slots (`0..active_count`)
+    /// from `BtlParty` (`[BtlClient + 0xB8]`).
     pub fn live_battle_party_overlay(
         &self,
         mem: &mut Memory,
-    ) -> Option<([Option<(u16, u16)>; 6], Option<u8>)> {
+    ) -> Option<([Option<(u16, u16)>; 6], Option<u8>, u8)> {
         if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
             return None;
         }
         let my_id = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0x90))?;
         let party_ptr = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8))?;
         let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))?.min(6);
+        let active_count = Self::read_u8(mem, self.last_client_ptr.wrapping_add(0xBC))
+            .unwrap_or(1)
+            .clamp(1, 3)
+            .min(count);
         let mut hp_map: [Option<(u16, u16)>; 6] = [None; 6];
+        let mut active_mask: u8 = 0;
         for i in 0..(count as u32) {
             let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
                 continue;
@@ -1984,13 +1990,21 @@ impl BattleHook {
             let hp = Self::read_u16(mem, bpp_i.wrapping_add(0x10)).unwrap_or(0);
             if hp_max > 0 && hp <= hp_max {
                 hp_map[orig_slot as usize] = Some((hp, hp_max));
+                if i < (active_count as u32) && hp > 0 {
+                    active_mask |= 1u8 << orig_slot;
+                }
             }
         }
-        let active_slot = self
-            .active_player_btlpoke_ptr(mem)
-            .and_then(|bpp| Self::read_u8(mem, bpp.wrapping_add(0x19)))
-            .filter(|&s| s < 6);
-        Some((hp_map, active_slot))
+        let active_slot = self.active_player_btlpoke_ptr(mem).and_then(|bpp| {
+            let orig = Self::read_u8(mem, bpp.wrapping_add(0x19))?;
+            let hp = Self::read_u16(mem, bpp.wrapping_add(0x10)).unwrap_or(0);
+            if orig < 6 && hp > 0 && (active_mask & (1u8 << orig)) != 0 {
+                Some(orig)
+            } else {
+                None
+            }
+        });
+        Some((hp_map, active_slot, active_mask))
     }
 
     /// Reads the live active field layout (`BtlMain + 0x7EC pos_to_client[10]`, verified in
@@ -3693,6 +3707,22 @@ mod tests {
         );
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
 
+        // Forced switch after lead KO (BtlParty[0] hp=0, BtlParty[1] hp=25 in Single Battle):
+        // live_battle_party_overlay must NOT auto-slot BtlParty[1] as IN BATTLE, and switching
+        // into slot 1 must succeed.
+        mem.write_bytes(client + 0xBC, &[1]);
+        mem.write32_privileged(bpp0 + 0x0E, 30u32 | (0u32 << 16));
+        let (hp_forced, slot_forced, mask_forced) = hook
+            .live_battle_party_overlay(&mut mem)
+            .expect("forced switch overlay");
+        assert_eq!(hp_forced[0], Some((0, 30)));
+        assert_eq!(hp_forced[1], Some((25, 25)));
+        assert_eq!(slot_forced, None);
+        assert_eq!(mask_forced, 0);
+        assert!(matches!(hook.try_battle_switch(&mut mem, 1), DirectResult::HandledMsg(_)));
+        mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_CMD, 0);
+        mem.write32_privileged(bpp0 + 0x0E, 30u32 | (30u32 << 16));
+
         // Switch LR to Shift PokeList -> supports cancel!
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_HB, 4);
         mem.write32_privileged(sites.mailbox_addr + MB_POKELIST_LR, info.shift_pokelist_ret);
@@ -3777,15 +3807,38 @@ mod tests {
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_active));
 
         // Enemy BtlPoke (+0x19 = 12 => client 1) is rejected even if [client + 0x0C] points to it!
-        // Also ensure a fainted slot with max_hp=30 (+0x0E), hp=0 (+0x10) is skipped in favor of alive party slot 1!
+        // In Single Battle (`active_count = 1`), if BtlParty[0] is fainted and BtlParty[1] is alive
+        // on the bench, `active_player_btlpoke_ptr` must NOT spill into benched BtlParty[1], and
+        // `live_battle_party_overlay` must report `active_slot = None` and `active_mask = 0`.
+        // In Double Battle (`active_count = 2`), BtlParty[1] is on-field so it IS selected (`mask = 1 << 1`),
+        // while benched BtlParty[2] is never included in `active_mask`.
         let bpp_party1 = 0x08E0_3400u32;
+        let bpp_party2 = 0x08E0_3600u32;
         mem.write32_privileged(party_mgr + 4, bpp_party1);
+        mem.write32_privileged(party_mgr + 8, bpp_party2);
         mem.write_bytes(bpp_active + 0x19, &[12]);
         mem.write_bytes(bpp_party0 + 0x19, &[0]);
         mem.write32_privileged(bpp_party0 + 0x0E, 30u32 | (0u32 << 16)); // fainted: max=30, cur=0
         mem.write_bytes(bpp_party1 + 0x19, &[1]);
         mem.write32_privileged(bpp_party1 + 0x0E, 25u32 | (10u32 << 16)); // alive: max=25, cur=10
+        mem.write_bytes(bpp_party2 + 0x19, &[2]);
+        mem.write32_privileged(bpp_party2 + 0x0E, 22u32 | (15u32 << 16)); // alive bench: max=22, cur=15
+
+        mem.write32_privileged(party_mgr + 0x18, 3);
+        mem.write_bytes(client + 0xBC, &[1]); // Single Battle
+        assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
+        let (_hm, s_single, m_single) = hook.live_battle_party_overlay(&mut mem).unwrap();
+        assert_eq!(s_single, None);
+        assert_eq!(m_single, 0);
+
+        mem.write_bytes(client + 0xBC, &[2]); // Double Battle
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party1));
+        let (_hm, s_double, m_double) = hook.live_battle_party_overlay(&mut mem).unwrap();
+        assert_eq!(s_double, Some(1));
+        assert_eq!(m_double, 1 << 1);
+
+        mem.write_bytes(client + 0xBC, &[1]);
+        mem.write32_privileged(party_mgr + 0x18, 2);
         mem.write32_privileged(bpp_party0 + 0x0E, 30u32 | (10u32 << 16)); // alive: max=30, cur=10
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party0));
         mem.write_bytes(bpp_active + 0x19, &[0]);
@@ -3899,12 +3952,13 @@ mod tests {
         mem.write32_privileged(party_mgr + 4, bpp_party0);
         hook.frames_since_heartbeat = 120;
         assert_eq!(hook.active_player_btlpoke_ptr(&mut mem), Some(bpp_party1));
-        let (hp_map, active_slot) = hook
+        let (hp_map, active_slot, active_mask) = hook
             .live_battle_party_overlay(&mut mem)
             .expect("live battle party overlay");
         assert_eq!(hp_map[0], Some((0, 30)));
         assert_eq!(hp_map[1], Some((22, 25)));
         assert_eq!(active_slot, Some(1));
+        assert_eq!(active_mask, 1 << 1);
 
         // Forced switch fallback detection (when LR wasn't matched directly): req_cnt=1 & BtlParty[0] fainted -> prompt 3, stays live up to 24 frames!
         mem.write32_privileged(party_mgr, bpp_party0);

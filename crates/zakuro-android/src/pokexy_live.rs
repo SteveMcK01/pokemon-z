@@ -252,6 +252,8 @@ pub struct LiveHudSnapshot {
     pub battle_field: Vec<LiveBattleFieldSlot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_party_slot: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_party_mask: Option<u8>,
     pub player_battler: Option<LivePlayerBattler>,
     pub enemy_battler: Option<LiveEnemyBattler>,
     pub party: Vec<PartyMonSummary>,
@@ -3366,7 +3368,7 @@ impl LiveZoneTracker {
         active_enemy_bpp: Option<u32>,
         read_battle_party_overlay: impl FnOnce(
             &mut zakuro_core::memory::Memory,
-        ) -> Option<([Option<(u16, u16)>; 6], Option<u8>)>,
+        ) -> Option<([Option<(u16, u16)>; 6], Option<u8>, u8)>,
         read_battle_field_raw: impl FnOnce(
             &mut zakuro_core::memory::Memory,
         ) -> Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)>,
@@ -3609,8 +3611,9 @@ impl LiveZoneTracker {
         } else if in_battle && !self.last_valid_party.is_empty() {
             party = self.last_valid_party.clone();
         }
+        let mut active_party_mask: Option<u8> = None;
         let mut active_party_slot = if in_battle {
-            battle_party_overlay.and_then(|(hp_map, active_slot)| {
+            battle_party_overlay.and_then(|(hp_map, active_slot, mask)| {
                 for mon in &mut party {
                     let orig_idx = mon.slot.saturating_sub(1) as usize;
                     if let Some(Some((live_hp, live_hp_max))) = hp_map.get(orig_idx) {
@@ -3618,6 +3621,7 @@ impl LiveZoneTracker {
                         mon.hp_max = *live_hp_max;
                     }
                 }
+                active_party_mask = Some(mask);
                 active_slot
             })
         } else {
@@ -3694,7 +3698,11 @@ impl LiveZoneTracker {
                     parse_btlpoke_slice(&buf)
                         .filter(|pb| is_valid_direct_player_battler(pb, orig_slot, battle_party))
                         .map(|pb| {
-                            if active_party_slot.is_none() && orig_slot < 6 {
+                            if active_party_slot.is_none()
+                                && active_party_mask.is_none()
+                                && orig_slot < 6
+                                && pb.hp > 0
+                            {
                                 active_party_slot = Some(orig_slot);
                             }
                             (pb, orig_slot)
@@ -3970,6 +3978,7 @@ impl LiveZoneTracker {
             active_battle_slot_idx,
             battle_field,
             active_party_slot,
+            active_party_mask,
             player_battler,
             enemy_battler,
             party,
