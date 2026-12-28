@@ -214,6 +214,26 @@ enum MenuRamCommand {
     SyncPcToPokedex,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LiveBattleFieldSlot {
+    pub pos: u8,
+    pub is_enemy: bool,
+    pub is_self: bool,
+    pub species: u16,
+    pub form: u8,
+    pub level: u8,
+    pub hp: u16,
+    pub hp_max: u16,
+    pub ability: u16,
+    pub is_shiny: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type1: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type2: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type3: Option<u8>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveHudSnapshot {
     pub zone_id: i32,
@@ -224,6 +244,11 @@ pub struct LiveHudSnapshot {
     pub player_rot: u16,
     pub pos_src: String,
     pub in_battle: bool,
+    pub battle_rule: u8,
+    pub active_battle_pos: u8,
+    pub active_battle_slot_idx: u8,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub battle_field: Vec<LiveBattleFieldSlot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_party_slot: Option<u8>,
     pub player_battler: Option<LivePlayerBattler>,
@@ -1021,6 +1046,9 @@ pub fn live_hud_json() -> String {
         "play_hours": null,
         "play_minutes": null,
         "pending_learn_move_id": 0,
+        "battle_rule": 0,
+        "active_battle_pos": 0,
+        "active_battle_slot_idx": 0,
     })
     .to_string()
 }
@@ -2984,6 +3012,8 @@ pub struct LiveZoneTracker {
     last_pending_learn_move: u16,
     last_pending_learn_slot: Option<u8>,
     last_pending_learn_species: u16,
+    last_active_player_bpp: Option<u32>,
+    last_battle_rule: u8,
 }
 
 const ZUKAN_LIVE_OWNED_OFF: usize = 0x0C;
@@ -3310,6 +3340,7 @@ impl LiveZoneTracker {
         active_player_bpp: Option<u32>,
         active_enemy_bpp: Option<u32>,
         battle_party_overlay: Option<([Option<(u16, u16)>; 6], Option<u8>)>,
+        battle_field_raw: Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)>,
         cfg: &PokeZConfig,
         expected_aspect: f32,
     ) -> Option<String> {
@@ -3456,6 +3487,15 @@ impl LiveZoneTracker {
             force_refresh = true;
         }
 
+        let cur_battle_rule = battle_field_raw.as_ref().map(|f| f.0).unwrap_or(0);
+        if active_player_bpp != self.last_active_player_bpp
+            || cur_battle_rule != self.last_battle_rule
+        {
+            self.last_active_player_bpp = active_player_bpp;
+            self.last_battle_rule = cur_battle_rule;
+            force_refresh = true;
+        }
+
         let interval = if in_battle_scene { 15 } else { 20 };
         if !force_refresh && !self.frame_counter.is_multiple_of(interval) {
             return toast;
@@ -3566,6 +3606,28 @@ impl LiveZoneTracker {
                 }
             }
         }
+        let read_btlpoke_summary =
+            |m: &mut zakuro_core::memory::Memory, bpp: u32| -> Option<LiveEnemyBattler> {
+                if !(0x0010_0000..0x4000_0000).contains(&bpp)
+                    || !m.is_readable(bpp, BTL_POKE_SIZE as u32)
+                {
+                    return None;
+                }
+                let mut buf = [0u8; BTL_POKE_SIZE];
+                m.read_bytes(bpp, &mut buf);
+                let pk_ptr = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                let pk6 = if (0x0010_0000..0x4000_0000).contains(&pk_ptr)
+                    && m.is_readable(pk_ptr, SIZE_6STORED as u32)
+                {
+                    let mut pk_buf = [0u8; SIZE_6STORED];
+                    m.read_bytes(pk_ptr, &mut pk_buf);
+                    pokexy_save::parse_pk6_summary(1, &pk_buf, false)
+                } else {
+                    None
+                };
+                parse_enemy_btlpoke_slice(&buf, pk6.as_ref())
+            };
+
         let mut player_battler = None;
         let mut enemy_battler = None;
         if in_battle {
@@ -3634,27 +3696,7 @@ impl LiveZoneTracker {
             player_battler =
                 select_best_player_battler(direct_hook_btl, &candidates, battle_party);
 
-            enemy_battler = active_enemy_bpp.and_then(|bpp| {
-                if (0x0010_0000..0x4000_0000).contains(&bpp)
-                    && mem.is_readable(bpp, BTL_POKE_SIZE as u32)
-                {
-                    let mut buf = [0u8; BTL_POKE_SIZE];
-                    mem.read_bytes(bpp, &mut buf);
-                    let pk_ptr = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                    let pk6 = if (0x0010_0000..0x4000_0000).contains(&pk_ptr)
-                        && mem.is_readable(pk_ptr, SIZE_6STORED as u32)
-                    {
-                        let mut pk_buf = [0u8; SIZE_6STORED];
-                        mem.read_bytes(pk_ptr, &mut pk_buf);
-                        pokexy_save::parse_pk6_summary(1, &pk_buf, false)
-                    } else {
-                        None
-                    };
-                    parse_enemy_btlpoke_slice(&buf, pk6.as_ref())
-                } else {
-                    None
-                }
-            });
+            enemy_battler = active_enemy_bpp.and_then(|bpp| read_btlpoke_summary(mem, bpp));
             if enemy_battler.is_none() {
                 for enemy_addr in [
                     BATTLE_ENEMY_BASE_ADDR,
@@ -3675,6 +3717,35 @@ impl LiveZoneTracker {
                 }
             }
         }
+        let (battle_rule, active_battle_pos, active_battle_slot_idx, battle_field) = if in_battle {
+            if let Some((b_rule, act_pos, act_slot_idx, raw_slots)) = battle_field_raw {
+                let mut field = Vec::with_capacity(raw_slots.len());
+                for (pos, is_enemy, is_self, bpp) in raw_slots {
+                    if let Some(summary) = read_btlpoke_summary(mem, bpp) {
+                        field.push(LiveBattleFieldSlot {
+                            pos,
+                            is_enemy,
+                            is_self,
+                            species: summary.species,
+                            form: summary.form,
+                            level: summary.level,
+                            hp: summary.hp,
+                            hp_max: summary.hp_max,
+                            ability: summary.ability,
+                            is_shiny: summary.is_shiny,
+                            type1: summary.type1,
+                            type2: summary.type2,
+                            type3: summary.type3,
+                        });
+                    }
+                }
+                (b_rule, act_pos, act_slot_idx, field)
+            } else {
+                (0, 0, 0, Vec::new())
+            }
+        } else {
+            (0, 0, 0, Vec::new())
+        };
         let enemy_caught = enemy_battler
             .as_ref()
             .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
@@ -3803,6 +3874,10 @@ impl LiveZoneTracker {
             player_rot: pose.rot,
             pos_src,
             in_battle,
+            battle_rule,
+            active_battle_pos,
+            active_battle_slot_idx,
+            battle_field,
             active_party_slot,
             player_battler,
             enemy_battler,

@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 12;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 13;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -50,6 +50,10 @@ pub struct DexMove {
     pub pwr: u8,
     pub acc: u8,
     pub pp: u8,
+    #[serde(default)]
+    pub tgt: u8,
+    #[serde(default)]
+    pub dist: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1021,6 +1025,8 @@ pub fn extract_dex_cache_from_buffers(
             pwr: m_bytes[0x03],
             acc: m_bytes[0x04],
             pp: m_bytes[0x05],
+            tgt: m_bytes[0x14],
+            dist: (m_bytes[0x21] & 0x08) != 0,
         });
     }
 
@@ -1316,6 +1322,8 @@ mod tests {
         m1[0x03] = 40;
         m1[0x04] = 100;
         m1[0x05] = 35;
+        m1[0x14] = 5; // All adjacent foes
+        m1[0x21] = 0x08; // Triple distance flag
         let moves = build_test_garc(&[&[0u8; MOVE_SIZE][..], &m1[..], &m1[..]]);
 
         let mut zonedata = vec![0u8; 56];
@@ -1356,6 +1364,8 @@ mod tests {
             cache.move_descs.get(52).map(String::as_str),
             Some("The target is attacked with small flames. This may also leave the target with a burn.")
         );
+        assert_eq!(cache.moves[0].tgt, 5);
+        assert!(cache.moves[0].dist);
 
         assert_eq!(cache.species.len(), 2);
         let bulba = &cache.species[0];
@@ -1506,5 +1516,36 @@ mod tests {
         assert_eq!(dex_categories.get(1).map(String::as_str), Some("Seed Pokémon"));
         let f52 = dex_flavors.get(52).expect("Meowth dex flavor");
         assert!(f52.to_lowercase().contains("round objects"), "unexpected f52: {f52}");
+    }
+
+    #[test]
+    fn real_rom_moves_extract_target_scopes_and_distance_flag() {
+        let rom_path = Path::new(
+            "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds",
+        );
+        if !rom_path.is_file() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("open Pokemon X ROM");
+        let moves = title.read_romfs_file("a/2/1/2").expect("read a/2/1/2");
+        let move_idx = GarcIndex::parse(&moves).expect("parse move GARC");
+
+        let read_mv = |id: usize| -> (u8, bool) {
+            let b = entry_decoded(&moves, &move_idx, id).expect("move entry");
+            assert!(b.len() >= MOVE_SIZE);
+            (b[0x14], (b[0x21] & 0x08) != 0)
+        };
+
+        assert_eq!(read_mv(33), (0, false)); // Tackle: Single adj
+        assert_eq!(read_mv(45).0, 5); // Growl: All adj foes
+        assert_eq!(read_mv(57).0, 4); // Surf: All adj
+        assert_eq!(read_mv(270).0, 2); // Helping Hand: 1 ally
+        assert_eq!(read_mv(367).0, 1); // Acupressure: Ally or self
+        assert_eq!(read_mv(526).0, 7); // Work Up: Self
+        assert_eq!(read_mv(195).0, 8); // Perish Song: All on field
+        assert_eq!(read_mv(240).0, 10); // Rain Dance: Entire field
+        assert_eq!(read_mv(446).0, 11); // Stealth Rock: Foe side
+        assert_eq!(read_mv(366).0, 12); // Tailwind: User side
+        assert_eq!(read_mv(399), (0, true)); // Dark Pulse: Single + Triple distance flag
     }
 }

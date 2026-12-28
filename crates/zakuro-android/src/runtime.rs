@@ -1932,6 +1932,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             None
         };
+        let battle_field_raw = if in_battle {
+            battle_hook_ro.live_battle_field_snapshot(&mut system.memory)
+        } else {
+            None
+        };
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
@@ -1939,6 +1944,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             active_player_bpp,
             active_enemy_bpp,
             battle_party_overlay,
+            battle_field_raw,
             &pz_cfg,
             active_aspect.unwrap_or(5.0 / 3.0),
         ) {

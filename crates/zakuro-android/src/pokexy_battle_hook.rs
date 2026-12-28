@@ -1993,6 +1993,76 @@ impl BattleHook {
         Some((hp_map, active_slot))
     }
 
+    /// Reads the live active field layout (`BtlMain + 0x7EC pos_to_client[10]`, verified in
+    /// `DllBattle.cro:0x73204`): returns `(btl_rule, active_player_pos, active_slot_idx, slots)`
+    /// where each slot entry is `(btl_pos, is_enemy, is_self, bpp)`.
+    pub fn live_battle_field_snapshot(
+        &self,
+        mem: &mut Memory,
+    ) -> Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)> {
+        if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
+            return None;
+        }
+        let client = self.last_client_ptr;
+        let btl_main = Self::read_u32(mem, client)?;
+        let poke_con = Self::read_u32(mem, client.wrapping_add(0x08))?;
+        if !(0x0010_0000..0x4000_0000).contains(&poke_con) {
+            return None;
+        }
+        let my_id = Self::read_u8(mem, client.wrapping_add(0x90))?;
+        let (_btl_type, btl_rule) = self.read_btl_setup(mem, client)?;
+        let pos_arr_addr = btl_main.wrapping_add(0x7EC);
+        if !mem.is_readable(pos_arr_addr, 10) {
+            return None;
+        }
+        let mut pos_to_client = [0xFFu8; 10];
+        mem.read_bytes(pos_arr_addr, &mut pos_to_client);
+
+        let active_player_bpp = self.active_player_btlpoke_ptr(mem);
+        let active_count = Self::read_u8(mem, client.wrapping_add(0xBC))
+            .unwrap_or(1)
+            .clamp(1, 3);
+        let pos_idx = Self::read_u8(mem, client.wrapping_add(0xBD)).unwrap_or(0);
+        let active_slot_idx = if pos_idx < active_count { pos_idx } else { 0 };
+
+        let mut cid_seen = [0u8; 4];
+        let mut slots = Vec::with_capacity(6);
+        for (pos_u, &cid) in pos_to_client.iter().enumerate() {
+            if cid >= 4 {
+                continue;
+            }
+            let k = cid_seen[cid as usize];
+            cid_seen[cid as usize] = cid_seen[cid as usize].saturating_add(1);
+            let party_ptr = poke_con.wrapping_add(4 + (cid as u32) * 0x1C);
+            if !mem.is_readable(party_ptr, 0x1C) {
+                continue;
+            }
+            let count = Self::read_u8(mem, party_ptr.wrapping_add(0x18))
+                .unwrap_or(0)
+                .min(6);
+            if k >= count {
+                continue;
+            }
+            let Some(bpp) = Self::read_u32(mem, party_ptr.wrapping_add((k as u32) * 4)) else {
+                continue;
+            };
+            if !(0x0010_0000..0x4000_0000).contains(&bpp) || !mem.is_readable(bpp, 0x160) {
+                continue;
+            }
+            let species = Self::read_u16(mem, bpp.wrapping_add(0x0C)).unwrap_or(0);
+            let hp_max = Self::read_u16(mem, bpp.wrapping_add(0x0E)).unwrap_or(0);
+            let hp = Self::read_u16(mem, bpp.wrapping_add(0x10)).unwrap_or(u16::MAX);
+            if !(1..=721).contains(&species) || !(1..=999).contains(&hp_max) || hp > hp_max {
+                continue;
+            }
+            let is_enemy = (cid & 1) != (my_id & 1);
+            let is_self = Some(bpp) == active_player_bpp;
+            slots.push((pos_u as u8, is_enemy, is_self, bpp));
+        }
+        let active_player_pos = slots.iter().find(|s| s.2).map(|s| s.0).unwrap_or(0);
+        Some((btl_rule, active_player_pos, active_slot_idx, slots))
+    }
+
     pub fn is_forced_switch_context(&self, mem: &mut Memory) -> bool {
         let client = self.last_pokelist_out_ptr.wrapping_sub(0x24C);
         if !Self::is_player_btl_client(mem, client) {
@@ -4302,5 +4372,108 @@ mod tests {
         let wz = build_shinka_waza_trampoline(&sites).expect("real ShinkaDemo waza trampoline");
         assert!(wz.len() * 4 <= SHINKA_CAVE_WAZA_SIZE);
         assert!(!contains_armv7_only(&wz));
+    }
+
+    #[test]
+    fn live_battle_field_snapshot_maps_double_and_horde_btl_pos() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem.phys.allocate(MemoryRegion::Application, 0x2_0000).unwrap();
+        mem.map(
+            0x08E0_0000,
+            heap.addr,
+            0x2_0000,
+            Permission::RW,
+            MemoryState::Static,
+        );
+        let btl_main = 0x08E0_1000u32;
+        let setup = 0x08E0_2000u32;
+        let client = 0x08E0_3000u32;
+        let poke_con = 0x08E0_4000u32;
+        let bpp_base = 0x08E0_5000u32;
+
+        let make_bpp = |m: &mut Memory, idx: u32, sp: u16, bid: u8| -> u32 {
+            let bpp = bpp_base + idx * 0x200;
+            m.write_bytes(bpp + 0x0C, &sp.to_le_bytes());
+            m.write32_privileged(bpp + 0x0E, 40u32 | (40u32 << 16));
+            m.write_bytes(bpp + 0x19, &[bid]);
+            bpp
+        };
+
+        let litleo = make_bpp(&mut mem, 0, 667, 0);
+        let bunnelby = make_bpp(&mut mem, 1, 659, 1);
+        let plusle = make_bpp(&mut mem, 2, 311, 12);
+        let minun = make_bpp(&mut mem, 3, 312, 13);
+
+        mem.write32_privileged(btl_main + 0x10, setup);
+        mem.write_bytes(btl_main + 0x815, &[0]); // primary_player_client_id = 0
+        mem.write32_privileged(client, btl_main);
+        mem.write32_privileged(client + 0x08, poke_con);
+        mem.write32_privileged(client + 0xC8, 0x08E0_9000);
+        mem.write_bytes(client + 0x90, &[0]);
+        mem.write_bytes(client + 0x94, &[0]);
+        mem.write32_privileged(client + 0xB8, poke_con + 4);
+        mem.write_bytes(client + 0xBC, &[2]); // active_count = 2 (Double)
+        mem.write_bytes(client + 0xBD, &[1]); // choosing for slot 1 (Bunnelby)
+        mem.write32_privileged(client + 0x0C, bunnelby);
+
+        // Double Battle setup + pos_to_client = [0, 1, 0, 1, 255..]
+        mem.write_bytes(setup, &[0, 1]);
+        mem.write_bytes(btl_main + 0x7EC, &[0, 1, 0, 1, 255, 255, 255, 255, 255, 255]);
+        let cid0 = poke_con + 4;
+        mem.write32_privileged(cid0, litleo);
+        mem.write32_privileged(cid0 + 4, bunnelby);
+        mem.write_bytes(cid0 + 0x18, &[2]);
+        let cid1 = poke_con + 4 + 0x1C;
+        mem.write32_privileged(cid1, plusle);
+        mem.write32_privileged(cid1 + 4, minun);
+        mem.write_bytes(cid1 + 0x18, &[2]);
+
+        let hook = BattleHook {
+            installed: true,
+            last_client_ptr: client,
+            frames_since_heartbeat: 0,
+            ..Default::default()
+        };
+
+        let (rule, act_pos, act_idx, slots) = hook
+            .live_battle_field_snapshot(&mut mem)
+            .expect("double battle snapshot");
+        assert_eq!(rule, 1);
+        assert_eq!(act_pos, 2); // Bunnelby at BtlPos 2
+        assert_eq!(act_idx, 1);
+        assert_eq!(
+            slots,
+            vec![
+                (0, false, false, litleo),
+                (1, true, false, plusle),
+                (2, false, true, bunnelby),
+                (3, true, false, minun),
+            ]
+        );
+
+        // Horde battle: player at pos 0, 5 wild foes at odd positions 1,3,5,7,9
+        mem.write_bytes(setup, &[0, 4]);
+        mem.write_bytes(client + 0xBC, &[1]);
+        mem.write_bytes(client + 0xBD, &[0]);
+        mem.write32_privileged(client + 0x0C, litleo);
+        mem.write_bytes(btl_main + 0x7EC, &[0, 1, 255, 1, 255, 1, 255, 1, 255, 1]);
+        let mut foes = Vec::new();
+        for k in 0..5u32 {
+            let bpp = make_bpp(&mut mem, 4 + k, 315, 12 + k as u8);
+            mem.write32_privileged(cid1 + k * 4, bpp);
+            foes.push(bpp);
+        }
+        mem.write_bytes(cid1 + 0x18, &[5]);
+        let (h_rule, h_act_pos, h_act_idx, h_slots) = hook
+            .live_battle_field_snapshot(&mut mem)
+            .expect("horde battle snapshot");
+        assert_eq!(h_rule, 4);
+        assert_eq!(h_act_pos, 0);
+        assert_eq!(h_act_idx, 0);
+        assert_eq!(h_slots.len(), 6);
+        assert_eq!(h_slots[0], (0, false, true, litleo));
+        for k in 0..5 {
+            assert_eq!(h_slots[1 + k], (1 + (k as u8) * 2, true, false, foes[k]));
+        }
     }
 }
