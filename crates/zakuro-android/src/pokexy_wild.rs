@@ -150,7 +150,8 @@ pub enum WildEncounterCommand {
 /// Maps compact Kalos Cartography tile class (`0..=18`) to matching `encdata` method names.
 pub fn tile_to_methods(tile: u8) -> &'static [&'static str] {
     match tile {
-        3 | 4 => &["Grass"],
+        3 => &["Grass"],
+        4 => &["Rough Terrain", "Grass"],
         5 => &["Yellow Flowers", "Grass"],
         6 => &["Purple Flowers", "Grass"],
         7 => &["Red Flowers", "Grass"],
@@ -163,9 +164,7 @@ pub fn tile_to_methods(tile: u8) -> &'static [&'static str] {
 
 /// Returns `true` when two terrain tiles belong to the same continuous wild habitat patch.
 pub fn compatible_habitat(a: u8, b: u8) -> bool {
-    a == b
-        || (matches!(a, 3 | 4) && matches!(b, 3 | 4))
-        || (matches!(a, 14 | 15) && matches!(b, 14 | 15))
+    a == b || (matches!(a, 14 | 15) && matches!(b, 14 | 15))
 }
 
 /// Scales effective wild spawn limit smoothly with available compatible habitat tiles so tiny
@@ -1813,10 +1812,15 @@ impl WildOverworldController {
                 continue;
             };
 
-            let matching: Vec<&DexZoneSlot> = slots
+            // Prefer the primary habitat method (e.g. "Rough Terrain" for extra tall grass,
+            // "Yellow Flowers" for yellow flowers), falling back to secondary ("Grass") if empty.
+            let matching: Vec<&DexZoneSlot> = methods
                 .iter()
-                .filter(|s| methods.contains(&s.method.as_str()))
-                .collect();
+                .find_map(|&m| {
+                    let v: Vec<&DexZoneSlot> = slots.iter().filter(|s| s.method == m).collect();
+                    (!v.is_empty()).then_some(v)
+                })
+                .unwrap_or_default();
             if matching.is_empty() {
                 continue;
             }
@@ -1980,6 +1984,7 @@ mod tests {
     struct FakeWildProvider {
         encounters: Vec<(u16, Vec<DexZoneSlot>)>,
         grass_rects: Vec<(i32, i32, i32, i32)>,
+        grass_tile_id: u8,
         water_rect: Option<(i32, i32, i32, i32)>,
         flying_species: Vec<u16>,
         has_map: bool,
@@ -2010,6 +2015,7 @@ mod tests {
                     ],
                 )],
                 grass_rects: vec![(0, 0, 35, 35)],
+                grass_tile_id: 3,
                 water_rect: None,
                 flying_species: vec![17],
                 has_map: true,
@@ -2038,7 +2044,7 @@ mod tests {
             }
             for &(gx0, gy0, gx1, gy1) in &self.grass_rects {
                 if (gx0..=gx1).contains(&tx) && (gy0..=gy1).contains(&ty) {
-                    return 3;
+                    return self.grass_tile_id;
                 }
             }
             1
@@ -3244,5 +3250,137 @@ mod tests {
 
         ctrl.clear();
         assert_eq!(live_wild_poses_fast(260, &mut out), 0);
+    }
+
+    #[test]
+    fn extra_tall_grass_spawns_rough_terrain_wilds_queues_kusa_and_triggers_battle() {
+        assert_eq!(tile_to_methods(4), &["Rough Terrain", "Grass"]);
+        assert!(!compatible_habitat(3, 4));
+
+        // 1. Zone with Rough Terrain ONLY (like Route 6) must spawn on tile == 4, walk,
+        // publish for native EffectEncKusa, and trigger battle on player contact.
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            grass_rects: vec![(10, 10, 22, 22)],
+            grass_tile_id: 4,
+            encounters: vec![(
+                263,
+                vec![DexZoneSlot {
+                    method: "Rough Terrain".to_owned(),
+                    sp: 679, // Honedge
+                    min: 11,
+                    max: 12,
+                }],
+            )],
+            ..FakeWildProvider::default()
+        };
+        prov.allows_cave_floor = false;
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 4;
+
+        let pose = pose_at_tile(263, 16.0, 16.0, 0.0);
+        for _ in 0..120 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            !ctrl.wilds.is_empty(),
+            "extra tall grass (tile 4) must spawn wilds from Rough Terrain pool"
+        );
+        assert!(ctrl.wilds.iter().all(|w| w.species == 679 && w.habitat_tile == 4));
+        let mut kusa_actors = Vec::new();
+        ctrl.collect_ground_grass_actors([pose.world_x, pose.world_y, pose.world_z], &mut kusa_actors);
+        assert_eq!(kusa_actors.len(), ctrl.wilds.len());
+
+        // Trigger battle by moving player onto the first wild
+        let target = ctrl.wilds[0].world_pos;
+        let hit_pose = SituationPose {
+            zone_id: 263,
+            tile_x: (target[0] - TILE_HALF) / TILE_SIZE,
+            tile_y: (target[2] - TILE_HALF) / TILE_SIZE,
+            world_x: target[0],
+            world_y: target[1],
+            world_z: target[2],
+            rot: 0,
+        };
+        let mut triggered = WildEncounterCommand::Vanilla;
+        for _ in 0..12 {
+            let (_, cmd, _, _) =
+                ctrl.step_with_provider(&mut prov, Some(hit_pose), &cfg, false, None, "CRO+RAM");
+            if !matches!(cmd, WildEncounterCommand::Vanilla) {
+                triggered = cmd;
+                break;
+            }
+        }
+        assert!(matches!(
+            triggered,
+            WildEncounterCommand::Trigger {
+                species: 679,
+                level: 11 | 12,
+                ..
+            }
+        ));
+
+        // 2. Zone with BOTH Rough Terrain and Grass must prefer Rough Terrain on tile == 4 (never mix in Grass)
+        let mut ctrl2 = WildOverworldController::new();
+        prov.encounters = vec![(
+            263,
+            vec![
+                DexZoneSlot {
+                    method: "Grass".to_owned(),
+                    sp: 13,
+                    min: 3,
+                    max: 3,
+                },
+                DexZoneSlot {
+                    method: "Rough Terrain".to_owned(),
+                    sp: 677, // Espurr
+                    min: 11,
+                    max: 11,
+                },
+            ],
+        )];
+        for _ in 0..120 {
+            ctrl2.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(!ctrl2.wilds.is_empty());
+        assert!(
+            ctrl2.wilds.iter().all(|w| w.species == 677),
+            "tile == 4 should prefer Rough Terrain over Grass when both exist"
+        );
+    }
+
+    #[test]
+    fn real_rom_route6_extra_tall_grass_matches_encounter_pool() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let snap = crate::pokexy_map::extract_zone_map_from_garcs_centered(
+            263,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((58.0, 67.0)),
+        )
+        .expect("extract Route 6");
+
+        let mut nearby_tile4 = 0usize;
+        for dy in -10..=10 {
+            for dx in -10..=10 {
+                if snap.tile_at(58 + dx, 67 + dy) == 4 {
+                    nearby_tile4 += 1;
+                }
+            }
+        }
+        assert!(
+            nearby_tile4 > 20,
+            "expected >20 extra tall grass tiles (tile == 4) around Route 6 (58, 67), got {nearby_tile4}"
+        );
+        assert!(tile_to_methods(4).contains(&"Rough Terrain"));
     }
 }

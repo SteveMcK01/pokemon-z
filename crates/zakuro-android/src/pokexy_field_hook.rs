@@ -3707,6 +3707,22 @@ mod tests {
         ));
         assert_eq!(FieldHook::read_u32(&mut mem, a0 + KA_ACTIVE), Some(0x0701_0301));
 
+        // Simulate ARM reporting live MapAttr = 0x2700_0000 (extra tall grass, b3 = 0x27 = 39):
+        // sync_native_kusa_actors must recognize it as live grass (NOT mark kusa_tile_non_grass).
+        mem.write32_privileged(a0 + KA_LIVE_ATTR, 0x2700_0000);
+        mem.write32_privileged(a0 + KA_ACTIVE, 0xFF00_0301);
+        assert!(hook.sync_native_kusa_actors(
+            &mut mem,
+            false,
+            true,
+            Some(([315.0, 0.0, 315.0], true)),
+            &[(42, [351.0, 0.0, 333.0], false)],
+        ));
+        assert!(
+            hook.kusa_tile_non_grass[0].is_none(),
+            "extra tall grass attr 0x2700_0000 must be treated as live grass"
+        );
+
         // Entering battle disarms cleanly and zeroes KMB_READY + active flags
         assert!(!hook.sync_native_kusa_actors(&mut mem, true, false, None, &[]));
         assert_eq!(hook.native_kusa_stage(), "paused");
