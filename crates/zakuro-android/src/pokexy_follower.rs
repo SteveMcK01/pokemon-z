@@ -738,28 +738,24 @@ fn check_map_environment_clipping(
     if is_solid_follower_tile(m.tile_at(ftx, fty), is_airborne) {
         return true;
     }
-    for (ox, oz) in [
-        (ENV_FOOTPRINT_PROBE, 0.0),
-        (-ENV_FOOTPRINT_PROBE, 0.0),
-        (0.0, ENV_FOOTPRINT_PROBE),
-        (0.0, -ENV_FOOTPRINT_PROBE),
-    ] {
-        let (ptx, pty) = to_tile(f_pos[0] + ox, f_pos[2] + oz);
-        let tid = m.tile_at(ptx, pty);
-        if tid != 8 && tid != 9 && is_solid_follower_tile(tid, is_airborne) {
-            return true;
+    if m.is_indoor {
+        for (ox, oz) in [
+            (ENV_FOOTPRINT_PROBE, 0.0),
+            (-ENV_FOOTPRINT_PROBE, 0.0),
+            (0.0, ENV_FOOTPRINT_PROBE),
+            (0.0, -ENV_FOOTPRINT_PROBE),
+        ] {
+            let (ptx, pty) = to_tile(f_pos[0] + ox, f_pos[2] + oz);
+            let tid = m.tile_at(ptx, pty);
+            if tid != 8 && tid != 9 && is_solid_follower_tile(tid, is_airborne) {
+                return true;
+            }
         }
     }
     let (plx, ply) = to_tile(p_pos[0], p_pos[2]);
     if let Some(gy) = m.ground_y_at(ftx, fty) {
-        if (gy - f_pos[1]).abs() > 14.0 {
-            let player_on_elevated_deck = m
-                .ground_y_at(plx, ply)
-                .is_some_and(|pgy| (pgy - p_pos[1]).abs() > 12.0)
-                && (f_pos[1] - p_pos[1]).abs() <= 14.0;
-            if !player_on_elevated_deck {
-                return true;
-            }
+        if (gy - f_pos[1]).abs() > 14.0 && (f_pos[1] - p_pos[1]).abs() > 20.0 {
+            return true;
         }
     }
     let blocked_around_player = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -1258,6 +1254,75 @@ mod tests {
             &bridge_map,
             [tw(2.0), 0.0, tw(3.0)],
             [tw(1.0), 0.0, tw(2.0)],
+            false
+        ));
+
+        // Outdoor 2-tile garden path flanked by hedges (29), Poké Ball statue walls (2), and stone bridge parapets (28):
+        // walking close to the edge must NOT recall when follower's center tile (2, y) is walkable.
+        let mut garden_grid = [29u8; 25];
+        for y in 0..5 {
+            garden_grid[y * 5 + 1] = if y < 2 { 2 } else { 28 };
+            garden_grid[y * 5 + 2] = 32;
+            garden_grid[y * 5 + 3] = 32;
+            garden_grid[y * 5 + 4] = 29;
+        }
+        let garden_map = crate::pokexy_map::ZoneMapSnapshot {
+            zone_id: 302,
+            name: "Parfum Palace".to_owned(),
+            is_indoor: false,
+            map_matrix: 48,
+            origin_x: 0,
+            origin_y: 0,
+            width: 5,
+            height: 5,
+            tiles_hex: garden_grid.iter().map(|t| format!("{t:02x}")).collect(),
+            render_seq: 1,
+            warps: Vec::new(),
+            trainers: Vec::new(),
+            items: Vec::new(),
+            npcs: Vec::new(),
+            tile_y: vec![0.0; 25],
+        };
+        assert!(!check_map_environment_clipping(
+            &garden_map,
+            [tw(2.0) - 4.0, 0.0, tw(3.0)],
+            [tw(2.0) - 5.0, 0.0, tw(2.0)],
+            false
+        ));
+        assert!(!check_map_environment_clipping(
+            &garden_map,
+            [tw(3.0) + 4.5, 0.0, tw(3.0)],
+            [tw(3.0) + 5.5, 0.0, tw(2.0)],
+            false
+        ));
+        // Stepping directly into the solid hedge/parapet tile itself still recalls
+        assert!(check_map_environment_clipping(
+            &garden_map,
+            [tw(2.0), 0.0, tw(3.0)],
+            [tw(1.0), 0.0, tw(2.0)],
+            false
+        ));
+
+        // Palace-side bridge ramp descent: player stepped down to tile_y = 6.0 (so |pgy - p_pos[1]| == 0)
+        // while follower is still trailing 1-2 tiles up the arch at y = 22.0 over a tile whose coll
+        // sampled lower ground (y = 0.0 or -27.0) -> |f_y - p_y| = 16.0 <= 20.0, must NOT recall!
+        let mut ramp_tile_y = vec![0.0f32; 25];
+        ramp_tile_y[3 * 5 + 2] = 6.0;
+        let ramp_map = crate::pokexy_map::ZoneMapSnapshot {
+            tile_y: ramp_tile_y,
+            ..garden_map
+        };
+        assert!(!check_map_environment_clipping(
+            &ramp_map,
+            [tw(2.0), 6.0, tw(3.0)],
+            [tw(2.0), 22.0, tw(2.0)],
+            false
+        ));
+        // Genuine vertical cliff/floor desync (player at y = 0.0, follower stranded at y = 28.0) still recalls
+        assert!(check_map_environment_clipping(
+            &ramp_map,
+            [tw(2.0), 0.0, tw(3.0)],
+            [tw(2.0), 28.0, tw(2.0)],
             false
         ));
 
