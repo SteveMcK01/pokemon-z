@@ -274,6 +274,8 @@ pub struct ZoneMapSnapshot {
     pub npcs: Vec<MapPoint>,
     #[serde(skip)]
     pub tile_y: Vec<f32>,
+    #[serde(skip)]
+    pub upper_layers: HashMap<usize, Vec<(u8, f32)>>,
 }
 
 impl ZoneMapSnapshot {
@@ -341,6 +343,112 @@ impl ZoneMapSnapshot {
                 continue;
             }
             if let Some(y) = self.ground_y_at(tx, ty) {
+                if let Some(cy) = center_y {
+                    if (y - cy).abs() > 18.0 {
+                        continue;
+                    }
+                }
+                sum_y += y * w;
+                sum_w += w;
+            }
+        }
+        if sum_w > 1e-4 {
+            Some(sum_y / sum_w)
+        } else {
+            center_y
+        }
+    }
+
+    /// Returns the terrain class ID at tile `(tx, ty)` closest to `ref_y` across base and any
+    /// multi-layer overhang grids (e.g. Route 8 cliff overhang above ocean/beach).
+    pub fn tile_at_elevation(&self, tx: i32, ty: i32, ref_y: f32) -> u8 {
+        let base_tid = self.tile_at(tx, ty);
+        if self.upper_layers.is_empty() || !ref_y.is_finite() {
+            return base_tid;
+        }
+        let rx = tx - self.origin_x as i32;
+        let ry = ty - self.origin_y as i32;
+        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height as i32 {
+            return base_tid;
+        }
+        let idx = (ry as usize) * (self.width as usize) + (rx as usize);
+        let Some(entries) = self.upper_layers.get(&idx) else {
+            return base_tid;
+        };
+        let mut best_tid = base_tid;
+        let mut best_dist = self
+            .ground_y_at(tx, ty)
+            .map_or(f32::INFINITY, |by| (by - ref_y).abs());
+        for &(utid, uy) in entries {
+            if utid != 0 && uy.is_finite() {
+                let d = (uy - ref_y).abs();
+                if d < best_dist {
+                    best_dist = d;
+                    best_tid = utid;
+                }
+            }
+        }
+        best_tid
+    }
+
+    /// Returns the sampled 3D ground elevation at `(tx, ty)` closest to `ref_y` across layers.
+    pub fn ground_y_at_elevation(&self, tx: i32, ty: i32, ref_y: f32) -> Option<f32> {
+        let base_y = self.ground_y_at(tx, ty);
+        if self.upper_layers.is_empty() || !ref_y.is_finite() {
+            return base_y;
+        }
+        let rx = tx - self.origin_x as i32;
+        let ry = ty - self.origin_y as i32;
+        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height as i32 {
+            return base_y;
+        }
+        let idx = (ry as usize) * (self.width as usize) + (rx as usize);
+        let mut best_y = base_y;
+        let mut best_dist = base_y.map_or(f32::INFINITY, |by| (by - ref_y).abs());
+        if let Some(entries) = self.upper_layers.get(&idx) {
+            for &(_, uy) in entries {
+                if uy.is_finite() {
+                    let d = (uy - ref_y).abs();
+                    if d < best_dist {
+                        best_dist = d;
+                        best_y = Some(uy);
+                    }
+                }
+            }
+        }
+        best_y
+    }
+
+    /// Bilinearly interpolates 3D ground elevation near `ref_y` at world `(wx, wz)` across layers.
+    pub fn ground_y_at_world_near(&self, wx: f32, wz: f32, ref_y: f32) -> Option<f32> {
+        if self.upper_layers.is_empty() || !ref_y.is_finite() {
+            return self.ground_y_at_world(wx, wz);
+        }
+        if self.tile_y.is_empty() || !wx.is_finite() || !wz.is_finite() {
+            return None;
+        }
+        let fx = (wx - 9.0) / 18.0;
+        let fz = (wz - 9.0) / 18.0;
+        let c_tx = fx.round() as i32;
+        let c_tz = fz.round() as i32;
+        let center_y = self.ground_y_at_elevation(c_tx, c_tz, ref_y);
+        let tx0 = fx.floor() as i32;
+        let tz0 = fz.floor() as i32;
+        let ux = (fx - tx0 as f32).clamp(0.0, 1.0);
+        let uz = (fz - tz0 as f32).clamp(0.0, 1.0);
+        let corners = [
+            (tx0, tz0, (1.0 - ux) * (1.0 - uz)),
+            (tx0 + 1, tz0, ux * (1.0 - uz)),
+            (tx0, tz0 + 1, (1.0 - ux) * uz),
+            (tx0 + 1, tz0 + 1, ux * uz),
+        ];
+        let mut sum_y = 0.0f32;
+        let mut sum_w = 0.0f32;
+        for (tx, ty, w) in corners {
+            if w <= 1e-4 {
+                continue;
+            }
+            if let Some(y) = self.ground_y_at_elevation(tx, ty, ref_y) {
                 if let Some(cy) = center_y {
                     if (y - cy).abs() > 18.0 {
                         continue;
@@ -733,7 +841,7 @@ fn sample_coll_heights(
                         for tx in tx0..=tx1 {
                             let cx = (tx as f32 + 0.5) * 18.0 - 360.0;
                             let w0 = ((x1 - cx) * (z2 - cz) - (z1 - cz) * (x2 - cx)) / area;
-                            let w1 = ((x2 - cx) * (z0 - cz) - (z2 - cz) * (x0 - cz)) / area;
+                            let w1 = ((x2 - cx) * (z0 - cz) - (z2 - cz) * (x0 - cx)) / area;
                             let w2 = 1.0 - w0 - w1;
                             if w0 >= -0.02 && w1 >= -0.02 && w2 >= -0.02 {
                                 let w0c = w0.clamp(0.0, 1.0);
@@ -749,8 +857,13 @@ fn sample_coll_heights(
                                     height_grid[idx] = if cur_h.is_nan() {
                                         y
                                     } else if matches!(grid[idx], 3..=8 | 14 | 15) {
-                                        // Keep lower surface so bridges over grass/water never lift wilds up
-                                        cur_h.min(y)
+                                        // Keep lower surface so bridges over grass/water never lift wilds up,
+                                        // unless the vertical gap > 48 units (high cliff grass above a deep underground sea plane).
+                                        if (cur_h - y).abs() <= 48.0 {
+                                            cur_h.min(y)
+                                        } else {
+                                            cur_h.max(y)
+                                        }
                                     } else {
                                         cur_h.max(y)
                                     };
@@ -2453,6 +2566,7 @@ pub fn extract_zone_map_from_garcs_full(
     let base_tile_y = cy0 * 40;
     let mut grid = vec![0u8; gw * gh];
     let mut height_grid = vec![f32::NAN; gw * gh];
+    let mut raw_upper_layers: HashMap<usize, Vec<(u8, f32)>> = HashMap::new();
 
     let mut bm_placements: Vec<BmPlacement> = Vec::new();
     let mut bch_chunks: Vec<(usize, usize, u16)> = Vec::new();
@@ -2535,6 +2649,96 @@ pub fn extract_zone_map_from_garcs_full(
             }
             if let Some(sub3) = gr.get(3) {
                 parse_gr_bm_placements(sub3, &mut bm_placements);
+            }
+            // Gen 6 dual-layer overhang chunks (`gr.len() >= 8`, e.g., Route 8 cliff overhang):
+            // pair extra tile-grid subfiles (`gr[6..]`) with their matching extra `coll` meshes.
+            if gr.len() >= 8 {
+                let extra_tiles: Vec<&[u8]> = gr[6..]
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        if s.starts_with(b"coll") || s.len() < 6404 {
+                            return false;
+                        }
+                        let etw = u16::from_le_bytes([s[0], s[1]]) as usize;
+                        let eth = u16::from_le_bytes([s[2], s[3]]) as usize;
+                        etw > 0 && eth > 0 && etw <= 40 && eth <= 40 && s.len() >= 4 + etw * eth * 4
+                    })
+                    .collect();
+                let extra_colls: Vec<&[u8]> = gr[6..]
+                    .iter()
+                    .copied()
+                    .filter(|s| s.starts_with(b"coll"))
+                    .collect();
+                for (ltiles, lcoll) in extra_tiles.into_iter().zip(extra_colls.into_iter()) {
+                    let ltw = u16::from_le_bytes([ltiles[0], ltiles[1]]) as usize;
+                    let lth = u16::from_le_bytes([ltiles[2], ltiles[3]]) as usize;
+                    let mut lgrid = vec![0u8; 1600];
+                    for ly in 0..lth {
+                        for lx in 0..ltw {
+                            let off = 4 + (ly * ltw + lx) * 4;
+                            let b = &ltiles[off..off + 4];
+                            let mut tid = classify_xy_tile(b[0], b[1], b[2], b[3]);
+                            if cur_is_indoor {
+                                tid = match b[3] {
+                                    0xD4 | 0xD5 | 0xD7 | 0xD8 | 0xD9 | 0xDA | 0xDC | 0xDD
+                                    | 0xDE => 25,
+                                    0xE7..=0xEF => 26,
+                                    _ if tid == 23 => 1,
+                                    _ => tid,
+                                };
+                            }
+                            lgrid[ly * 40 + lx] = tid;
+                        }
+                    }
+                    let mut ly_grid = vec![f32::NAN; 1600];
+                    sample_coll_heights(lcoll, &mut ly_grid, &lgrid, 40, 40, 0, 0);
+                    let mut sum_y = 0.0f32;
+                    let mut cnt_y = 0usize;
+                    for &v in &ly_grid {
+                        if v.is_finite() {
+                            sum_y += v;
+                            cnt_y += 1;
+                        }
+                    }
+                    let fallback_y = if cnt_y > 0 {
+                        sum_y / cnt_y as f32
+                    } else {
+                        f32::NAN
+                    };
+                    let cx_off = (cx - cx0) * 40;
+                    let cy_off = (cy - cy0) * 40;
+                    for ly in 0..lth {
+                        for lx in 0..ltw {
+                            let idx_local = ly * 40 + lx;
+                            let tid = lgrid[idx_local];
+                            if tid == 0 {
+                                continue;
+                            }
+                            let mut y = ly_grid[idx_local];
+                            if !y.is_finite() {
+                                for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                                    let nx = lx as isize + dx;
+                                    let ny = ly as isize + dy;
+                                    if (0..40).contains(&nx) && (0..40).contains(&ny) {
+                                        let cand = ly_grid[(ny as usize) * 40 + nx as usize];
+                                        if cand.is_finite() {
+                                            y = cand;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !y.is_finite() {
+                                y = fallback_y;
+                            }
+                            if y.is_finite() {
+                                let g_idx = (cy_off + ly) * gw + (cx_off + lx);
+                                raw_upper_layers.entry(g_idx).or_default().push((tid, y));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3606,13 +3810,18 @@ pub fn extract_zone_map_from_garcs_full(
     let crop_h = max_y - min_y + 1;
     let mut tiles_hex = String::with_capacity(crop_w * crop_h * 2);
     let mut tile_y = Vec::with_capacity(crop_w * crop_h);
+    let mut upper_layers: HashMap<usize, Vec<(u8, f32)>> = HashMap::new();
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            let v = grid[y * gw + x];
+            let src_idx = y * gw + x;
+            let v = grid[src_idx];
             tiles_hex.push(HEX[(v >> 4) as usize] as char);
             tiles_hex.push(HEX[(v & 0x0F) as usize] as char);
-            tile_y.push(height_grid[y * gw + x]);
+            if let Some(entries) = raw_upper_layers.remove(&src_idx) {
+                upper_layers.insert(tile_y.len(), entries);
+            }
+            tile_y.push(height_grid[src_idx]);
         }
     }
 
@@ -3632,6 +3841,7 @@ pub fn extract_zone_map_from_garcs_full(
         items,
         npcs,
         tile_y,
+        upper_layers,
     })
 }
 
@@ -4737,6 +4947,7 @@ mod tests {
             items: Vec::new(),
             npcs: Vec::new(),
             tile_y: Vec::new(),
+            upper_layers: HashMap::new(),
         };
 
         assert!(!mk(false, 1, &[1, 1, 1, 1]).allows_cave_floor_wilds());
@@ -4822,5 +5033,43 @@ mod tests {
                 assert!(hi.event_flag.is_some_and(|f| (1101..=1251).contains(&f)), "unexpected hidden flag {:?}", hi.event_flag);
             }
         }
+    }
+
+    #[test]
+    fn real_rom_route8_overhang_separates_cliff_and_ocean_layers() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let r8 = extract_zone_map_from_garcs_centered(
+            266,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((536.0, 705.0)),
+        )
+        .expect("extract Route 8 centered on cliff overhang");
+
+        let check_tile = |tx: i32, ref_y: f32, expected_tid: u8, expected_y: f32, tol: f32| {
+            let wx = tx as f32 * 18.0 + 9.0;
+            let wz = 705.0 * 18.0 + 9.0;
+            assert_eq!(r8.tile_at_elevation(tx, 705, ref_y), expected_tid);
+            let y = r8
+                .ground_y_at_world_near(wx, wz, ref_y)
+                .expect("expected sampled ground y");
+            assert!(
+                (y - expected_y).abs() <= tol,
+                "tile ({tx}, 705) near {ref_y}: expected y near {expected_y}, got {y}"
+            );
+        };
+        check_tile(535, 15.0, 1, 15.0, 2.0);
+        check_tile(535, -237.5, 8, -237.55, 3.0);
+        check_tile(536, 15.0, 1, 15.0, 2.0);
+        check_tile(536, -239.5, 15, -239.50, 3.0);
     }
 }

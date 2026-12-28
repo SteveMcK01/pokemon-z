@@ -461,6 +461,7 @@ impl FollowerController {
             shadow_radius,
             tint,
             depth_bias: 0.0,
+            water_clip_y: None,
         })
     }
 
@@ -735,7 +736,7 @@ fn check_map_environment_clipping(
         )
     };
     let (ftx, fty) = to_tile(f_pos[0], f_pos[2]);
-    if is_solid_follower_tile(m.tile_at(ftx, fty), is_airborne) {
+    if is_solid_follower_tile(m.tile_at_elevation(ftx, fty, f_pos[1]), is_airborne) {
         return true;
     }
     if m.is_indoor {
@@ -746,21 +747,26 @@ fn check_map_environment_clipping(
             (0.0, -ENV_FOOTPRINT_PROBE),
         ] {
             let (ptx, pty) = to_tile(f_pos[0] + ox, f_pos[2] + oz);
-            let tid = m.tile_at(ptx, pty);
+            let tid = m.tile_at_elevation(ptx, pty, f_pos[1]);
             if tid != 8 && tid != 9 && is_solid_follower_tile(tid, is_airborne) {
                 return true;
             }
         }
     }
     let (plx, ply) = to_tile(p_pos[0], p_pos[2]);
-    if let Some(gy) = m.ground_y_at(ftx, fty) {
+    if let Some(gy) = m.ground_y_at_elevation(ftx, fty, f_pos[1]) {
         if (gy - f_pos[1]).abs() > 14.0 && (f_pos[1] - p_pos[1]).abs() > 20.0 {
             return true;
         }
     }
+    if !m.is_indoor {
+        return false;
+    }
     let blocked_around_player = [(1, 0), (-1, 0), (0, 1), (0, -1)]
         .into_iter()
-        .filter(|&(dx, dy)| is_solid_follower_tile(m.tile_at(plx + dx, ply + dy), is_airborne))
+        .filter(|&(dx, dy)| {
+            is_solid_follower_tile(m.tile_at_elevation(plx + dx, ply + dy, p_pos[1]), is_airborne)
+        })
         .count();
     blocked_around_player >= 3
 }
@@ -804,7 +810,7 @@ fn pick_warp_spawn_pos(p_pos: [f32; 3], player_yaw: f32, zone: i32) -> [f32; 3] 
             let c = pt_at(ang, dist);
             let tx = ((c[0] - 9.0) / 18.0).round() as i32;
             let ty = ((c[2] - 9.0) / 18.0).round() as i32;
-            let tid = m.tile_at(tx, ty);
+            let tid = m.tile_at_elevation(tx, ty, p_pos[1]);
             walkable_flags[i] = Some(!is_solid_follower_tile(tid, false));
         }
         true
@@ -1186,6 +1192,7 @@ mod tests {
             items: Vec::new(),
             npcs: Vec::new(),
             tile_y: Vec::new(),
+            upper_layers: std::collections::HashMap::new(),
         };
 
         let tw = |tx: f32| tx * 18.0 + 9.0;
@@ -1242,6 +1249,7 @@ mod tests {
             items: Vec::new(),
             npcs: Vec::new(),
             tile_y: vec![0.0; 25],
+            upper_layers: std::collections::HashMap::new(),
         };
         assert!(!check_map_environment_clipping(
             &bridge_map,
@@ -1282,6 +1290,7 @@ mod tests {
             items: Vec::new(),
             npcs: Vec::new(),
             tile_y: vec![0.0; 25],
+            upper_layers: std::collections::HashMap::new(),
         };
         assert!(!check_map_environment_clipping(
             &garden_map,
@@ -1323,6 +1332,38 @@ mod tests {
             &ramp_map,
             [tw(2.0), 0.0, tw(3.0)],
             [tw(2.0), 28.0, tw(2.0)],
+            false
+        ));
+
+        // Route 8 high-cliff overhang above ocean water (`base_tile = 8`, `base_y = -237.5`,
+        // `upper_layers` walkable `1` at `y = +15.0`) + outdoor cliff tip with 3 blocked sides
+        // must NOT recall the follower!
+        let mut cliff_upper = std::collections::HashMap::new();
+        for y in 2..=4 {
+            cliff_upper.insert(y * 5 + 2, vec![(1u8, 15.0f32)]);
+        }
+        let cliff_overhang_map = crate::pokexy_map::ZoneMapSnapshot {
+            zone_id: 266,
+            name: "Route 8".to_owned(),
+            is_indoor: false,
+            map_matrix: 3,
+            origin_x: 0,
+            origin_y: 0,
+            width: 5,
+            height: 5,
+            tiles_hex: vec![8u8; 25].iter().map(|t| format!("{t:02x}")).collect(),
+            render_seq: 1,
+            warps: Vec::new(),
+            trainers: Vec::new(),
+            items: Vec::new(),
+            npcs: Vec::new(),
+            tile_y: vec![-237.5; 25],
+            upper_layers: cliff_upper,
+        };
+        assert!(!check_map_environment_clipping(
+            &cliff_overhang_map,
+            [tw(2.0), 15.0, tw(4.0)],
+            [tw(2.0), 15.0, tw(3.0)],
             false
         ));
 

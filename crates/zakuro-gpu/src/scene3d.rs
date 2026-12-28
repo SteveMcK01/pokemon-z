@@ -50,6 +50,7 @@ pub struct Scene3DInstance {
     pub shadow_radius: f32,
     pub tint: [f32; 3],
     pub depth_bias: f32,
+    pub water_clip_y: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -126,6 +127,39 @@ pub(crate) struct Scene3DState {
     pub(crate) stats: Scene3DCameraStats,
     pub(crate) white_tex: Scene3DTexture,
     pub(crate) shadow_tex: Scene3DTexture,
+    pub(crate) water_ring_tex: Scene3DTexture,
+}
+
+fn build_water_ripple_texture() -> Scene3DTexture {
+    const SIZE: usize = 64;
+    let half = (SIZE as f32) * 0.5;
+    let mut texels = Vec::with_capacity(SIZE * SIZE);
+    for y in 0..SIZE {
+        let dy = ((y as f32) + 0.5) / half - 1.0;
+        for x in 0..SIZE {
+            let dx = ((x as f32) + 0.5) / half - 1.0;
+            let r = (dx * dx + dy * dy).sqrt();
+            let outer = if (0.70..=0.98).contains(&r) {
+                let d = (r - 0.84) / 0.14;
+                ((1.0 - d * d).max(0.0)).powf(1.4) * 155.0
+            } else {
+                0.0
+            };
+            let inner = if (0.42..=0.60).contains(&r) {
+                let d = (r - 0.51) / 0.09;
+                ((1.0 - d * d).max(0.0)).powf(1.5) * 95.0
+            } else {
+                0.0
+            };
+            let alpha = outer.max(inner).round().clamp(0.0, 160.0) as u8;
+            texels.push([225u8, 246, 255, alpha]);
+        }
+    }
+    Scene3DTexture {
+        width: SIZE as u32,
+        height: SIZE as u32,
+        texels: Arc::from(texels),
+    }
 }
 
 fn build_contact_shadow_texture() -> Scene3DTexture {
@@ -180,6 +214,7 @@ impl Default for Scene3DState {
                 texels: white,
             },
             shadow_tex: build_contact_shadow_texture(),
+            water_ring_tex: build_water_ripple_texture(),
         }
     }
 }
@@ -1105,6 +1140,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         });
 
         let target = CapturedTarget {
@@ -1189,6 +1225,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         });
         let target = CapturedTarget {
             registers_target_addr: 0x1800_0000,
@@ -1276,6 +1313,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         });
         let target = CapturedTarget {
             registers_target_addr: 0x1800_0000,
@@ -1340,6 +1378,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         });
 
         // 256x256 mirror RTT viewport inside a 256x512 POT texture buffer -> rejected!
@@ -1411,6 +1450,7 @@ mod tests {
             shadow_radius: 5.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
 
         // 1. Offscreen 3D buffer marked injected -> top-screen present of DIFFERENT composited buffer clears it!
@@ -1503,6 +1543,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         st.on_frame_begin(hint_on, vec![inst]);
         st.begin_list();
@@ -1571,6 +1612,7 @@ mod tests {
             shadow_radius: 5.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         st.on_frame_begin(
             Scene3DCameraHint {
@@ -1668,6 +1710,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
 
         // Build 96-slot bank matching Route 3 (`P:c86`, chunk-local `V:c1` mode=2, world `V:c90` mode=1)
@@ -1791,6 +1834,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
 
         let make_bank = |view_c4_pos: [f32; 3], view_c90_pos: [f32; 3]| {
@@ -2059,6 +2103,7 @@ mod tests {
                 shadow_radius: 7.0,
                 tint: [1.0, 1.0, 1.0],
                 depth_bias: 0.0,
+                water_clip_y: None,
             }],
         );
         st_f.begin_list();
@@ -2093,6 +2138,7 @@ mod tests {
             shadow_radius: 5.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         st.on_frame_begin(
             Scene3DCameraHint {
@@ -2178,6 +2224,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         st.on_frame_begin(
             Scene3DCameraHint {
@@ -2248,6 +2295,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         st.on_frame_begin(
             Scene3DCameraHint {
@@ -2319,6 +2367,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         let target = CapturedTarget {
             registers_target_addr: 0x1800_0000,
@@ -2403,6 +2452,7 @@ mod tests {
             shadow_radius: 7.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         let target = CapturedTarget {
             registers_target_addr: 0x1800_0000,

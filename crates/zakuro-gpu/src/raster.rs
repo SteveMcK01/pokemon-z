@@ -3582,6 +3582,99 @@ pub(crate) fn extract_scene3d_target<M: GpuMemory>(
 }
 
 #[cfg(feature = "vulkan")]
+#[derive(Clone, Copy)]
+struct WorldClipVert {
+    wp: [f32; 3],
+    color: [f32; 4],
+    uv: [f32; 2],
+    muv: [f32; 2],
+}
+
+#[cfg(feature = "vulkan")]
+fn lerp_world_clip_vert(a: WorldClipVert, b: WorldClipVert, clip_y: f32) -> WorldClipVert {
+    let da = a.wp[1] - clip_y;
+    let db = b.wp[1] - clip_y;
+    let denom = da - db;
+    let t = if denom.abs() > 1e-6 {
+        (da / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let lerp = |u: f32, v: f32| u + (v - u) * t;
+    WorldClipVert {
+        wp: [lerp(a.wp[0], b.wp[0]), clip_y, lerp(a.wp[2], b.wp[2])],
+        color: [
+            lerp(a.color[0], b.color[0]),
+            lerp(a.color[1], b.color[1]),
+            lerp(a.color[2], b.color[2]),
+            lerp(a.color[3], b.color[3]),
+        ],
+        uv: [lerp(a.uv[0], b.uv[0]), lerp(a.uv[1], b.uv[1])],
+        muv: [lerp(a.muv[0], b.muv[0]), lerp(a.muv[1], b.muv[1])],
+    }
+}
+
+/// Clips world-space triangles against `wp[1] >= clip_y` (keeping above-water geometry).
+#[cfg(feature = "vulkan")]
+fn clip_world_triangles_above_y(
+    verts: &mut Vec<WorldClipVert>,
+    indices: &[u32],
+    clip_y: f32,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(indices.len());
+    for tri in indices.chunks_exact(3) {
+        let (ia, ib, ic) = (tri[0], tri[1], tri[2]);
+        let (Some(&va), Some(&vb), Some(&vc)) = (
+            verts.get(ia as usize),
+            verts.get(ib as usize),
+            verts.get(ic as usize),
+        ) else {
+            continue;
+        };
+        let keep_a = va.wp[1] >= clip_y;
+        let keep_b = vb.wp[1] >= clip_y;
+        let keep_c = vc.wp[1] >= clip_y;
+        if keep_a && keep_b && keep_c {
+            out.push(ia);
+            out.push(ib);
+            out.push(ic);
+            continue;
+        }
+        if !keep_a && !keep_b && !keep_c {
+            continue;
+        }
+        let ring = [(ia, va, keep_a), (ib, vb, keep_b), (ic, vc, keep_c)];
+        let mut poly: [u32; 4] = [0; 4];
+        let mut poly_len = 0usize;
+        for edge in 0..3 {
+            let (i0, v0, k0) = ring[edge];
+            let (_i1, v1, k1) = ring[(edge + 1) % 3];
+            if k0 {
+                poly[poly_len] = i0;
+                poly_len += 1;
+            }
+            if k0 != k1 {
+                let new_idx = verts.len() as u32;
+                verts.push(lerp_world_clip_vert(v0, v1, clip_y));
+                poly[poly_len] = new_idx;
+                poly_len += 1;
+            }
+        }
+        if poly_len >= 3 {
+            out.push(poly[0]);
+            out.push(poly[1]);
+            out.push(poly[2]);
+        }
+        if poly_len == 4 {
+            out.push(poly[0]);
+            out.push(poly[2]);
+            out.push(poly[3]);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "vulkan")]
 #[allow(clippy::too_many_arguments)]
 fn project_and_draw_placed<M: GpuMemory>(
     hardware: &mut hardware::Hardware,
@@ -3606,6 +3699,7 @@ fn project_and_draw_placed<M: GpuMemory>(
     wrap_t: u8,
     tint: [f32; 3],
     depth_bias_world: f32,
+    water_clip_y: Option<f32>,
 ) -> bool {
     if positions.is_empty() || indices.len() < 3 {
         return false;
@@ -3654,12 +3748,11 @@ fn project_and_draw_placed<M: GpuMemory>(
     }
 
     let (vx, vy, vw, vh) = t.viewport;
-    let mut placed: Vec<Screen> = Vec::with_capacity(positions.len());
-    let mut valid: Vec<bool> = Vec::with_capacity(positions.len());
-
-    // Transform normal direction [0.35, 0.85, 0.40] lighting in world space.
-    for (i, &pos) in positions.iter().enumerate() {
-        let wp = crate::scene3d::mul_mat4_vec4(model, [pos[0], pos[1], pos[2], 1.0]);
+    let project_world_vert = |wp: [f32; 3],
+                              base_c: [f32; 4],
+                              uv: [f32; 2],
+                              muv: [f32; 2]|
+     -> Option<Screen> {
         let rel = [
             wp[0] - cap.world_offset[0],
             wp[1] - cap.world_offset[1],
@@ -3670,27 +3763,11 @@ fn project_and_draw_placed<M: GpuMemory>(
         let clip = crate::scene3d::mul_mat4_vec4(&cap.proj, eye);
         let w = clip[3];
         if !w.is_finite() || w <= 0.5 {
-            placed.push(Screen {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                inv_w: 1.0,
-                color_over_w: [0.0; 4],
-                texcoords_over_w: [[0.0; 2]; 3],
-                quaternion_over_w: [0.0; 4],
-                view_over_w: [0.0; 3],
-                texcoord0_w_over_w: 1.0,
-            });
-            valid.push(false);
-            continue;
+            return None;
         }
         let inv_w_screen = 1.0 / w;
         let ndc_x = clip[0] * inv_w_screen;
         let ndc_y = clip[1] * inv_w_screen;
-
-        // View-ray depth bias shifts depth strictly closer to the camera (smaller `mapped_depth` for
-        // LESS_OR_EQUAL) across all projection & DepthMap conventions (negative/positive scale and W-buffer)
-        // with zero screen-space (sx, sy) parallax.
         let base_nz = (clip[2] * inv_w_screen).clamp(-1.0, 0.0);
         let (inv_w, ndc_z) = if depth_bias_world > 0.0 {
             let d0 = mapped_depth(base_nz, w, depth_map);
@@ -3710,10 +3787,8 @@ fn project_and_draw_placed<M: GpuMemory>(
                     let iw = 1.0 / clip_b[3];
                     let nz = (clip_b[2] * iw).clamp(-1.0, 0.0);
                     let d = mapped_depth(nz, clip_b[3], depth_map);
-                    if d < d0 && d >= 0.0 {
-                        if chosen.is_none_or(|(_, _, best_d)| d < best_d) {
-                            chosen = Some((iw, nz, d));
-                        }
+                    if d < d0 && d >= 0.0 && chosen.is_none_or(|(_, _, best_d)| d < best_d) {
+                        chosen = Some((iw, nz, d));
                     }
                 }
             }
@@ -3728,11 +3803,27 @@ fn project_and_draw_placed<M: GpuMemory>(
         } else {
             (inv_w_screen, base_nz)
         };
-
         let sx = vx + (ndc_x * 0.5 + 0.5) * vw;
         let sy_raw = vy + (ndc_y * 0.5 + 0.5) * vh;
         let sy = if t.upside_down { t.height as f32 - sy_raw } else { sy_raw };
-
+        Some(Screen {
+            x: sx,
+            y: sy,
+            z: ndc_z,
+            inv_w,
+            color_over_w: [
+                base_c[0] * inv_w,
+                base_c[1] * inv_w,
+                base_c[2] * inv_w,
+                base_c[3] * inv_w,
+            ],
+            texcoords_over_w: [[uv[0] * inv_w, uv[1] * inv_w], [muv[0] * inv_w, muv[1] * inv_w], [0.0; 2]],
+            quaternion_over_w: [0.0; 4],
+            view_over_w: [0.0; 3],
+            texcoord0_w_over_w: inv_w,
+        })
+    };
+    let lit_color = |i: usize| -> [f32; 4] {
         let mut base_c = colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
         if let Some(&nrm) = normals.get(i) {
             let wn = [
@@ -3750,43 +3841,94 @@ fn project_and_draw_placed<M: GpuMemory>(
         base_c[0] = (base_c[0] * tint[0]).clamp(0.0, 1.0);
         base_c[1] = (base_c[1] * tint[1]).clamp(0.0, 1.0);
         base_c[2] = (base_c[2] * tint[2]).clamp(0.0, 1.0);
+        base_c
+    };
+    let dummy_screen = Screen {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        inv_w: 1.0,
+        color_over_w: [0.0; 4],
+        texcoords_over_w: [[0.0; 2]; 3],
+        quaternion_over_w: [0.0; 4],
+        view_over_w: [0.0; 3],
+        texcoord0_w_over_w: 1.0,
+    };
 
-        let [u, v] = uvs.get(i).copied().unwrap_or([0.5, 0.5]);
-        let [mu, mv] = active_mask
-            .and_then(|(_, m_uvs, _, _)| m_uvs.get(i).copied())
-            .unwrap_or([0.0, 0.0]);
-        // Flip V into PICA top-down decoded texture orientation if needed? Kept consistent with BCH TexCoord0.
-        placed.push(Screen {
-            x: sx,
-            y: sy,
-            z: ndc_z,
-            inv_w,
-            color_over_w: [
-                base_c[0] * inv_w,
-                base_c[1] * inv_w,
-                base_c[2] * inv_w,
-                base_c[3] * inv_w,
-            ],
-            texcoords_over_w: [[u * inv_w, v * inv_w], [mu * inv_w, mv * inv_w], [0.0; 2]],
-            quaternion_over_w: [0.0; 4],
-            view_over_w: [0.0; 3],
-            texcoord0_w_over_w: inv_w,
-        });
-        valid.push(true);
-    }
-
-    let mut tri_indices: Vec<u32> = Vec::with_capacity(indices.len());
-    for tri in indices.chunks_exact(3) {
-        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if valid.get(a).copied().unwrap_or(false)
-            && valid.get(b).copied().unwrap_or(false)
-            && valid.get(c).copied().unwrap_or(false)
-        {
-            tri_indices.push(a as u32);
-            tri_indices.push(b as u32);
-            tri_indices.push(c as u32);
+    let (placed, tri_indices) = if let Some(clip_y) = water_clip_y {
+        let mut verts: Vec<WorldClipVert> = Vec::with_capacity(positions.len() + 16);
+        for (i, &pos) in positions.iter().enumerate() {
+            let wp = crate::scene3d::mul_mat4_vec4(model, [pos[0], pos[1], pos[2], 1.0]);
+            let uv = uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+            let muv = active_mask
+                .and_then(|(_, m_uvs, _, _)| m_uvs.get(i).copied())
+                .unwrap_or([0.0, 0.0]);
+            verts.push(WorldClipVert {
+                wp: [wp[0], wp[1], wp[2]],
+                color: lit_color(i),
+                uv,
+                muv,
+            });
         }
-    }
+        let clipped_indices = clip_world_triangles_above_y(&mut verts, indices, clip_y);
+        if clipped_indices.is_empty() {
+            return false;
+        }
+        let mut placed = Vec::with_capacity(verts.len());
+        let mut valid = Vec::with_capacity(verts.len());
+        for v in &verts {
+            if let Some(scr) = project_world_vert(v.wp, v.color, v.uv, v.muv) {
+                placed.push(scr);
+                valid.push(true);
+            } else {
+                placed.push(dummy_screen);
+                valid.push(false);
+            }
+        }
+        let mut tris = Vec::with_capacity(clipped_indices.len());
+        for tri in clipped_indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if valid.get(a).copied().unwrap_or(false)
+                && valid.get(b).copied().unwrap_or(false)
+                && valid.get(c).copied().unwrap_or(false)
+            {
+                tris.push(a as u32);
+                tris.push(b as u32);
+                tris.push(c as u32);
+            }
+        }
+        (placed, tris)
+    } else {
+        let mut placed: Vec<Screen> = Vec::with_capacity(positions.len());
+        let mut valid: Vec<bool> = Vec::with_capacity(positions.len());
+        for (i, &pos) in positions.iter().enumerate() {
+            let wp = crate::scene3d::mul_mat4_vec4(model, [pos[0], pos[1], pos[2], 1.0]);
+            let uv = uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+            let muv = active_mask
+                .and_then(|(_, m_uvs, _, _)| m_uvs.get(i).copied())
+                .unwrap_or([0.0, 0.0]);
+            if let Some(scr) = project_world_vert([wp[0], wp[1], wp[2]], lit_color(i), uv, muv) {
+                placed.push(scr);
+                valid.push(true);
+            } else {
+                placed.push(dummy_screen);
+                valid.push(false);
+            }
+        }
+        let mut tris: Vec<u32> = Vec::with_capacity(indices.len());
+        for tri in indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if valid.get(a).copied().unwrap_or(false)
+                && valid.get(b).copied().unwrap_or(false)
+                && valid.get(c).copied().unwrap_or(false)
+            {
+                tris.push(a as u32);
+                tris.push(b as u32);
+                tris.push(c as u32);
+            }
+        }
+        (placed, tris)
+    };
     if tri_indices.is_empty() {
         return false;
     }
@@ -3922,14 +4064,20 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
         const SH_UV: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         const SH_IDX: [u32; 6] = [0, 1, 2, 0, 2, 3];
         let shadow_tex = scene.shadow_tex.clone();
+        let water_ring_tex = scene.water_ring_tex.clone();
         for inst in &scene.instances {
             if inst.shadow_radius <= 0.1 {
                 continue;
             }
             let sr = inst.shadow_radius;
+            let (decal_y, decal_tex) = if let Some(surf_y) = inst.water_clip_y {
+                (surf_y + 0.35, &water_ring_tex)
+            } else {
+                (inst.world_pos[1] + 0.35, &shadow_tex)
+            };
             let sh_mat = [
                 [sr, 0.0, 0.0, inst.world_pos[0]],
-                [0.0, 1.0, 0.0, inst.world_pos[1] + 0.35],
+                [0.0, 1.0, 0.0, decal_y],
                 [0.0, 0.0, sr, inst.world_pos[2]],
                 [0.0, 0.0, 0.0, 1.0],
             ];
@@ -3948,7 +4096,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                 &[],
                 &SH_IDX,
                 &sh_mat,
-                &shadow_tex,
+                decal_tex,
                 None,
                 true,
                 false,
@@ -3956,6 +4104,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                 0,
                 [1.0, 1.0, 1.0],
                 6.0,
+                None,
             );
         }
 
@@ -4006,6 +4155,7 @@ pub(crate) fn flush_scene3d<M: GpuMemory>(
                         sm.wrap_t,
                         inst.tint,
                         inst.depth_bias,
+                        inst.water_clip_y,
                     ) {
                         any_submesh = true;
                     }
@@ -7810,6 +7960,7 @@ mod tests {
             0,
             [1.0, 1.0, 1.0],
             0.0,
+            None,
         ));
         resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
         let mut read_px = |x: u32, y: u32| -> [u8; 4] {
@@ -7880,6 +8031,7 @@ mod tests {
                 0,
                 [1.0, 1.0, 1.0],
                 6.0,
+                None,
             ));
             resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
             let mut m_px = |x: u32, y: u32| -> [u8; 4] {
@@ -7889,6 +8041,43 @@ mod tests {
             };
             let mc = m_px(8, 8);
             assert!(mc[1] < 100, "mode en={en} w={w_buf} failed to darken center: {mc:?}");
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn water_clip_plane_discards_submerged_geometry_and_splits_crossing_tris() {
+        let mk = |y: f32, u: f32, r: f32| WorldClipVert {
+            wp: [u * 10.0, y, 0.0],
+            color: [r, 1.0, 1.0, 1.0],
+            uv: [u, 0.0],
+            muv: [u, 1.0],
+        };
+        // 1. All above clip_y = 0.0 -> preserved
+        let mut v_all = vec![mk(1.0, 0.0, 0.2), mk(2.0, 1.0, 0.4), mk(3.0, 0.5, 0.8)];
+        assert_eq!(clip_world_triangles_above_y(&mut v_all, &[0, 1, 2], 0.0), vec![0, 1, 2]);
+
+        // 2. All below clip_y = 0.0 -> culled
+        let mut v_none = vec![mk(-1.0, 0.0, 0.2), mk(-2.0, 1.0, 0.4), mk(-0.1, 0.5, 0.8)];
+        assert!(clip_world_triangles_above_y(&mut v_none, &[0, 1, 2], 0.0).is_empty());
+
+        // 3. 1 above (y=+2), 2 below (y=-2) -> 1 triangle with exact clip_y and interpolated UV/color
+        let mut v_one = vec![mk(2.0, 0.0, 1.0), mk(-2.0, 1.0, 0.0), mk(-2.0, 0.5, 0.0)];
+        let idx_one = clip_world_triangles_above_y(&mut v_one, &[0, 1, 2], 0.0);
+        assert_eq!(idx_one.len(), 3);
+        for &k in &idx_one {
+            assert!(v_one[k as usize].wp[1] >= -1e-6);
+        }
+        assert!((v_one[idx_one[1] as usize].wp[1] - 0.0).abs() < 1e-6);
+        assert!((v_one[idx_one[1] as usize].uv[0] - 0.5).abs() < 1e-5);
+        assert!((v_one[idx_one[1] as usize].color[0] - 0.5).abs() < 1e-5);
+
+        // 4. 2 above (y=+2), 1 below (y=-2) -> 2 triangles (quad), all vertices >= clip_y
+        let mut v_two = vec![mk(2.0, 0.0, 1.0), mk(2.0, 1.0, 1.0), mk(-2.0, 0.5, 0.0)];
+        let idx_two = clip_world_triangles_above_y(&mut v_two, &[0, 1, 2], 0.0);
+        assert_eq!(idx_two.len(), 6);
+        for &k in &idx_two {
+            assert!(v_two[k as usize].wp[1] >= -1e-6);
         }
     }
 }

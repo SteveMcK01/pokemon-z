@@ -2719,6 +2719,7 @@ mod tests {
             shadow_radius: 2.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         gpu.set_scene3d(
             scene3d::Scene3DCameraHint {
@@ -2780,6 +2781,7 @@ mod tests {
             shadow_radius: 2.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         gpu.set_scene3d(
             scene3d::Scene3DCameraHint {
@@ -2883,6 +2885,7 @@ mod tests {
             shadow_radius: 2.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         gpu.set_scene3d(
             scene3d::Scene3DCameraHint {
@@ -2956,6 +2959,7 @@ mod tests {
             shadow_radius: 2.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         let hint_on = scene3d::Scene3DCameraHint {
             player_world_pos: [10.0, 0.0, 10.0],
@@ -3034,6 +3038,7 @@ mod tests {
             shadow_radius: 2.0,
             tint: [1.0, 1.0, 1.0],
             depth_bias: 0.0,
+            water_clip_y: None,
         };
         let mut uniforms = [[0.0f32; 4]; 40];
         uniforms[0] = [0.0, 2.4, 0.0, 0.0];

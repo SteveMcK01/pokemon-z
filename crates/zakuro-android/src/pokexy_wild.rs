@@ -190,6 +190,7 @@ fn count_connected_patch_tiles<P: WildDataProvider>(
     start_tx: i32,
     start_ty: i32,
     base_tile: u8,
+    ref_y: f32,
     wilds: &[ActiveWild],
 ) -> (usize, usize) {
     let mut visited = HashSet::with_capacity(64);
@@ -205,7 +206,9 @@ fn count_connected_patch_tiles<P: WildDataProvider>(
             if visited.len() >= MAX_PATCH_BFS_TILES {
                 break;
             }
-            if !visited.contains(&n) && compatible_habitat(base_tile, provider.tile_at(n.0, n.1)) {
+            if !visited.contains(&n)
+                && compatible_habitat(base_tile, provider.tile_at_elevation(n.0, n.1, ref_y))
+            {
                 visited.insert(n);
                 queue.push_back(n);
             }
@@ -292,6 +295,7 @@ struct ActiveWild {
     is_flying: bool,
     world_pos: [f32; 3],
     base_y: f32,
+    water_surface_y: f32,
     yaw_rad: f32,
     target_pos: [f32; 3],
     state_timer: u32,
@@ -312,8 +316,14 @@ pub(crate) enum LoadedWildVisual {
 pub(crate) trait WildDataProvider {
     fn zone_encounters(&mut self, zone_id: u16) -> Vec<DexZoneSlot>;
     fn tile_at(&mut self, tx: i32, ty: i32) -> u8;
+    fn tile_at_elevation(&mut self, tx: i32, ty: i32, _ref_y: f32) -> u8 {
+        self.tile_at(tx, ty)
+    }
     fn ground_y_at_world(&mut self, _wx: f32, _wz: f32) -> Option<f32> {
         None
+    }
+    fn ground_y_at_world_near(&mut self, wx: f32, wz: f32, _ref_y: f32) -> Option<f32> {
+        self.ground_y_at_world(wx, wz)
     }
     fn has_map_data(&self) -> bool;
     fn allows_cave_floor_spawns(&self) -> bool {
@@ -340,8 +350,16 @@ impl WildDataProvider for LiveWildProvider<'_> {
         pokexy_map::with_live_zone_map(|m| m.tile_at(tx, ty)).unwrap_or(0)
     }
 
+    fn tile_at_elevation(&mut self, tx: i32, ty: i32, ref_y: f32) -> u8 {
+        pokexy_map::with_live_zone_map(|m| m.tile_at_elevation(tx, ty, ref_y)).unwrap_or(0)
+    }
+
     fn ground_y_at_world(&mut self, wx: f32, wz: f32) -> Option<f32> {
         pokexy_map::with_live_zone_map(|m| m.ground_y_at_world(wx, wz)).flatten()
+    }
+
+    fn ground_y_at_world_near(&mut self, wx: f32, wz: f32, ref_y: f32) -> Option<f32> {
+        pokexy_map::with_live_zone_map(|m| m.ground_y_at_world_near(wx, wz, ref_y)).flatten()
     }
 
     fn has_map_data(&self) -> bool {
@@ -756,6 +774,7 @@ fn build_fallback_disturbed_grass_instance(
         shadow_radius: 0.0,
         tint,
         depth_bias: 0.65,
+        water_clip_y: None,
     }
 }
 
@@ -1028,7 +1047,11 @@ impl WildOverworldController {
 
         let (ptx, pty) = world_to_tile(pose.world_x, pose.world_z);
         let has_map = provider.has_map_data();
-        let ptile = if has_map { provider.tile_at(ptx, pty) } else { 1 };
+        let ptile = if has_map {
+            provider.tile_at_elevation(ptx, pty, pose.world_y)
+        } else {
+            1
+        };
         self.warp_settle_frames = self.warp_settle_frames.saturating_sub(1);
         if pose.world_y.is_finite()
             && self
@@ -1085,7 +1108,7 @@ impl WildOverworldController {
 
                 for dy in -10..=10 {
                     for dx in -10..=10 {
-                        let t = provider.tile_at(ptx + dx, pty + dy);
+                        let t = provider.tile_at_elevation(ptx + dx, pty + dy, self.ground_ref_y);
                         let methods = tile_to_methods(t);
                         if !methods.is_empty() {
                             has_explicit = true;
@@ -1201,7 +1224,7 @@ impl WildOverworldController {
                             }
                             let ntx = cur_tx + ox;
                             let nty = cur_ty + oz;
-                            let cand_tile = provider.tile_at(ntx, nty);
+                            let cand_tile = provider.tile_at_elevation(ntx, nty, w.water_surface_y);
                             if compatible_habitat(w.habitat_tile, cand_tile) {
                                 let (wx, wz) = tile_to_world_xz(ntx, nty);
                                 if dist_xz([wx, 0.0, wz], p_pos) >= 24.0 {
@@ -1227,7 +1250,7 @@ impl WildOverworldController {
                         let nx = w.world_pos[0] + (dx / rem) * step;
                         let nz = w.world_pos[2] + (dz / rem) * step;
                         let (ntx, nty) = world_to_tile(nx, nz);
-                        let ntile = provider.tile_at(ntx, nty);
+                        let ntile = provider.tile_at_elevation(ntx, nty, w.water_surface_y);
                         if compatible_habitat(w.habitat_tile, ntile) {
                             w.world_pos[0] = nx;
                             w.world_pos[2] = nz;
@@ -1245,16 +1268,8 @@ impl WildOverworldController {
 
             let w_wx = self.wilds[i].world_pos[0];
             let w_wz = self.wilds[i].world_pos[2];
-            let target_base_y = resolve_ground_y(provider, w_wx, w_wz, p_pos, self.ground_ref_y)
-                + wild_water_offset(
-                    self.wilds[i].is_water,
-                    wild_is_airborne(
-                        self.wilds[i].animator.as_ref(),
-                        self.wilds[i].is_flying,
-                        self.wilds[i].species,
-                    ),
-                );
-            if (target_base_y - p_pos[1]).abs() > 72.0 {
+            let surface_y = resolve_ground_y(provider, w_wx, w_wz, p_pos, self.ground_ref_y);
+            if (surface_y - p_pos[1]).abs() > 72.0 {
                 if self.engaged_id == Some(self.wilds[i].id) {
                     self.engaged_id = None;
                     self.pending_trigger = None;
@@ -1263,6 +1278,22 @@ impl WildOverworldController {
                 self.wilds.swap_remove(i);
                 continue;
             }
+            self.wilds[i].water_surface_y = surface_y;
+            let is_airborne = wild_is_airborne(
+                self.wilds[i].animator.as_ref(),
+                self.wilds[i].is_flying,
+                self.wilds[i].species,
+            );
+            let target_base_y = surface_y
+                + if self.wilds[i].is_water && !is_airborne {
+                    let (scale, _) = crate::pokexy_models::overworld_pokemon_scale(
+                        &self.wilds[i].model,
+                        self.wilds[i].dex_height_cm,
+                    );
+                    -wild_water_submersion_depth(self.wilds[i].model.height * scale)
+                } else {
+                    wild_water_offset(self.wilds[i].is_water, is_airborne)
+                };
             if (target_base_y - self.wilds[i].base_y).abs() > 14.0 {
                 self.wilds[i].base_y = target_base_y;
             } else {
@@ -1672,6 +1703,7 @@ impl WildOverworldController {
                         shadow_radius: 0.0,
                         tint: grass_tint,
                         depth_bias: 0.0,
+                        water_clip_y: None,
                     });
                 } else {
                     instances.push(build_fallback_disturbed_grass_instance(
@@ -1725,13 +1757,17 @@ impl WildOverworldController {
                 w.is_water,
                 w.hop_phase,
             );
-            let shadow_radius = if w.is_water && airborne_blend <= 0.05 {
-                0.0
+            let swimming_water = w.is_water && airborne_blend <= 0.05;
+            let (shadow_radius, water_clip_y) = if swimming_water {
+                ((base_shadow * 1.15).clamp(4.5, 11.5), Some(w.water_surface_y))
             } else {
-                base_shadow * shadow_scale
+                (base_shadow * shadow_scale, None)
             };
 
             let mut bob_y = hover_y;
+            if swimming_water {
+                bob_y += (w.hop_phase * 0.65).sin() * 0.55;
+            }
             if w.is_shiny {
                 bob_y += (w.hop_phase * 1.3).sin().abs() * 0.65;
             }
@@ -1752,6 +1788,7 @@ impl WildOverworldController {
                 shadow_radius,
                 tint: wild_actor_tint,
                 depth_bias: 0.0,
+                water_clip_y,
             });
         }
 
@@ -1803,7 +1840,7 @@ impl WildOverworldController {
             }
             let tx = ptx + dx;
             let ty = pty + dz;
-            let tile = provider.tile_at(tx, ty);
+            let tile = provider.tile_at_elevation(tx, ty, self.ground_ref_y);
             let methods: &[&str] = if !tile_to_methods(tile).is_empty() {
                 tile_to_methods(tile)
             } else if allow_cave_fallback && tile == 1 {
@@ -1826,6 +1863,15 @@ impl WildOverworldController {
             }
 
             let (wx, wz) = tile_to_world_xz(tx, ty);
+            if provider
+                .ground_y_at_world_near(p_pos[0], p_pos[2], self.ground_ref_y)
+                .is_some()
+                && provider
+                    .ground_y_at_world_near(wx, wz, self.ground_ref_y)
+                    .is_none()
+            {
+                continue;
+            }
             let ground_y = resolve_ground_y(provider, wx, wz, p_pos, self.ground_ref_y);
             if (ground_y - p_pos[1]).abs() > 42.0 {
                 continue;
@@ -1841,8 +1887,14 @@ impl WildOverworldController {
             {
                 continue;
             }
-            let (patch_tiles, wilds_in_patch) =
-                count_connected_patch_tiles(provider, tx, ty, tile, &self.wilds);
+            let (patch_tiles, wilds_in_patch) = count_connected_patch_tiles(
+                provider,
+                tx,
+                ty,
+                tile,
+                self.ground_ref_y,
+                &self.wilds,
+            );
             if wilds_in_patch >= space_scaled_spawn_limit(patch_tiles, max_density) {
                 continue;
             }
@@ -1869,11 +1921,15 @@ impl WildOverworldController {
         let is_water = tile == 8;
         let is_flying = provider.species_is_flying(slot.sp);
         let dex_height_cm = provider.species_height_cm(slot.sp);
+        let is_airborne = wild_is_airborne(animator.as_ref(), is_flying, slot.sp);
         let base_y = ground_y
-            + wild_water_offset(
-                is_water,
-                wild_is_airborne(animator.as_ref(), is_flying, slot.sp),
-            );
+            + if is_water && !is_airborne {
+                let (scale, _) =
+                    crate::pokexy_models::overworld_pokemon_scale(&model, dex_height_cm);
+                -wild_water_submersion_depth(model.height * scale)
+            } else {
+                wild_water_offset(is_water, is_airborne)
+            };
         let (wx, wz) = tile_to_world_xz(tx, ty);
         let yaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
         let id = self.next_id;
@@ -1908,6 +1964,7 @@ impl WildOverworldController {
                 is_flying,
                 world_pos: [wx, base_y, wz],
                 base_y,
+                water_surface_y: ground_y,
                 yaw_rad: yaw,
                 target_pos: [wx, base_y, wz],
                 state_timer: 30 + (next_u32(&mut self.rng_state) % 60),
@@ -1942,6 +1999,11 @@ fn wild_is_airborne(animator: Option<&PokemonAnimator>, is_flying: bool, species
 }
 
 #[inline]
+fn wild_water_submersion_depth(vis_h: f32) -> f32 {
+    (vis_h * 0.40).clamp(3.0, 10.5)
+}
+
+#[inline]
 fn wild_water_offset(is_water: bool, is_flying: bool) -> f32 {
     if is_water {
         if is_flying {
@@ -1961,17 +2023,14 @@ fn resolve_ground_y<P: WildDataProvider>(
     p_pos: [f32; 3],
     ground_ref_y: f32,
 ) -> f32 {
-    if let Some(wy) = provider.ground_y_at_world(wx, wz) {
-        if let Some(py) = provider.ground_y_at_world(p_pos[0], p_pos[2]) {
+    if let Some(wy) = provider.ground_y_at_world_near(wx, wz, ground_ref_y) {
+        if let Some(py) = provider.ground_y_at_world_near(p_pos[0], p_pos[2], ground_ref_y) {
             if (py - ground_ref_y).abs() <= 16.0 {
                 return wy + (ground_ref_y - py).clamp(-4.0, 4.0);
             }
-            if (wy - py).abs() <= 42.0 {
-                return ground_ref_y + (wy - py);
-            }
-        } else if (wy - ground_ref_y).abs() <= 42.0 {
-            return wy;
+            return ground_ref_y + (wy - py);
         }
+        return wy;
     }
     ground_ref_y
 }
@@ -2226,11 +2285,15 @@ mod tests {
         for _ in 0..35 {
             ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         }
+        let (insts_fly, _, _, _) =
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
         assert_eq!(ctrl.wilds.len(), 1);
         assert!(ctrl.wilds[0].is_water && ctrl.wilds[0].is_flying);
         assert!((ctrl.wilds[0].base_y - 12.5).abs() < 1e-4);
+        assert_eq!(insts_fly[0].water_clip_y, None);
 
-        // Non-flying swimmer spawns partially submerged at base_y = ground_ref_y - 2.5
+        // Non-flying swimmer spawns partially submerged by ~40% of its visual height with
+        // water_clip_y at surface (10.0) and a waterline ripple ring (shadow_radius > 0).
         prov.flying_species.clear();
         let pose_new_zone = pose_at_tile(301, 18.0, 18.0, 10.0);
         prov.encounters = vec![(
@@ -2242,12 +2305,64 @@ mod tests {
                 max: 5,
             }],
         )];
+        let mut last_insts = Vec::new();
         for _ in 0..35 {
-            ctrl.step_with_provider(&mut prov, Some(pose_new_zone), &cfg, false, None, "CRO+RAM");
+            let (insts, _, _, _) = ctrl.step_with_provider(
+                &mut prov,
+                Some(pose_new_zone),
+                &cfg,
+                false,
+                None,
+                "CRO+RAM",
+            );
+            last_insts = insts;
         }
         assert_eq!(ctrl.wilds.len(), 1);
         assert_eq!(ctrl.wilds[0].species, 129);
-        assert!((ctrl.wilds[0].base_y - 7.5).abs() < 1e-4);
+        assert!(
+            ctrl.wilds[0].base_y <= 7.0 && ctrl.wilds[0].base_y >= -1.0,
+            "swimmer should be submerged 3..10.5 units below y=10.0, got {}",
+            ctrl.wilds[0].base_y
+        );
+        assert_eq!(last_insts[0].water_clip_y, Some(10.0));
+        assert!(last_insts[0].shadow_radius > 0.0);
+
+        // Extreme vertical cliff with global Y offset (`py = 0, ground_ref_y = 50, water wy = -237.5`)
+        // must reject water spawns completely rather than hoisting them to cliff elevation `50.0`.
+        fn cliff_ocean_offset_y(wx: f32, wz: f32) -> Option<f32> {
+            let tx = ((wx - TILE_HALF) / TILE_SIZE).round() as i32;
+            let ty = ((wz - TILE_HALF) / TILE_SIZE).round() as i32;
+            Some(if (tx - 18).abs() <= 2 && (ty - 18).abs() <= 2 {
+                0.0
+            } else {
+                -237.5
+            })
+        }
+        let mut ctrl_r8 = WildOverworldController::new();
+        let mut prov_r8 = FakeWildProvider {
+            encounters: vec![(
+                302,
+                vec![DexZoneSlot {
+                    method: "Surf".to_owned(),
+                    sp: 320,
+                    min: 25,
+                    max: 25,
+                }],
+            )],
+            grass_rects: Vec::new(),
+            water_rect: Some((0, 0, 35, 35)),
+            flying_species: Vec::new(),
+            ground_y_fn: Some(cliff_ocean_offset_y),
+            ..FakeWildProvider::default()
+        };
+        let r8_pose = pose_at_tile(302, 18.0, 18.0, 50.0);
+        for _ in 0..80 {
+            ctrl_r8.step_with_provider(&mut prov_r8, Some(r8_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            ctrl_r8.wilds.is_empty(),
+            "water spawns far below cliff overhang must be rejected, not floated up to y=50"
+        );
     }
 
     #[test]
@@ -3382,5 +3497,141 @@ mod tests {
             "expected >20 extra tall grass tiles (tile == 4) around Route 6 (58, 67), got {nearby_tile4}"
         );
         assert!(tile_to_methods(4).contains(&"Rough Terrain"));
+    }
+
+    #[test]
+    fn real_rom_route8_high_cliff_does_not_spawn_floating_ocean_wilds() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let snap = crate::pokexy_map::extract_zone_map_from_garcs_centered(
+            266,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((536.0, 705.0)),
+        )
+        .expect("extract Route 8 centered on cliff overhang");
+
+        struct MapOnlyProvider {
+            snap: crate::pokexy_map::ZoneMapSnapshot,
+        }
+        impl WildDataProvider for MapOnlyProvider {
+            fn zone_encounters(&mut self, _: u16) -> Vec<DexZoneSlot> {
+                vec![DexZoneSlot {
+                    method: "Surf".to_owned(),
+                    sp: 320,
+                    min: 25,
+                    max: 25,
+                }]
+            }
+            fn tile_at(&mut self, tx: i32, ty: i32) -> u8 {
+                self.snap.tile_at(tx, ty)
+            }
+            fn tile_at_elevation(&mut self, tx: i32, ty: i32, ref_y: f32) -> u8 {
+                self.snap.tile_at_elevation(tx, ty, ref_y)
+            }
+            fn ground_y_at_world(&mut self, wx: f32, wz: f32) -> Option<f32> {
+                self.snap.ground_y_at_world(wx, wz)
+            }
+            fn ground_y_at_world_near(&mut self, wx: f32, wz: f32, ref_y: f32) -> Option<f32> {
+                self.snap.ground_y_at_world_near(wx, wz, ref_y)
+            }
+            fn has_map_data(&self) -> bool {
+                true
+            }
+            fn species_is_flying(&self, _: u16) -> bool {
+                false
+            }
+            fn species_height_cm(&self, _: u16) -> u16 {
+                200
+            }
+            fn species_name(&self, _: u16) -> String {
+                "Wailmer".to_owned()
+            }
+            fn load_visual(&mut self, _: u16, _: u8, _: bool) -> Option<LoadedWildVisual> {
+                Some(LoadedWildVisual::Static(Arc::new(Scene3DModel {
+                    submeshes: Vec::new(),
+                    min_y: 0.0,
+                    height: 16.0,
+                    max_radius: 8.0,
+                })))
+            }
+        }
+
+        let mut prov = MapOnlyProvider { snap };
+        let mut ctrl = WildOverworldController::new();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 4;
+        let pose = pose_at_tile(266, 536.0, 705.0, 15.0);
+        for _ in 0..120 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            ctrl.wilds.is_empty(),
+            "ocean wilds must not spawn when standing on high cliff overhang: {:?}",
+            ctrl.wilds
+                .iter()
+                .map(|w| (
+                    world_to_tile(w.world_pos[0], w.world_pos[2]),
+                    w.habitat_tile,
+                    w.water_surface_y,
+                    w.base_y
+                ))
+                .collect::<Vec<_>>()
+        );
+
+        let beach_snap = crate::pokexy_map::extract_zone_map_from_garcs_centered(
+            266,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((515.0, 741.0)),
+        )
+        .expect("extract Route 8 centered on beach");
+        let mut beach_prov = MapOnlyProvider { snap: beach_snap };
+        let mut beach_ctrl = WildOverworldController::new();
+        let beach_pose = pose_at_tile(266, 515.0, 741.0, -257.5);
+        let mut last_insts = Vec::new();
+        for _ in 0..160 {
+            let (insts, _, _, _) = beach_ctrl.step_with_provider(
+                &mut beach_prov,
+                Some(beach_pose),
+                &cfg,
+                false,
+                None,
+                "CRO+RAM",
+            );
+            last_insts = insts;
+        }
+        assert!(
+            !beach_ctrl.wilds.is_empty(),
+            "expected at least 1 Wailmer to spawn from Route 8 beach (515, 741)"
+        );
+        for w in &beach_ctrl.wilds {
+            assert!(
+                (w.water_surface_y - (-257.5)).abs() <= 4.0,
+                "expected water_surface_y near -257.5, got {}",
+                w.water_surface_y
+            );
+            assert!(
+                w.base_y < w.water_surface_y - 2.5,
+                "expected submerged base_y < water_surface_y - 2.5, got base_y={} surf={}",
+                w.base_y,
+                w.water_surface_y
+            );
+            let matching_inst = last_insts
+                .iter()
+                .find(|inst| (inst.world_pos[0] - w.world_pos[0]).abs() < 1e-3 && (inst.world_pos[2] - w.world_pos[2]).abs() < 1e-3)
+                .expect("emitted Scene3DInstance for spawned Wailmer");
+            assert_eq!(matching_inst.water_clip_y, Some(w.water_surface_y));
+        }
     }
 }
