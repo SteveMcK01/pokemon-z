@@ -230,6 +230,10 @@ pub struct System {
     pub frames: u64,
     /// the console's clock at boot, in milliseconds since 1900.
     pub(crate) boot_clock: u64,
+    /// Guest ARM CPU speed scale in percent (100 = 268.11 MHz, 150 = 1.5x, 200 = 2x).
+    cpu_clock_percent: u16,
+    wall_origin_cycles: u64,
+    wall_origin_ticks: u64,
     /// cycle count at which the next end-of-frame work is due.
     next_frame_boundary: u64,
     /// cycle count at which the DSP next finishes an audio frame.
@@ -340,6 +344,9 @@ impl System {
             history_index: 0,
             frames: 0,
             boot_clock,
+            cpu_clock_percent: 100,
+            wall_origin_cycles: 0,
+            wall_origin_ticks: 0,
             next_frame_boundary: CYCLES_PER_FRAME,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             dsp_realtime_pacing: false,
@@ -407,7 +414,7 @@ impl System {
                 StepOutcome::Faulted => return FrameOutcome::Faulted,
             }
         }
-        self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+        self.next_frame_boundary = self.cpu.cycles + self.cycles_per_frame();
         self.end_frame();
         FrameOutcome::Completed
     }
@@ -425,11 +432,11 @@ impl System {
         // fire the end-of-frame work on schedule even when a tool is stepping,
         // or a title waiting on vertical blank would never be woken.
         if self.cpu.cycles >= self.next_frame_boundary {
-            self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
+            self.next_frame_boundary = self.cpu.cycles + self.cycles_per_frame();
             self.end_frame();
         }
         if self.cpu.cycles >= self.next_audio_frame {
-            self.next_audio_frame = self.cpu.cycles + CYCLES_PER_AUDIO_FRAME;
+            self.next_audio_frame = self.cpu.cycles + self.cycles_per_audio_frame();
             self.audio_frame();
         }
 
@@ -439,7 +446,7 @@ impl System {
 
         if self.kernel.current_thread.is_none() {
             // everything is blocked.
-            let mut limit = deadline.unwrap_or(self.cpu.cycles + CYCLES_PER_FRAME);
+            let mut limit = deadline.unwrap_or(self.cpu.cycles + self.cycles_per_frame());
             // an audio thread waits on the DSP's interrupt, which only fires
             // at an audio frame boundary, skipping past one would lose it.
             if self.services.dsp.running {
@@ -1047,7 +1054,7 @@ impl System {
         }
 
         // refresh the kernel's shared page so the guest's clock advances.
-        let tick = self.cpu.cycles;
+        let tick = self.wall_clock_ticks();
         memory::config::update_datetime(self.memory.phys.shared_page_mut(), self.boot_clock, tick);
 
         // gather the timers again, without the ones closed since. they fire
@@ -1401,7 +1408,8 @@ impl System {
 
     /// Overrides the live RTC time of day (local hour/minute) or restores host system time.
     pub fn set_clock_override(&mut self, hour_min: Option<(u8, u8)>) {
-        let elapsed_ms = crate::kernel::thread::ticks_to_nanos(self.cpu.cycles) / 1_000_000;
+        let now_ticks = self.wall_clock_ticks();
+        let elapsed_ms = crate::kernel::thread::ticks_to_nanos(now_ticks) / 1_000_000;
         let now = self.config.clock.unwrap_or_else(memory::config::host_clock);
         let target_now = match hour_min {
             None => now,
@@ -1417,8 +1425,37 @@ impl System {
         memory::config::update_datetime(
             self.memory.phys.shared_page_mut(),
             self.boot_clock,
-            self.cpu.cycles,
+            now_ticks,
         );
+    }
+
+    pub fn cpu_clock_percent(&self) -> u16 {
+        self.cpu_clock_percent
+    }
+
+    pub fn set_cpu_clock_percent(&mut self, percent: u16) {
+        let clamped = percent.clamp(100, 300);
+        if clamped == self.cpu_clock_percent {
+            return;
+        }
+        let now_wall = self.wall_clock_ticks();
+        self.wall_origin_ticks = now_wall;
+        self.wall_origin_cycles = self.cpu.cycles;
+        self.cpu_clock_percent = clamped;
+    }
+
+    pub fn cycles_per_frame(&self) -> u64 {
+        CYCLES_PER_FRAME * u64::from(self.cpu_clock_percent) / 100
+    }
+
+    pub fn cycles_per_audio_frame(&self) -> u64 {
+        CYCLES_PER_AUDIO_FRAME * u64::from(self.cpu_clock_percent) / 100
+    }
+
+    fn wall_clock_ticks(&self) -> u64 {
+        let delta = self.cpu.cycles.saturating_sub(self.wall_origin_cycles);
+        self.wall_origin_ticks
+            + ((u128::from(delta) * 100) / u128::from(self.cpu_clock_percent.max(100))) as u64
     }
 
     /// where a screen's picture is on the host's GPU, for a presenter sharing
@@ -3342,5 +3379,37 @@ mod tests {
         let (tick, next_due) = System::step_dsp_realtime_due(stall, Some(t0));
         assert!(tick);
         assert_eq!(next_due, stall - System::DSP_FRAME_WALL);
+    }
+
+    #[test]
+    fn cpu_clock_boost_scales_frame_budgets_and_keeps_wall_clock_monotonic() {
+        let mut system = System::new(Config::default());
+        assert_eq!(system.cpu_clock_percent(), 100);
+        assert_eq!(system.cycles_per_frame(), CYCLES_PER_FRAME);
+        assert_eq!(system.cycles_per_audio_frame(), CYCLES_PER_AUDIO_FRAME);
+
+        system.cpu.cycles = CYCLES_PER_FRAME;
+        assert_eq!(system.wall_clock_ticks(), CYCLES_PER_FRAME);
+
+        system.set_cpu_clock_percent(200);
+        assert_eq!(system.cpu_clock_percent(), 200);
+        assert_eq!(system.cycles_per_frame(), CYCLES_PER_FRAME * 2);
+        assert_eq!(system.cycles_per_audio_frame(), CYCLES_PER_AUDIO_FRAME * 2);
+        assert_eq!(system.wall_clock_ticks(), CYCLES_PER_FRAME);
+
+        system.cpu.cycles += system.cycles_per_frame();
+        let after_200 = system.wall_clock_ticks();
+        assert_eq!(after_200, CYCLES_PER_FRAME * 2);
+
+        system.set_cpu_clock_percent(150);
+        assert_eq!(system.wall_clock_ticks(), after_200);
+        system.cpu.cycles += system.cycles_per_frame();
+        let after_150 = system.wall_clock_ticks();
+        assert_eq!(after_150, CYCLES_PER_FRAME * 3);
+
+        system.set_cpu_clock_percent(100);
+        assert_eq!(system.wall_clock_ticks(), after_150);
+        system.cpu.cycles += system.cycles_per_frame();
+        assert_eq!(system.wall_clock_ticks(), CYCLES_PER_FRAME * 4);
     }
 }

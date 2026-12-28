@@ -167,6 +167,8 @@ final class PokeZHudOverlay {
     private int pendingTargetActorSpecies = 0;
     private boolean battlePartyOpen = false;
     private boolean battleDeckCollapsed = false;
+    private boolean battleTopShown = true;
+    private String lastBattleDockSig = null;
     private int battleTickCount = 0;
     private boolean xMenuHmOpen = false;
     private float pipSwipeStartX = 0f;
@@ -319,6 +321,7 @@ final class PokeZHudOverlay {
         cfg = PokeZConfig.load(activity);
         selectedBallId = cfg.lastPokeballId;
         lastPipShellState = -1;
+        lastBattleDockSig = null;
         renderLocationPill();
         renderPip();
         renderBattleTopBar();
@@ -1470,6 +1473,10 @@ final class PokeZHudOverlay {
     }
 
     private void renderBattleTopBar() {
+        if (!battleTopShown && battleTopRoot.getVisibility() == View.GONE) {
+            return;
+        }
+        battleTopShown = false;
         battleTopRoot.removeAllViews();
         battleTopRoot.setVisibility(View.GONE);
         syncTouchable(battleTopRoot, false);
@@ -1490,7 +1497,66 @@ final class PokeZHudOverlay {
         return PokeZTheme.makeInteractive(tv);
     }
 
+    private String computeBattleDockSignature() {
+        android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        boolean inBattleLive = lastLiveObj != null && lastLiveObj.optBoolean("in_battle");
+        if (!uiInBattle && !inBattleLive && uiBattlePromptState != 6 && uiBattlePromptState != 7) {
+            return "IDLE|" + uiSceneCode + "|" + uiRawBottomVisible + "|" + uiBattlePromptState
+                    + "|" + uiWazaForgetLive + "|" + uiFacilityKind + "|" + cfg.oneScreenMode
+                    + "|" + cfg.nativeGen6Ui + "|" + cfg.uiTheme;
+        }
+        JSONObject pBtl = lastLiveObj != null ? lastLiveObj.optJSONObject("player_battler") : null;
+        JSONObject eBtl = lastLiveObj != null ? lastLiveObj.optJSONObject("enemy_battler") : null;
+        int eSp = eBtl != null ? eBtl.optInt("species", 0) : 0;
+        StringBuilder sb = new StringBuilder(512);
+        sb.append(uiSceneCode).append('|')
+                .append(uiInBattle).append('|')
+                .append(inBattleLive).append('|')
+                .append(uiRawBottomVisible).append('|')
+                .append(uiBattlePromptState).append('|')
+                .append(uiWazaForgetLive).append('|')
+                .append(uiFacilityKind).append('|')
+                .append(uiMacroBusy).append('|')
+                .append(battleDeckCollapsed).append('|')
+                .append(cfg.uiTheme).append('|')
+                .append(cfg.oneScreenMode).append('|')
+                .append(cfg.nativeGen6Ui).append('|')
+                .append(cfg.lastPokeballId).append('|')
+                .append(dexReady).append('|')
+                .append(megaArmed).append('|')
+                .append(pendingTargetMoveSlot).append('|')
+                .append(pendingTargetMega).append('|')
+                .append(pendingTargetActorPos).append('|')
+                .append(pendingTargetActorSpecies).append('|')
+                .append(selectedBallId).append('|')
+                .append(dm.widthPixels).append('x').append(dm.heightPixels).append('|')
+                .append(caughtSet.size()).append('/').append(seenSet.size()).append('|')
+                .append(eSp > 0 && caughtSet.contains(eSp)).append('/')
+                .append(eSp > 0 && seenSet.contains(eSp)).append('|');
+        if (lastLiveObj != null) {
+            sb.append(lastLiveObj.optInt("pending_learn_move_id", 0)).append('|')
+                    .append(lastLiveObj.optBoolean("hard_level_cap")).append('|')
+                    .append(lastLiveObj.optInt("level_cap", 12)).append('|')
+                    .append(lastLiveObj.isNull("enemy_caught")
+                            ? "n"
+                            : (lastLiveObj.optBoolean("enemy_caught") ? "1" : "0"))
+                    .append('|')
+                    .append(lastLiveObj.optInt("battle_rule", 0)).append(':')
+                    .append(lastLiveObj.optInt("active_battle_pos", 0)).append(':')
+                    .append(lastLiveObj.optInt("active_battle_slot_idx", 0)).append('|')
+                    .append(String.valueOf(pBtl)).append('|')
+                    .append(String.valueOf(eBtl)).append('|')
+                    .append(String.valueOf(lastLiveObj.optJSONArray("battle_field"))).append('|')
+                    .append(String.valueOf(lastLiveObj.optJSONArray("pokeballs")));
+        }
+        return sb.toString();
+    }
+
     private void renderBattleDock() {
+        String startSig = computeBattleDockSignature();
+        if (startSig.equals(lastBattleDockSig)) {
+            return;
+        }
         battleRoot.removeAllViews();
         boolean evolutionMoveLearnPrompt = uiSceneCode == 18
                 && !uiRawBottomVisible
@@ -1503,6 +1569,7 @@ final class PokeZHudOverlay {
             syncBattleDockWindow(false, false, 0);
             battleRoot.setVisibility(View.GONE);
             syncTouchable(battleRoot, false);
+            lastBattleDockSig = startSig;
             return;
         }
 
@@ -1513,9 +1580,11 @@ final class PokeZHudOverlay {
             if (!inBattle) {
                 battleRoot.setVisibility(View.GONE);
                 syncTouchable(battleRoot, false);
+                lastBattleDockSig = startSig;
                 return;
             }
             renderLegacyBattleDock();
+            lastBattleDockSig = computeBattleDockSignature();
             return;
         }
 
@@ -1627,6 +1696,7 @@ final class PokeZHudOverlay {
             battleRoot.addView(card, new LinearLayout.LayoutParams(dp(cardWidthDp), -2));
             battleRoot.setVisibility(View.VISIBLE);
             syncTouchable(battleRoot, true);
+            lastBattleDockSig = startSig;
             return;
         }
 
@@ -1635,6 +1705,7 @@ final class PokeZHudOverlay {
             syncBattleDockWindow(false, false, 0);
             battleRoot.setVisibility(View.GONE);
             syncTouchable(battleRoot, false);
+            lastBattleDockSig = startSig;
             return;
         }
 
@@ -1682,6 +1753,7 @@ final class PokeZHudOverlay {
             battleRoot.addView(strip, new LinearLayout.LayoutParams(-2, -2));
             battleRoot.setVisibility(View.VISIBLE);
             syncTouchable(battleRoot, true);
+            lastBattleDockSig = startSig;
             return;
         }
 
@@ -1697,6 +1769,7 @@ final class PokeZHudOverlay {
             battleRoot.addView(restorePill, new LinearLayout.LayoutParams(-2, -2));
             battleRoot.setVisibility(View.VISIBLE);
             syncTouchable(battleRoot, true);
+            lastBattleDockSig = startSig;
             return;
         }
 
@@ -1935,6 +2008,7 @@ final class PokeZHudOverlay {
         battleRoot.setVisibility(View.VISIBLE);
         PokeZTheme.makeClickablesInteractive(battleRoot);
         syncTouchable(battleRoot, true);
+        lastBattleDockSig = computeBattleDockSignature();
     }
 
     private static int[] resolveEnemyTypes(JSONObject eBtl, JSONObject eObj) {

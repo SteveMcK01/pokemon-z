@@ -1551,6 +1551,12 @@ final class PokeZCompanion {
             cfg.fastForwardSpeed = idx;
             saveQolConfig(cfg);
         });
+        qolSwitchRow(ctrlCard, "Fast-Forward Frame-Skip", "Skip 3D rendering on dropped fast-forward frames so Horde battles still speed up",
+                cfg.fastForwardFrameSkip, true, v -> { cfg.fastForwardFrameSkip = v; saveQolConfig(cfg); });
+        qolPillGroup(ctrlCard, "3DS CPU Clock Boost", PokeZConfig.CPU_CLOCK_NAMES, cfg.cpuClockMode, true, idx -> {
+            cfg.cpuClockMode = idx;
+            saveQolConfig(cfg);
+        });
         qolSwitchRow(ctrlCard, "Auto-Hide Touch Controls in Battles", "Hide virtual controller while in Pokémon battles",
                 cfg.battleAutoHide, true, v -> { cfg.battleAutoHide = v; saveQolConfig(cfg); });
 

@@ -233,6 +233,9 @@ pub struct Gpu {
     /// the vertex work of each draw the walk ahead got to, in order, none
     /// for one it handed out nothing for.
     ahead: std::collections::VecDeque<Option<raster::Handed>>,
+    /// Whether draw/display-transfer work is skipped for dropped fast-forward frames
+    /// while command-list register/shader state updates still run.
+    skip_rendering: bool,
     /// Generic 3D scene injection state (captured camera + follower/wild 3D instances).
     scene3d: scene3d::Scene3DState,
 }
@@ -272,8 +275,17 @@ impl Gpu {
             scout: None,
             scouting: false,
             ahead: std::collections::VecDeque::new(),
+            skip_rendering: false,
             scene3d: scene3d::Scene3DState::default(),
         }
+    }
+
+    pub fn set_skip_rendering(&mut self, skip: bool) {
+        self.skip_rendering = skip;
+    }
+
+    pub fn is_skipping_rendering(&self) -> bool {
+        self.skip_rendering
     }
 
     pub fn set_scene3d(
@@ -480,6 +492,10 @@ impl Gpu {
             0
         };
         let output_paddr = output_paddr.wrapping_add(skew);
+        if self.skip_rendering && !output_tiled && downscale == 0 {
+            self.transfers += 1;
+            return;
+        }
         let is_top_screen = !output_tiled
             && downscale == 0
             && copy_width.min(copy_height) >= 200
@@ -711,14 +727,14 @@ impl Gpu {
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
         self.scene3d.begin_list();
-        if self.resources.hands_out() && memory.writes().is_some() {
+        if !self.skip_rendering && self.resources.hands_out() && memory.writes().is_some() {
             self.scout(memory, paddr, size);
         }
         self.run_command_list(memory, renderer, paddr, size);
         // Only flush immediately at end-of-list if no pending_camera defer is active; otherwise
         // defer across multi-list 3D passes (terrain -> road decals -> grass) and flush right before
         // any 2D UI draw onto the same buffer or before `display_transfer`/`texture_copy` presents it.
-        let injected = if self.scene3d.pending_camera.is_none() {
+        let injected = if !self.skip_rendering && self.scene3d.pending_camera.is_none() {
             raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d)
         } else {
             0
@@ -1245,6 +1261,10 @@ impl Gpu {
             self.ahead.push_back(handed);
             return;
         }
+        if self.skip_rendering {
+            self.draw_calls += 1;
+            return;
+        }
         self.draw_calls += 1;
         renderer.draw(DrawCall {
             indexed,
@@ -1347,6 +1367,11 @@ impl Gpu {
         let vertices = std::mem::take(&mut self.immediate.vertices);
         if self.scouting {
             // the real walk draws them, nothing is handed out for them
+            return;
+        }
+        if self.skip_rendering {
+            self.draw_calls += 1;
+            self.vertices_drawn += vertices.len() as u64;
             return;
         }
         self.draw_calls += 1;
@@ -3075,5 +3100,37 @@ mod tests {
         gpu2.draw(&mut memory, &mut renderer, false);
         assert!(!gpu2.scene3d.pending_matches_target(0x0010_0000));
         assert!(gpu2.scene3d.was_target_injected(0x0010_0000));
+    }
+
+    #[test]
+    fn skip_rendering_preserves_registers_and_previous_lcd_output() {
+        let mut memory = FlatMemory(vec![0; 0x1000]);
+        for x in 0..4 {
+            ColorFormat::Rgba8.encode([255, 0, 0, 255], &mut memory.0[0x100 + x * 4..0x104 + x * 4]);
+            ColorFormat::Rgba8.encode([10, 20, 30, 255], &mut memory.0[0x200 + x * 4..0x204 + x * 4]);
+        }
+        let mut list = Vec::new();
+        push_command(&mut list, 0x0020, 0xF, true, &[0x11, 0x22, 0x33]);
+        push_command(&mut list, REG_VERTEX_COUNT, 0xF, false, &[3]);
+        push_command(&mut list, REG_DRAW_ARRAYS, 0xF, false, &[1]);
+        for (i, word) in list.iter().enumerate() {
+            memory.0[0x400 + i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let mut gpu = Gpu::new();
+        let mut renderer = SoftwareRenderer::default();
+        gpu.set_skip_rendering(true);
+        assert!(gpu.is_skipping_rendering());
+
+        gpu.process_command_list(&mut memory, &mut renderer, 0x400, list.len() as u32 * 4);
+        assert_eq!(gpu.internal[0x20..0x23], [0x11, 0x22, 0x33]);
+        assert_eq!(gpu.draw_calls, 1);
+        assert_eq!(gpu.vertices_drawn, 0);
+
+        // Linear-to-linear presentation transfer is skipped so previous LCD buffer (0x200) stays intact.
+        let flags = (1 << 1) | (1 << 5);
+        gpu.display_transfer(&mut memory, 0x100, 0x200, 4 | (1 << 16), 4 | (1 << 16), flags);
+        assert_eq!(ColorFormat::Rgba8.decode(&memory.0[0x200..0x204]), [10, 20, 30, 255]);
+        assert_eq!(gpu.transfers, 1);
     }
 }

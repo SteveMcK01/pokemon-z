@@ -33,6 +33,7 @@ final class PokeZConfig {
     static final String FILE_NAME = "pokexy_settings.json";
     static final String[] THEME_NAMES = {"Gen 1 Kanto Pokédex", "Classic Slate"};
     static final String[] FF_SPEED_NAMES = {"2x", "3x", "4x", "Max"};
+    static final String[] CPU_CLOCK_NAMES = {"100% (Default)", "150% Boost", "200% Boost"};
     static final String[] SUB_STYLE_NAMES = {"Floating Sheet", "Large Top Split", "Full Swap"};
     static final String[] CLOCK_NAMES = {"System Clock", "Morning (08:00)", "Day (14:00)", "Evening (18:00)", "Mega Hour (20:30)", "Night (22:00)"};
     static final String[] SHINY_ODDS_NAMES = {
@@ -71,6 +72,8 @@ final class PokeZConfig {
     int touchScale = 100; // 70..140
     int touchOpacity = 85; // 20..100
     int fastForwardSpeed = 1; // 0=2x, 1=3x, 2=4x, 3=Max
+    boolean fastForwardFrameSkip = true;
+    int cpuClockMode = 0; // 0=100%, 1=150%, 2=200%
     boolean oneScreenMode = true;
     int oneScreenSubStyle = 0; // 0=Floating Sheet, 1=Large Top Split, 2=Full Swap
     boolean fullScreen3d = true;
@@ -110,6 +113,7 @@ final class PokeZConfig {
         touchScale = Math.max(70, Math.min(140, touchScale));
         touchOpacity = Math.max(20, Math.min(100, touchOpacity));
         fastForwardSpeed = Math.max(0, Math.min(3, fastForwardSpeed));
+        cpuClockMode = Math.max(0, Math.min(2, cpuClockMode));
         oneScreenSubStyle = Math.max(0, Math.min(2, oneScreenSubStyle));
         clockOverride = Math.max(0, Math.min(5, clockOverride));
         shinyOddsMode = Math.max(0, Math.min(6, shinyOddsMode));
@@ -143,6 +147,8 @@ final class PokeZConfig {
             cfg.touchScale = obj.optInt("touch_scale", cfg.touchScale);
             cfg.touchOpacity = obj.optInt("touch_opacity", cfg.touchOpacity);
             cfg.fastForwardSpeed = obj.optInt("fast_forward_speed", cfg.fastForwardSpeed);
+            cfg.fastForwardFrameSkip = obj.optBoolean("fast_forward_frame_skip", cfg.fastForwardFrameSkip);
+            cfg.cpuClockMode = obj.optInt("cpu_clock_mode", cfg.cpuClockMode);
             cfg.oneScreenMode = obj.optBoolean("one_screen_mode", cfg.oneScreenMode);
             cfg.oneScreenSubStyle = obj.optInt("one_screen_sub_style", cfg.oneScreenSubStyle);
             cfg.fullScreen3d = obj.optBoolean("full_screen_3d", cfg.fullScreen3d);
@@ -192,6 +198,8 @@ final class PokeZConfig {
             obj.put("touch_scale", touchScale);
             obj.put("touch_opacity", touchOpacity);
             obj.put("fast_forward_speed", fastForwardSpeed);
+            obj.put("fast_forward_frame_skip", fastForwardFrameSkip);
+            obj.put("cpu_clock_mode", cpuClockMode);
             obj.put("one_screen_mode", oneScreenMode);
             obj.put("one_screen_sub_style", oneScreenSubStyle);
             obj.put("full_screen_3d", fullScreen3d);
@@ -315,6 +323,16 @@ final class PokeZConfig {
         }
         ffGroup.check(0x2200 + cfg.fastForwardSpeed);
         content.addView(ffGroup);
+
+        CheckBox ffFrameSkipCheck = new CheckBox(activity);
+        ffFrameSkipCheck.setText("Fast-Forward Frame-Skip (faster Horde/heavy battles, live)");
+        ffFrameSkipCheck.setTextColor(p.ink);
+        ffFrameSkipCheck.setChecked(cfg.fastForwardFrameSkip);
+        ffFrameSkipCheck.setMinHeight(p.dp(46));
+        content.addView(ffFrameSkipCheck);
+
+        Spinner cpuClockSpinner = addThemedSpinnerRow(
+                activity, content, p, "3DS CPU Clock Boost (fixes native Horde lag, live)", CPU_CLOCK_NAMES, cfg.cpuClockMode);
 
         CheckBox battleAutoHideCheck = new CheckBox(activity);
         battleAutoHideCheck.setText("Auto-hide touch controls in battles");
@@ -622,6 +640,8 @@ final class PokeZConfig {
                     cfg.touchOpacity = 20 + opacityBar.getProgress();
                     int checkedFf = ffGroup.getCheckedRadioButtonId() - 0x2200;
                     cfg.fastForwardSpeed = Math.max(0, Math.min(3, checkedFf));
+                    cfg.fastForwardFrameSkip = ffFrameSkipCheck.isChecked();
+                    cfg.cpuClockMode = Math.max(0, Math.min(2, cpuClockSpinner.getSelectedItemPosition()));
                     cfg.battleAutoHide = battleAutoHideCheck.isChecked();
                     cfg.tradeEvoFixes = tradeEvoCheck.isChecked();
                     cfg.catchEmAll = catchAllCheck.isChecked();

@@ -1,10 +1,18 @@
 use std::time::{Duration, Instant};
 
 /// Guest cycles measure game-clock progress even when presentation skips or repeats pictures.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) fn emulation_rates(cycles: u64, elapsed: Duration) -> (f64, f64) {
-    if elapsed.is_zero() { return (0.0, 0.0); }
-    let cycles_per_second = cycles as f64 / elapsed.as_secs_f64();
-    (cycles_per_second / zakuro_core::CYCLES_PER_FRAME as f64, cycles_per_second / 268_111_856.0 * 100.0)
+    emulation_rates_scaled(cycles, zakuro_core::CYCLES_PER_FRAME, elapsed)
+}
+
+pub(crate) fn emulation_rates_scaled(cycles: u64, cycles_per_frame: u64, elapsed: Duration) -> (f64, f64) {
+    if elapsed.is_zero() || cycles_per_frame == 0 {
+        return (0.0, 0.0);
+    }
+    let frames_per_second = (cycles as f64 / elapsed.as_secs_f64()) / cycles_per_frame as f64;
+    let nominal_fps = 268_111_856.0 / zakuro_core::CYCLES_PER_FRAME as f64;
+    (frames_per_second, (frames_per_second / nominal_fps) * 100.0)
 }
 
 /// Keep alternating heavy/cheap guest ticks on the same timeline, with at most one step of debt.
@@ -83,5 +91,17 @@ mod tests {
         let second = next_deadline(first, first + Duration::from_millis(2), step);
         assert_eq!(first, start + step);
         assert_eq!(second, start + step * 2);
+    }
+
+    #[test]
+    fn scaled_emulation_rates_reports_100_percent_at_200_cpu_boost() {
+        let (fps, percent) = emulation_rates_scaled(
+            268_111_856 * 2,
+            zakuro_core::CYCLES_PER_FRAME * 2,
+            Duration::from_secs(1),
+        );
+        let nominal_fps = 268_111_856.0 / zakuro_core::CYCLES_PER_FRAME as f64;
+        assert!((percent - 100.0).abs() < 0.0001);
+        assert!((fps - nominal_fps).abs() < 0.0001);
     }
 }

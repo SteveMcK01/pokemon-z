@@ -37,6 +37,7 @@ static LIVE_PLAYER_MM_ROT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
 static LIVE_NPCS: RwLock<(i32, Vec<LiveFieldNpc>)> = RwLock::new((-1, Vec::new()));
 static LIVE_POKE_PARTY_ADDR: AtomicU32 = AtomicU32::new(0);
+static POKE_PARTY_MISS_SKIP: AtomicU32 = AtomicU32::new(0);
 
 pub const EVENT_FLAGS_LEN: usize = 416;
 pub const TRAINER_DEFEATED_FLAG_BASE: u16 = 1740;
@@ -1162,6 +1163,7 @@ pub fn clear_live_zone() {
     *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
     *LIVE_EVENT_FLAGS.write().unwrap_or_else(|e| e.into_inner()) = None;
     LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
+    POKE_PARTY_MISS_SKIP.store(0, Ordering::Release);
 }
 
 /// Live in-game 3DS clock `(hour, minute)` (`0..=23, 0..=59`) read directly from the emulated
@@ -2330,6 +2332,7 @@ fn locate_live_poke_party<R: RamRead>(
     let cached = LIVE_POKE_PARTY_ADDR.load(Ordering::Acquire);
     if cached != 0 {
         if let Some(layout) = validate_poke_party_at(ram, cached, party_base) {
+            POKE_PARTY_MISS_SKIP.store(0, Ordering::Release);
             return Some(layout);
         }
         LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
@@ -2342,19 +2345,31 @@ fn locate_live_poke_party<R: RamRead>(
         party_base,
     ) {
         LIVE_POKE_PARTY_ADDR.store(layout.party_addr, Ordering::Release);
+        POKE_PARTY_MISS_SKIP.store(0, Ordering::Release);
         return Some(layout);
+    }
+    if !allow_full_heap_scan {
+        let miss = POKE_PARTY_MISS_SKIP.load(Ordering::Acquire);
+        if miss > 0 {
+            POKE_PARTY_MISS_SKIP.store(miss - 1, Ordering::Release);
+            return None;
+        }
     }
     // 2. GameData / SaveData region (`0x08C0_0000..0x08D4_0000`)
     if let Some(layout) = scan_range_for_poke_party(ram, 0x08C0_0000, 0x08D4_0000, party_base) {
         LIVE_POKE_PARTY_ADDR.store(layout.party_addr, Ordering::Release);
+        POKE_PARTY_MISS_SKIP.store(0, Ordering::Release);
         return Some(layout);
     }
     // 3. Optional full 3DS heap scan (`0x0800_0000..0x08C0_0000`) when requested by PC actions
     if allow_full_heap_scan {
         if let Some(layout) = scan_range_for_poke_party(ram, 0x0800_0000, 0x08C0_0000, party_base) {
             LIVE_POKE_PARTY_ADDR.store(layout.party_addr, Ordering::Release);
+            POKE_PARTY_MISS_SKIP.store(0, Ordering::Release);
             return Some(layout);
         }
+    } else {
+        POKE_PARTY_MISS_SKIP.store(8, Ordering::Release);
     }
     None
 }
@@ -3000,9 +3015,19 @@ pub struct LiveZoneTracker {
     field_pos: FieldPosTracker,
     player_mm_addr: Option<u32>,
     was_in_battle: bool,
+    last_in_battle_scene: bool,
     frame_counter: u32,
     scan_cooldown: u32,
     pc_scan_cooldown: u16,
+    pc_scanned_once: bool,
+    pc_rescan_after_battle: bool,
+    zukan_refresh_cooldown: u16,
+    last_party_species_sig: [u16; 6],
+    cached_zukan_sets: Option<(Vec<u16>, Vec<u16>)>,
+    cached_daycare: Option<([DaycareSlotSummary; 2], bool)>,
+    cached_owned_field_items: u16,
+    cached_field_items_valid: bool,
+    last_pose_json_tile: (i32, i32, i32),
     last_logged_zone: i32,
     last_logged_delta: i32,
     last_pose: Option<SituationPose>,
@@ -3013,7 +3038,6 @@ pub struct LiveZoneTracker {
     last_pending_learn_slot: Option<u8>,
     last_pending_learn_species: u16,
     last_active_player_bpp: Option<u32>,
-    last_battle_rule: u8,
 }
 
 const ZUKAN_LIVE_OWNED_OFF: usize = 0x0C;
@@ -3339,8 +3363,12 @@ impl LiveZoneTracker {
         allow_battle_flag: bool,
         active_player_bpp: Option<u32>,
         active_enemy_bpp: Option<u32>,
-        battle_party_overlay: Option<([Option<(u16, u16)>; 6], Option<u8>)>,
-        battle_field_raw: Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)>,
+        read_battle_party_overlay: impl FnOnce(
+            &mut zakuro_core::memory::Memory,
+        ) -> Option<([Option<(u16, u16)>; 6], Option<u8>)>,
+        read_battle_field_raw: impl FnOnce(
+            &mut zakuro_core::memory::Memory,
+        ) -> Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)>,
         cfg: &PokeZConfig,
         expected_aspect: f32,
     ) -> Option<String> {
@@ -3402,6 +3430,7 @@ impl LiveZoneTracker {
             LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
         } else if self.was_in_battle {
             self.was_in_battle = false;
+            self.pc_rescan_after_battle = true;
             self.field_pos.reset_zone(-1);
             self.player_mm_addr = None;
         }
@@ -3445,28 +3474,37 @@ impl LiveZoneTracker {
         }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        // Push smooth real-time coordinate updates into cached LIVE_HUD between full refreshes
-        if self.frame_counter.is_multiple_of(4) {
+        // Push integer-tile coordinate updates into cached LIVE_HUD in overworld
+        // (smooth sub-tile minimap dot already uses zero-allocation `nativeLivePlayerPose`).
+        if !in_battle_now && self.frame_counter.is_multiple_of(12) {
             if let Some(pose) = self.last_pose {
-                let src = if self.field_pos.last_src.is_empty() {
-                    "Sit6"
-                } else {
-                    self.field_pos.last_src
-                };
-                if let Ok(mut guard) = LIVE_HUD.write() {
-                    if let Some(snap) = guard.as_mut() {
-                        if snap.zone_id != pose.zone_id as i32
-                            || (snap.player_tx - pose.tile_x).abs() >= 0.05
-                            || (snap.player_ty - pose.tile_y).abs() >= 0.05
-                            || snap.player_rot != pose.rot
-                            || snap.pos_src != src
-                        {
-                            snap.zone_id = pose.zone_id as i32;
-                            snap.player_tx = pose.tile_x;
-                            snap.player_ty = pose.tile_y;
-                            snap.player_rot = pose.rot;
-                            snap.pos_src = src.to_owned();
-                            publish_live_hud_json(snap);
+                let tile_sig = (
+                    pose.zone_id as i32,
+                    pose.tile_x.floor() as i32,
+                    pose.tile_y.floor() as i32,
+                );
+                if tile_sig != self.last_pose_json_tile {
+                    self.last_pose_json_tile = tile_sig;
+                    let src = if self.field_pos.last_src.is_empty() {
+                        "Sit6"
+                    } else {
+                        self.field_pos.last_src
+                    };
+                    if let Ok(mut guard) = LIVE_HUD.write() {
+                        if let Some(snap) = guard.as_mut() {
+                            if snap.zone_id != pose.zone_id as i32
+                                || (snap.player_tx - pose.tile_x).abs() >= 0.5
+                                || (snap.player_ty - pose.tile_y).abs() >= 0.5
+                                || snap.player_rot != pose.rot
+                                || snap.pos_src != src
+                            {
+                                snap.zone_id = pose.zone_id as i32;
+                                snap.player_tx = pose.tile_x;
+                                snap.player_ty = pose.tile_y;
+                                snap.player_rot = pose.rot;
+                                snap.pos_src = src.to_owned();
+                                publish_live_hud_json(snap);
+                            }
                         }
                     }
                 }
@@ -3487,12 +3525,12 @@ impl LiveZoneTracker {
             force_refresh = true;
         }
 
-        let cur_battle_rule = battle_field_raw.as_ref().map(|f| f.0).unwrap_or(0);
-        if active_player_bpp != self.last_active_player_bpp
-            || cur_battle_rule != self.last_battle_rule
-        {
+        if in_battle_scene != self.last_in_battle_scene {
+            self.last_in_battle_scene = in_battle_scene;
+            force_refresh = true;
+        }
+        if active_player_bpp != self.last_active_player_bpp {
             self.last_active_player_bpp = active_player_bpp;
-            self.last_battle_rule = cur_battle_rule;
             force_refresh = true;
         }
 
@@ -3500,6 +3538,9 @@ impl LiveZoneTracker {
         if !force_refresh && !self.frame_counter.is_multiple_of(interval) {
             return toast;
         }
+
+        let battle_party_overlay = read_battle_party_overlay(mem);
+        let battle_field_raw = read_battle_field_raw(mem);
 
         // 1) Active Kalos zone update
         if self.situation_base.is_none() {
@@ -3584,14 +3625,23 @@ impl LiveZoneTracker {
         } else {
             &party
         };
+        let mut pc_scanned_now = false;
         if !in_battle {
-            if PENDING_PC_ZUKAN_REFRESH.swap(false, Ordering::AcqRel) || self.pc_scan_cooldown == 0
+            let pending_pc = PENDING_PC_ZUKAN_REFRESH.swap(false, Ordering::AcqRel);
+            let need_initial_pc = !self.pc_scanned_once && !party.is_empty();
+            if pending_pc
+                || self.pc_rescan_after_battle
+                || need_initial_pc
+                || self.pc_scan_cooldown == 0
             {
                 let pc_mask = scan_live_pc_caught_mask(mem, delta);
                 if let Ok(mut guard) = LIVE_PC_CAUGHT.write() {
                     *guard = pc_mask;
                 }
-                self.pc_scan_cooldown = 6;
+                self.pc_scanned_once = true;
+                self.pc_rescan_after_battle = false;
+                self.pc_scan_cooldown = 180;
+                pc_scanned_now = true;
             } else {
                 self.pc_scan_cooldown = self.pc_scan_cooldown.saturating_sub(1);
             }
@@ -3750,26 +3800,53 @@ impl LiveZoneTracker {
             .as_ref()
             .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
 
-        let (caught_ids, seen_ids) = read_zukan_sets_live(mem, delta, &party);
+        let mut party_sig = [0u16; 6];
+        for (idx, mon) in party.iter().take(6).enumerate() {
+            party_sig[idx] = mon.species;
+        }
+        let need_zukan_refresh = self.cached_zukan_sets.is_none()
+            || pc_scanned_now
+            || party_sig != self.last_party_species_sig
+            || (!in_battle && self.zukan_refresh_cooldown == 0);
+        let (caught_ids, seen_ids) = if need_zukan_refresh {
+            let sets = read_zukan_sets_live(mem, delta, &party);
+            self.last_party_species_sig = party_sig;
+            self.zukan_refresh_cooldown = 10;
+            self.cached_zukan_sets = Some(sets.clone());
+            sets
+        } else {
+            if !in_battle {
+                self.zukan_refresh_cooldown = self.zukan_refresh_cooldown.saturating_sub(1);
+            }
+            self.cached_zukan_sets.clone().unwrap_or_default()
+        };
 
         let follower_mon = party
             .iter()
             .find(|m| !m.is_egg && m.hp > 0 && (1..=721).contains(&m.species))
             .map(|m| (m.species, m.form, m.is_shiny));
         *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = follower_mon;
-        let dc0 = read_daycare_slot(
-            mem,
-            1,
-            addr_with_delta(DAYCARE_1_FLAG_ADDR, delta),
-            addr_with_delta(DAYCARE_1_PK6_ADDR, delta),
-        );
-        let dc1 = read_daycare_slot(
-            mem,
-            2,
-            addr_with_delta(DAYCARE_2_FLAG_ADDR, delta),
-            addr_with_delta(DAYCARE_2_PK6_ADDR, delta),
-        );
-        let egg_available = read_u8(mem, addr_with_delta(DAYCARE_EGG_READY_ADDR, delta)) == Some(1);
+        let ([dc0, dc1], egg_available) = match self.cached_daycare.as_ref() {
+            Some(cached) if in_battle => cached.clone(),
+            _ => {
+                let dc0 = read_daycare_slot(
+                    mem,
+                    1,
+                    addr_with_delta(DAYCARE_1_FLAG_ADDR, delta),
+                    addr_with_delta(DAYCARE_1_PK6_ADDR, delta),
+                );
+                let dc1 = read_daycare_slot(
+                    mem,
+                    2,
+                    addr_with_delta(DAYCARE_2_FLAG_ADDR, delta),
+                    addr_with_delta(DAYCARE_2_PK6_ADDR, delta),
+                );
+                let egg = read_u8(mem, addr_with_delta(DAYCARE_EGG_READY_ADDR, delta)) == Some(1);
+                let res = ([dc0, dc1], egg);
+                self.cached_daycare = Some(res.clone());
+                res
+            }
+        };
 
         let badge_mask = read_u8(mem, addr_with_delta(MISC_BADGES_ADDR, delta)).unwrap_or(0);
         let badges = badge_mask.count_ones() as u8;
@@ -3782,7 +3859,14 @@ impl LiveZoneTracker {
             Some((h, m)) => (Some(h), Some(m)),
             None => (None, None),
         };
-        let owned_field_items = read_owned_field_items_mask(mem, delta);
+        let owned_field_items = if !in_battle || !self.cached_field_items_valid {
+            let mask = read_owned_field_items_mask(mem, delta);
+            self.cached_owned_field_items = mask;
+            self.cached_field_items_valid = true;
+            mask
+        } else {
+            self.cached_owned_field_items
+        };
         let active_field_borrow = pokexy_field::active_borrow_summary();
         let level_cap = kalos_level_cap_for_badges(badges);
 

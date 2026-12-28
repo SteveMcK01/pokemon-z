@@ -17,6 +17,9 @@ pub struct PokeZConfig {
     pub touch_opacity: u32,
     /// 0 = 2x, 1 = 3x, 2 = 4x, 3 = Max (unlimited)
     pub fast_forward_speed: u8,
+    pub fast_forward_frame_skip: bool,
+    /// 0 = 100% (Default), 1 = 150% Boost, 2 = 200% Boost
+    pub cpu_clock_mode: u8,
     pub one_screen_mode: bool,
     /// 0 = Floating Sheet, 1 = Large Top Split, 2 = Full Swap
     pub one_screen_sub_style: u8,
@@ -63,6 +66,8 @@ impl Default for PokeZConfig {
             touch_scale: 100,
             touch_opacity: 85,
             fast_forward_speed: 1,
+            fast_forward_frame_skip: true,
+            cpu_clock_mode: 0,
             one_screen_mode: true,
             one_screen_sub_style: 0,
             full_screen_3d: true,
@@ -104,6 +109,7 @@ impl PokeZConfig {
         self.touch_scale = self.touch_scale.clamp(70, 140);
         self.touch_opacity = self.touch_opacity.clamp(20, 100);
         self.fast_forward_speed = self.fast_forward_speed.min(3);
+        self.cpu_clock_mode = self.cpu_clock_mode.min(2);
         self.one_screen_sub_style = self.one_screen_sub_style.min(2);
         self.clock_override = self.clock_override.min(5);
         self.shiny_odds_mode = self.shiny_odds_mode.min(6);
@@ -135,6 +141,14 @@ impl PokeZConfig {
             1 => 300,
             2 => 400,
             _ => 0,
+        }
+    }
+
+    pub fn cpu_clock_percent(&self) -> u16 {
+        match self.cpu_clock_mode {
+            1 => 150,
+            2 => 200,
+            _ => 100,
         }
     }
 
@@ -194,6 +208,8 @@ mod tests {
             touch_scale: 250,
             touch_opacity: 5,
             fast_forward_speed: 2,
+            fast_forward_frame_skip: false,
+            cpu_clock_mode: 9,
             one_screen_mode: true,
             one_screen_sub_style: 9,
             full_screen_3d: false,
@@ -231,6 +247,9 @@ mod tests {
         assert_eq!(cfg.touch_scale, 140);
         assert_eq!(cfg.touch_opacity, 20);
         assert_eq!(cfg.fast_forward_percent(), 400);
+        assert!(!cfg.fast_forward_frame_skip);
+        assert_eq!(cfg.cpu_clock_mode, 2);
+        assert_eq!(cfg.cpu_clock_percent(), 200);
         assert_eq!(cfg.one_screen_sub_style, 2);
         assert_eq!(cfg.clock_override_hour_min(), Some((22, 0)));
         assert_eq!(cfg.shiny_odds_mode, 6);

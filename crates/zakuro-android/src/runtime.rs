@@ -4,7 +4,7 @@ use crate::{
     geometry,
     input::Input,
     one_screen::{self, OneScreenState},
-    pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
+    pacing::{emulation_rates_scaled, held_at_60, next_deadline, outruns_60, PACE_WINDOW},
     presentation::cpu_pixels,
     platform,
     pokexy_config::{self, PokeZConfig},
@@ -858,6 +858,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut display_paced = effective_speed == 100 && settings.frame_cap == 60;
     let present_interval = settings.presentation_interval();
     let mut next_present = Instant::now();
+    let mut ff_skip_streak: u32 = 0;
+    let mut ff_need_real_game_frame = false;
+    let mut ff_unskipped_vblanks: u32 = 0;
+    let mut ff_last_game_frames =
+        zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     let mut stats_start = Instant::now();
     let mut stats_frames = 0u32;
     let mut stats_cycles = 0u64;
@@ -1501,6 +1506,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             })
             .map_err(|e| e.to_string())?;
             loaded.set_clock_override(pz_cfg.clock_override_hour_min());
+            loaded.set_cpu_clock_percent(pz_cfg.cpu_clock_percent());
             if settings.region >= 0 {
                 loaded.config.region = settings.region as u8;
             }
@@ -1627,6 +1633,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 last_display_key = None;
                 if let Some(sys) = system.as_mut() {
                     sys.set_clock_override(pz_cfg.clock_override_hour_min());
+                    sys.set_cpu_clock_percent(pz_cfg.cpu_clock_percent());
                 }
             }
         }
@@ -1697,6 +1704,38 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         if system.gpu.interpolates() != interpolate {
             system.set_interpolation(interpolate);
         }
+        let ff_skip_eligible =
+            ff_active && pz_cfg.fast_forward_frame_skip && !menu_soft_paused && !display_paced;
+        let cur_game_frames =
+            zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if cur_game_frames != ff_last_game_frames {
+            ff_last_game_frames = cur_game_frames;
+            ff_need_real_game_frame = false;
+            ff_unskipped_vblanks = 0;
+        }
+        let near_present = Instant::now() + Duration::from_millis(2) >= next_present;
+        let skip_render =
+            if ff_skip_eligible && !near_present && !ff_need_real_game_frame && ff_skip_streak < 3
+            {
+                ff_skip_streak += 1;
+                true
+            } else {
+                ff_skip_streak = 0;
+                if ff_skip_eligible {
+                    ff_unskipped_vblanks += 1;
+                    if ff_unskipped_vblanks >= 3 {
+                        ff_need_real_game_frame = false;
+                        ff_unskipped_vblanks = 0;
+                    } else {
+                        ff_need_real_game_frame = true;
+                    }
+                } else {
+                    ff_need_real_game_frame = false;
+                    ff_unskipped_vblanks = 0;
+                }
+                false
+            };
+        system.gpu.set_skip_rendering(skip_render);
         blowing.store(input.held(&settings, &virtual_input, Binding::Blow), std::sync::atomic::Ordering::Relaxed);
         let mut configured = input.configured(&settings, &virtual_input, motion);
         one_screen.observe_buttons(
@@ -1852,7 +1891,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 }
             }
         }
-        if one_screen.scene() == one_screen::SceneKind::Overworld
+        if !skip_render
+            && one_screen.scene() == one_screen::SceneKind::Overworld
             && one_screen.effective_scene() == one_screen::SceneKind::PssOffline
             && !field_ctrl.is_macro_busy()
             && subscreen_sync.is_none()
@@ -1866,11 +1906,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             } else {
                 pss_poll_div -= 1;
             }
-        } else if pss_shortcut.is_none() {
+        } else if !skip_render && pss_shortcut.is_none() {
             pss_subscreen = false;
             pss_poll_div = 0;
         }
-        if one_screen.scene() == one_screen::SceneKind::Overworld
+        if !skip_render
+            && one_screen.scene() == one_screen::SceneKind::Overworld
             && one_screen.effective_scene() == one_screen::SceneKind::Amie
             && !field_ctrl.is_macro_busy()
             && subscreen_sync.is_none()
@@ -1883,7 +1924,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             } else {
                 amie_switch_poll_div -= 1;
             }
-        } else {
+        } else if !skip_render {
             amie_switch_screen = false;
             amie_switch_poll_div = 0;
         }
@@ -1927,27 +1968,30 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             None
         };
-        let battle_party_overlay = if in_battle {
-            battle_hook_ro.live_battle_party_overlay(&mut system.memory)
-        } else {
-            None
-        };
-        let battle_field_raw = if in_battle {
-            battle_hook_ro.live_battle_field_snapshot(&mut system.memory)
-        } else {
-            None
-        };
-        if let Some(msg) = zone_tracker.sync(
+        let sync_toast = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
             allow_battle_flag,
             active_player_bpp,
             active_enemy_bpp,
-            battle_party_overlay,
-            battle_field_raw,
+            |mem| {
+                if in_battle {
+                    patcher.hooks().0.live_battle_party_overlay(mem)
+                } else {
+                    None
+                }
+            },
+            |mem| {
+                if in_battle {
+                    patcher.hooks().0.live_battle_field_snapshot(mem)
+                } else {
+                    None
+                }
+            },
             &pz_cfg,
             active_aspect.unwrap_or(5.0 / 3.0),
-        ) {
+        );
+        if let Some(msg) = sync_toast {
             platform::message(app, &msg);
         }
         one_screen::publish_ui_state(
@@ -2104,13 +2148,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             platform::message(app, &msg);
         }
         let hint = match pose {
-            Some(p) if !instances.is_empty() && !suppress_overworld_3d => zakuro_gpu::scene3d::Scene3DCameraHint {
-                player_world_pos: [p.world_x, p.world_y, p.world_z],
-                enabled: true,
-            },
+            Some(p) if !instances.is_empty() && !suppress_overworld_3d && !skip_render => {
+                zakuro_gpu::scene3d::Scene3DCameraHint {
+                    player_world_pos: [p.world_x, p.world_y, p.world_z],
+                    enabled: true,
+                }
+            }
             _ => zakuro_gpu::scene3d::Scene3DCameraHint::default(),
         };
-        system.gpu.set_scene3d(hint, instances);
+        let scene_instances = if skip_render { Vec::new() } else { instances };
+        system.gpu.set_scene3d(hint, scene_instances);
         patcher.sync_before_frame(system, &pz_cfg, in_battle, wild_cmd);
         one_screen::set_boot_skip_active(patcher.is_boot_skip_active());
         if let Some(msg) = patcher.take_boot_skip_toast() {
@@ -2296,7 +2343,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         benchmark_frames += 1;
         if stats_start.elapsed() >= Duration::from_secs(1) {
             let elapsed = stats_start.elapsed();
-            let (fps, speed) = emulation_rates(stats_cycles, elapsed);
+            let (fps, speed) =
+                emulation_rates_scaled(stats_cycles, system.cycles_per_frame(), elapsed);
             // pictures the game itself drew: Ultra Moon shows 60 refreshes but 30 of these
             let game = zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             let game_fps = game.wrapping_sub(hud_game) as f64 / elapsed.as_secs_f64();
@@ -2329,7 +2377,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let elapsed = benchmark_start.elapsed().as_secs_f64();
             let (audio_ms, underruns) = audio.as_ref().map_or((0.0, 0), Audio::take_stats);
             let short_presses = std::mem::take(&mut input.short_presses);
-            let (fps, speed) = emulation_rates(benchmark_cycles, benchmark_start.elapsed());
+            let (fps, speed) = emulation_rates_scaled(
+                benchmark_cycles,
+                system.cycles_per_frame(),
+                benchmark_start.elapsed(),
+            );
             let (game_now, distinct_now) = (
                 zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed),
                 pictures_shown(),
