@@ -13,14 +13,19 @@ const KEY_TEXTCLEAR: u16 = 0xBE01;
 const KEY_TEXTWAIT: u16 = 0xBE02;
 const KEY_TEXTNULL: u16 = 0xBDFF;
 
-// English GameText_XY subfile indices inside `a/0/7/2` (plus/verified from TextReference.cs)
+// English GameText_XY subfile indices inside `a/0/7/2`..`a/0/7/8` (verified on Pokémon X ROM)
+pub const TEXT_DEX_CATEGORIES: usize = 2;
+pub const TEXT_DEX_FLAVOR_X: usize = 6;
+pub const TEXT_DEX_FLAVOR_Y: usize = 7;
 pub const TEXT_MOVES: usize = 13;
+pub const TEXT_MOVE_DESCS: usize = 15;
 pub const TEXT_TYPES: usize = 17;
 pub const TEXT_ABILITIES: usize = 34;
 pub const TEXT_NATURES: usize = 47;
 pub const TEXT_LOCATIONS: usize = 72;
 pub const TEXT_SPECIES: usize = 80;
 pub const TEXT_ITEMS: usize = 96;
+pub const TEXT_ITEM_DESCS: usize = 99;
 
 fn read_u16(data: &[u8], off: usize) -> Option<u16> {
     let b = data.get(off..off + 2)?;

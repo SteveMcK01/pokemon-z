@@ -13,27 +13,51 @@
 
 use crate::pokexy_live::{
     addr_with_delta, count_item_in_items_pouch, is_pokeball_item, live_bag_has_item,
-    live_ram_delta, PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
+    live_ram_delta, LiveBattleMove, PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
 };
 use crate::pokexy_patches::read_mapped_cro_prefix;
 use crate::pokexy_save::{parse_live_ram_party_slot, LIVE_PARTY_SLOT_LEN};
 use std::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+use std::sync::RwLock;
 use zakuro_core::memory::Memory;
 use zakuro_core::System;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LiveLearnMon {
+    pub species: u16,
+    pub form: u8,
+    pub level: u8,
+    pub gender: u8,
+    pub is_shiny: bool,
+    pub moves: Vec<LiveBattleMove>,
+}
+
 static PENDING_LEARN_MOVE_ID: AtomicU16 = AtomicU16::new(0);
 static PENDING_LEARN_SLOT: AtomicU8 = AtomicU8::new(0xFF);
+static PENDING_LEARN_MON: RwLock<Option<LiveLearnMon>> = RwLock::new(None);
 
-/// Live pending move ID when `DllBattle` is asking a Move Learn / Give Up Yes/No prompt or
-/// Move Forget selector (`0` otherwise).
+/// Live pending move ID when `DllBattle` or `DllShinkaDemo` is asking a Move Learn / Give Up
+/// Yes/No prompt or Move Forget selector (`0` otherwise).
 pub fn pending_learn_move_id() -> u16 {
     PENDING_LEARN_MOVE_ID.load(Ordering::Acquire)
 }
 
-/// Live learning Pokémon party slot (`0..=5`) while Move Forget (`PollWazaSelect`) is active.
+/// Live learning Pokémon party slot (`0..=5`) while Move Forget is active.
 pub fn pending_learn_slot() -> Option<u8> {
     let s = PENDING_LEARN_SLOT.load(Ordering::Acquire);
     (s < 6).then_some(s)
+}
+
+/// Live learning Pokémon snapshot read directly from `BtlPoke*` while Move Forget is active.
+pub fn pending_learn_mon() -> Option<LiveLearnMon> {
+    PENDING_LEARN_MON
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_pending_learn_mon(val: Option<LiveLearnMon>) {
+    *PENDING_LEARN_MON.write().unwrap_or_else(|e| e.into_inner()) = val;
 }
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
@@ -1613,38 +1637,59 @@ impl ShinkaDemoHook {
             return None;
         }
         let bpp = self.last_btlpoke_ptr;
+        let delta = live_ram_delta();
         if let Some(poke_param_ptr) = BattleHook::read_u32(mem, bpp) {
-            let party_base = addr_with_delta(PARTY_BASE_ADDR, live_ram_delta());
+            if let Some(layout) =
+                crate::pokexy_live::locate_live_poke_party_in_mem(mem, delta, false)
+            {
+                let count = (layout.member_count as usize).min(6);
+                for (idx, slot) in layout.slots.iter().take(count).enumerate() {
+                    if poke_param_ptr == slot.wrapper_addr
+                        || poke_param_ptr == slot.core_addr
+                        || poke_param_ptr == slot.calc_addr
+                        || poke_param_ptr == slot.acc_addr
+                    {
+                        return Some(idx as u8);
+                    }
+                }
+            }
+            let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
             if poke_param_ptr >= party_base {
-                let delta = poke_param_ptr - party_base;
-                if delta < 6 * STRIDE_PARTY_RAM && (delta % STRIDE_PARTY_RAM) == 0 {
-                    return Some((delta / STRIDE_PARTY_RAM) as u8);
+                let off = poke_param_ptr - party_base;
+                if off < 6 * STRIDE_PARTY_RAM && (off % STRIDE_PARTY_RAM) == 0 {
+                    return Some((off / STRIDE_PARTY_RAM) as u8);
                 }
             }
         }
         let bpp_species = BattleHook::read_u16(mem, bpp.wrapping_add(0x0C)).unwrap_or(0);
-        if bpp_species == 0 {
-            return None;
-        }
         let mut bpp_moves = [0u16; 4];
         for (i, mv) in bpp_moves.iter_mut().enumerate() {
             *mv = BattleHook::read_u16(mem, bpp.wrapping_add(0x11C + (i as u32) * 14)).unwrap_or(0);
         }
-        let mut species_match: Option<u8> = None;
-        for slot0 in 0..6u8 {
-            let Some(mon) = BattleHook::read_live_party_mon(mem, slot0) else {
-                continue;
-            };
-            if mon.species == bpp_species {
-                if mon.moves == bpp_moves {
-                    return Some(slot0);
-                }
-                if species_match.is_none() {
-                    species_match = Some(slot0);
-                }
+        let has_moves = bpp_moves.iter().any(|&m| m != 0);
+        if bpp_species == 0 && !has_moves {
+            return None;
+        }
+        let party = crate::pokexy_live::read_live_overworld_party(mem, delta);
+        if bpp_species != 0 {
+            if let Some(mon) = party
+                .iter()
+                .find(|m| m.species == bpp_species && m.moves == bpp_moves)
+            {
+                return mon.slot.checked_sub(1).map(|s| s as u8);
             }
         }
-        species_match
+        if has_moves {
+            if let Some(mon) = party.iter().find(|m| m.moves == bpp_moves) {
+                return mon.slot.checked_sub(1).map(|s| s as u8);
+            }
+        }
+        if bpp_species != 0 {
+            if let Some(mon) = party.iter().find(|m| m.species == bpp_species) {
+                return mon.slot.checked_sub(1).map(|s| s as u8);
+            }
+        }
+        None
     }
 }
 
@@ -1708,6 +1753,7 @@ impl BattleHook {
     pub fn reset(&mut self) {
         PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
         PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+        set_pending_learn_mon(None);
         *self = Self::default();
     }
 
@@ -2180,6 +2226,86 @@ impl BattleHook {
         b[0].count_ones() >= 3
     }
 
+    fn read_btlpoke_learn_mon(
+        mem: &mut Memory,
+        bpp: u32,
+        slot_hint: Option<u8>,
+    ) -> Option<LiveLearnMon> {
+        if !(0x0010_0000..0x4000_0000).contains(&bpp) || !mem.is_readable(bpp, 0x160) {
+            return None;
+        }
+        let mut buf = [0u8; 0x160];
+        mem.read_bytes(bpp, &mut buf);
+        let species = u16::from_le_bytes([buf[0x0C], buf[0x0D]]);
+        if species == 0 || species > 721 {
+            return None;
+        }
+        let raw_level = buf[0x18];
+        let raw_form = buf[0x153] & 0x1F;
+        let move_count = buf[0x152];
+        let max_slots = if (1..=4).contains(&move_count) {
+            move_count as usize
+        } else {
+            4
+        };
+        let mut moves = Vec::with_capacity(4);
+        for slot in 0..max_slots {
+            let off = 0x11C + slot * 0x0E;
+            let id = u16::from_le_bytes([buf[off], buf[off + 1]]);
+            let pp = buf[off + 2];
+            let pp_max = buf[off + 3];
+            if (1..=621).contains(&id) && pp_max <= 80 && pp <= pp_max {
+                moves.push(LiveBattleMove { id, pp, pp_max });
+            }
+        }
+        let matched_mon = slot_hint.and_then(|s| {
+            crate::pokexy_live::read_live_overworld_party(mem, live_ram_delta())
+                .into_iter()
+                .find(|m| m.slot == (s as usize) + 1)
+        });
+        if moves.is_empty() {
+            if let Some(ref mon) = matched_mon {
+                for &id in &mon.moves {
+                    if (1..=621).contains(&id) {
+                        moves.push(LiveBattleMove {
+                            id,
+                            pp: 0,
+                            pp_max: 0,
+                        });
+                    }
+                }
+            }
+        }
+        let level = if (1..=100).contains(&raw_level) {
+            raw_level
+        } else {
+            matched_mon
+                .as_ref()
+                .map(|m| m.level)
+                .filter(|&l| (1..=100).contains(&l))
+                .unwrap_or(1)
+        };
+        let form = if raw_form != 0 {
+            raw_form
+        } else {
+            matched_mon
+                .as_ref()
+                .filter(|m| m.species == species)
+                .map(|m| m.form)
+                .unwrap_or(raw_form)
+        };
+        let gender = matched_mon.as_ref().map(|m| m.gender).unwrap_or(2);
+        let is_shiny = matched_mon.as_ref().map(|m| m.is_shiny).unwrap_or(false);
+        Some(LiveLearnMon {
+            species,
+            form,
+            level,
+            gender,
+            is_shiny,
+            moves,
+        })
+    }
+
     fn read_live_party_mon(mem: &mut Memory, slot0: u8) -> Option<crate::pokexy_save::PartyMonSummary> {
         if slot0 >= 6 {
             return None;
@@ -2361,9 +2487,11 @@ impl BattleHook {
             } else {
                 0
             };
-            let slot = self.shinka.resolve_learn_slot(mem).unwrap_or(0xFF);
+            let slot_opt = self.shinka.resolve_learn_slot(mem);
+            let learn_mon = Self::read_btlpoke_learn_mon(mem, self.shinka.last_btlpoke_ptr, slot_opt);
             PENDING_LEARN_MOVE_ID.store(mv, Ordering::Release);
-            PENDING_LEARN_SLOT.store(slot, Ordering::Release);
+            PENDING_LEARN_SLOT.store(slot_opt.unwrap_or(0xFF), Ordering::Release);
+            set_pending_learn_mon(learn_mon);
         } else if shinka_yn_live {
             let mv = if (1..=621).contains(&self.shinka.last_new_move) {
                 self.shinka.last_new_move
@@ -2372,12 +2500,14 @@ impl BattleHook {
             };
             PENDING_LEARN_MOVE_ID.store(mv, Ordering::Release);
             PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+            set_pending_learn_mon(None);
         }
 
         if !self.installed {
             if !shinka_waza_live && !shinka_yn_live {
                 PENDING_LEARN_MOVE_ID.store(0, Ordering::Release);
                 PENDING_LEARN_SLOT.store(0xFF, Ordering::Release);
+                set_pending_learn_mon(None);
             }
             return None;
         }
@@ -2460,7 +2590,7 @@ impl BattleHook {
             let is_learn_yn = self.is_yesno_live()
                 && (Some(self.last_yesno_lr) == sites.learn_yesno_ret_addr
                     || Some(self.last_yesno_lr) == sites.giveup_yesno_ret_addr);
-            let (live_learn_mv, live_learn_slot) = if self.is_waza_forget_live() {
+            let (live_learn_mv, live_learn_slot, live_learn_mon) = if self.is_waza_forget_live() {
                 let mv = Self::read_u16(mem, self.last_wazasel_uimgr.wrapping_add(0x27C))
                     .filter(|&m| m > 0 && m <= 621)
                     .or_else(|| {
@@ -2471,11 +2601,13 @@ impl BattleHook {
                             .filter(|&m| m > 0 && m <= 621)
                     })
                     .unwrap_or(0);
-                let slot = Self::read_u32(mem, self.last_wazasel_uimgr.wrapping_add(0x278))
+                let learn_bpp = Self::read_u32(mem, self.last_wazasel_uimgr.wrapping_add(0x278));
+                let slot_opt = learn_bpp
                     .and_then(|bpp| Self::read_u8(mem, bpp.wrapping_add(0x19)))
-                    .filter(|&s| s < 6)
-                    .unwrap_or(0xFF);
-                (mv, slot)
+                    .filter(|&s| s < 6);
+                let learn_mon = learn_bpp
+                    .and_then(|bpp| Self::read_btlpoke_learn_mon(mem, bpp, slot_opt));
+                (mv, slot_opt.unwrap_or(0xFF), learn_mon)
             } else if is_learn_yn {
                 let mv = sites
                     .learn_rec_lit_addr
@@ -2483,12 +2615,13 @@ impl BattleHook {
                     .and_then(|rec_ptr| Self::read_u16(mem, rec_ptr.wrapping_add(2)))
                     .filter(|&mv| mv <= 621)
                     .unwrap_or(0);
-                (mv, 0xFF)
+                (mv, 0xFF, None)
             } else {
-                (0, 0xFF)
+                (0, 0xFF, None)
             };
             PENDING_LEARN_MOVE_ID.store(live_learn_mv, Ordering::Release);
             PENDING_LEARN_SLOT.store(live_learn_slot, Ordering::Release);
+            set_pending_learn_mon(live_learn_mon);
         }
 
         if ack_seq != self.last_ack_seq {
@@ -3053,7 +3186,10 @@ impl BattleHook {
 mod tests {
     use super::*;
     use crate::pokexy_live::ITEMS_POUCH_ADDR;
+    use std::sync::Mutex;
     use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+    static PENDING_LEARN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
         buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -3329,6 +3465,9 @@ mod tests {
 
     #[test]
     fn item_yesno_switch_and_multi_move_write_expected_mailboxes() {
+        let _guard = PENDING_LEARN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let base = 0x0800_0000u32;
         let info = make_synthetic_cro(base, true);
         let sites = scan_dllbattle_hook(base, &info.buf, Some(base + 0x000C_E000)).unwrap();
@@ -3851,8 +3990,97 @@ mod tests {
         );
     }
 
+    fn make_unencrypted_live_slot(
+        species: u16,
+        exp: u32,
+        moves: [u16; 4],
+        level: u8,
+        hp: u16,
+        hp_max: u16,
+    ) -> [u8; LIVE_PARTY_SLOT_LEN] {
+        let mut slot = [0u8; LIVE_PARTY_SLOT_LEN];
+        slot[0x00..0x04].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        slot[0x08..0x0A].copy_from_slice(&species.to_le_bytes());
+        slot[0x10..0x14].copy_from_slice(&exp.to_le_bytes());
+        for (i, &mv) in moves.iter().enumerate() {
+            let off = 0x5A + i * 2;
+            slot[off..off + 2].copy_from_slice(&mv.to_le_bytes());
+        }
+        let mut chk: u16 = 0;
+        for chunk in slot[0x08..0xE8].chunks_exact(2) {
+            chk = chk.wrapping_add(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        slot[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        let tail = 0x158usize;
+        slot[tail + 4] = level;
+        slot[tail + 8..tail + 10].copy_from_slice(&hp.to_le_bytes());
+        slot[tail + 10..tail + 12].copy_from_slice(&hp_max.to_le_bytes());
+        slot
+    }
+
+    #[test]
+    fn dllbattle_waza_forget_populates_and_clears_pending_learn_mon() {
+        let _guard = PENDING_LEARN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = 0x0800_0000u32;
+        let info = make_synthetic_cro(base, true);
+        let sites = scan_dllbattle_hook(base, &info.buf, Some(base + 0x000C_E000)).unwrap();
+
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let cro_len = (info.buf.len() as u32 + 0xFFF) & !0xFFF;
+        let b_cro = mem.phys.allocate(MemoryRegion::Application, cro_len).unwrap();
+        mem.map(base, b_cro.addr, cro_len, Permission::RW | Permission::EXECUTE, MemoryState::Code);
+        mem.write_bytes(base, &info.buf);
+
+        let heap_base = 0x08C0_0000u32;
+        let heap_len = 0x0040_0000u32;
+        let b_heap = mem.phys.allocate(MemoryRegion::Application, heap_len).unwrap();
+        mem.map(heap_base, b_heap.addr, heap_len, Permission::RW, MemoryState::Private);
+
+        let ui_mgr = 0x08E0_8000u32;
+        let bpp = 0x08E0_9000u32;
+        mem.write_bytes(bpp + 0x0C, &657u16.to_le_bytes()); // Frogadier
+        mem.write_bytes(bpp + 0x18, &[18]); // Lv.18
+        mem.write_bytes(bpp + 0x19, &[0]); // slot 0
+        mem.write_bytes(bpp + 0x152, &[4]); // 4 moves
+        for (i, &mv) in [1u16, 122, 145, 352].iter().enumerate() {
+            let off = bpp + 0x11C + (i as u32) * 14;
+            mem.write_bytes(off, &mv.to_le_bytes());
+            mem.write_bytes(off + 2, &[30, 35]);
+        }
+        mem.write32_privileged(ui_mgr + 0x278, bpp);
+        mem.write32_privileged(ui_mgr + 0x27C, 52);
+        mem.write32_privileged(sites.mailbox_addr + MB_WAZA_HB, 1);
+        mem.write32_privileged(sites.mailbox_addr + MB_WAZA_UIMGR, ui_mgr);
+
+        let mut hook = BattleHook::default();
+        hook.dllbattle_base = Some(base);
+        hook.sites = Some(sites);
+        hook.installed = true;
+        hook.sync_after_frame(&mut mem);
+
+        assert!(hook.is_waza_forget_live());
+        assert_eq!(pending_learn_slot(), Some(0));
+        let learn_mon = pending_learn_mon().expect("pending_learn_mon populated during WazaWasure");
+        assert_eq!(learn_mon.species, 657);
+        assert_eq!(learn_mon.level, 18);
+        assert_eq!(
+            learn_mon.moves.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 122, 145, 352]
+        );
+
+        hook.frames_since_wazasel_hb = 25;
+        hook.sync_after_frame(&mut mem);
+        assert!(!hook.is_waza_forget_live());
+        assert!(pending_learn_mon().is_none());
+    }
+
     #[test]
     fn scans_synthetic_shinkademo_and_dispatches_move_learn_and_forget() {
+        let _guard = PENDING_LEARN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let base = 0x0800_0000u32;
         let seg1 = 0x0000_4000usize;
         let mut buf = vec![0u8; 0x5000];
@@ -3964,6 +4192,84 @@ mod tests {
         assert_eq!(
             BattleHook::read_u32(&mut mem, mb + SHINKA_MB_WAZA_CMD),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn shinkademo_resolves_evolved_fletchinder_slot_not_frogadier() {
+        let _guard = PENDING_LEARN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = 0x0800_0000u32;
+        let seg1 = 0x0000_4000usize;
+        let mut buf = vec![0u8; 0x5000];
+        write_u32_le(&mut buf, 0x80, CRO_MAGIC);
+        write_u32_le(&mut buf, 0xB0, base + 0x180);
+        write_u32_le(&mut buf, 0xB4, (seg1 - 0x180) as u32);
+        let write_sig = |buf: &mut [u8], off: usize, sig: &[(u32, u32)]| {
+            for (i, &(w, _)) in sig.iter().enumerate() {
+                write_u32_le(buf, off + i * 4, w);
+            }
+        };
+        write_sig(&mut buf, 0x19B0, &SHINKA_POLL_YESNO_SIG);
+        write_sig(&mut buf, 0x2DC4, &SHINKA_LEARN_YESNO_CALL_SIG);
+        write_sig(&mut buf, 0x30CC, &SHINKA_GIVEUP_YESNO_CALL_SIG);
+        write_sig(&mut buf, 0x1E24, &SHINKA_WAZASEL_SIG);
+        let sites = scan_shinkademo_hook_diag(base, &buf, Some(base + seg1 as u32))
+            .expect("synthetic DllShinkaDemo must scan cleanly");
+
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let heap = mem.phys.allocate(MemoryRegion::Application, 0x0040_0000).unwrap();
+        mem.map(
+            0x08C0_0000,
+            heap.addr,
+            0x0040_0000,
+            Permission::RW,
+            MemoryState::Static,
+        );
+
+        let party_base = addr_with_delta(PARTY_BASE_ADDR, live_ram_delta());
+        let frogadier = make_unencrypted_live_slot(657, 5000, [1, 122, 145, 352], 18, 48, 48);
+        let pikachu = make_unencrypted_live_slot(25, 4000, [84, 45, 98, 86], 15, 35, 35);
+        // Party mirror still holds pre-evolution Fletchling (661) at slot 2 while BtlPoke has Fletchinder (662)
+        let fletchling = make_unencrypted_live_slot(661, 4500, [33, 45, 98, 64], 17, 45, 45);
+        mem.write_bytes(party_base, &frogadier);
+        mem.write_bytes(party_base + STRIDE_PARTY_RAM, &pikachu);
+        mem.write_bytes(party_base + 2 * STRIDE_PARTY_RAM, &fletchling);
+
+        let mb = 0x08E0_1000u32;
+        let bpp = 0x08E0_2000u32;
+        // BtlPoke->poke_param points to an independent heap clone outside PARTY_BASE_ADDR
+        mem.write32_privileged(bpp, 0x08E0_5000);
+        mem.write_bytes(bpp + 0x0C, &662u16.to_le_bytes()); // Evolved Fletchinder (662)
+        mem.write_bytes(bpp + 0x18, &[17]); // Lv.17
+        mem.write_bytes(bpp + 0x152, &[4]); // 4 moves
+        for (i, &mv) in [33u16, 45, 98, 64].iter().enumerate() {
+            let off = bpp + 0x11C + (i as u32) * 14;
+            mem.write_bytes(off, &mv.to_le_bytes());
+            mem.write_bytes(off + 2, &[30, 35]);
+        }
+
+        let mut hook = BattleHook::default();
+        hook.shinka.sites = Some(ShinkaDemoHookSites {
+            mailbox_addr: mb,
+            ..sites
+        });
+        hook.shinka.installed = true;
+
+        mem.write32_privileged(mb + SHINKA_MB_WAZA_HB, 1);
+        mem.write32_privileged(mb + SHINKA_MB_BTLPOKE_PTR, bpp);
+        mem.write32_privileged(mb + SHINKA_MB_NEW_MOVE, 52); // Ember
+        hook.sync_after_frame(&mut mem);
+
+        assert_eq!(pending_learn_move_id(), 52);
+        assert_eq!(pending_learn_slot(), Some(2));
+        let learn_mon = pending_learn_mon().expect("Fletchinder direct BtlPoke snapshot");
+        assert_eq!(learn_mon.species, 662);
+        assert_eq!(learn_mon.level, 17);
+        assert_eq!(
+            learn_mon.moves.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![33, 45, 98, 64]
         );
     }
 

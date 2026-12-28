@@ -1916,6 +1916,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let overworld_ready = raw_overworld && overworld_entered_once && live_zone >= 0;
         let battle_prompt_state = battle_hook_ro.prompt_state_code();
+        let waza_forget_live = battle_hook_ro.is_waza_forget_live();
         let active_player_bpp = if in_battle {
             battle_hook_ro.active_player_btlpoke_ptr(&mut system.memory)
         } else {
@@ -1931,20 +1932,6 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         } else {
             None
         };
-        one_screen::publish_ui_state(
-            in_battle,
-            one_screen.x_menu_open(),
-            one_screen.bottom_visible(&pz_cfg),
-            field_ctrl.is_macro_busy(),
-            eff_scene,
-            field_ctrl.is_fly_mode_active(),
-            raw_overworld,
-            amie_switch_screen,
-            pss_subscreen,
-            overworld_ready,
-            battle_prompt_state,
-            battle_hook_ro.is_waza_forget_live(),
-        );
         if let Some(msg) = zone_tracker.sync(
             &mut system.memory,
             in_battle_scene,
@@ -1957,6 +1944,20 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         ) {
             platform::message(app, &msg);
         }
+        one_screen::publish_ui_state(
+            in_battle,
+            one_screen.x_menu_open(),
+            one_screen.bottom_visible(&pz_cfg),
+            field_ctrl.is_macro_busy(),
+            eff_scene,
+            field_ctrl.is_fly_mode_active(),
+            raw_overworld,
+            amie_switch_screen,
+            pss_subscreen,
+            overworld_ready,
+            battle_prompt_state,
+            waza_forget_live,
+        );
         if let Some(msg) = pokexy_fashion::maybe_auto_equip_grayscale_boy(
             &mut system.memory,
             pz_cfg.grayscale_custom_boy,

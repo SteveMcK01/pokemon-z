@@ -253,6 +253,8 @@ pub struct LiveHudSnapshot {
     pub pending_learn_move_id: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_learn_slot: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_learn_mon: Option<crate::pokexy_battle_hook::LiveLearnMon>,
     pub caught_ids: Vec<u16>,
     pub seen_ids: Vec<u16>,
 }
@@ -1623,7 +1625,7 @@ fn detect_ram_delta(mem: &mut zakuro_core::memory::Memory) -> i32 {
     }
 }
 
-fn read_live_overworld_party(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Vec<PartyMonSummary> {
+pub(crate) fn read_live_overworld_party(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Vec<PartyMonSummary> {
     if let Some(layout) = locate_live_poke_party_in_mem(mem, delta, false) {
         let count = (layout.member_count as usize).min(6);
         let mut out = Vec::with_capacity(count);
@@ -2979,6 +2981,9 @@ pub struct LiveZoneTracker {
     last_valid_party: Vec<PartyMonSummary>,
     last_repel_item: u16,
     repel_state: RepelPromptState,
+    last_pending_learn_move: u16,
+    last_pending_learn_slot: Option<u8>,
+    last_pending_learn_species: u16,
 }
 
 const ZUKAN_LIVE_OWNED_OFF: usize = 0x0C;
@@ -3437,6 +3442,20 @@ impl LiveZoneTracker {
             }
         }
 
+        let cur_learn_move = crate::pokexy_battle_hook::pending_learn_move_id();
+        let cur_learn_slot = crate::pokexy_battle_hook::pending_learn_slot();
+        let cur_learn_mon = crate::pokexy_battle_hook::pending_learn_mon();
+        let cur_learn_species = cur_learn_mon.as_ref().map(|m| m.species).unwrap_or(0);
+        if cur_learn_move != self.last_pending_learn_move
+            || cur_learn_slot != self.last_pending_learn_slot
+            || cur_learn_species != self.last_pending_learn_species
+        {
+            self.last_pending_learn_move = cur_learn_move;
+            self.last_pending_learn_slot = cur_learn_slot;
+            self.last_pending_learn_species = cur_learn_species;
+            force_refresh = true;
+        }
+
         let interval = if in_battle_scene { 15 } else { 20 };
         if !force_refresh && !self.frame_counter.is_multiple_of(interval) {
             return toast;
@@ -3809,8 +3828,9 @@ impl LiveZoneTracker {
             config_raw: config_raw_opt.unwrap_or(2),
             play_hours,
             play_minutes,
-            pending_learn_move_id: crate::pokexy_battle_hook::pending_learn_move_id(),
-            pending_learn_slot: crate::pokexy_battle_hook::pending_learn_slot(),
+            pending_learn_move_id: cur_learn_move,
+            pending_learn_slot: cur_learn_slot,
+            pending_learn_mon: cur_learn_mon,
             caught_ids,
             seen_ids,
         };

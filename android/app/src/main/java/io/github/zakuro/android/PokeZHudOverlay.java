@@ -7146,18 +7146,26 @@ final class PokeZHudOverlay {
         JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
         int pLen = party != null ? party.length() : 0;
         int activeIdx = getActiveBattlePartyIdx(lastLiveObj);
+        JSONObject learnMon = lastLiveObj != null ? lastLiveObj.optJSONObject("pending_learn_mon") : null;
         int learnSlot = lastLiveObj != null ? lastLiveObj.optInt("pending_learn_slot", -1) : -1;
-        if (learnSlot < 0 || learnSlot >= pLen) {
+        boolean hasDirectLearnMon = learnMon != null && learnMon.optInt("species", 0) > 0;
+        if (!hasDirectLearnMon && (learnSlot < 0 || learnSlot >= pLen)) {
+            if (uiSceneCode == 18) {
+                return;
+            }
             learnSlot = activeIdx;
         }
         int newMvId = lastLiveObj != null ? lastLiveObj.optInt("pending_learn_move_id", 0) : 0;
         JSONObject mon = (party != null && learnSlot >= 0 && learnSlot < pLen)
                 ? party.optJSONObject(learnSlot) : null;
+        JSONArray directMoves = hasDirectLearnMon ? learnMon.optJSONArray("moves") : null;
         JSONArray mvs = mon != null ? mon.optJSONArray("moves") : null;
         int selIdx = Math.max(0, Math.min(3, moveForgetSelectedIdx));
 
-        String key = learnSlot + ":" + newMvId + ":" + selIdx + ":"
-                + (mvs != null ? mvs.toString() : "");
+        int keySp = hasDirectLearnMon ? learnMon.optInt("species", 0) : (mon != null ? mon.optInt("species", 0) : 0);
+        int keyLvl = hasDirectLearnMon ? learnMon.optInt("level", 1) : (mon != null ? mon.optInt("level", 1) : 1);
+        String movesKey = directMoves != null ? directMoves.toString() : (mvs != null ? mvs.toString() : "");
+        String key = keySp + ":" + keyLvl + ":" + learnSlot + ":" + newMvId + ":" + selIdx + ":" + movesKey;
         if (key.equals(lastMoveForgetKey) && battleMoveForgetDialog != null && battleMoveForgetDialog.isShowing()) {
             return;
         }
@@ -7204,11 +7212,13 @@ final class PokeZHudOverlay {
         leftCol.setPadding(dp(12), dp(10), dp(12), dp(10));
         leftCol.setBackground(PokeZTheme.glassPanel(activity, 0xff132744, 0xff0a1528, 0xaa38bdf8, 1, 14));
 
-        int sp = mon != null ? mon.optInt("species") : 0;
-        int form = mon != null ? mon.optInt("form", 0) : 0;
-        boolean shiny = mon != null && mon.optBoolean("is_shiny");
-        int lvl = mon != null ? mon.optInt("level", 1) : 1;
-        int gender = mon != null ? mon.optInt("gender", 2) : 2;
+        int sp = hasDirectLearnMon ? learnMon.optInt("species") : (mon != null ? mon.optInt("species") : 0);
+        int form = hasDirectLearnMon ? learnMon.optInt("form", 0) : (mon != null ? mon.optInt("form", 0) : 0);
+        boolean shiny = hasDirectLearnMon ? learnMon.optBoolean("is_shiny") : (mon != null && mon.optBoolean("is_shiny"));
+        int lvl = hasDirectLearnMon ? learnMon.optInt("level", 1) : (mon != null ? mon.optInt("level", 1) : 1);
+        int gender = hasDirectLearnMon && learnMon.optInt("gender", 2) != 2
+                ? learnMon.optInt("gender", 2)
+                : (mon != null ? mon.optInt("gender", 2) : 2);
         JSONObject spObj = speciesById.get(sp);
         int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
         int t2 = spObj != null ? spObj.optInt("t2", 255) : 255;
@@ -7272,7 +7282,11 @@ final class PokeZHudOverlay {
         String newMvName = newMeta != null
                 ? newMeta.optString("name", "Move #" + newMvId)
                 : (newMvId > 0 ? ("Move #" + newMvId) : "New Move");
-        int selMvId = (mvs != null && selIdx < mvs.length()) ? mvs.optInt(selIdx, 0) : 0;
+        JSONObject directSelMv = (directMoves != null && selIdx < directMoves.length())
+                ? directMoves.optJSONObject(selIdx) : null;
+        int selMvId = directSelMv != null
+                ? directSelMv.optInt("id", 0)
+                : ((mvs != null && selIdx < mvs.length()) ? mvs.optInt(selIdx, 0) : 0);
         JSONObject selMeta = (dexReady && selMvId > 0) ? moveById.get(selMvId) : null;
         String selMvName = selMeta != null
                 ? selMeta.optString("name", "Move #" + selMvId)
@@ -7306,8 +7320,11 @@ final class PokeZHudOverlay {
 
         for (int m = 0; m < 4; m++) {
             final int slotIdx = m;
-            int mvId = (mvs != null && m < mvs.length()) ? mvs.optInt(m, 0) : 0;
-            JSONObject btlMv = (btlMoves != null && m < btlMoves.length()) ? btlMoves.optJSONObject(m) : null;
+            JSONObject directMv = (directMoves != null && m < directMoves.length()) ? directMoves.optJSONObject(m) : null;
+            int mvId = directMv != null ? directMv.optInt("id", 0) : 0;
+            if (mvId <= 0) mvId = (mvs != null && m < mvs.length()) ? mvs.optInt(m, 0) : 0;
+            JSONObject btlMv = directMv != null ? directMv
+                    : ((btlMoves != null && m < btlMoves.length()) ? btlMoves.optJSONObject(m) : null);
             if (mvId <= 0 && btlMv != null) mvId = btlMv.optInt("id", 0);
 
             JSONObject mvMeta = (dexReady && mvId > 0) ? moveById.get(mvId) : null;

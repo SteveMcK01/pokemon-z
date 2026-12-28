@@ -6,7 +6,8 @@ use crate::garc::GarcIndex;
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_qol::{TITLE_POKEMON_X, TITLE_POKEMON_Y};
 use crate::pokexy_text::{
-    parse_text_file, TEXT_ABILITIES, TEXT_ITEMS, TEXT_LOCATIONS, TEXT_MOVES, TEXT_SPECIES,
+    parse_text_file, TEXT_ABILITIES, TEXT_ITEMS, TEXT_LOCATIONS, TEXT_MOVES, TEXT_MOVE_DESCS,
+    TEXT_SPECIES,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -15,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 11;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 12;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -726,11 +727,40 @@ fn clean_dex_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_move_desc_table(lines: &[String]) -> bool {
+    if !(600..=680).contains(&lines.len()) {
+        return false;
+    }
+    let l1 = clean_dex_line(&lines[1]);
+    let l52 = clean_dex_line(&lines[52]);
+    l1.chars().count() >= 24
+        && l52.chars().count() >= 24
+        && l1.contains(' ')
+        && l52.contains(' ')
+}
+
 fn find_move_descriptions(gametext: &[u8], text_idx: &GarcIndex) -> Vec<String> {
-    let start = 5usize;
+    let normalize = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .take(640)
+            .map(|s| clean_dex_line(&s))
+            .collect()
+    };
+
+    if let Some(raw) = text_idx.entry_slice(gametext, TEXT_MOVE_DESCS) {
+        if let Ok(lines) = parse_text_file(raw) {
+            if is_move_desc_table(&lines) {
+                return normalize(lines);
+            }
+        }
+    }
+
+    // Scan strictly AFTER TEXT_MOVES (entries 6/7 are Pokédex flavors with 722 lines!)
+    let start = TEXT_MOVES + 1;
     let end = text_idx.entries().len().min(35);
     for entry_id in start..end {
-        if entry_id == TEXT_MOVES {
+        if entry_id == TEXT_MOVE_DESCS {
             continue;
         }
         let Some(raw) = text_idx.entry_slice(gametext, entry_id) else {
@@ -739,21 +769,8 @@ fn find_move_descriptions(gametext: &[u8], text_idx: &GarcIndex) -> Vec<String> 
         let Ok(lines) = parse_text_file(raw) else {
             continue;
         };
-        if lines.len() < 600 {
-            continue;
-        }
-        let l1 = clean_dex_line(&lines[1]);
-        let l52 = clean_dex_line(&lines[52]);
-        if l1.chars().count() >= 24
-            && l52.chars().count() >= 24
-            && l1.contains(' ')
-            && l52.contains(' ')
-        {
-            return lines
-                .into_iter()
-                .take(640)
-                .map(|s| clean_dex_line(&s))
-                .collect();
+        if is_move_desc_table(&lines) {
+            return normalize(lines);
         }
     }
     Vec::new()
@@ -797,12 +814,11 @@ fn find_dex_category_and_flavor(
     text_idx: &GarcIndex,
     title_id: u64,
 ) -> (Vec<String>, Vec<String>) {
-    let start = 97usize;
-    let end = text_idx.entries().len().min(170);
+    let n_entries = text_idx.entries().len();
     let mut categories: Vec<String> = Vec::new();
     let mut flavor_tables: Vec<Vec<String>> = Vec::new();
 
-    for entry_id in start..end {
+    for entry_id in (0..n_entries.min(20)).chain(97..n_entries.min(170)) {
         let Some(raw) = text_idx.entry_slice(gametext, entry_id) else {
             continue;
         };
@@ -1230,6 +1246,15 @@ mod tests {
         text_entries[TEXT_SPECIES] = build_test_text_file(&["---", "Bulbasaur", "Ivysaur"]);
         text_entries[TEXT_ITEMS] = build_test_text_file(&["---", "Potion"]);
 
+        let mut dex_flavor_x = vec!["A wild Pokémon description with many words to fill 722 entries."; 722];
+        dex_flavor_x[1] = "A strange seed was planted on its\nback at birth. It grows with this Pokémon.";
+        dex_flavor_x[52] = "Adores round objects. It wanders the streets on a nightly basis to look for dropped loose change.";
+        text_entries[6] = build_test_text_file(&dex_flavor_x);
+        let mut dex_flavor_y = vec!["Another wild Pokemon found across the Kalos region today."; 722];
+        dex_flavor_y[1] = "For some time after its birth, it grows by gaining nourishment from the seed on its back.";
+        dex_flavor_y[52] = "Adores round objects. It wanders the streets on a nightly basis to look for dropped loose change.";
+        text_entries[7] = build_test_text_file(&dex_flavor_y);
+
         let mut move_desc_lines = vec!["A standard attack used during Pokémon battles."; 625];
         move_desc_lines[1] = "The target is physically pounded with a long tail or a foreleg, etc.";
         move_desc_lines[52] = "The target is attacked with small flames. This may also leave the target with a burn.";
@@ -1440,5 +1465,46 @@ mod tests {
         assert_eq!(map[50], (3, 1)); // Diglett
         assert_eq!(map[150], (3, 151)); // Mewtwo
         assert_eq!(map[495], (0, 0)); // Snivy (National-only)
+    }
+
+    #[test]
+    fn real_rom_move_descriptions_match_moves_not_pokedex() {
+        let rom_path = Path::new(
+            "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds",
+        );
+        if !rom_path.is_file() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("open Pokemon X ROM");
+        let gametext = title.read_romfs_file("a/0/7/4").expect("read English a/0/7/4");
+        let text_idx = GarcIndex::parse(&gametext).expect("parse GameText GARC");
+
+        let move_descs = find_move_descriptions(&gametext, &text_idx);
+        let (dex_categories, dex_flavors) =
+            find_dex_category_and_flavor(&gametext, &text_idx, TITLE_POKEMON_X);
+
+        let d1 = move_descs.get(1).expect("Pound move description");
+        let d33 = move_descs.get(33).expect("Tackle move description");
+        let d52 = move_descs.get(52).expect("Ember move description");
+        let d145 = move_descs.get(145).expect("Bubble move description");
+
+        assert!(d1.to_lowercase().contains("pounded"), "unexpected d1: {d1}");
+        assert!(!d1.to_lowercase().contains("seed"), "d1 is pokedex entry: {d1}");
+        assert!(d33.to_lowercase().contains("charges"), "unexpected d33: {d33}");
+        assert!(!d33.to_lowercase().contains("venom"), "d33 is pokedex entry: {d33}");
+        assert!(d52.to_lowercase().contains("flames"), "unexpected d52: {d52}");
+        assert!(
+            !d52.to_lowercase().contains("round objects"),
+            "d52 is pokedex entry: {d52}"
+        );
+        assert!(d145.to_lowercase().contains("bubbles"), "unexpected d145: {d145}");
+        assert!(
+            !d145.to_lowercase().contains("thunderclouds"),
+            "d145 is pokedex entry: {d145}"
+        );
+
+        assert_eq!(dex_categories.get(1).map(String::as_str), Some("Seed Pokémon"));
+        let f52 = dex_flavors.get(52).expect("Meowth dex flavor");
+        assert!(f52.to_lowercase().contains("round objects"), "unexpected f52: {f52}");
     }
 }
