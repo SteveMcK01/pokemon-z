@@ -61,6 +61,7 @@ pub struct Scene3DCameraHint {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Scene3DCameraStats {
     pub locked: bool,
+    pub player_in_view: bool,
     pub draws_scanned: u32,
     pub proj_seen: u32,
     pub view_seen: u32,
@@ -364,7 +365,7 @@ impl Scene3DState {
             return;
         }
         self.frozen_slots.retain(|&((fps, fvs), fcam)| {
-            if let Some(cap) = eval_slot_pair(uniforms, fps, fvs, player_pos, target) {
+            if let Some(cap) = eval_slot_pair(uniforms, fps, fvs, player_pos, target, false) {
                 dist_3(view_camera_world_pos(&cap.view), fcam) <= 0.5
             } else {
                 true
@@ -379,14 +380,17 @@ impl Scene3DState {
         let frozen_slots = &self.frozen_slots;
         let rank_key = |c: &CapturedCamera| {
             let not_frozen = !slot_is_frozen(frozen_slots, c.proj_slot, c.view_slot, &c.view);
-            let in_frame = c.mode == 1 && c.score <= 0.70;
+            let shared_or_adj =
+                c.mode == 1 && (is_adjacent_proj_view(c.proj_slot, c.view_slot) || c.hits >= 2);
             let adjacent_block = c.mode == 1 && is_adjacent_proj_view(c.proj_slot, c.view_slot);
+            let in_frame = c.mode == 1 && c.score <= 0.70;
             (
                 std::cmp::Reverse(c.mode),
                 not_frozen,
                 c.fresh,
-                in_frame,
+                shared_or_adj,
                 adjacent_block,
+                in_frame,
             )
         };
         let cmp_cluster = |a: &CapturedCamera, b: &CapturedCamera| {
@@ -523,6 +527,7 @@ impl Scene3DState {
                 };
             self.stats = Scene3DCameraStats {
                 locked: true,
+                player_in_view: cap.mode == 1 && cap.score <= 1.25,
                 draws_scanned: self.draws_scanned,
                 proj_seen: self.proj_seen,
                 view_seen: self.view_seen,
@@ -535,6 +540,7 @@ impl Scene3DState {
             self.last_slots = None;
             self.stats = Scene3DCameraStats {
                 locked: false,
+                player_in_view: false,
                 draws_scanned: self.draws_scanned,
                 proj_seen: self.proj_seen,
                 view_seen: self.view_seen,
@@ -586,7 +592,7 @@ impl Scene3DState {
         if let Some((ps, vs, mode)) = self.last_slots {
             if mode == 1 {
                 if let Some(mut cap) =
-                    eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target)
+                    eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target, true)
                         .filter(|c| c.mode == 1)
                 {
                     let cam_pos = view_camera_world_pos(&cap.view);
@@ -659,7 +665,9 @@ impl Scene3DState {
                     if vs >= ps && vs < ps + 4 {
                         continue;
                     }
-                    if let Some(mut cap) = eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target) {
+                    if let Some(mut cap) =
+                        eval_slot_pair(uniforms, ps, vs, self.hint.player_world_pos, target, false)
+                    {
                         cap.target.rotated_90 = rot90;
                         cap.fresh = fresh;
                         self.clear_if_slot_moved(ps, vs, &cap.view);
@@ -802,6 +810,11 @@ pub fn is_orthonormal_view(rows: &[[f32; 4]]) -> bool {
     if !det.is_finite() || det < 0.5 {
         return false;
     }
+    // Reject rolled/upside-down NPC skeletal bone ModelView matrices (Pokémon X/Y cameras
+    // never barrel-roll >~20° or flip upside down, even in straight bird's-eye route cameras).
+    if rows[0][1].abs() > 0.35 || rows[1][1] < -0.05 {
+        return false;
+    }
     rows.iter().all(|r| r.iter().all(|v| v.is_finite() && v.abs() < 500_000.0))
 }
 
@@ -831,6 +844,7 @@ fn eval_slot_pair(
     vs: usize,
     player_pos: [f32; 3],
     mut target: CapturedTarget,
+    allow_offscreen: bool,
 ) -> Option<CapturedCamera> {
     if ps + 4 > uniforms.len() || vs + 3 > uniforms.len() {
         return None;
@@ -903,6 +917,42 @@ fn eval_slot_pair(
                     view_slot: vs,
                 });
             }
+        }
+    }
+    if best.is_none() && allow_offscreen && is_adjacent_proj_view(ps, vs) {
+        let cam_pos = view_camera_world_pos(&view);
+        if dist_3(cam_pos, player_pos) <= 1200.0 {
+            let eye = mul_mat4_vec4(&view, [player_pos[0], player_pos[1], player_pos[2], 1.0]);
+            let mut score = 10.0f32;
+            if eye[2].is_finite() {
+                let depth_ok = if sign_z < 0.0 {
+                    eye[2] <= -2.0 && eye[2] >= -100_000.0
+                } else {
+                    eye[2] >= 2.0 && eye[2] <= 100_000.0
+                };
+                if depth_ok {
+                    let clip = mul_mat4_vec4(&proj, eye);
+                    let w = clip[3];
+                    if w.is_finite() && w > 1.0 {
+                        let ndc_x = clip[0] / w;
+                        let ndc_y = clip[1] / w;
+                        score = (2.0 + ndc_x * ndc_x + ndc_y * ndc_y).min(9.9);
+                    }
+                }
+            }
+            target.rotated_90 = rot90;
+            best = Some(CapturedCamera {
+                proj,
+                view,
+                world_offset: [0.0; 3],
+                target,
+                score,
+                hits: 1,
+                mode: 1,
+                fresh: false,
+                proj_slot: ps,
+                view_slot: vs,
+            });
         }
     }
     best
@@ -2216,5 +2266,99 @@ mod tests {
         let cap = st.captured.expect("Lumiose over-the-shoulder camera must lock via torso probe");
         assert_eq!(cap.mode, 1);
         assert!(cap.score <= 0.70, "expected score <= 0.70, got {}", cap.score);
+    }
+
+    #[test]
+    fn cutscene_pan_keeps_world_camera_and_rejects_rolled_npc_bone_matrix() {
+        let player = [180.0f32, 0.0, 240.0];
+        let mut u = vec![[0.0f32; 4]; 40];
+        // Adjacent world camera slots 20..24 (Proj) + 24..27 (View)
+        u[20] = [0.0, 2.4, 0.0, 0.0];
+        u[21] = [-1.44, 0.0, 0.0, 0.0];
+        u[22] = [0.0, 0.0, 1.005, 2.0];
+        u[23] = [0.0, 0.0, -1.0, 0.0];
+        u[24] = [1.0, 0.0, 0.0, -180.0];
+        u[25] = [0.0, 0.8, 0.6, -144.0];
+        u[26] = [0.0, -0.6, 0.8, -342.0];
+
+        // Rolled / upside-down NPC bone ModelView matrix must be rejected by is_orthonormal_view
+        let mut upside_down = u[24..27].to_vec();
+        upside_down[1] = [0.0, -0.8, 0.6, -10.0];
+        assert!(!is_orthonormal_view(&upside_down));
+        let mut rolled = u[24..27].to_vec();
+        rolled[0] = [0.6, 0.8, 0.0, -10.0];
+        rolled[1] = [-0.8, 0.6, 0.0, -10.0];
+        assert!(!is_orthonormal_view(&rolled));
+
+        let mut st = Scene3DState::default();
+        let dummy_inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 16.0,
+                max_radius: 8.0,
+            }),
+            world_pos: player,
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+        // Frame 1: initial lock on world camera (20, 24)
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: player,
+                enabled: true,
+            },
+            vec![dummy_inst.clone()],
+        );
+        st.observe_draw(&u, u128::MAX, target);
+        st.end_list(1);
+        assert!(st.stats.locked);
+        assert!(st.stats.player_in_view);
+
+        // Frame 2: cutscene pans camera +350 units away so player is off-screen, while a stray
+        // non-adjacent upright matrix sits at slot 4..7. Adjacent world camera (20, 24) stays locked!
+        u[4] = [1.0, 0.0, 0.0, -180.0];
+        u[5] = [0.0, 0.8, 0.6, -144.0];
+        u[6] = [0.0, -0.6, 0.8, -342.0];
+        u[24] = [1.0, 0.0, 0.0, -530.0]; // panned X far from player=180
+        st.on_frame_begin(
+            Scene3DCameraHint {
+                player_world_pos: player,
+                enabled: true,
+            },
+            vec![dummy_inst],
+        );
+        st.begin_list();
+        for _ in 0..4 {
+            st.observe_draw(&u, u128::MAX, target);
+        }
+        st.end_list(1);
+        assert!(st.stats.locked);
+        assert_eq!(st.stats.last_view_slot, 24);
+        assert!(!st.stats.player_in_view);
     }
 }

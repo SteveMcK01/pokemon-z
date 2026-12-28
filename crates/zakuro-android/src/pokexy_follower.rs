@@ -60,7 +60,41 @@ pub struct FollowerController {
     active_fail_status: String,
     status_tick: u32,
     last_visible: bool,
+    recalled: bool,
+    recall_blend: f32,
+    clear_frames: u8,
+    recall_reason: &'static str,
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RecallEvalContext {
+    pub env_clipped: bool,
+    pub npc_clipped: bool,
+    pub player_overlap: bool,
+    pub cutscene_cam_away: bool,
+}
+
+impl RecallEvalContext {
+    pub(crate) fn recall_reason(self) -> Option<&'static str> {
+        if self.cutscene_cam_away {
+            Some("cutscene")
+        } else if self.npc_clipped {
+            Some("npc-clip")
+        } else if self.env_clipped {
+            Some("env-clip")
+        } else if self.player_overlap {
+            Some("player-clip")
+        } else {
+            None
+        }
+    }
+}
+
+const RECALL_CLEAR_HYSTERESIS_FRAMES: u8 = 12;
+const NPC_RECALL_RADIUS: f32 = 14.5;
+const NPC_REAPPEAR_RADIUS: f32 = 17.5;
+const PLAYER_CLIP_RADIUS: f32 = 11.5;
+const ENV_FOOTPRINT_PROBE: f32 = 4.5;
 
 impl Default for FollowerController {
     fn default() -> Self {
@@ -94,6 +128,10 @@ impl FollowerController {
             active_fail_status: String::new(),
             status_tick: 0,
             last_visible: false,
+            recalled: false,
+            recall_blend: 1.0,
+            clear_frames: 0,
+            recall_reason: "",
         }
     }
 
@@ -134,6 +172,10 @@ impl FollowerController {
         self.active_fail_status.clear();
         self.status_tick = 0;
         self.last_visible = false;
+        self.recalled = false;
+        self.recall_blend = 1.0;
+        self.clear_frames = 0;
+        self.recall_reason = "";
         set_status("Waiting for overworld".to_owned());
     }
 
@@ -152,6 +194,7 @@ impl FollowerController {
         gpu_stats: Scene3DCameraStats,
         cfg: &PokeZConfig,
         in_battle: bool,
+        in_cutscene_or_event: bool,
         a_pressed: bool,
         player_input_xz: Option<[f32; 2]>,
     ) -> Option<Scene3DInstance> {
@@ -255,7 +298,8 @@ impl FollowerController {
             p
         };
 
-        if self.step_pose(&effective_pose, a_just_pressed) {
+        let interact_allowed = a_just_pressed && !self.recalled && !in_cutscene_or_event;
+        if self.step_pose(&effective_pose, interact_allowed) {
             if let Some(anim) = self.active_animator.as_mut() {
                 anim.trigger_cheer();
             }
@@ -263,6 +307,59 @@ impl FollowerController {
                 self.pending_interact_cry = Some((species, form));
                 self.interact_cry_cooldown = 36;
             }
+        }
+
+        let is_fly = crate::pokexy_dex::species_is_flying(species);
+        let (scale, shadow_radius) = crate::pokexy_models::overworld_pokemon_scale(
+            &static_model,
+            crate::pokexy_dex::species_height_cm(species),
+        );
+        let (airborne_blend, anim_extra_lift) = self.active_animator.as_ref().map_or_else(
+            || {
+                let b = if is_fly && !crate::pokexy_models::is_grounded_flying_species(species) {
+                    1.0
+                } else {
+                    0.0
+                };
+                (b, 0.0)
+            },
+            |a| a.airborne_hover_state(is_fly, species, scale),
+        );
+        let is_airborne = airborne_blend >= 0.45;
+        let zone = effective_pose.zone_id as i32;
+        let p_pos = [
+            effective_pose.world_x,
+            effective_pose.world_y,
+            effective_pose.world_z,
+        ];
+        let env_clipped = check_environment_clipping(zone, p_pos, self.current_pos, is_airborne);
+        let npc_thresh = if self.recalled {
+            NPC_REAPPEAR_RADIUS
+        } else {
+            NPC_RECALL_RADIUS
+        };
+        let npc_clipped =
+            pokexy_live::any_live_npc_within(zone, self.current_pos[0], self.current_pos[2], npc_thresh);
+        let player_overlap = dist_xz(self.current_pos, p_pos) < PLAYER_CLIP_RADIUS;
+        let cutscene_cam_away = in_cutscene_or_event
+            && (!gpu_stats.locked || gpu_stats.mode != 1 || !gpu_stats.player_in_view);
+        let re_anchored = self.step_recall_state(
+            RecallEvalContext {
+                env_clipped,
+                npc_clipped,
+                player_overlap,
+                cutscene_cam_away,
+            },
+            &effective_pose,
+            is_airborne,
+        );
+        let _ = re_anchored;
+
+        if self.recall_blend <= 0.04 {
+            if update_diag {
+                set_status(format!("Recalled ({})", self.recall_reason));
+            }
+            return None;
         }
 
         let (model, has_skeletal, has_sm_walk, sm_diag, has_cheer, clips) =
@@ -333,26 +430,20 @@ impl FollowerController {
         } else {
             self.walk_phase.sin().abs() * 0.65 * self.walk_bob_blend
         };
-        let is_fly = crate::pokexy_dex::species_is_flying(species);
-        let (airborne_blend, anim_extra_lift) = self.active_animator.as_ref().map_or_else(
-            || {
-                let b = if is_fly && !crate::pokexy_models::is_grounded_flying_species(species) {
-                    1.0
-                } else {
-                    0.0
-                };
-                (b, 0.0)
-            },
-            |a| a.airborne_hover_state(is_fly, species, scale),
-        );
         let (hover_y, shadow_scale) = crate::pokexy_models::flying_hover_offset_blended(
             airborne_blend,
             anim_extra_lift,
             false,
             self.walk_phase,
         );
-        let walk_bob = trot_bob + base_hop + hover_y;
-        let shadow_radius = shadow_radius * shadow_scale;
+        let walk_bob = trot_bob + base_hop + hover_y * self.recall_blend;
+        let eff_scale = scale * self.recall_blend;
+        let shadow_radius = shadow_radius * shadow_scale * self.recall_blend;
+        let tint = if self.recall_blend < 0.99 {
+            [1.0, 0.55 + 0.45 * self.recall_blend, 0.55 + 0.45 * self.recall_blend]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
         let tilt_rad = if has_skeletal {
             0.0
         } else {
@@ -364,13 +455,54 @@ impl FollowerController {
             model,
             world_pos: self.current_pos,
             yaw_rad: self.current_yaw,
-            scale,
+            scale: eff_scale,
             bob_y: walk_bob,
             tilt_rad,
             shadow_radius,
-            tint: [1.0, 1.0, 1.0],
+            tint,
             depth_bias: 0.0,
         })
+    }
+
+    pub(crate) fn step_recall_state(
+        &mut self,
+        ctx: RecallEvalContext,
+        pose: &SituationPose,
+        is_airborne: bool,
+    ) -> bool {
+        let mut re_anchored = false;
+        if let Some(reason) = ctx.recall_reason() {
+            self.recalled = true;
+            self.clear_frames = 0;
+            self.recall_reason = reason;
+        } else if self.recalled {
+            self.clear_frames = self.clear_frames.saturating_add(1);
+            if self.clear_frames >= RECALL_CLEAR_HYSTERESIS_FRAMES {
+                self.recalled = false;
+                self.clear_frames = 0;
+                self.recall_reason = "";
+                let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+                let player_yaw = (pose.rot as f32) * std::f32::consts::TAU / 65536.0;
+                let zone = pose.zone_id as i32;
+                let need_reanchor = dist_xz(self.current_pos, p_pos) < MIN_SEPARATION * 0.95
+                    || check_environment_clipping(zone, p_pos, self.current_pos, is_airborne);
+                if need_reanchor {
+                    let spawn = pick_warp_spawn_pos(p_pos, player_yaw, zone);
+                    self.trail.clear();
+                    self.trail.push_front(spawn);
+                    self.trail.push_front(p_pos);
+                    self.current_pos = spawn;
+                    self.current_yaw = player_yaw;
+                    re_anchored = true;
+                }
+            }
+        }
+        if self.recalled {
+            self.recall_blend = (self.recall_blend - 0.16).max(0.0);
+        } else {
+            self.recall_blend = (self.recall_blend + 0.14).min(1.0);
+        }
+        re_anchored
     }
 
     /// Pure kinematics step for player trail tracking, warp reset, smooth yaw, and hop trigger.
@@ -582,6 +714,69 @@ impl FollowerController {
     }
 }
 
+fn is_solid_follower_tile(tid: u8, allow_water: bool) -> bool {
+    match tid {
+        0 | 2 | 10..=13 | 18 | 19 | 21 | 24 | 25 | 28..=30 | 45 => true,
+        8 | 9 => !allow_water,
+        _ => false,
+    }
+}
+
+fn check_map_environment_clipping(
+    m: &crate::pokexy_map::ZoneMapSnapshot,
+    p_pos: [f32; 3],
+    f_pos: [f32; 3],
+    is_airborne: bool,
+) -> bool {
+    let to_tile = |wx: f32, wz: f32| -> (i32, i32) {
+        (
+            ((wx - 9.0) / 18.0).round() as i32,
+            ((wz - 9.0) / 18.0).round() as i32,
+        )
+    };
+    let (ftx, fty) = to_tile(f_pos[0], f_pos[2]);
+    if is_solid_follower_tile(m.tile_at(ftx, fty), is_airborne) {
+        return true;
+    }
+    for (ox, oz) in [
+        (ENV_FOOTPRINT_PROBE, 0.0),
+        (-ENV_FOOTPRINT_PROBE, 0.0),
+        (0.0, ENV_FOOTPRINT_PROBE),
+        (0.0, -ENV_FOOTPRINT_PROBE),
+    ] {
+        let (ptx, pty) = to_tile(f_pos[0] + ox, f_pos[2] + oz);
+        if is_solid_follower_tile(m.tile_at(ptx, pty), is_airborne) {
+            return true;
+        }
+    }
+    if let Some(gy) = m.ground_y_at(ftx, fty) {
+        if (gy - f_pos[1]).abs() > 14.0 {
+            return true;
+        }
+    }
+    let (plx, ply) = to_tile(p_pos[0], p_pos[2]);
+    let blocked_around_player = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .filter(|&(dx, dy)| is_solid_follower_tile(m.tile_at(plx + dx, ply + dy), is_airborne))
+        .count();
+    blocked_around_player >= 3
+}
+
+fn check_environment_clipping(
+    zone: i32,
+    p_pos: [f32; 3],
+    f_pos: [f32; 3],
+    is_airborne: bool,
+) -> bool {
+    crate::pokexy_map::with_live_zone_map(|m| {
+        if m.zone_id as i32 != zone {
+            return false;
+        }
+        check_map_environment_clipping(m, p_pos, f_pos, is_airborne)
+    })
+    .unwrap_or(false)
+}
+
 fn pick_warp_spawn_pos(p_pos: [f32; 3], player_yaw: f32, zone: i32) -> [f32; 3] {
     let candidates = [
         (player_yaw + std::f32::consts::PI, FOLLOW_ARC_DIST),
@@ -607,7 +802,7 @@ fn pick_warp_spawn_pos(p_pos: [f32; 3], player_yaw: f32, zone: i32) -> [f32; 3] 
             let tx = ((c[0] - 9.0) / 18.0).round() as i32;
             let ty = ((c[2] - 9.0) / 18.0).round() as i32;
             let tid = m.tile_at(tx, ty);
-            walkable_flags[i] = Some(!matches!(tid, 0 | 2 | 19 | 24 | 25 | 28 | 29 | 30 | 45));
+            walkable_flags[i] = Some(!is_solid_follower_tile(tid, false));
         }
         true
     })
@@ -960,5 +1155,156 @@ mod tests {
             fc.current_pos[2],
             pose.world_z
         );
+    }
+
+    #[test]
+    fn follower_recalls_on_solid_wall_elevator_alcove_and_pops_back_out_when_clear() {
+        // 5x5 map: open room except top-center 1-tile elevator alcove at (2, 1) surrounded on W/N/E by walls (02)
+        let mut tiles = [1u8; 25];
+        for x in 0..5 {
+            tiles[x] = 2; // row 0 wall
+        }
+        tiles[1 * 5 + 1] = 2; // (1,1) wall
+        tiles[1 * 5 + 3] = 2; // (3,1) wall
+        let tiles_hex: String = tiles.iter().map(|b| format!("{b:02X}")).collect();
+        let map = crate::pokexy_map::ZoneMapSnapshot {
+            zone_id: 77,
+            name: "Sycamore Lab".to_owned(),
+            is_indoor: true,
+            map_matrix: 1,
+            origin_x: 0,
+            origin_y: 0,
+            width: 5,
+            height: 5,
+            tiles_hex,
+            render_seq: 1,
+            warps: Vec::new(),
+            trainers: Vec::new(),
+            items: Vec::new(),
+            npcs: Vec::new(),
+            tile_y: Vec::new(),
+        };
+
+        let tw = |tx: f32| tx * 18.0 + 9.0;
+        let p_open = [tw(2.0), 0.0, tw(3.0)];
+        // Open floor -> no clipping
+        assert!(!check_map_environment_clipping(
+            &map,
+            p_open,
+            [tw(2.0), 0.0, tw(4.0)],
+            false
+        ));
+        // Follower on solid wall -> clipped
+        assert!(check_map_environment_clipping(
+            &map,
+            p_open,
+            [tw(1.0), 0.0, tw(1.0)],
+            false
+        ));
+        // Footprint probe within 4.5 units of wall tile (1, 1) -> clipped
+        assert!(check_map_environment_clipping(
+            &map,
+            p_open,
+            [tw(2.0) - 5.0, 0.0, tw(1.0)],
+            false
+        ));
+        // Player stepped inside 1-tile elevator alcove (2, 1) -> 3 blocked neighbors -> clipped!
+        assert!(check_map_environment_clipping(
+            &map,
+            [tw(2.0), 0.0, tw(1.0)],
+            [tw(2.0), 0.0, tw(2.0)],
+            false
+        ));
+
+        // Now verify smooth Poké Ball recall -> hysteresis -> pop-out state machine
+        let mut fc = FollowerController::new();
+        let pose = SituationPose {
+            zone_id: 77,
+            tile_x: 2.0,
+            tile_y: 3.0,
+            world_x: tw(2.0),
+            world_y: 0.0,
+            world_z: tw(3.0),
+            rot: 0,
+        };
+        fc.step_pose(&pose, false);
+        for _ in 0..8 {
+            fc.step_recall_state(
+                RecallEvalContext {
+                    env_clipped: true,
+                    ..RecallEvalContext::default()
+                },
+                &pose,
+                false,
+            );
+        }
+        assert!(fc.recalled);
+        assert_eq!(fc.recall_blend, 0.0);
+        assert_eq!(fc.recall_reason, "env-clip");
+
+        // Single clear frame stays recalled due to 12-frame hysteresis
+        fc.step_recall_state(RecallEvalContext::default(), &pose, false);
+        assert!(fc.recalled);
+        // After 12 clear frames, pops back out smoothly
+        for _ in 0..20 {
+            fc.step_recall_state(RecallEvalContext::default(), &pose, false);
+        }
+        assert!(!fc.recalled);
+        assert!((fc.recall_blend - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn follower_recalls_on_npc_overlap_and_cutscene_camera_pan_and_blocks_interact() {
+        let mut fc = FollowerController::new();
+        let mut pose = SituationPose {
+            zone_id: 88,
+            tile_x: 10.0,
+            tile_y: 12.0,
+            world_x: 189.0,
+            world_y: 0.0,
+            world_z: 225.0,
+            rot: 0,
+        };
+        fc.step_pose(&pose, false);
+        assert!(!fc.recalled);
+
+        // NPC walking into follower space recalls it cleanly
+        for _ in 0..8 {
+            fc.step_recall_state(
+                RecallEvalContext {
+                    npc_clipped: true,
+                    ..RecallEvalContext::default()
+                },
+                &pose,
+                false,
+            );
+        }
+        assert!(fc.recalled);
+        assert_eq!(fc.recall_reason, "npc-clip");
+        assert_eq!(fc.recall_blend, 0.0);
+
+        // Clear NPC -> pops back out
+        for _ in 0..20 {
+            fc.step_recall_state(RecallEvalContext::default(), &pose, false);
+        }
+        assert!(!fc.recalled);
+        assert!((fc.recall_blend - 1.0).abs() < 1e-4);
+
+        // Cutscene panning camera away recalls follower and A interact is gated off while recalled
+        for _ in 0..8 {
+            fc.step_recall_state(
+                RecallEvalContext {
+                    cutscene_cam_away: true,
+                    ..RecallEvalContext::default()
+                },
+                &pose,
+                false,
+            );
+        }
+        assert!(fc.recalled);
+        assert_eq!(fc.recall_reason, "cutscene");
+        pose.rot = 32768; // facing follower
+        let interact_allowed = false;
+        assert!(!fc.step_pose(&pose, interact_allowed));
     }
 }

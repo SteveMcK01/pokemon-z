@@ -678,6 +678,43 @@ pub fn live_field_npcs_fast(expected_zone_id: i32, out: &mut [f32]) -> usize {
     count
 }
 
+/// Returns the minimum horizontal XZ world distance from `(world_x, world_z)` to any
+/// currently visible NPC in `zone_id` (excluding the player).
+pub fn min_live_npc_dist(zone_id: i32, world_x: f32, world_z: f32) -> Option<f32> {
+    if zone_id < 0 {
+        return None;
+    }
+    let guard = LIVE_NPCS.read().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != zone_id {
+        return None;
+    }
+    let mut min_d2 = f32::INFINITY;
+    for npc in &guard.1 {
+        if !npc.visible {
+            continue;
+        }
+        let nx = npc.tile_x * 18.0 + 9.0;
+        let nz = npc.tile_y * 18.0 + 9.0;
+        let dx = nx - world_x;
+        let dz = nz - world_z;
+        let d2 = dx * dx + dz * dz;
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+    }
+    min_d2.is_finite().then(|| min_d2.sqrt())
+}
+
+/// Returns `true` if any visible NPC in `zone_id` is within `radius` world units of `(world_x, world_z)`.
+pub fn any_live_npc_within(zone_id: i32, world_x: f32, world_z: f32, radius: f32) -> bool {
+    min_live_npc_dist(zone_id, world_x, world_z).is_some_and(|d| d < radius)
+}
+
+#[cfg(test)]
+pub(crate) fn set_live_npcs_for_test(zone_id: i32, npcs: Vec<LiveFieldNpc>) {
+    *LIVE_NPCS.write().unwrap_or_else(|e| e.into_inner()) = (zone_id, npcs);
+}
+
 /// Immediately updates the cached `LIVE_HUD` party vector from live RAM (used after paused PC swaps).
 pub fn refresh_party_only(mem: &mut zakuro_core::memory::Memory) {
     let party = read_live_overworld_party(mem, live_ram_delta());
@@ -5779,6 +5816,9 @@ mod tests {
         assert!((out[4] - 90.0).abs() < 1e-3);
         assert_eq!(out[5], 1.0);
         assert_eq!(out[11], 0.0); // slot 2 vanished
+        assert!(any_live_npc_within(142, 12.0 * 18.0 + 9.0, 8.0 * 18.0 + 9.0, 14.5));
+        assert!(!any_live_npc_within(142, 50.0 * 18.0 + 9.0, 50.0 * 18.0 + 9.0, 14.5));
+        assert!(!any_live_npc_within(999, 12.0 * 18.0 + 9.0, 8.0 * 18.0 + 9.0, 14.5));
         clear_live_zone();
     }
 
