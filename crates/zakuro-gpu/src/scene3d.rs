@@ -106,6 +106,8 @@ pub(crate) struct CapturedCamera {
     pub(crate) view_slot: usize,
 }
 
+const IN_FRAME_SCORE_MAX: f32 = 1.45;
+
 pub(crate) struct Scene3DState {
     pub(crate) hint: Scene3DCameraHint,
     pub(crate) prev_player_world_pos: Option<[f32; 3]>,
@@ -383,7 +385,7 @@ impl Scene3DState {
             let shared_or_adj =
                 c.mode == 1 && (is_adjacent_proj_view(c.proj_slot, c.view_slot) || c.hits >= 2);
             let adjacent_block = c.mode == 1 && is_adjacent_proj_view(c.proj_slot, c.view_slot);
-            let in_frame = c.mode == 1 && c.score <= 0.70;
+            let in_frame = c.mode == 1 && c.score <= IN_FRAME_SCORE_MAX;
             (
                 std::cmp::Reverse(c.mode),
                 not_frozen,
@@ -499,7 +501,13 @@ impl Scene3DState {
                 let cam_pos = view_camera_world_pos(&cap.view);
                 let p = self.hint.player_world_pos;
                 self.clear_if_slot_moved(cap.proj_slot, cap.view_slot, &cap.view);
-                if self.is_slot_frozen(cap.proj_slot, cap.view_slot, &cap.view) {
+                if is_adjacent_proj_view(cap.proj_slot, cap.view_slot) {
+                    // Never blacklist adjacent world-camera blocks on stationary/slow-panning
+                    // panoramic cameras (e.g. Parfum Palace front lawn).
+                    self.frozen_slots
+                        .retain(|&(s, _)| s != (cap.proj_slot, cap.view_slot));
+                    self.lock_anchor = None;
+                } else if self.is_slot_frozen(cap.proj_slot, cap.view_slot, &cap.view) {
                     // No other non-frozen mode-1 camera existed in this frame (e.g. fixed-camera interior)
                     self.frozen_slots
                         .retain(|&(s, _)| s != (cap.proj_slot, cap.view_slot));
@@ -527,7 +535,7 @@ impl Scene3DState {
                 };
             self.stats = Scene3DCameraStats {
                 locked: true,
-                player_in_view: cap.mode == 1 && cap.score <= 1.25,
+                player_in_view: cap.mode == 1 && cap.score <= 1.65,
                 draws_scanned: self.draws_scanned,
                 proj_seen: self.proj_seen,
                 view_seen: self.view_seen,
@@ -574,13 +582,13 @@ impl Scene3DState {
         let locked_m1 = self.captured.is_some_and(|c| {
             c.mode == 1
                 && c.fresh
-                && c.score <= 0.70
+                && c.score <= IN_FRAME_SCORE_MAX
                 && is_adjacent_proj_view(c.proj_slot, c.view_slot)
                 && !self.is_slot_frozen(c.proj_slot, c.view_slot, &c.view)
                 && c.hits >= 6
                 && !self.was_target_injected(c.target.registers_target_addr)
         });
-        if self.draws_scanned > 320 || (self.draws_scanned > 48 && locked_m1) {
+        if self.draws_scanned > 512 || (self.draws_scanned > 48 && locked_m1) {
             return;
         }
 
@@ -597,8 +605,9 @@ impl Scene3DState {
                 {
                     let cam_pos = view_camera_world_pos(&cap.view);
                     self.clear_if_slot_moved(ps, vs, &cap.view);
-                    let went_frozen =
-                        self.lock_anchor
+                    let went_frozen = !is_adjacent_proj_view(ps, vs)
+                        && self
+                            .lock_anchor
                             .is_some_and(|(aps, avs, anchor_p, anchor_cam)| {
                                 aps == ps
                                     && avs == vs
@@ -610,17 +619,19 @@ impl Scene3DState {
                         self.last_slots = None;
                         self.lock_anchor = None;
                     } else {
-                        if let Some((aps, avs, _, anchor_cam)) = self.lock_anchor {
-                            if aps == ps && avs == vs && dist_3(cam_pos, anchor_cam) > 0.35 {
-                                self.lock_anchor =
-                                    Some((ps, vs, self.hint.player_world_pos, cam_pos));
+                        if !is_adjacent_proj_view(ps, vs) {
+                            if let Some((aps, avs, _, anchor_cam)) = self.lock_anchor {
+                                if aps == ps && avs == vs && dist_3(cam_pos, anchor_cam) > 0.35 {
+                                    self.lock_anchor =
+                                        Some((ps, vs, self.hint.player_world_pos, cam_pos));
+                                }
                             }
                         }
                         cap.fresh = view_is_fresh(vs);
                         self.record_capture(cap);
                         if cap.fresh
                             && !self.is_slot_frozen(ps, vs, &cap.view)
-                            && cap.score <= 0.70
+                            && cap.score <= IN_FRAME_SCORE_MAX
                             && (is_adjacent_proj_view(ps, vs) || self.draws_scanned > 32)
                         {
                             self.clear_moved_frozen_slots(
@@ -868,6 +879,7 @@ fn eval_slot_pair(
     let probe_points = [
         player_pos,
         [player_pos[0], player_pos[1] + 12.0, player_pos[2]],
+        [player_pos[0], player_pos[1] + 20.0, player_pos[2]],
     ];
     let mut best: Option<CapturedCamera> = None;
     for (mode, offset) in candidate_world_offsets(player_pos) {
@@ -898,7 +910,7 @@ fn eval_slot_pair(
             let ndc_x = clip[0] / w;
             let ndc_y = clip[1] / w;
             let ndc_z = clip[2] / w;
-            if ndc_x.abs() > 0.98 || ndc_y.abs() > 0.98 || ndc_z < -1.05 || ndc_z > 0.05 {
+            if ndc_x.abs() > 1.04 || ndc_y.abs() > 1.04 || ndc_z < -1.05 || ndc_z > 0.05 {
                 continue;
             }
             target.rotated_90 = rot90;
@@ -921,7 +933,7 @@ fn eval_slot_pair(
     }
     if best.is_none() && allow_offscreen && is_adjacent_proj_view(ps, vs) {
         let cam_pos = view_camera_world_pos(&view);
-        if dist_3(cam_pos, player_pos) <= 1200.0 {
+        if dist_3(cam_pos, player_pos) <= 2400.0 {
             let eye = mul_mat4_vec4(&view, [player_pos[0], player_pos[1], player_pos[2], 1.0]);
             let mut score = 10.0f32;
             if eye[2].is_finite() {
@@ -979,6 +991,7 @@ fn eval_combined_vp(
     let probe_points = [
         player_pos,
         [player_pos[0], player_pos[1] + 12.0, player_pos[2]],
+        [player_pos[0], player_pos[1] + 20.0, player_pos[2]],
     ];
     let mut best: Option<CapturedCamera> = None;
     for (_, offset) in candidate_world_offsets(player_pos) {
@@ -2360,5 +2373,100 @@ mod tests {
         assert!(st.stats.locked);
         assert_eq!(st.stats.last_view_slot, 24);
         assert!(!st.stats.player_in_view);
+    }
+
+    #[test]
+    fn panoramic_zoomed_out_camera_stays_locked_while_player_runs_near_bottom_edge() {
+        // Parfum Palace front-lawn zoomed-out camera: stationary/slow adjacent P:c86 + V:c90
+        // keeps player near bottom edge (ndc_y ~ -0.84) & sweeping horizontally (ndc_x ~ -0.45..+0.45)
+        // for score ~ 0.65..0.95 (> 0.70 old threshold) while player moves > 30 units.
+        let mut st = Scene3DState::default();
+        let cam_center = [1000.0f32, 0.0, 1000.0];
+        let cam_z_dist = 300.0f32;
+        let fy = 2.4f32;
+        let fx = 1.44f32;
+        let player_y = 0.0f32;
+        let cam_eye_offset_y = 105.0f32;
+
+        let inst = Scene3DInstance {
+            model: Arc::new(Scene3DModel {
+                submeshes: Vec::new(),
+                min_y: 0.0,
+                height: 16.0,
+                max_radius: 8.0,
+            }),
+            world_pos: cam_center,
+            yaw_rad: 0.0,
+            scale: 1.0,
+            bob_y: 0.0,
+            tilt_rad: 0.0,
+            shadow_radius: 7.0,
+            tint: [1.0, 1.0, 1.0],
+            depth_bias: 0.0,
+        };
+        let target = CapturedTarget {
+            registers_target_addr: 0x1800_0000,
+            registers_depth_addr: 0x1810_0000,
+            color_format_reg: 0,
+            depth_format_reg: 3,
+            depth_color_mask_reg: 0x0000_1F61,
+            depthmap_enable_reg: 1,
+            depth_range_reg: 0,
+            depth_near_reg: 0,
+            viewport_xy_reg: 0,
+            viewport_w_reg: 0,
+            viewport_h_reg: 0,
+            fb_dims_reg: 0,
+            width: 240,
+            height: 400,
+            viewport: (0.0, 0.0, 240.0, 400.0),
+            upside_down: true,
+            rotated_90: true,
+        };
+
+        for step in 0..8usize {
+            let p_cur = [
+                cam_center[0] - 90.0 + (step as f32) * 24.0,
+                player_y,
+                cam_center[2],
+            ];
+            let mut u = vec![[0.0f32; 4]; 96];
+            u[86] = [0.0, fy, 0.0, 0.0];
+            u[87] = [-fx, 0.0, 0.0, 0.0];
+            u[88] = [0.0, 0.0, 1.005, 2.0];
+            u[89] = [0.0, 0.0, -1.0, 0.0];
+            // Stray non-adjacent matrix V:c4 closer to player
+            u[4] = [1.0, 0.0, 0.0, -p_cur[0]];
+            u[5] = [0.0, 1.0, 0.0, -(player_y + 10.0)];
+            u[6] = [0.0, 0.0, 1.0, -(p_cur[2] + 150.0)];
+            // Stationary adjacent panoramic camera P:c86 + V:c90
+            u[90] = [1.0, 0.0, 0.0, -cam_center[0]];
+            u[91] = [0.0, 1.0, 0.0, -cam_eye_offset_y];
+            u[92] = [0.0, 0.0, 1.0, -(cam_center[2] + cam_z_dist)];
+
+            st.on_frame_begin(
+                Scene3DCameraHint {
+                    player_world_pos: p_cur,
+                    enabled: true,
+                },
+                vec![inst.clone()],
+            );
+            st.begin_list();
+            for _ in 0..10 {
+                st.observe_draw(&u, (0b111u128 << 90) | (0b111u128 << 4), target);
+            }
+            let cap = st
+                .captured
+                .expect("zoomed-out panoramic V:c90 must remain captured across player run");
+            assert_eq!(cap.view_slot, 90, "step {step} flickered off panoramic V:c90");
+            st.end_list(1);
+            assert!(st.stats.locked);
+            assert!(st.stats.player_in_view);
+            assert!(
+                st.frozen_slots.is_empty(),
+                "adjacent panoramic camera must never enter frozen_slots (step {step})"
+            );
+            st.on_buffer_presented(target.registers_target_addr, true);
+        }
     }
 }
