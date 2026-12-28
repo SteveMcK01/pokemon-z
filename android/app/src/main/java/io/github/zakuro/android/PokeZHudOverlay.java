@@ -427,6 +427,7 @@ final class PokeZHudOverlay {
                 lastLiveJson = raw;
                 try {
                     lastLiveObj = new JSONObject(raw);
+                    mergeLiveDexSets(lastLiveObj);
                 } catch (Exception ignored) {
                 }
             }
@@ -481,6 +482,9 @@ final class PokeZHudOverlay {
                     lastLiveJson = raw;
                     try {
                         lastLiveObj = new JSONObject(raw);
+                        if (mergeLiveDexSets(lastLiveObj)) {
+                            renderPip();
+                        }
                     } catch (Exception ignored) {
                     }
                     renderBattleTopBar();
@@ -502,6 +506,7 @@ final class PokeZHudOverlay {
                     lastLiveJson = raw;
                     try {
                         lastLiveObj = new JSONObject(raw);
+                        mergeLiveDexSets(lastLiveObj);
                         liveChanged = true;
                     } catch (Exception ignored) {
                     }
@@ -544,10 +549,12 @@ final class PokeZHudOverlay {
         if (!isLiveMapActive()) return;
         String raw = PokeZCompanion.nativeLiveHudJson();
         boolean liveChanged = raw != null && !raw.equals(lastLiveJson);
+        boolean dexGrew = false;
         if (liveChanged) {
             lastLiveJson = raw;
             try {
                 lastLiveObj = new JSONObject(raw);
+                dexGrew = mergeLiveDexSets(lastLiveObj);
             } catch (Exception ignored) {
             }
         }
@@ -579,9 +586,57 @@ final class PokeZHudOverlay {
                     zoneId >= 0,
                     lastLiveObj.optString("pos_src", ""));
         }
+        if (dexGrew) {
+            renderBattleDock();
+        }
         if (liveChanged || mapChanged) {
             updatePipMapHeader();
         }
+    }
+
+    /** Merges live RAM Pokédex caught/seen IDs, active party species, and battle capture state into UI sets. */
+    private boolean mergeLiveDexSets(JSONObject live) {
+        if (live == null) return false;
+        boolean grew = false;
+        JSONArray ca = live.optJSONArray("caught_ids");
+        if (ca != null) {
+            for (int i = 0; i < ca.length(); i++) {
+                int sp = ca.optInt(i);
+                if (sp > 0) {
+                    if (caughtSet.add(sp)) grew = true;
+                    if (seenSet.add(sp)) grew = true;
+                }
+            }
+        }
+        JSONArray sa = live.optJSONArray("seen_ids");
+        if (sa != null) {
+            for (int i = 0; i < sa.length(); i++) {
+                int sp = sa.optInt(i);
+                if (sp > 0 && seenSet.add(sp)) grew = true;
+            }
+        }
+        JSONArray pa = live.optJSONArray("party");
+        if (pa != null) {
+            for (int i = 0; i < pa.length(); i++) {
+                JSONObject mon = pa.optJSONObject(i);
+                if (mon != null && !mon.optBoolean("is_egg")) {
+                    int sp = mon.optInt("species");
+                    if (sp > 0) {
+                        if (caughtSet.add(sp)) grew = true;
+                        if (seenSet.add(sp)) grew = true;
+                    }
+                }
+            }
+        }
+        if (!live.isNull("enemy_caught") && live.optBoolean("enemy_caught")) {
+            JSONObject eb = live.optJSONObject("enemy_battler");
+            int sp = eb != null ? eb.optInt("species") : 0;
+            if (sp > 0) {
+                if (caughtSet.add(sp)) grew = true;
+                if (seenSet.add(sp)) grew = true;
+            }
+        }
+        return grew;
     }
 
     void tick() {
@@ -591,10 +646,12 @@ final class PokeZHudOverlay {
         }
         String raw = PokeZCompanion.nativeLiveHudJson();
         boolean liveChanged = raw != null && !raw.equals(lastLiveJson);
+        boolean dexGrew = false;
         if (liveChanged) {
             lastLiveJson = raw;
             try {
                 lastLiveObj = new JSONObject(raw);
+                dexGrew = mergeLiveDexSets(lastLiveObj);
             } catch (Exception ignored) {
             }
         }
@@ -624,10 +681,11 @@ final class PokeZHudOverlay {
             }
         }
 
-        if (liveChanged) {
+        if (liveChanged || dexGrew) {
             int repelSteps = lastLiveObj != null ? lastLiveObj.optInt("repel_steps", 0) : 0;
             renderLocationPill();
-            if (!cfg.pipCollapsed && pipScreen == 0 && lastPipShellState == 0
+            if (!dexGrew
+                    && !cfg.pipCollapsed && pipScreen == 0 && lastPipShellState == 0
                     && pipRoot.getVisibility() == View.VISIBLE
                     && !uiXMenuOpen
                     && (repelSteps > 0 ? 1 : 0) == (lastPipRepelBadge > 0 ? 1 : 0)
@@ -756,6 +814,7 @@ final class PokeZHudOverlay {
                     caughtSet.addAll(cSet);
                     seenSet.clear();
                     seenSet.addAll(sSet);
+                    mergeLiveDexSets(lastLiveObj);
                     dexReady = true;
                     renderLocationPill();
                     renderPip();

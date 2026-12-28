@@ -745,16 +745,23 @@ fn check_map_environment_clipping(
         (0.0, -ENV_FOOTPRINT_PROBE),
     ] {
         let (ptx, pty) = to_tile(f_pos[0] + ox, f_pos[2] + oz);
-        if is_solid_follower_tile(m.tile_at(ptx, pty), is_airborne) {
-            return true;
-        }
-    }
-    if let Some(gy) = m.ground_y_at(ftx, fty) {
-        if (gy - f_pos[1]).abs() > 14.0 {
+        let tid = m.tile_at(ptx, pty);
+        if tid != 8 && tid != 9 && is_solid_follower_tile(tid, is_airborne) {
             return true;
         }
     }
     let (plx, ply) = to_tile(p_pos[0], p_pos[2]);
+    if let Some(gy) = m.ground_y_at(ftx, fty) {
+        if (gy - f_pos[1]).abs() > 14.0 {
+            let player_on_elevated_deck = m
+                .ground_y_at(plx, ply)
+                .is_some_and(|pgy| (pgy - p_pos[1]).abs() > 12.0)
+                && (f_pos[1] - p_pos[1]).abs() <= 14.0;
+            if !player_on_elevated_deck {
+                return true;
+            }
+        }
+    }
     let blocked_around_player = [(1, 0), (-1, 0), (0, 1), (0, -1)]
         .into_iter()
         .filter(|&(dx, dy)| is_solid_follower_tile(m.tile_at(plx + dx, ply + dy), is_airborne))
@@ -1213,6 +1220,44 @@ mod tests {
             &map,
             [tw(2.0), 0.0, tw(1.0)],
             [tw(2.0), 0.0, tw(2.0)],
+            false
+        ));
+
+        // Elevated bridge deck flanked by water (e.g. Parfum Palace garden bridge):
+        // tiles along the 2-tile walkway can probe adjacent water edges and have tile_y at water level (0.0)
+        // while player & follower both cross at elevated bridge height (y = 24.0) -> must NOT recall!
+        let mut bridge_grid = [8u8; 25];
+        for y in 0..5 {
+            bridge_grid[y * 5 + 2] = 32; // bridge stone column
+        }
+        let bridge_map = crate::pokexy_map::ZoneMapSnapshot {
+            zone_id: 210,
+            name: "Parfum Palace".to_owned(),
+            is_indoor: false,
+            map_matrix: 0,
+            origin_x: 0,
+            origin_y: 0,
+            width: 5,
+            height: 5,
+            tiles_hex: bridge_grid.iter().map(|t| format!("{t:02x}")).collect(),
+            render_seq: 1,
+            warps: Vec::new(),
+            trainers: Vec::new(),
+            items: Vec::new(),
+            npcs: Vec::new(),
+            tile_y: vec![0.0; 25],
+        };
+        assert!(!check_map_environment_clipping(
+            &bridge_map,
+            [tw(2.0) + 5.0, 24.0, tw(3.0)],
+            [tw(2.0) + 5.5, 24.0, tw(2.0)],
+            false
+        ));
+        // Stepping directly into water tile itself still triggers recall for non-airborne followers
+        assert!(check_map_environment_clipping(
+            &bridge_map,
+            [tw(2.0), 0.0, tw(3.0)],
+            [tw(1.0), 0.0, tw(2.0)],
             false
         ));
 

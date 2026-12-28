@@ -888,6 +888,7 @@ final class PokeZCompanion {
 
     private void addMapPoiListCard(String title, JSONArray arr, boolean isWarp, PokeZMapView mapView, TextView wpStatus) {
         if (arr == null || arr.length() == 0) return;
+        boolean hasFlags = !isWarp && nativeLiveEventFlags(companionEventFlagsBuf);
         LinearLayout c = darkGlassCard();
         c.addView(label(title + " (" + arr.length() + ")", 13.5f, 0xffffffff, true));
         int limit = Math.min(arr.length(), 16);
@@ -897,12 +898,20 @@ final class PokeZCompanion {
             float tx = (float) o.optDouble("x");
             float ty = (float) o.optDouble("y");
             String itemLbl = o.optString("label", "");
+            int evFlag = !isWarp ? o.optInt("event_flag", 0) : 0;
+            boolean collected = hasFlags && evFlag > 0 && evFlag < 3328
+                    && (((companionEventFlagsBuf[evFlag >> 3] & 0xFF) & (1 << (evFlag & 7))) != 0);
             String lbl = isWarp
                     ? ("[" + o.optString("kind") + "] " + o.optString("dest_name"))
                     : (!itemLbl.isEmpty()
                             ? ("[" + o.optString("kind") + "] " + itemLbl)
                             : ("[" + o.optString("kind") + "] #" + o.optInt("script")));
-            TextView row = label(String.format(Locale.ROOT, "• %s  (%.0f, %.0f)", lbl, tx, ty), 12f, 0xff93c5fd, false);
+            TextView row = label(
+                    String.format(Locale.ROOT, "%s%s  (%.0f, %.0f)", collected ? "✓ " : "• ", lbl, tx, ty),
+                    12f, collected ? 0xff64748b : 0xff93c5fd, false);
+            if (collected) {
+                row.setPaintFlags(row.getPaintFlags() | android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
+            }
             row.setPadding(0, dp(4), 0, dp(4));
             row.setOnClickListener(v -> {
                 PokeZSfx.playDecide();

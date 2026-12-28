@@ -3038,6 +3038,7 @@ pub struct LiveZoneTracker {
     last_pending_learn_slot: Option<u8>,
     last_pending_learn_species: u16,
     last_active_player_bpp: Option<u32>,
+    last_enemy_caught: Option<bool>,
 }
 
 const ZUKAN_LIVE_OWNED_OFF: usize = 0x0C;
@@ -3431,6 +3432,8 @@ impl LiveZoneTracker {
         } else if self.was_in_battle {
             self.was_in_battle = false;
             self.pc_rescan_after_battle = true;
+            self.last_enemy_caught = None;
+            force_refresh = true;
             self.field_pos.reset_zone(-1);
             self.player_mm_addr = None;
         }
@@ -3799,6 +3802,9 @@ impl LiveZoneTracker {
         let enemy_caught = enemy_battler
             .as_ref()
             .and_then(|e| read_zukan_caught_live(mem, delta, e.species));
+        let enemy_just_caught =
+            in_battle && enemy_caught == Some(true) && self.last_enemy_caught != Some(true);
+        self.last_enemy_caught = if in_battle { enemy_caught } else { None };
 
         let mut party_sig = [0u16; 6];
         for (idx, mon) in party.iter().take(6).enumerate() {
@@ -3806,6 +3812,7 @@ impl LiveZoneTracker {
         }
         let need_zukan_refresh = self.cached_zukan_sets.is_none()
             || pc_scanned_now
+            || enemy_just_caught
             || party_sig != self.last_party_species_sig
             || (!in_battle && self.zukan_refresh_cooldown == 0);
         let (caught_ids, seen_ids) = if need_zukan_refresh {

@@ -219,6 +219,8 @@ pub struct Gpu {
     /// vertices actually rasterized, as opposed to draw calls issued, a
     /// draw call with a degenerate vertex count still counts as a call.
     pub vertices_drawn: u64,
+    /// Number of non-skipped top-screen display transfers completed.
+    pub rendered_top_frames: u64,
     /// host time spent running command lists and display transfers.
     pub busy: std::time::Duration,
     /// decoded textures and the lighting tables, kept across draws.
@@ -269,6 +271,7 @@ impl Gpu {
             fills: 0,
             transfers: 0,
             vertices_drawn: 0,
+            rendered_top_frames: 0,
             busy: std::time::Duration::ZERO,
             resources: raster::Resources::default(),
             interpolation: None,
@@ -500,6 +503,9 @@ impl Gpu {
             && downscale == 0
             && copy_width.min(copy_height) >= 200
             && copy_width.max(copy_height) >= 360;
+        if is_top_screen {
+            self.rendered_top_frames = self.rendered_top_frames.wrapping_add(1);
+        }
         let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
         #[cfg(feature = "vulkan")]
         if self.scene3d.pending_matches_texture_addr(input_base) {

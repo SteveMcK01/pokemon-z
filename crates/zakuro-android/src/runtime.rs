@@ -859,10 +859,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let present_interval = settings.presentation_interval();
     let mut next_present = Instant::now();
     let mut ff_skip_streak: u32 = 0;
-    let mut ff_need_real_game_frame = false;
-    let mut ff_unskipped_vblanks: u32 = 0;
-    let mut ff_last_game_frames =
-        zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut ff_rendered_for_present = false;
+    let mut ff_unrendered_vblanks: u32 = 0;
+    let mut ff_last_rendered_top: u64 = 0;
     let mut stats_start = Instant::now();
     let mut stats_frames = 0u32;
     let mut stats_cycles = 0u64;
@@ -1706,32 +1705,22 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let ff_skip_eligible =
             ff_active && pz_cfg.fast_forward_frame_skip && !menu_soft_paused && !display_paced;
-        let cur_game_frames =
-            zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
-        if cur_game_frames != ff_last_game_frames {
-            ff_last_game_frames = cur_game_frames;
-            ff_need_real_game_frame = false;
-            ff_unskipped_vblanks = 0;
+        let cur_rendered_top = system.gpu.rendered_top_frames;
+        if cur_rendered_top != ff_last_rendered_top {
+            ff_last_rendered_top = cur_rendered_top;
+            ff_rendered_for_present = true;
+            ff_unrendered_vblanks = 0;
         }
-        let near_present = Instant::now() + Duration::from_millis(2) >= next_present;
         let skip_render =
-            if ff_skip_eligible && !near_present && !ff_need_real_game_frame && ff_skip_streak < 3
-            {
+            if ff_skip_eligible && ff_rendered_for_present && Instant::now() < next_present && ff_skip_streak < 2 {
                 ff_skip_streak += 1;
                 true
             } else {
                 ff_skip_streak = 0;
-                if ff_skip_eligible {
-                    ff_unskipped_vblanks += 1;
-                    if ff_unskipped_vblanks >= 3 {
-                        ff_need_real_game_frame = false;
-                        ff_unskipped_vblanks = 0;
-                    } else {
-                        ff_need_real_game_frame = true;
-                    }
+                if ff_skip_eligible && !ff_rendered_for_present {
+                    ff_unrendered_vblanks = ff_unrendered_vblanks.saturating_add(1);
                 } else {
-                    ff_need_real_game_frame = false;
-                    ff_unskipped_vblanks = 0;
+                    ff_unrendered_vblanks = 0;
                 }
                 false
             };
@@ -2175,6 +2164,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         }
         let cycles_before = system.cpu.cycles;
         let outcome = system.run_frame();
+        if system.gpu.rendered_top_frames != ff_last_rendered_top {
+            ff_last_rendered_top = system.gpu.rendered_top_frames;
+            ff_rendered_for_present = true;
+            ff_unrendered_vblanks = 0;
+        }
         patcher.sync_after_frame(system, &pz_cfg, in_battle);
         while let Some(msg) = patcher.take_hook_toast() {
             platform::message(app, &msg);
@@ -2234,7 +2228,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         s.presenter.set_vsync((settings.vsync_pacing || generating) && display_paced && !menu_soft_paused);
         s.presenter.set_short_queue(settings.short_vsync_queue);
         let vsync = s.presenter.waits_for_display() && display_paced && !menu_soft_paused;
-        if vsync || present_start >= next_present {
+        let want_present = if ff_skip_eligible {
+            present_start >= next_present
+                && !skip_render
+                && (ff_rendered_for_present || ff_unrendered_vblanks >= 4)
+        } else {
+            vsync || present_start >= next_present
+        };
+        if want_present {
             let (ww, wh) = (s.window.0.width().max(1) as f32, s.window.0.height().max(1) as f32);
             let safe = bridge::safe_rect(ww, wh);
             let sub_visible = one_screen.bottom_visible(&pz_cfg);
@@ -2310,9 +2311,14 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
             let effective_present_interval = if menu_soft_paused {
                 Duration::from_millis(66)
+            } else if ff_skip_eligible {
+                Duration::from_millis(33)
             } else {
                 present_interval
             };
+            ff_rendered_for_present = false;
+            ff_skip_streak = 0;
+            ff_unrendered_vblanks = 0;
             next_present = (next_present + effective_present_interval).max(present_start);
         }
         let present = present_start.elapsed();

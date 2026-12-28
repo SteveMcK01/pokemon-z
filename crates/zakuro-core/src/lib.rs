@@ -1247,8 +1247,12 @@ impl System {
         if screen == 0 {
             GAME_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.gpu
-            .set_framebuffer(screen, active, left, right, stride, format);
+        // Keep displaying the last freshly rendered framebuffer when fast-forward skips
+        // rasterization so GSP page-flips never swap in an unrendered buffer.
+        if !self.gpu.is_skipping_rendering() {
+            self.gpu
+                .set_framebuffer(screen, active, left, right, stride, format);
+        }
     }
 
     pub fn submit_command_list(&mut self, paddr: u32, size: u32) {
@@ -3411,5 +3415,22 @@ mod tests {
         assert_eq!(system.wall_clock_ticks(), after_150);
         system.cpu.cycles += system.cycles_per_frame();
         assert_eq!(system.wall_clock_ticks(), CYCLES_PER_FRAME * 4);
+    }
+
+    #[test]
+    fn set_framebuffer_preserves_last_rendered_buffer_when_skip_rendering_active() {
+        let mut system = System::new(Config::default());
+        system.set_framebuffer(0, 0, 0x1810_0000, 0x1810_0000, 960, 0);
+        assert_eq!(system.gpu.framebuffers[0].address_a_left, 0x1810_0000);
+
+        system.gpu.set_skip_rendering(true);
+        system.set_framebuffer(0, 1, 0x1820_0000, 0x1820_0000, 960, 0);
+        assert_eq!(system.gpu.framebuffers[0].active, 0);
+        assert_eq!(system.gpu.framebuffers[0].address_b_left, 0);
+
+        system.gpu.set_skip_rendering(false);
+        system.set_framebuffer(0, 1, 0x1820_0000, 0x1820_0000, 960, 0);
+        assert_eq!(system.gpu.framebuffers[0].active, 1);
+        assert_eq!(system.gpu.framebuffers[0].address_b_left, 0x1820_0000);
     }
 }

@@ -22,8 +22,8 @@ static FIELD_ITEM_TABLES: RwLock<Option<FieldItemTables>> = RwLock::new(None);
 
 #[derive(Clone, Default)]
 pub(crate) struct FieldItemTables {
-    pub fld_items: Vec<(u16, u16)>,
-    pub hide_items: Vec<(u16, u16)>,
+    pub fld_items: Vec<(u16, u16, u16)>,
+    pub hide_items: Vec<(u16, u16, u16)>,
 }
 
 /// Expands a Pawn AMX bytecode container (handling `AMX_FLAG_COMPACT = 0x04`) into `[0..hea]`.
@@ -81,7 +81,7 @@ fn expand_amx_compact(blob: &[u8]) -> Option<(Vec<u8>, usize, usize, usize)> {
     Some((out, cod, dat, hea))
 }
 
-fn parse_amx_item_triples(blob: &[u8]) -> Vec<(u16, u16)> {
+fn parse_amx_item_triples(blob: &[u8]) -> Vec<(u16, u16, u16)> {
     let Some((mem, _cod, dat, hea)) = expand_amx_compact(blob) else {
         return Vec::new();
     };
@@ -98,7 +98,7 @@ fn parse_amx_item_triples(blob: &[u8]) -> Vec<(u16, u16)> {
     }
     cells[start..]
         .chunks_exact(3)
-        .map(|tri| (tri[0] as u16, tri[1] as u16))
+        .map(|tri| (tri[0] as u16, tri[1] as u16, tri[2] as u16))
         .collect()
 }
 
@@ -117,25 +117,34 @@ pub(crate) fn resolve_ground_item_label(
     kind: &str,
     tables: Option<&FieldItemTables>,
     item_names: &[String],
-) -> (Option<u16>, Option<String>) {
-    let entry = if kind == "Item" && (7000..=7999).contains(&script) {
-        tables.and_then(|t| t.fld_items.get((script - 7000) as usize).copied())
+) -> (Option<u16>, Option<String>, Option<u16>) {
+    let (entry, flag_base) = if kind == "Item" && (7000..=7999).contains(&script) {
+        (
+            tables.and_then(|t| t.fld_items.get((script - 7000) as usize).copied()),
+            1306u16,
+        )
     } else if kind == "Hidden" {
         if (8000..=8999).contains(&script) {
-            tables.and_then(|t| t.hide_items.get((script - 8000) as usize).copied())
+            (
+                tables.and_then(|t| t.hide_items.get((script - 8000) as usize).copied()),
+                1100u16,
+            )
         } else if (10530..=10544).contains(&script) {
-            return (None, Some("Berry Tree".to_owned()));
+            return (None, Some("Berry Tree".to_owned()), None);
         } else {
-            None
+            (None, 0)
         }
     } else {
-        None
+        (None, 0)
     };
-    let Some((item_id, qty)) = entry else {
-        return (None, None);
+    let Some((item_id, qty, flag_off)) = entry else {
+        return (None, None, None);
     };
+    let event_flag = (flag_base > 0)
+        .then(|| flag_base.saturating_add(flag_off))
+        .filter(|&f| f > 0 && f < 3328);
     if item_id == 0 {
-        return (None, None);
+        return (None, None, event_flag);
     }
     let name = item_names
         .get(item_id as usize)
@@ -148,7 +157,7 @@ pub(crate) fn resolve_ground_item_label(
             n.to_owned()
         }
     });
-    (Some(item_id), label)
+    (Some(item_id), label, event_flag)
 }
 
 pub(crate) fn enrich_zone_items(
@@ -157,12 +166,16 @@ pub(crate) fn enrich_zone_items(
     item_names: &[String],
 ) {
     for pt in items.iter_mut() {
-        let (item_id, label) = resolve_ground_item_label(pt.script, pt.kind, tables, item_names);
+        let (item_id, label, resolved_flag) =
+            resolve_ground_item_label(pt.script, pt.kind, tables, item_names);
         if item_id.is_some() {
             pt.item_id = item_id;
         }
         if label.is_some() {
             pt.label = label;
+        }
+        if pt.event_flag.is_none() && resolved_flag.is_some() {
+            pt.event_flag = resolved_flag;
         }
     }
 }
@@ -218,6 +231,8 @@ pub struct MapPoint {
     pub item_id: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_flag: Option<u16>,
 }
 
 impl MapPoint {
@@ -236,6 +251,7 @@ impl MapPoint {
             id: None,
             item_id: None,
             label: None,
+            event_flag: None,
         }
     }
 }
@@ -1241,7 +1257,10 @@ fn parse_zone_entities(
                 trainer_id,
             });
         } else if (7000..=7999).contains(&script) || model == 0x001D {
-            items.push(MapPoint::simple(x, y, script, model, "Item"));
+            let flag = u16::from_le_bytes([rec[0x08], rec[0x09]]);
+            let mut pt = MapPoint::simple(x, y, script, model, "Item");
+            pt.event_flag = (flag > 0 && flag < 3328).then_some(flag);
+            items.push(pt);
         } else if model == 0x200B || script == 10002 {
             npcs.push(MapPoint::simple(x, y, script, model, "CutTree"));
         } else if model == 0x2009 || script == 10004 {
@@ -3175,6 +3194,7 @@ pub fn extract_zone_map_from_garcs_full(
                         id: None,
                         item_id: None,
                         label: None,
+                        event_flag: None,
                     });
                 }
             }
@@ -3286,6 +3306,7 @@ pub fn extract_zone_map_from_garcs_full(
                     id: None,
                     item_id: None,
                     label: None,
+                    event_flag: None,
                 });
             }
         }
@@ -3484,6 +3505,7 @@ pub fn extract_zone_map_from_garcs_full(
                     id: None,
                     item_id: None,
                     label: None,
+                    event_flag: None,
                 });
             }
         }
@@ -3527,6 +3549,7 @@ pub fn extract_zone_map_from_garcs_full(
                 id: None,
                 item_id: None,
                 label: None,
+                event_flag: None,
             });
         }
         // Sort indoor fixtures north-to-south so foreground props (e.g. PC at y=23.5) draw over background desks (y=22.0)
@@ -4783,18 +4806,21 @@ mod tests {
 
             let mut r3 = extract_zone_map_from_garcs_centered(260, enc, mm, gr, &[], None).unwrap();
             enrich_zone_items(&mut r3.items, Some(&tables), &item_names);
-            assert!(r3.items.iter().any(|i| i.script == 7002 && i.label.as_deref() == Some("Super Potion")));
-            assert!(r3.items.iter().any(|i| i.script == 7003 && i.label.as_deref() == Some("Revive")));
+            assert!(r3.items.iter().any(|i| i.script == 7002 && i.label.as_deref() == Some("Super Potion") && i.event_flag == Some(1308)));
+            assert!(r3.items.iter().any(|i| i.script == 7003 && i.label.as_deref() == Some("Revive") && i.event_flag == Some(1309)));
 
             let mut r4 = extract_zone_map_from_garcs_centered(261, enc, mm, gr, &[], None).unwrap();
             enrich_zone_items(&mut r4.items, Some(&tables), &item_names);
-            assert!(r4.items.iter().any(|i| i.script == 7008 && i.label.as_deref() == Some("Great Ball")));
-            assert!(r4.items.iter().any(|i| i.script == 7009 && i.label.as_deref() == Some("Antidote")));
-            assert!(r4.items.iter().any(|i| i.script == 7010 && i.label.as_deref() == Some("Super Potion")));
-            assert!(r4.items.iter().any(|i| i.script == 7011 && i.label.as_deref() == Some("Repel")));
-            assert!(r4.items.iter().any(|i| i.script == 7012 && i.label.as_deref() == Some("Poison Barb")));
-            assert!(r4.items.iter().any(|i| i.script == 7013 && i.label.as_deref() == Some("Net Ball")));
-            assert!(r4.items.iter().any(|i| i.script == 7014 && i.label.as_deref() == Some("Ether")));
+            assert!(r4.items.iter().any(|i| i.script == 7008 && i.label.as_deref() == Some("Great Ball") && i.event_flag == Some(1314)));
+            assert!(r4.items.iter().any(|i| i.script == 7009 && i.label.as_deref() == Some("Antidote") && i.event_flag == Some(1315)));
+            assert!(r4.items.iter().any(|i| i.script == 7010 && i.label.as_deref() == Some("Super Potion") && i.event_flag == Some(1316)));
+            assert!(r4.items.iter().any(|i| i.script == 7011 && i.label.as_deref() == Some("Repel") && i.event_flag == Some(1317)));
+            assert!(r4.items.iter().any(|i| i.script == 7012 && i.label.as_deref() == Some("Poison Barb") && i.event_flag == Some(1318)));
+            assert!(r4.items.iter().any(|i| i.script == 7013 && i.label.as_deref() == Some("Net Ball") && i.event_flag == Some(1319)));
+            assert!(r4.items.iter().any(|i| i.script == 7014 && i.label.as_deref() == Some("Ether") && i.event_flag == Some(1320)));
+            for hi in r3.items.iter().chain(r4.items.iter()).filter(|i| i.kind == "Hidden" && (8000..=8999).contains(&i.script)) {
+                assert!(hi.event_flag.is_some_and(|f| (1101..=1251).contains(&f)), "unexpected hidden flag {:?}", hi.event_flag);
+            }
         }
     }
 }

@@ -208,33 +208,44 @@ final class PokeZMapView extends View {
         final int rot;
         final float footW, footH;
         final int entityId;
+        final int eventFlag;
         float liveX, liveY, liveRotDeg;
         float drawX, drawY, drawRotDeg;
         boolean liveVisible = true;
         boolean hasLivePose = false;
         boolean isDynamicLive = false;
         boolean liveSeen = false;
+        boolean collected = false;
 
         Poi(float x, float y, String kind, String label, int color) {
-            this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f, -1);
+            this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f, -1, 0);
+        }
+
+        Poi(float x, float y, String kind, String label, int color, int eventFlag) {
+            this(x, y, x, y, kind, label, color, 1, 0, 0, 0f, 0f, -1, eventFlag);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model) {
-            this(x, y, x, y, kind, label, color, span, model, 0, 0f, 0f, -1);
+            this(x, y, x, y, kind, label, color, span, model, 0, 0f, 0f, -1, 0);
         }
 
         Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
                 int span, int model, float footW, float footH) {
-            this(x, y, doorX, doorY, kind, label, color, span, model, 0, footW, footH, -1);
+            this(x, y, doorX, doorY, kind, label, color, span, model, 0, footW, footH, -1, 0);
         }
 
         Poi(float x, float y, String kind, String label, int color, int span, int model,
                 int rot, float footW, float footH) {
-            this(x, y, x, y, kind, label, color, span, model, rot, footW, footH, -1);
+            this(x, y, x, y, kind, label, color, span, model, rot, footW, footH, -1, 0);
         }
 
         Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
                 int span, int model, int rot, float footW, float footH, int entityId) {
+            this(x, y, doorX, doorY, kind, label, color, span, model, rot, footW, footH, entityId, 0);
+        }
+
+        Poi(float x, float y, float doorX, float doorY, String kind, String label, int color,
+                int span, int model, int rot, float footW, float footH, int entityId, int eventFlag) {
             this.x = x;
             this.y = y;
             this.doorX = doorX;
@@ -248,6 +259,7 @@ final class PokeZMapView extends View {
             this.footW = footW;
             this.footH = footH;
             this.entityId = entityId;
+            this.eventFlag = eventFlag;
             this.liveX = x;
             this.liveY = y;
             this.liveRotDeg = this.rot;
@@ -894,12 +906,12 @@ final class PokeZMapView extends View {
             cachedEventFlags = new byte[416];
         }
         System.arraycopy(flags, 0, cachedEventFlags, 0, 416);
-        if (applyEventFlagsToTrainers()) {
+        if (applyEventFlagsToEntities()) {
             invalidate();
         }
     }
 
-    private boolean applyEventFlagsToTrainers() {
+    private boolean applyEventFlagsToEntities() {
         if (cachedEventFlags == null || cachedEventFlags.length < 416) return false;
         boolean changed = false;
         for (int i = 0; i < trainers.size(); i++) {
@@ -909,6 +921,18 @@ final class PokeZMapView extends View {
                 boolean beaten = ((cachedEventFlags[flag >> 3] & 0xFF) & (1 << (flag & 7))) != 0;
                 if (tc.defeated != beaten) {
                     tc.defeated = beaten;
+                    changed = true;
+                }
+            }
+        }
+        for (int i = 0; i < pois.size(); i++) {
+            Poi poi = pois.get(i);
+            if (("Item".equals(poi.kind) || "Hidden".equals(poi.kind))
+                    && poi.eventFlag > 0 && poi.eventFlag < 3328) {
+                boolean picked = ((cachedEventFlags[poi.eventFlag >> 3] & 0xFF)
+                        & (1 << (poi.eventFlag & 7))) != 0;
+                if (poi.collected != picked) {
+                    poi.collected = picked;
                     changed = true;
                 }
             }
@@ -1091,9 +1115,10 @@ final class PokeZMapView extends View {
                         ? ("Hidden".equals(kind) && !"Berry Tree".equals(resolved)
                                 ? ("Hidden: " + resolved) : resolved)
                         : (kind + " #" + it.optInt("script"));
+                int evFlag = it.optInt("event_flag", 0);
                 pois.add(new Poi((float) it.optDouble("x"), (float) it.optDouble("y"),
                         kind, itemLabel,
-                        "Hidden".equals(kind) ? 0xff38bdf8 : 0xfffacc15));
+                        "Hidden".equals(kind) ? 0xff38bdf8 : 0xfffacc15, evFlag));
             }
         }
         JSONArray npcs = map.optJSONArray("npcs");
@@ -1140,7 +1165,7 @@ final class PokeZMapView extends View {
             }
         }
         Collections.sort(pois, (a, b) -> Float.compare(a.y, b.y));
-        applyEventFlagsToTrainers();
+        applyEventFlagsToEntities();
         syncSharedWaypoint();
         pathDirty = true;
         if (!initializedCenter) {
@@ -2684,9 +2709,21 @@ final class PokeZMapView extends View {
                     canvas.drawCircle(px, py, itemSize * 0.56f, fillPaint);
                 }
                 int iCol = "Hidden".equals(poi.kind) ? 3 : 2;
+                if (poi.collected) {
+                    spritePaint.setAlpha(115);
+                }
                 drawAtlasCell(canvas, bmpIcons, 4, 3, iCol, 1,
                         px - itemSize * 0.5f, py - itemSize * 0.5f,
                         px + itemSize * 0.5f, py + itemSize * 0.5f, 0, spritePaint);
+                if (poi.collected) {
+                    spritePaint.setAlpha(255);
+                    float cr = itemSize * 0.42f;
+                    strokePaint.setStyle(Paint.Style.STROKE);
+                    strokePaint.setColor(0xffef4444);
+                    strokePaint.setStrokeWidth(dp(miniMode ? 1.8f : 2.2f));
+                    canvas.drawLine(px - cr, py - cr, px + cr, py + cr, strokePaint);
+                    canvas.drawLine(px - cr, py + cr, px + cr, py - cr, strokePaint);
+                }
                 if (!miniMode && zoom >= dp(12) && poi.label != null && !poi.label.isEmpty()) {
                     textPaint.setTextSize(dp(8.5f));
                     float tw = textPaint.measureText(poi.label);
@@ -2694,14 +2731,21 @@ final class PokeZMapView extends View {
                     float pillH = dp(13.0f);
                     float top = py + itemSize * 0.5f + dp(2.0f);
                     tmpRect.set(px - tw * 0.5f - padX, top, px + tw * 0.5f + padX, top + pillH);
-                    fillPaint.setColor(0xd80b1324);
+                    fillPaint.setColor(poi.collected ? 0xc00b1324 : 0xd80b1324);
                     canvas.drawRoundRect(tmpRect, dp(4), dp(4), fillPaint);
                     strokePaint.setStyle(Paint.Style.STROKE);
-                    strokePaint.setColor(poi.color);
+                    strokePaint.setColor(poi.collected ? 0xff64748b : poi.color);
                     strokePaint.setStrokeWidth(dp(1.0f));
                     canvas.drawRoundRect(tmpRect, dp(4), dp(4), strokePaint);
-                    textPaint.setColor(0xfff8fafc);
+                    int prevFlags = textPaint.getFlags();
+                    if (poi.collected) {
+                        textPaint.setFlags(prevFlags | Paint.STRIKE_THRU_TEXT_FLAG);
+                        textPaint.setColor(0xff94a3b8);
+                    } else {
+                        textPaint.setColor(0xfff8fafc);
+                    }
                     canvas.drawText(poi.label, px - tw * 0.5f, top + pillH - dp(3.3f), textPaint);
+                    textPaint.setFlags(prevFlags);
                 }
                 continue;
             }
