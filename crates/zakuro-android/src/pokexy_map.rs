@@ -821,6 +821,22 @@ fn sample_coll_heights(
     let Some(mut cur) = find_coll_vertex_start(coll) else {
         return;
     };
+    let mut fallback_grid = [f32::NAN; 40 * 40];
+    let merge_height = |cur_h: f32, tid: u8, y: f32| -> f32 {
+        if cur_h.is_nan() {
+            y
+        } else if matches!(tid, 3..=8 | 14 | 15) {
+            // Keep lower surface so bridges over grass/water never lift wilds up,
+            // unless the vertical gap > 48 units (high cliff grass above a deep underground sea plane).
+            if (cur_h - y).abs() <= 48.0 {
+                cur_h.min(y)
+            } else {
+                cur_h.max(y)
+            }
+        } else {
+            cur_h.max(y)
+        }
+    };
     while cur + 48 <= coll.len() {
         if coll_f32_at(coll, cur + 12) == 1.0
             && coll_f32_at(coll, cur + 28) == 1.0
@@ -853,10 +869,17 @@ fn sample_coll_heights(
                 let ln = (nx * nx + ny * ny + nz * nz).sqrt();
                 let area = (x1 - x0) * (z2 - z0) - (z1 - z0) * (x2 - x0);
                 if ln > 1e-3 && (ny / ln).abs() > 0.35 && area.abs() > 1e-3 {
-                    let tx0 = (((x0.min(x1).min(x2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
-                    let tx1 = (((x0.max(x1).max(x2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
-                    let tz0 = (((z0.min(z1).min(z2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
-                    let tz1 = (((z0.max(z1).max(z2) + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let min_x = x0.min(x1).min(x2);
+                    let max_x = x0.max(x1).max(x2);
+                    let min_z = z0.min(z1).min(z2);
+                    let max_z = z0.max(z1).max(z2);
+                    // Chunk-wide 720x720 safety planes sit ~20 units below real Route 10/8 terrain
+                    // so keep them as a last-resort fallback only for tiles lacking real triangles.
+                    let is_full_chunk_plane = (max_x - min_x) >= 718.0 && (max_z - min_z) >= 718.0;
+                    let tx0 = (((min_x + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let tx1 = (((max_x + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let tz0 = (((min_z + 360.0) / 18.0).floor() as isize).clamp(0, 39);
+                    let tz1 = (((max_z + 360.0) / 18.0).floor() as isize).clamp(0, 39);
                     for tz in tz0..=tz1 {
                         let cz = (tz as f32 + 0.5) * 18.0 - 360.0;
                         for tx in tx0..=tx1 {
@@ -873,21 +896,15 @@ fn sample_coll_heights(
                                 let gx = chunk_origin_x + tx as usize;
                                 let gy = chunk_origin_y + tz as usize;
                                 if gx < gw && gy < gh {
-                                    let idx = gy * gw + gx;
-                                    let cur_h = height_grid[idx];
-                                    height_grid[idx] = if cur_h.is_nan() {
-                                        y
-                                    } else if matches!(grid[idx], 3..=8 | 14 | 15) {
-                                        // Keep lower surface so bridges over grass/water never lift wilds up,
-                                        // unless the vertical gap > 48 units (high cliff grass above a deep underground sea plane).
-                                        if (cur_h - y).abs() <= 48.0 {
-                                            cur_h.min(y)
-                                        } else {
-                                            cur_h.max(y)
-                                        }
+                                    let tid = grid[gy * gw + gx];
+                                    if is_full_chunk_plane {
+                                        let lidx = (tz as usize) * 40 + (tx as usize);
+                                        fallback_grid[lidx] =
+                                            merge_height(fallback_grid[lidx], tid, y);
                                     } else {
-                                        cur_h.max(y)
-                                    };
+                                        let idx = gy * gw + gx;
+                                        height_grid[idx] = merge_height(height_grid[idx], tid, y);
+                                    }
                                 }
                             }
                         }
@@ -896,6 +913,23 @@ fn sample_coll_heights(
             }
         }
         cur += 48;
+    }
+    for tz in 0..40usize {
+        let gy = chunk_origin_y + tz;
+        if gy >= gh {
+            break;
+        }
+        for tx in 0..40usize {
+            let gx = chunk_origin_x + tx;
+            if gx >= gw {
+                break;
+            }
+            let idx = gy * gw + gx;
+            let fb = fallback_grid[tz * 40 + tx];
+            if height_grid[idx].is_nan() && fb.is_finite() {
+                height_grid[idx] = fb;
+            }
+        }
     }
 }
 
@@ -4838,12 +4872,17 @@ mod tests {
         push_tri(&mut coll, [[-180.0, -2.0, -180.0], [-126.0, -2.0, -126.0], [-180.0, -2.0, -126.0]]);
         // Overpass bridge at y = +36.0 overlapping the same grass tiles: must NOT lift grass tile_y!
         push_tri(&mut coll, [[-180.0, 36.0, -180.0], [-126.0, 36.0, -180.0], [-126.0, 36.0, -126.0]]);
+        // Chunk-wide 720x720 underground safety plane below real grass: must be ignored for real tiles,
+        // while still filling otherwise empty edge tiles (e.g. (2, 2))!
+        push_tri(&mut coll, [[-360.0, -22.0, -360.0], [360.0, -22.0, -360.0], [360.0, -22.0, 360.0]]);
+        push_tri(&mut coll, [[-360.0, -22.0, -360.0], [360.0, -22.0, 360.0], [-360.0, -22.0, 360.0]]);
 
         let mut grid = vec![1u8; 40 * 40];
         grid[11 * 40 + 11] = 3; // tall grass
         let mut heights = vec![f32::NAN; 40 * 40];
         sample_coll_heights(&coll, &mut heights, &grid, 40, 40, 0, 0);
         assert!((heights[11 * 40 + 11] - (-2.0)).abs() < 0.05, "grass kept lower surface: {}", heights[11 * 40 + 11]);
+        assert!((heights[2 * 40 + 2] - (-22.0)).abs() < 0.05, "empty tile fell back to chunk plane: {}", heights[2 * 40 + 2]);
 
         let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
         if std::path::Path::new(rom_path).exists() {
@@ -4856,12 +4895,15 @@ mod tests {
             let valid_ys: Vec<f32> = snap.tile_y.iter().copied().filter(|y| y.is_finite()).collect();
             assert!(!valid_ys.is_empty(), "Santalune Forest should have sampled coll tile_y");
             let mut santalune_grass_ys = Vec::new();
+            let mut santalune_safety_ys = Vec::new();
             for ty in snap.origin_y as i32..(snap.origin_y + snap.height) as i32 {
                 for tx in snap.origin_x as i32..(snap.origin_x + snap.width) as i32 {
                     if matches!(snap.tile_at(tx, ty), 3..=7) {
                         if let Some(y) = snap.ground_y_at(tx, ty) {
-                            if (-6.0..=2.0).contains(&y) {
+                            if (30.0..=40.0).contains(&y) {
                                 santalune_grass_ys.push(y);
+                            } else if (-6.0..=2.0).contains(&y) {
+                                santalune_safety_ys.push(y);
                             }
                         }
                     }
@@ -4869,9 +4911,14 @@ mod tests {
             }
             assert!(
                 !santalune_grass_ys.is_empty(),
-                "expected Santalune Forest grass/flower coll heights in -6..=2, got valid_ys={}..{}",
+                "expected Santalune Forest grass/flower coll heights in 30..=40, got valid_ys={}..{}",
                 valid_ys.iter().copied().fold(f32::INFINITY, f32::min),
                 valid_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            );
+            assert!(
+                santalune_safety_ys.is_empty(),
+                "Santalune Forest grass/flower tiles fell onto -3.0 safety plane: {:?}",
+                santalune_safety_ys,
             );
         }
     }
@@ -5171,5 +5218,37 @@ mod tests {
         // Normal stone stairs (0x8A -> 17) and flat gym floor (20/00) must NOT be marked as climb tiles
         assert!(!cg.is_climb_tile(32, 30), "stone stairs (32, 30) must not be climb tile");
         assert!(!cg.is_climb_tile(28, 32), "normal gym floor (28, 32) must not be climb tile");
+    }
+
+    #[test]
+    fn real_rom_route10_yellow_flowers_ignore_underground_safety_plane() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let r10 = extract_zone_map_from_garcs_centered(268, enc, mm, gr, &[], Some((500.0, 543.0)))
+            .expect("extract Route 10 (zone 268)");
+
+        let road_y = r10.ground_y_at(500, 543).expect("road ground_y");
+        assert!(
+            (road_y - (-219.0)).abs() <= 2.5,
+            "Route 10 road (500, 543) expected near -219.0, got {road_y}"
+        );
+        for &(tx, ty) in &[(502, 542), (503, 542)] {
+            assert_eq!(r10.tile_at(tx, ty), 5, "expected Yellow Flowers (5) at ({tx}, {ty})");
+            let fy = r10.ground_y_at(tx, ty).expect("yellow flower ground_y");
+            assert!(
+                (fy - (-217.0)).abs() <= 2.5,
+                "Route 10 yellow flowers ({tx}, {ty}) expected near -217.0 (not -237.0 underground), got {fy}"
+            );
+            assert!(
+                (fy - road_y).abs() <= 3.0,
+                "Route 10 flowers ({fy}) and road ({road_y}) should align within 3 units"
+            );
+        }
     }
 }

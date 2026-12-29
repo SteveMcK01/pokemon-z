@@ -1081,7 +1081,7 @@ impl WildOverworldController {
             if !self.has_ground_ref || (pose.world_y - self.ground_ref_y).abs() > 14.0 {
                 self.ground_ref_y = pose.world_y;
                 self.has_ground_ref = true;
-            } else if matches!(ptile, 0 | 1 | 3..=8 | 14 | 15 | 17 | 22 | 23) {
+            } else if matches!(ptile, 0 | 1 | 3..=8 | 14 | 15 | 17 | 22 | 23 | 27 | 31 | 32) {
                 self.ground_ref_y += (pose.world_y - self.ground_ref_y) * 0.25;
             }
         }
@@ -3752,7 +3752,8 @@ mod tests {
         .expect("extract Route 8 centered on beach");
         let mut beach_prov = MapOnlyProvider { snap: beach_snap };
         let mut beach_ctrl = WildOverworldController::new();
-        let beach_pose = pose_at_tile(266, 515.0, 741.0, -257.5);
+        let beach_y = beach_prov.snap.ground_y_at(515, 741).unwrap_or(-235.0);
+        let beach_pose = pose_at_tile(266, 515.0, 741.0, beach_y);
         let mut last_insts = Vec::new();
         for _ in 0..160 {
             let (insts, _, _, _) = beach_ctrl.step_with_provider(
@@ -3771,8 +3772,8 @@ mod tests {
         );
         for w in &beach_ctrl.wilds {
             assert!(
-                (w.water_surface_y - (-257.5)).abs() <= 4.0,
-                "expected water_surface_y near -257.5, got {}",
+                (w.water_surface_y - (-237.6)).abs() <= 4.0,
+                "expected water_surface_y near -237.6, got {}",
                 w.water_surface_y
             );
             assert!(
@@ -4028,6 +4029,95 @@ mod tests {
                 let (wt_x, wt_y) = world_to_tile(w.world_pos[0], w.world_pos[2]);
                 assert_eq!(prov.tile_at(wt_x, wt_y), 8, "sidestep stayed in water");
             }
+        }
+    }
+
+    #[test]
+    fn real_rom_route10_spawns_visible_yellow_flower_wilds_from_road() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let r10 = crate::pokexy_map::extract_zone_map_from_garcs_centered(
+            268,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((500.0, 543.0)),
+        )
+        .expect("extract Route 10");
+
+        struct Route10Provider {
+            snap: crate::pokexy_map::ZoneMapSnapshot,
+        }
+        impl WildDataProvider for Route10Provider {
+            fn zone_encounters(&mut self, _: u16) -> Vec<DexZoneSlot> {
+                vec![DexZoneSlot {
+                    method: "Yellow Flowers".to_owned(),
+                    sp: 133, // Eevee
+                    min: 19,
+                    max: 20,
+                }]
+            }
+            fn tile_at(&mut self, tx: i32, ty: i32) -> u8 {
+                self.snap.tile_at(tx, ty)
+            }
+            fn tile_at_elevation(&mut self, tx: i32, ty: i32, ref_y: f32) -> u8 {
+                self.snap.tile_at_elevation(tx, ty, ref_y)
+            }
+            fn ground_y_at_world(&mut self, wx: f32, wz: f32) -> Option<f32> {
+                self.snap.ground_y_at_world(wx, wz)
+            }
+            fn ground_y_at_world_near(&mut self, wx: f32, wz: f32, ref_y: f32) -> Option<f32> {
+                self.snap.ground_y_at_world_near(wx, wz, ref_y)
+            }
+            fn has_map_data(&self) -> bool {
+                true
+            }
+            fn species_is_flying(&self, _: u16) -> bool {
+                false
+            }
+            fn species_height_cm(&self, _: u16) -> u16 {
+                30
+            }
+            fn species_name(&self, sp: u16) -> String {
+                format!("#{sp:03}")
+            }
+            fn load_visual(&mut self, _: u16, _: u8, _: bool) -> Option<LoadedWildVisual> {
+                Some(LoadedWildVisual::Static(Arc::new(Scene3DModel {
+                    submeshes: Vec::new(),
+                    min_y: 0.0,
+                    height: 16.0,
+                    max_radius: 8.0,
+                })))
+            }
+        }
+
+        let mut prov = Route10Provider { snap: r10 };
+        let mut ctrl = WildOverworldController::new();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 4;
+        let road_y = prov.snap.ground_y_at(500, 543).unwrap_or(-219.0);
+        let road_pose = pose_at_tile(268, 500.0, 543.0, road_y);
+        for _ in 0..160 {
+            ctrl.step_with_provider(&mut prov, Some(road_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            !ctrl.wilds.is_empty(),
+            "Route 10 yellow flowers should spawn visible wilds while player stands on road"
+        );
+        for w in &ctrl.wilds {
+            assert_eq!(w.habitat_tile, 5, "expected Yellow Flowers (tile 5) spawn");
+            assert!(
+                (w.base_y - road_y).abs() <= 4.0,
+                "Route 10 flower wild must stand above ground near {road_y}, got base_y={}",
+                w.base_y
+            );
         }
     }
 }

@@ -235,9 +235,14 @@ pub struct Gpu {
     /// the vertex work of each draw the walk ahead got to, in order, none
     /// for one it handed out nothing for.
     ahead: std::collections::VecDeque<Option<raster::Handed>>,
-    /// Whether draw/display-transfer work is skipped for dropped fast-forward frames
-    /// while command-list register/shader state updates still run.
+    /// Whether fast-forward render-skip was requested by the frontend, and whether it is
+    /// currently latched for the active frame (switching only at top-screen boundaries).
     skip_rendering: bool,
+    effective_skip: bool,
+    in_frame: bool,
+    skip_clear_vblanks: u8,
+    skipped_targets: [u32; 4],
+    skipped_target_count: usize,
     /// Generic 3D scene injection state (captured camera + follower/wild 3D instances).
     scene3d: scene3d::Scene3DState,
 }
@@ -279,16 +284,81 @@ impl Gpu {
             scouting: false,
             ahead: std::collections::VecDeque::new(),
             skip_rendering: false,
+            effective_skip: false,
+            in_frame: false,
+            skip_clear_vblanks: 0,
+            skipped_targets: [0; 4],
+            skipped_target_count: 0,
             scene3d: scene3d::Scene3DState::default(),
         }
     }
 
     pub fn set_skip_rendering(&mut self, skip: bool) {
         self.skip_rendering = skip;
+        if skip {
+            self.skip_clear_vblanks = 0;
+            if !self.in_frame {
+                self.effective_skip = true;
+            }
+        } else if self.skipped_target_count == 0 {
+            self.effective_skip = false;
+            self.skip_clear_vblanks = 0;
+        } else {
+            self.skip_clear_vblanks = self.skip_clear_vblanks.saturating_add(1);
+            if self.skip_clear_vblanks >= 2 {
+                self.effective_skip = false;
+                self.skipped_target_count = 0;
+                self.skip_clear_vblanks = 0;
+            }
+        }
     }
 
     pub fn is_skipping_rendering(&self) -> bool {
-        self.skip_rendering
+        self.effective_skip
+    }
+
+    fn is_main_screen_target(&self) -> bool {
+        let dims = self.internal[REG_FRAMEBUFFER_DIMENSIONS];
+        let w = dims & 0x7FF;
+        let h = ((dims >> 12) & 0x3FF) + 1;
+        if w == 0 {
+            return true;
+        }
+        let short = w.min(h);
+        let long = w.max(h);
+        (200..=256).contains(&short) && (320..=416).contains(&long)
+    }
+
+    fn record_skipped_target(&mut self, addr: u32) {
+        if addr == 0 {
+            return;
+        }
+        let existing = &self.skipped_targets[..self.skipped_target_count];
+        if existing.contains(&addr) {
+            return;
+        }
+        if self.skipped_target_count < self.skipped_targets.len() {
+            self.skipped_targets[self.skipped_target_count] = addr;
+            self.skipped_target_count += 1;
+        } else {
+            self.skipped_targets.copy_within(1.., 0);
+            self.skipped_targets[self.skipped_targets.len() - 1] = addr;
+        }
+    }
+
+    fn was_target_skipped(&self, addr: u32) -> bool {
+        addr != 0 && self.skipped_targets[..self.skipped_target_count].contains(&addr)
+    }
+
+    fn current_color_target<M: GpuMemory>(&self, memory: &M) -> u32 {
+        memory.translate((self.internal[REG_COLOR_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3)
+    }
+
+    fn finish_top_screen_frame(&mut self) {
+        self.in_frame = false;
+        self.skipped_target_count = 0;
+        self.skip_clear_vblanks = 0;
+        self.effective_skip = self.skip_rendering;
     }
 
     pub fn set_scene3d(
@@ -495,18 +565,28 @@ impl Gpu {
             0
         };
         let output_paddr = output_paddr.wrapping_add(skew);
-        if self.skip_rendering && !output_tiled && downscale == 0 {
-            self.transfers += 1;
-            return;
-        }
         let is_top_screen = !output_tiled
             && downscale == 0
             && copy_width.min(copy_height) >= 200
             && copy_width.max(copy_height) >= 360;
+        let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
+        if self.effective_skip {
+            if !output_tiled && downscale == 0 {
+                if is_top_screen {
+                    self.finish_top_screen_frame();
+                }
+                self.transfers += 1;
+                return;
+            }
+            if self.was_target_skipped(input_base) {
+                self.transfers += 1;
+                return;
+            }
+        }
         if is_top_screen {
             self.rendered_top_frames = self.rendered_top_frames.wrapping_add(1);
+            self.finish_top_screen_frame();
         }
-        let (input_base, output_base) = (memory.translate(input_paddr), memory.translate(output_paddr));
         #[cfg(feature = "vulkan")]
         if self.scene3d.pending_matches_texture_addr(input_base) {
             let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
@@ -661,6 +741,10 @@ impl Gpu {
         // every line and the gaps between them
         let span = |width: u32, skip: u32| if width == 0 { size } else { size + size.div_ceil(width) * skip };
         let (input, output) = (memory.translate(input_paddr), memory.translate(output_paddr));
+        if self.effective_skip && self.was_target_skipped(input) {
+            self.transfers += 1;
+            return;
+        }
         #[cfg(feature = "vulkan")]
         if self.scene3d.pending_matches_texture_addr(input) {
             let injected = raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d);
@@ -733,14 +817,14 @@ impl Gpu {
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
         self.scene3d.begin_list();
-        if !self.skip_rendering && self.resources.hands_out() && memory.writes().is_some() {
+        if !self.effective_skip && self.resources.hands_out() && memory.writes().is_some() {
             self.scout(memory, paddr, size);
         }
         self.run_command_list(memory, renderer, paddr, size);
         // Only flush immediately at end-of-list if no pending_camera defer is active; otherwise
         // defer across multi-list 3D passes (terrain -> road decals -> grass) and flush right before
         // any 2D UI draw onto the same buffer or before `display_transfer`/`texture_copy` presents it.
-        let injected = if !self.skip_rendering && self.scene3d.pending_camera.is_none() {
+        let injected = if !self.effective_skip && self.scene3d.pending_camera.is_none() {
             raster::flush_scene3d(memory, &mut self.resources, &mut self.scene3d)
         } else {
             0
@@ -1267,9 +1351,15 @@ impl Gpu {
             self.ahead.push_back(handed);
             return;
         }
-        if self.skip_rendering {
+        let main_target = self.is_main_screen_target();
+        if self.effective_skip && main_target {
+            let color_addr = self.current_color_target(memory);
+            self.record_skipped_target(color_addr);
             self.draw_calls += 1;
             return;
+        }
+        if main_target {
+            self.in_frame = true;
         }
         self.draw_calls += 1;
         renderer.draw(DrawCall {
@@ -1375,10 +1465,16 @@ impl Gpu {
             // the real walk draws them, nothing is handed out for them
             return;
         }
-        if self.skip_rendering {
+        let main_target = self.is_main_screen_target();
+        if self.effective_skip && main_target {
+            let color_addr = self.current_color_target(memory);
+            self.record_skipped_target(color_addr);
             self.draw_calls += 1;
             self.vertices_drawn += vertices.len() as u64;
             return;
+        }
+        if main_target {
+            self.in_frame = true;
         }
         self.draw_calls += 1;
         self.vertices_drawn += vertices.len() as u64;
@@ -3143,5 +3239,85 @@ mod tests {
         gpu.display_transfer(&mut memory, 0x100, 0x200, 4 | (1 << 16), 4 | (1 << 16), flags);
         assert_eq!(ColorFormat::Rgba8.decode(&memory.0[0x200..0x204]), [10, 20, 30, 255]);
         assert_eq!(gpu.transfers, 1);
+    }
+
+    #[test]
+    fn skip_rendering_preserves_offscreen_rtt_latches_on_top_transfer_and_blocks_stale_copies() {
+        let mut memory = FlatMemory(vec![0u8; 0x30_0000]);
+        let mut gpu = Gpu::new();
+        let mut renderer = SoftwareRenderer::default();
+
+        // 1. Mid-frame latch: once a main-screen draw starts (240x400), set_skip_rendering(true)
+        // must NOT skip subsequent draws in the same frame until the top-screen transfer finishes.
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x0010_0000 >> 3;
+        let mut list = Vec::new();
+        push_command(&mut list, REG_VERTEX_COUNT, 0xF, false, &[3]);
+        push_command(&mut list, REG_DRAW_ARRAYS, 0xF, false, &[1]);
+        for (i, word) in list.iter().enumerate() {
+            memory.0[0x400 + i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        gpu.process_command_list(&mut memory, &mut renderer, 0x400, list.len() as u32 * 4);
+        assert!(gpu.in_frame);
+
+        gpu.set_skip_rendering(true);
+        assert!(
+            !gpu.is_skipping_rendering(),
+            "mid-frame toggle must wait until top-screen display_transfer completes"
+        );
+        let prev_verts = gpu.vertices_drawn;
+        gpu.process_command_list(&mut memory, &mut renderer, 0x400, list.len() as u32 * 4);
+        assert!(gpu.vertices_drawn > prev_verts, "second pass in active frame must still draw");
+
+        // Top-screen display transfer ends the frame and activates latched effective_skip.
+        let flags_lin = (1 << 1) | (1 << 5);
+        gpu.display_transfer(
+            &mut memory,
+            0x0010_0000,
+            0x0020_0000,
+            240 | (400 << 16),
+            240 | (400 << 16),
+            flags_lin,
+        );
+        assert!(gpu.is_skipping_rendering(), "effective_skip latches after top-screen transfer");
+
+        // 2. While skipping main-screen draws (240x400), non-main-screen offscreen draws (128x128)
+        // STILL execute so Pokédex/icon render targets never break.
+        let verts_before_offscreen = gpu.vertices_drawn;
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = 128 | (127 << 12);
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x0018_0000 >> 3;
+        gpu.process_command_list(&mut memory, &mut renderer, 0x400, list.len() as u32 * 4);
+        assert!(
+            gpu.vertices_drawn > verts_before_offscreen,
+            "offscreen 128x128 draw must still execute while fast-forward skips main screen"
+        );
+
+        // 3. Skipping a main-screen draw records 0x0010_0000 and blocks stale texture_copy & tiled transfer
+        // reading from that skipped target into destination buffers.
+        gpu.internal[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (399 << 12);
+        gpu.internal[REG_COLOR_BUFFER_ADDRESS] = 0x0010_0000 >> 3;
+        gpu.process_command_list(&mut memory, &mut renderer, 0x400, list.len() as u32 * 4);
+        memory.0[0x0010_0000..0x0010_0010].fill(0xAA);
+        memory.0[0x0024_0000..0x0024_0010].fill(0x11);
+        gpu.texture_copy(&mut memory, 0x0010_0000, 0x0024_0000, 16, 0, 0);
+        assert_eq!(
+            &memory.0[0x0024_0000..0x0024_0010],
+            &[0x11; 16],
+            "texture_copy from skipped main buffer must be skipped"
+        );
+        // Tiled display_transfer reading from skipped 0x0010_0000 must also be skipped
+        gpu.display_transfer(
+            &mut memory,
+            0x0010_0000,
+            0x0024_0000,
+            4 | (1 << 16),
+            4 | (1 << 16),
+            0,
+        );
+        assert_eq!(
+            &memory.0[0x0024_0000..0x0024_0010],
+            &[0x11; 16],
+            "tiled display_transfer from skipped main buffer must be skipped"
+        );
     }
 }
