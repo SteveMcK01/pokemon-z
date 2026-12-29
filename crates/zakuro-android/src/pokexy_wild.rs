@@ -1481,7 +1481,14 @@ impl WildOverworldController {
         // 3. Evaluate physical-contact & predictive-approach wild battle initiation
         // Invisible random encounters are suppressed; 3D overworld wild Pokémon still engage on contact
         // even when `cfg.no_random_encounters` is enabled.
-        let default_cmd = WildEncounterCommand::Suppress;
+        let default_cmd = if self.wilds.is_empty()
+            && nearby_habitat_tiles == 0
+            && !self.cached_has_explicit
+        {
+            WildEncounterCommand::Vanilla
+        } else {
+            WildEncounterCommand::Suppress
+        };
 
         let (vel_x, vel_z, speed) = match self.prev_player_pos {
             Some(prev) => {
@@ -1759,7 +1766,7 @@ impl WildOverworldController {
             );
             let swimming_water = w.is_water && airborne_blend <= 0.05;
             let (shadow_radius, water_clip_y) = if swimming_water {
-                ((base_shadow * 1.15).clamp(4.5, 11.5), Some(w.water_surface_y))
+                ((base_shadow * 1.15).clamp(4.5, 26.0), Some(w.water_surface_y))
             } else {
                 (base_shadow * shadow_scale, None)
             };
@@ -2000,7 +2007,7 @@ fn wild_is_airborne(animator: Option<&PokemonAnimator>, is_flying: bool, species
 
 #[inline]
 fn wild_water_submersion_depth(vis_h: f32) -> f32 {
-    (vis_h * 0.40).clamp(3.0, 10.5)
+    (vis_h * 0.40).clamp(3.0, 20.0)
 }
 
 #[inline]
@@ -3633,5 +3640,133 @@ mod tests {
                 .expect("emitted Scene3DInstance for spawned Wailmer");
             assert_eq!(matching_inst.water_clip_y, Some(w.water_surface_y));
         }
+    }
+
+    #[test]
+    fn real_rom_route9_spawns_only_on_jagged_rocks_and_glittering_cave_stays_empty() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+
+        struct RouteTestProvider {
+            snap: crate::pokexy_map::ZoneMapSnapshot,
+            slots: Vec<DexZoneSlot>,
+        }
+        impl WildDataProvider for RouteTestProvider {
+            fn zone_encounters(&mut self, _: u16) -> Vec<DexZoneSlot> {
+                self.slots.clone()
+            }
+            fn tile_at(&mut self, tx: i32, ty: i32) -> u8 {
+                self.snap.tile_at(tx, ty)
+            }
+            fn tile_at_elevation(&mut self, tx: i32, ty: i32, ref_y: f32) -> u8 {
+                self.snap.tile_at_elevation(tx, ty, ref_y)
+            }
+            fn ground_y_at_world(&mut self, wx: f32, wz: f32) -> Option<f32> {
+                self.snap.ground_y_at_world(wx, wz)
+            }
+            fn ground_y_at_world_near(&mut self, wx: f32, wz: f32, ref_y: f32) -> Option<f32> {
+                self.snap.ground_y_at_world_near(wx, wz, ref_y)
+            }
+            fn has_map_data(&self) -> bool {
+                true
+            }
+            fn allows_cave_floor_spawns(&self) -> bool {
+                self.snap.allows_cave_floor_wilds()
+            }
+            fn species_is_flying(&self, _: u16) -> bool {
+                false
+            }
+            fn species_height_cm(&self, _: u16) -> u16 {
+                80
+            }
+            fn species_name(&self, sp: u16) -> String {
+                format!("#{sp:03}")
+            }
+            fn load_visual(&mut self, _: u16, _: u8, _: bool) -> Option<LoadedWildVisual> {
+                Some(LoadedWildVisual::Static(Arc::new(Scene3DModel {
+                    submeshes: Vec::new(),
+                    min_y: 0.0,
+                    height: 16.0,
+                    max_radius: 8.0,
+                })))
+            }
+        }
+
+        // 1. Route 9 (zone 267): player near jagged rocks & path/landing pad at (21, 60)
+        let r9_snap = crate::pokexy_map::extract_zone_map_from_garcs_centered(
+            267,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((21.0, 60.0)),
+        )
+        .expect("extract Route 9");
+        let mut r9_prov = RouteTestProvider {
+            snap: r9_snap,
+            slots: vec![
+                DexZoneSlot { method: "Rough Terrain".to_owned(), sp: 449, min: 15, max: 16 },
+                DexZoneSlot { method: "Rough Terrain".to_owned(), sp: 551, min: 15, max: 16 },
+                DexZoneSlot { method: "Rough Terrain".to_owned(), sp: 694, min: 15, max: 16 },
+            ],
+        };
+        let mut r9_ctrl = WildOverworldController::new();
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 4;
+        let r9_y = r9_prov.snap.ground_y_at(21, 60).unwrap_or(0.0);
+        let r9_pose = pose_at_tile(267, 21.0, 60.0, r9_y);
+        for _ in 0..160 {
+            r9_ctrl.step_with_provider(&mut r9_prov, Some(r9_pose), &cfg, false, None, "CRO+RAM");
+        }
+        assert!(
+            !r9_ctrl.wilds.is_empty(),
+            "Route 9 jagged rocks should spawn Rough Terrain overworld wilds"
+        );
+        for w in &r9_ctrl.wilds {
+            assert_eq!(w.habitat_tile, 15, "Route 9 wilds must only spawn on jagged rock tile 15");
+            assert!([449, 551, 694].contains(&w.species));
+        }
+
+        // 2. Glittering Cave (zone 303): shadow/Rock-Smash-only cave stays empty & Vanilla
+        let gc_snap = crate::pokexy_map::extract_zone_map_from_garcs_centered(
+            303,
+            enc,
+            mm,
+            gr,
+            &[],
+            Some((15.0, 15.0)),
+        )
+        .expect("extract Glittering Cave");
+        let mut gc_prov = RouteTestProvider {
+            snap: gc_snap,
+            slots: vec![
+                DexZoneSlot { method: "Grass".to_owned(), sp: 95, min: 15, max: 17 },
+                DexZoneSlot { method: "Grass".to_owned(), sp: 111, min: 15, max: 17 },
+            ],
+        };
+        let mut gc_ctrl = WildOverworldController::new();
+        let gc_y = gc_prov.snap.ground_y_at(15, 15).unwrap_or(0.0);
+        let gc_pose = pose_at_tile(303, 15.0, 15.0, gc_y);
+        let mut last_cmd = WildEncounterCommand::Suppress;
+        for _ in 0..120 {
+            let (_, cmd, _, _) =
+                gc_ctrl.step_with_provider(&mut gc_prov, Some(gc_pose), &cfg, false, None, "CRO+RAM");
+            last_cmd = cmd;
+        }
+        assert!(
+            gc_ctrl.wilds.is_empty(),
+            "Glittering Cave must not spawn walking overworld wilds"
+        );
+        assert_eq!(
+            last_cmd,
+            WildEncounterCommand::Vanilla,
+            "Glittering Cave must return Vanilla so ceiling shadows and Rock Smash still trigger"
+        );
     }
 }

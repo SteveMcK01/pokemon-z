@@ -465,27 +465,12 @@ impl ZoneMapSnapshot {
         }
     }
 
-    /// Returns `true` only for indoor/dungeon snapshots (`is_indoor || map_matrix > 7`) that contain
-    /// zero explicit wild-habitat tiles (`3..=7 | 14`) anywhere in their loaded grid, so outdoor
-    /// overworld routes (like Route 22 dirt paths) never fall back to spawning on generic `tile == 1`.
+    /// Returns `false` because every Kalos walking-encounter cave and indoor dungeon
+    /// (Connecting Cave, Reflection Cave, Frost Cavern, Victory Road, Terminus Cave,
+    /// Lost Hotel) uses explicit `0x24`/`0x25` encounter floor tiles, whereas Glittering
+    /// Cave (`z=303`) and Route 13 (`z=272`) only trigger shadow / dust / Rock Smash.
     pub fn allows_cave_floor_wilds(&self) -> bool {
-        if !self.is_indoor && self.map_matrix <= 7 {
-            return false;
-        }
-        let nibble = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
-        for pair in self.tiles_hex.as_bytes().chunks_exact(2) {
-            if let (Some(h), Some(l)) = (nibble(pair[0]), nibble(pair[1])) {
-                if matches!((h << 4) | l, 3..=7 | 14) {
-                    return false;
-                }
-            }
-        }
-        true
+        false
     }
 }
 
@@ -648,9 +633,9 @@ pub fn classify_xy_tile(b0: u8, _b1: u8, b2: u8, b3: u8) -> u8 {
         0x74 => 11,                                   // Ledge North
         0x73 => 12,                                   // Ledge West
         0x72 => 13,                                   // Ledge East
-        0x24 => 14,                                   // Cave floor
-        0x02 | 0x07 => 15,                            // Sand / deep sand
-        0x04 | 0x2D | 0x33 | 0x34 | 0x91 => 16,       // Ice / snow
+        0x24 | 0x25 => 14,                             // Cave floor / Lost Hotel encounter floor
+        0x02 | 0x07 | 0x28 | 0x29 | 0x32 | 0x34 => 15, // Sand / swamp / Route 9 jagged rocks / deep snow
+        0x04 | 0x2D | 0x33 | 0x91 => 16,              // Non-encounter ice / shallow snow
         0x69 | 0x6A | 0x6C | 0x8A | 0x8B | 0x8C | 0x93 => 17, // Stairs / grind rail
         0xD4 | 0xD5 | 0xDB | 0xDD => 18,              // PC / Mart / Interactive terminal
         0xE7..=0xEF => 21,                            // Street prop / wooden park bench
@@ -4951,9 +4936,9 @@ mod tests {
         };
 
         assert!(!mk(false, 1, &[1, 1, 1, 1]).allows_cave_floor_wilds());
-        assert!(mk(false, 70, &[1, 1, 0, 1]).allows_cave_floor_wilds());
+        assert!(!mk(false, 70, &[1, 1, 0, 1]).allows_cave_floor_wilds());
         assert!(!mk(true, 76, &[1, 14, 1, 1]).allows_cave_floor_wilds());
-        assert!(mk(true, 76, &[1, 1, 1, 1]).allows_cave_floor_wilds());
+        assert!(!mk(true, 76, &[1, 1, 1, 1]).allows_cave_floor_wilds());
 
         let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
         if std::path::Path::new(rom_path).exists() {
@@ -4965,10 +4950,50 @@ mod tests {
             let r22 = extract_zone_map_from_garcs_centered(285, enc, mm, gr, &[], Some((500.0, 580.0)))
                 .expect("extract Route 22");
             assert!(!r22.allows_cave_floor_wilds(), "Route 22 must never allow cave-floor fallback");
-            // Glittering Cave (zone 303, matrix 70) -> cave without 0x24 floor tags
-            let cave = extract_zone_map_from_garcs_centered(303, enc, mm, gr, &[], None)
-                .expect("extract Glittering Cave");
-            assert!(cave.allows_cave_floor_wilds(), "Glittering Cave must allow cave-floor fallback");
+
+            // Glittering Cave (zone 303 & 304) only has shadow / Rock Smash encounters, zero walking tiles
+            for z in [303u16, 304u16] {
+                let cave = extract_zone_map_from_garcs_centered(z, enc, mm, gr, &[], None)
+                    .expect("extract Glittering Cave");
+                assert!(!cave.allows_cave_floor_wilds(), "Glittering Cave z={z} must not allow cave-floor fallback");
+                for ty in 0..cave.height as i32 {
+                    for tx in 0..cave.width as i32 {
+                        let t = cave.tile_at(cave.origin_x as i32 + tx, cave.origin_y as i32 + ty);
+                        assert!(
+                            !matches!(t, 14 | 15),
+                            "Glittering Cave z={z} must have no walking encounter tiles, found {t} at ({tx},{ty})"
+                        );
+                    }
+                }
+            }
+
+            // Route 9 (zone 267): upper path (14, 56) & flat Rhyhorn pad (14, 62) stay tile 1;
+            // (14, 59) is the stone stairs row (tile 17), while jagged Rhyhorn rocks
+            // (32, 58) & (24, 60) are Rough Terrain tile 15.
+            let r9 = extract_zone_map_from_garcs_centered(267, enc, mm, gr, &[], Some((21.0, 60.0)))
+                .expect("extract Route 9");
+            assert!(!r9.allows_cave_floor_wilds());
+            assert_eq!(r9.tile_at(14, 56), 1);
+            assert_eq!(r9.tile_at(14, 59), 17);
+            assert!(matches!(r9.tile_at(14, 62), 1 | 27 | 31 | 32));
+            assert_eq!(r9.tile_at(32, 58), 15);
+            assert_eq!(r9.tile_at(24, 60), 15);
+
+            // Route 13 (zone 272) only uses dust cloud & Rock Smash encounters
+            let r13 = extract_zone_map_from_garcs_centered(272, enc, mm, gr, &[], None)
+                .expect("extract Route 13");
+            assert!(!r13.allows_cave_floor_wilds());
+
+            // Walking-encounter caves & Lost Hotel all expose explicit tile 14 floors
+            for z in [305u16, 314, 322, 334, 343, 349] {
+                let snap = extract_zone_map_from_garcs_centered(z, enc, mm, gr, &[], None)
+                    .unwrap_or_else(|| panic!("extract zone {z}"));
+                let has_14 = (0..snap.height as i32).any(|dy| {
+                    (0..snap.width as i32)
+                        .any(|dx| snap.tile_at(snap.origin_x as i32 + dx, snap.origin_y as i32 + dy) == 14)
+                });
+                assert!(has_14, "zone {z} should expose explicit tile == 14 encounter tiles");
+            }
         }
     }
 

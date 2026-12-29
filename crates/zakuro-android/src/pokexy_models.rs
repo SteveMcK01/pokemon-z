@@ -747,31 +747,49 @@ impl PokemonModelLibrary {
     }
 }
 
-/// Computes balanced overworld `(scale, shadow_radius)` from a model's 3D envelope (`height`, XZ span)
-/// and official Pokédex height (`dex_height_cm`, `0` if unavailable), preventing flat/long Pokémon
-/// (Dunsparce, Stunfisk, Wingull, serpentine forms) from blowing up horizontally.
-pub fn overworld_pokemon_scale(model: &Scene3DModel, dex_height_cm: u16) -> (f32, f32) {
+/// Computes realistic overworld `(scale, shadow_radius)` from a Gen 6 BCH model's true-cm envelope
+/// (`height`, XZ span). Tiny Pokémon stay visible in tall grass while human-sized and giant species
+/// scale proportionally so Onix/Steelix/Snorlax/Wailord tower cleanly instead of crushing to player size.
+pub fn overworld_pokemon_scale(model: &Scene3DModel, _dex_height_cm: u16) -> (f32, f32) {
     let h = model.height.max(1.0);
     let diam = (model.max_radius * 2.0).max(1.0);
-    let size_cm = if dex_height_cm > 0 {
-        dex_height_cm as f32
+    let char_cm = h.max(diam * 0.65);
+    let target_char = if char_cm <= 110.0 {
+        let t = (char_cm.max(10.0) - 10.0) / 100.0;
+        10.5 + 10.5 * t.powf(0.85)
+    } else if char_cm <= 260.0 {
+        21.0 + (char_cm - 110.0) * 0.135
     } else {
-        h.max(diam * 0.85)
+        41.25 + 24.0 * ((char_cm - 260.0) / 340.0).tanh()
     };
-    let norm = ((size_cm.clamp(10.0, 500.0) - 10.0) / 490.0).sqrt();
-    // Scale primarily by standing height (~13.0..26.0u; tall grass is ~10.5u, player ~32u)
-    // so small and quadruped tall-grass Pokémon stand clearly visible above the grass, while
-    // capping horizontal XZ span so flat/long models (Dunsparce, Stunfisk, Wailord) stay natural.
-    let target_h = (13.0 + norm * 13.0).clamp(13.0, 26.0);
-    let mut max_diam = (16.0 + norm * 14.0).clamp(16.0, 30.0);
-    if diam > h * 2.4 && size_cm <= 200.0 {
-        max_diam = max_diam.min(20.5);
+
+    let mut scale = target_char / char_cm.max(1.0);
+
+    let raw_max = h.max(diam);
+    if diam > h * 2.4 {
+        let max_flat_d = if raw_max <= 165.0 {
+            20.5
+        } else if raw_max <= 260.0 {
+            let t = (raw_max - 165.0) / 95.0;
+            20.5 + t * (56.0 - 20.5)
+        } else {
+            96.0
+        };
+        scale = scale.min(max_flat_d / diam);
     }
-    let scale = (target_h / h)
-        .min(max_diam / diam)
-        .min(27.0 / h)
-        .max(11.5 / h.max(diam));
-    let shadow_radius = (model.max_radius * scale * 1.05).clamp(6.8, 16.5);
+
+    let max_d = if char_cm >= 320.0 {
+        96.0
+    } else if char_cm >= 180.0 {
+        76.0
+    } else {
+        48.0
+    };
+    scale = scale
+        .min(64.0 / h)
+        .min(max_d / diam)
+        .max(11.5 / raw_max);
+    let shadow_radius = (model.max_radius * scale * 1.05).clamp(6.8, 32.0);
     (scale, shadow_radius)
 }
 
@@ -1112,10 +1130,10 @@ mod tests {
         assert!((14.5..=18.5).contains(&(55.0 * s_fen)), "fennekin h={}", 55.0 * s_fen);
 
         // Froakie (30 cm) & Litleo (60 cm): clearly visible above ~10.5u tall grass
-        let (s_fro, _) = overworld_pokemon_scale(&make(42.0, 26.0), 30);
-        assert!(42.0 * s_fro >= 13.5, "froakie h={}", 42.0 * s_fro);
-        let (s_lit, _) = overworld_pokemon_scale(&make(50.0, 36.0), 60);
-        assert!(50.0 * s_lit >= 13.5, "litleo h={}", 50.0 * s_lit);
+        let (s_fro, _) = overworld_pokemon_scale(&make(42.2, 23.95), 30);
+        assert!(42.2 * s_fro >= 13.5, "froakie h={}", 42.2 * s_fro);
+        let (s_lit, _) = overworld_pokemon_scale(&make(69.1, 38.6), 60);
+        assert!(69.1 * s_lit >= 13.5, "litleo h={}", 69.1 * s_lit);
 
         // Joltik (10 cm, 10.0 tall x 14.8 span): visible small tier (~12..16.5u wide, >= 10u tall)
         let (s_jol, _) = overworld_pokemon_scale(&make(10.0, 7.4), 10);
@@ -1126,9 +1144,27 @@ mod tests {
             10.0 * s_jol
         );
 
-        // Wailord (1450 cm, 583 tall x 1488.7 long): capped at <= 30.0w x 27.0h world units
+        // Wide-wingspan & heavy species stay substantial instead of crushing below grass height
+        let (s_gol, _) = overworld_pokemon_scale(&make(130.4, 238.9), 160);
+        assert!(130.4 * s_gol >= 16.0, "golbat h={}", 130.4 * s_gol);
+        let (s_sal, _) = overworld_pokemon_scale(&make(165.2, 244.3), 150);
+        assert!(165.2 * s_sal >= 20.0, "salamence h={}", 165.2 * s_sal);
+        let (s_sno, _) = overworld_pokemon_scale(&make(203.3, 115.75), 210);
+        assert!(203.3 * s_sno >= 30.0, "snorlax h={}", 203.3 * s_sno);
+
+        // Onix (880 cm) towers well above player (~32u) up to 64u cap
+        let (s_onix, _) = overworld_pokemon_scale(&make(445.1, 219.25), 880);
+        let onix_h = 445.1 * s_onix;
+        assert!((48.0..=64.1).contains(&onix_h), "onix h={onix_h}");
+
+        // Wailord (1450 cm, 583 tall x 1488.7 long): substantial giant capped at <= 96u span
         let (s_wai, _) = overworld_pokemon_scale(&make(583.0, 744.35), 1450);
-        assert!((1488.7 * s_wai) <= 30.1 && (583.0 * s_wai) <= 27.1, "wailord scale={s_wai}");
+        assert!(
+            583.0 * s_wai >= 34.0 && (1488.7 * s_wai) <= 96.1,
+            "wailord h={} d={}",
+            583.0 * s_wai,
+            1488.7 * s_wai
+        );
     }
 
     #[test]
@@ -1235,6 +1271,82 @@ mod tests {
             );
         }
         assert_eq!(flying_count, 90);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn real_rom_all_721_overworld_model_sizes_stay_within_realistic_bounds() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let tmp_dir = std::path::PathBuf::from("/tmp/pokexy_size_audit");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        crate::pokexy_dex::build_and_cache_dex(
+            &title,
+            &tmp_dir,
+            &crate::pokexy_config::PokeZConfig::default(),
+            2,
+        );
+        let mut lib = PokemonModelLibrary::open(&title).expect("open a/0/0/7");
+
+        let mut loaded = 0usize;
+        let mut zero_dex = 0usize;
+        let mut dims: HashMap<u16, (f32, f32)> = HashMap::new();
+
+        for sp in 1u16..=721 {
+            let m = lib
+                .load_animated(sp, 0, false)
+                .map(|a| a.rest_snapshot())
+                .or_else(|| lib.load(sp, 0, false))
+                .unwrap_or_else(|| panic!("missing model for #{sp:03}"));
+            loaded += 1;
+            let dex_cm = crate::pokexy_dex::species_height_cm(sp);
+            if dex_cm == 0 {
+                zero_dex += 1;
+            }
+            let (scale, shadow) = overworld_pokemon_scale(&m, dex_cm);
+            assert!(scale.is_finite() && scale > 0.0, "invalid scale for #{sp:03}: {scale}");
+            assert!(shadow.is_finite() && shadow >= 6.8, "invalid shadow for #{sp:03}: {shadow}");
+            let vis_h = m.height * scale;
+            let vis_d = m.max_radius * 2.0 * scale;
+            assert!(
+                vis_h <= 64.1 && vis_d <= 96.1 && vis_h.max(vis_d) >= 11.4,
+                "out-of-bounds rendered size for #{sp:03}: vis_h={vis_h:.2} vis_d={vis_d:.2}"
+            );
+            dims.insert(sp, (vis_h, vis_d));
+        }
+        assert_eq!(loaded, 721);
+        assert_eq!(zero_dex, 0);
+
+        // Giants & tall Pokémon must tower above the ~32u player
+        assert!(dims[&95].0 >= 48.0, "Onix #095 vis_h={}", dims[&95].0);
+        assert!(dims[&208].0 >= 50.0, "Steelix #208 vis_h={}", dims[&208].0);
+        assert!(dims[&130].0 >= 32.0, "Gyarados #130 vis_h={}", dims[&130].0);
+        assert!(
+            dims[&321].0 >= 34.0 && dims[&321].1 >= 85.0,
+            "Wailord #321 vis_h={} vis_d={}",
+            dims[&321].0,
+            dims[&321].1
+        );
+        assert!(dims[&143].0 >= 30.0, "Snorlax #143 vis_h={}", dims[&143].0);
+        assert!(dims[&248].0 >= 30.0, "Tyranitar #248 vis_h={}", dims[&248].0);
+        assert!(dims[&6].0 >= 34.0, "Charizard #006 vis_h={}", dims[&6].0);
+
+        // Previously over-compressed wide/winged species
+        assert!(dims[&42].0 >= 16.0, "Golbat #042 vis_h={}", dims[&42].0);
+        assert!(dims[&373].0 >= 20.0, "Salamence #373 vis_h={}", dims[&373].0);
+        assert!(dims[&713].0 >= 22.0, "Avalugg #713 vis_h={}", dims[&713].0);
+        assert!(dims[&357].0 >= 18.0, "Tropius #357 vis_h={}", dims[&357].0);
+        assert!(dims[&382].0 >= 16.0, "Kyogre #382 vis_h={}", dims[&382].0);
+
+        // Bounded flat/slender species
+        assert!(dims[&206].1 <= 21.0, "Dunsparce #206 vis_d={}", dims[&206].1);
+        assert!(dims[&618].1 <= 21.0, "Stunfisk #618 vis_d={}", dims[&618].1);
+        assert!(dims[&23].1 <= 22.0, "Ekans #023 vis_d={}", dims[&23].1);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
