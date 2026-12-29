@@ -6,7 +6,7 @@ use crate::pokexy_dex::{cached_item_names, cached_loc_names, cached_zone_names, 
 use crate::pokexy_text::{parse_text_file, TEXT_ITEMS};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use zakuro_gpu::scene3d::Scene3DTexture;
@@ -276,6 +276,8 @@ pub struct ZoneMapSnapshot {
     pub tile_y: Vec<f32>,
     #[serde(skip)]
     pub upper_layers: HashMap<usize, Vec<(u8, f32)>>,
+    #[serde(skip)]
+    pub climb_tiles: HashSet<usize>,
 }
 
 impl ZoneMapSnapshot {
@@ -417,6 +419,35 @@ impl ZoneMapSnapshot {
             }
         }
         best_y
+    }
+
+    /// Returns `true` if `(tx, ty)` is a climbing wall face or directional climb pad.
+    pub fn is_climb_tile(&self, tx: i32, ty: i32) -> bool {
+        if self.climb_tiles.is_empty() {
+            return false;
+        }
+        let rx = tx - self.origin_x as i32;
+        let ry = ty - self.origin_y as i32;
+        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height as i32 {
+            return false;
+        }
+        let idx = (ry as usize) * (self.width as usize) + (rx as usize);
+        self.climb_tiles.contains(&idx)
+    }
+
+    /// Returns `true` if `(tx, ty)` or any 8-connected neighbor is a climb wall/pad tile.
+    pub fn is_near_climb_tile(&self, tx: i32, ty: i32) -> bool {
+        if self.climb_tiles.is_empty() {
+            return false;
+        }
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if self.is_climb_tile(tx + dx, ty + dy) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Bilinearly interpolates 3D ground elevation near `ref_y` at world `(wx, wz)` across layers.
@@ -614,6 +645,11 @@ pub fn unpack_mini(data: &[u8], expected_magic: [u8; 2]) -> Option<Vec<&[u8]>> {
         out.push(&data[start..end]);
     }
     Some(out)
+}
+
+/// Returns `true` for Gen 6 climbing wall faces (`b0=0x01, b3=0x59`) and climb pads (`b0=0x20, b3=0x51..=0x54`).
+pub fn is_xy_climb_tile(b0: u8, b3: u8) -> bool {
+    (b0 == 0x01 && b3 == 0x59) || (b0 == 0x20 && matches!(b3, 0x51..=0x54))
 }
 
 /// Maps 4-byte Gen 6 GR tile permission tuple `[b0, b1, b2, b3]` into compact terrain class IDs (`0..=24`).
@@ -2552,6 +2588,7 @@ pub fn extract_zone_map_from_garcs_full(
     let mut grid = vec![0u8; gw * gh];
     let mut height_grid = vec![f32::NAN; gw * gh];
     let mut raw_upper_layers: HashMap<usize, Vec<(u8, f32)>> = HashMap::new();
+    let mut raw_climb_tiles: HashSet<usize> = HashSet::new();
 
     let mut bm_placements: Vec<BmPlacement> = Vec::new();
     let mut bch_chunks: Vec<(usize, usize, u16)> = Vec::new();
@@ -2602,6 +2639,9 @@ pub fn extract_zone_map_from_garcs_full(
                     }
                     if tid != 0 {
                         chunk_non_void += 1;
+                    }
+                    if is_xy_climb_tile(t[0], t[3]) {
+                        raw_climb_tiles.insert(gy * gw + gx);
                     }
                     grid[gy * gw + gx] = tid;
                 }
@@ -2658,11 +2698,16 @@ pub fn extract_zone_map_from_garcs_full(
                 for (ltiles, lcoll) in extra_tiles.into_iter().zip(extra_colls.into_iter()) {
                     let ltw = u16::from_le_bytes([ltiles[0], ltiles[1]]) as usize;
                     let lth = u16::from_le_bytes([ltiles[2], ltiles[3]]) as usize;
+                    let cx_off = (cx - cx0) * 40;
+                    let cy_off = (cy - cy0) * 40;
                     let mut lgrid = vec![0u8; 1600];
                     for ly in 0..lth {
                         for lx in 0..ltw {
                             let off = 4 + (ly * ltw + lx) * 4;
                             let b = &ltiles[off..off + 4];
+                            if is_xy_climb_tile(b[0], b[3]) {
+                                raw_climb_tiles.insert((cy_off + ly) * gw + (cx_off + lx));
+                            }
                             let mut tid = classify_xy_tile(b[0], b[1], b[2], b[3]);
                             if cur_is_indoor {
                                 tid = match b[3] {
@@ -2691,8 +2736,6 @@ pub fn extract_zone_map_from_garcs_full(
                     } else {
                         f32::NAN
                     };
-                    let cx_off = (cx - cx0) * 40;
-                    let cy_off = (cy - cy0) * 40;
                     for ly in 0..lth {
                         for lx in 0..ltw {
                             let idx_local = ly * 40 + lx;
@@ -3796,6 +3839,7 @@ pub fn extract_zone_map_from_garcs_full(
     let mut tiles_hex = String::with_capacity(crop_w * crop_h * 2);
     let mut tile_y = Vec::with_capacity(crop_w * crop_h);
     let mut upper_layers: HashMap<usize, Vec<(u8, f32)>> = HashMap::new();
+    let mut climb_tiles: HashSet<usize> = HashSet::new();
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for y in min_y..=max_y {
         for x in min_x..=max_x {
@@ -3805,6 +3849,9 @@ pub fn extract_zone_map_from_garcs_full(
             tiles_hex.push(HEX[(v & 0x0F) as usize] as char);
             if let Some(entries) = raw_upper_layers.remove(&src_idx) {
                 upper_layers.insert(tile_y.len(), entries);
+            }
+            if raw_climb_tiles.contains(&src_idx) {
+                climb_tiles.insert(tile_y.len());
             }
             tile_y.push(height_grid[src_idx]);
         }
@@ -3827,6 +3874,7 @@ pub fn extract_zone_map_from_garcs_full(
         npcs,
         tile_y,
         upper_layers,
+        climb_tiles,
     })
 }
 
@@ -4933,6 +4981,7 @@ mod tests {
             npcs: Vec::new(),
             tile_y: Vec::new(),
             upper_layers: HashMap::new(),
+            climb_tiles: HashSet::new(),
         };
 
         assert!(!mk(false, 1, &[1, 1, 1, 1]).allows_cave_floor_wilds());
@@ -5096,5 +5145,31 @@ mod tests {
         check_tile(535, -237.5, 8, -237.55, 3.0);
         check_tile(536, 15.0, 1, 15.0, 2.0);
         check_tile(536, -239.5, 15, -239.50, 3.0);
+    }
+
+    #[test]
+    fn real_rom_cyllage_gym_marks_climbing_wall_and_pads() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let cg = extract_zone_map_from_garcs_centered(160, enc, mm, gr, &[], None)
+            .expect("extract Cyllage City Gym (zone 160)");
+
+        assert!(!cg.climb_tiles.is_empty(), "Cyllage Gym should mark climb tiles");
+        // Climbing wall faces (0x59) and blue climb pads (0x51..=0x54)
+        for &(tx, ty) in &[(30, 32), (31, 31), (25, 31), (27, 29), (28, 28)] {
+            assert!(
+                cg.is_climb_tile(tx, ty),
+                "expected ({tx}, {ty}) to be marked as climb tile in Cyllage Gym"
+            );
+        }
+        // Normal stone stairs (0x8A -> 17) and flat gym floor (20/00) must NOT be marked as climb tiles
+        assert!(!cg.is_climb_tile(32, 30), "stone stairs (32, 30) must not be climb tile");
+        assert!(!cg.is_climb_tile(28, 32), "normal gym floor (28, 32) must not be climb tile");
     }
 }

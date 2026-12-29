@@ -63,6 +63,7 @@ pub struct FollowerController {
     recalled: bool,
     recall_blend: f32,
     clear_frames: u8,
+    climb_hold_frames: u8,
     recall_reason: &'static str,
 }
 
@@ -72,12 +73,15 @@ pub(crate) struct RecallEvalContext {
     pub npc_clipped: bool,
     pub player_overlap: bool,
     pub cutscene_cam_away: bool,
+    pub player_climbing: bool,
 }
 
 impl RecallEvalContext {
     pub(crate) fn recall_reason(self) -> Option<&'static str> {
         if self.cutscene_cam_away {
             Some("cutscene")
+        } else if self.player_climbing {
+            Some("climbing")
         } else if self.npc_clipped {
             Some("npc-clip")
         } else if self.env_clipped {
@@ -91,6 +95,7 @@ impl RecallEvalContext {
 }
 
 const RECALL_CLEAR_HYSTERESIS_FRAMES: u8 = 12;
+const CLIMB_HOLD_FRAMES: u8 = 24;
 const NPC_RECALL_RADIUS: f32 = 14.5;
 const NPC_REAPPEAR_RADIUS: f32 = 17.5;
 const PLAYER_CLIP_RADIUS: f32 = 11.5;
@@ -131,6 +136,7 @@ impl FollowerController {
             recalled: false,
             recall_blend: 1.0,
             clear_frames: 0,
+            climb_hold_frames: 0,
             recall_reason: "",
         }
     }
@@ -175,6 +181,7 @@ impl FollowerController {
         self.recalled = false;
         self.recall_blend = 1.0;
         self.clear_frames = 0;
+        self.climb_hold_frames = 0;
         self.recall_reason = "";
         set_status("Waiting for overworld".to_owned());
     }
@@ -298,6 +305,8 @@ impl FollowerController {
             p
         };
 
+        let prev_p_pos = self.last_player_pos;
+        let prev_zone = self.last_zone_id;
         let interact_allowed = a_just_pressed && !self.recalled && !in_cutscene_or_event;
         if self.step_pose(&effective_pose, interact_allowed) {
             if let Some(anim) = self.active_animator.as_mut() {
@@ -343,12 +352,15 @@ impl FollowerController {
         let player_overlap = dist_xz(self.current_pos, p_pos) < PLAYER_CLIP_RADIUS;
         let cutscene_cam_away = in_cutscene_or_event
             && (!gpu_stats.locked || gpu_stats.mode != 1 || !gpu_stats.player_in_view);
+        let map_climbing = check_player_climbing(zone, p_pos);
+        let player_climbing = self.update_climb_state(prev_p_pos, prev_zone, &effective_pose, map_climbing);
         let re_anchored = self.step_recall_state(
             RecallEvalContext {
                 env_clipped,
                 npc_clipped,
                 player_overlap,
                 cutscene_cam_away,
+                player_climbing,
             },
             &effective_pose,
             is_airborne,
@@ -479,13 +491,16 @@ impl FollowerController {
         } else if self.recalled {
             self.clear_frames = self.clear_frames.saturating_add(1);
             if self.clear_frames >= RECALL_CLEAR_HYSTERESIS_FRAMES {
+                let prev_reason = self.recall_reason;
                 self.recalled = false;
                 self.clear_frames = 0;
                 self.recall_reason = "";
                 let p_pos = [pose.world_x, pose.world_y, pose.world_z];
                 let player_yaw = (pose.rot as f32) * std::f32::consts::TAU / 65536.0;
                 let zone = pose.zone_id as i32;
-                let need_reanchor = dist_xz(self.current_pos, p_pos) < MIN_SEPARATION * 0.95
+                let need_reanchor = prev_reason == "climbing"
+                    || (self.current_pos[1] - p_pos[1]).abs() > 8.0
+                    || dist_xz(self.current_pos, p_pos) < MIN_SEPARATION * 0.95
                     || check_environment_clipping(zone, p_pos, self.current_pos, is_airborne);
                 if need_reanchor {
                     let spawn = pick_warp_spawn_pos(p_pos, player_yaw, zone);
@@ -713,6 +728,70 @@ impl FollowerController {
         }
         triggered_interact
     }
+
+    /// Detects rock-wall / vertical climbing from map climb tiles and steep vertical player motion.
+    pub(crate) fn update_climb_state(
+        &mut self,
+        prev_p_pos: Option<[f32; 3]>,
+        prev_zone: i32,
+        pose: &SituationPose,
+        map_climbing: bool,
+    ) -> bool {
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        let zone = pose.zone_id as i32;
+        let jump_dist = prev_p_pos.map(|prev| dist_xz(prev, p_pos)).unwrap_or(999.0);
+        if prev_zone != zone || jump_dist > 90.0 {
+            self.climb_hold_frames = 0;
+        } else if let Some(prev) = prev_p_pos {
+            let d_xz = dist_xz(prev, p_pos);
+            let abs_dy = (p_pos[1] - prev[1]).abs();
+            if abs_dy >= 0.45 && abs_dy > d_xz * 1.15 {
+                self.climb_hold_frames = CLIMB_HOLD_FRAMES;
+            } else if map_climbing {
+                self.climb_hold_frames = self.climb_hold_frames.max(6);
+            } else if self.climb_hold_frames > 0 {
+                if abs_dy >= 0.25 && abs_dy > d_xz * 0.9 {
+                    self.climb_hold_frames = CLIMB_HOLD_FRAMES;
+                } else if abs_dy < 0.15 && d_xz >= 0.45 {
+                    self.climb_hold_frames = self.climb_hold_frames.saturating_sub(3);
+                } else {
+                    self.climb_hold_frames = self.climb_hold_frames.saturating_sub(1);
+                }
+            }
+        }
+        map_climbing || self.climb_hold_frames > 0
+    }
+}
+
+fn check_map_player_climbing(
+    m: &crate::pokexy_map::ZoneMapSnapshot,
+    p_pos: [f32; 3],
+) -> bool {
+    let plx = ((p_pos[0] - 9.0) / 18.0).round() as i32;
+    let ply = ((p_pos[2] - 9.0) / 18.0).round() as i32;
+    if m.is_climb_tile(plx, ply) {
+        return true;
+    }
+    if m.is_near_climb_tile(plx, ply) {
+        match m.ground_y_at_elevation(plx, ply, p_pos[1]) {
+            Some(gy) if (p_pos[1] - gy).abs() > 10.0 => return true,
+            None if is_solid_follower_tile(m.tile_at_elevation(plx, ply, p_pos[1]), false) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn check_player_climbing(zone: i32, p_pos: [f32; 3]) -> bool {
+    crate::pokexy_map::with_live_zone_map(|m| {
+        if m.zone_id as i32 != zone {
+            return false;
+        }
+        check_map_player_climbing(m, p_pos)
+    })
+    .unwrap_or(false)
 }
 
 fn is_solid_follower_tile(tid: u8, allow_water: bool) -> bool {
@@ -811,7 +890,11 @@ fn pick_warp_spawn_pos(p_pos: [f32; 3], player_yaw: f32, zone: i32) -> [f32; 3] 
             let tx = ((c[0] - 9.0) / 18.0).round() as i32;
             let ty = ((c[2] - 9.0) / 18.0).round() as i32;
             let tid = m.tile_at_elevation(tx, ty, p_pos[1]);
-            walkable_flags[i] = Some(!is_solid_follower_tile(tid, false));
+            let level_ok = m
+                .ground_y_at_elevation(tx, ty, p_pos[1])
+                .is_none_or(|gy| (gy - p_pos[1]).abs() <= 12.0);
+            walkable_flags[i] =
+                Some(!is_solid_follower_tile(tid, false) && !m.is_climb_tile(tx, ty) && level_ok);
         }
         true
     })
@@ -1193,6 +1276,7 @@ mod tests {
             npcs: Vec::new(),
             tile_y: Vec::new(),
             upper_layers: std::collections::HashMap::new(),
+            climb_tiles: std::collections::HashSet::new(),
         };
 
         let tw = |tx: f32| tx * 18.0 + 9.0;
@@ -1250,6 +1334,7 @@ mod tests {
             npcs: Vec::new(),
             tile_y: vec![0.0; 25],
             upper_layers: std::collections::HashMap::new(),
+            climb_tiles: std::collections::HashSet::new(),
         };
         assert!(!check_map_environment_clipping(
             &bridge_map,
@@ -1291,6 +1376,7 @@ mod tests {
             npcs: Vec::new(),
             tile_y: vec![0.0; 25],
             upper_layers: std::collections::HashMap::new(),
+            climb_tiles: std::collections::HashSet::new(),
         };
         assert!(!check_map_environment_clipping(
             &garden_map,
@@ -1359,6 +1445,7 @@ mod tests {
             npcs: Vec::new(),
             tile_y: vec![-237.5; 25],
             upper_layers: cliff_upper,
+            climb_tiles: std::collections::HashSet::new(),
         };
         assert!(!check_map_environment_clipping(
             &cliff_overhang_map,
@@ -1457,5 +1544,138 @@ mod tests {
         pose.rot = 32768; // facing follower
         let interact_allowed = false;
         assert!(!fc.step_pose(&pose, interact_allowed));
+    }
+
+    #[test]
+    fn follower_recalls_on_climbing_wall_and_reanchors_at_top_without_stair_false_positives() {
+        // 5x5 synthetic Cyllage-style climb wall:
+        // y=0..=1 upper ledge (y = 54.0, walkable except wall at (2, 1))
+        // y=1 x=2 climb wall face (tile 2 + climb_tiles), y=2 x=2 climb pad at bottom (y = 0.0)
+        let mut tiles = [48u8; 25];
+        tiles[1 * 5 + 2] = 2; // climbing wall face at (2, 1)
+        let mut tile_y = vec![0.0f32; 25];
+        for y in 0..=1 {
+            for x in 0..5 {
+                tile_y[y * 5 + x] = 54.0;
+            }
+        }
+        let mut climb_tiles = std::collections::HashSet::new();
+        climb_tiles.insert(2 * 5 + 2); // (2, 2) climb pad
+        climb_tiles.insert(1 * 5 + 2); // (2, 1) climb wall
+        let gym_map = crate::pokexy_map::ZoneMapSnapshot {
+            zone_id: 160,
+            name: "Cyllage City · Gym".to_owned(),
+            is_indoor: true,
+            map_matrix: 58,
+            origin_x: 0,
+            origin_y: 0,
+            width: 5,
+            height: 5,
+            tiles_hex: tiles.iter().map(|t| format!("{t:02X}")).collect(),
+            render_seq: 1,
+            warps: Vec::new(),
+            trainers: Vec::new(),
+            items: Vec::new(),
+            npcs: Vec::new(),
+            tile_y,
+            upper_layers: std::collections::HashMap::new(),
+            climb_tiles,
+        };
+        let tw = |tx: f32| tx * 18.0 + 9.0;
+
+        // 1. Flat walkable floor beside the wall -> NOT climbing
+        assert!(!check_map_player_climbing(&gym_map, [tw(1.0), 0.0, tw(2.0)]));
+        // 2. Standing/stepping onto climb pad (2, 2) -> climbing
+        assert!(check_map_player_climbing(&gym_map, [tw(2.0), 0.0, tw(2.0)]));
+        // 3. Paused stationary or moving sideways on climb wall (2, 1) -> climbing
+        assert!(check_map_player_climbing(&gym_map, [tw(2.0), 27.0, tw(1.0)]));
+        // 4. Seam tile adjacent to wall while elevated mid-wall -> climbing
+        assert!(check_map_player_climbing(&gym_map, [tw(1.0), 27.0, tw(1.0)]));
+
+        // 5. Kinematics: ordinary 45° stairs (dy=0.7, d_xz=1.0) must NOT trigger climb recall
+        let mut fc = FollowerController::new();
+        let mut stair_pose = SituationPose {
+            zone_id: 160,
+            tile_x: 1.0,
+            tile_y: 2.0,
+            world_x: tw(1.0),
+            world_y: 0.0,
+            world_z: tw(3.0),
+            rot: 0,
+        };
+        fc.step_pose(&stair_pose, false);
+        for _ in 0..8 {
+            let prev_p = fc.last_player_pos;
+            let prev_z = fc.last_zone_id;
+            stair_pose.world_z -= 1.0;
+            stair_pose.world_y += 0.7;
+            fc.step_pose(&stair_pose, false);
+            let climbing = fc.update_climb_state(prev_p, prev_z, &stair_pose, false);
+            assert!(!climbing, "ordinary stairs must not trigger climb recall");
+        }
+
+        // 6. Vertical climb ascending steeply -> recalls, stays recalled while stationary mid-wall,
+        //    and re-anchors cleanly at top floor (y = 54.0) once back on walkable flat ground!
+        let mut climb_pose = SituationPose {
+            zone_id: 160,
+            tile_x: 2.0,
+            tile_y: 2.0,
+            world_x: tw(2.0),
+            world_y: 0.0,
+            world_z: tw(2.0),
+            rot: 32768,
+        };
+        fc.step_pose(&climb_pose, false);
+        for step in 0..30 {
+            let prev_p = fc.last_player_pos;
+            let prev_z = fc.last_zone_id;
+            if step < 10 {
+                climb_pose.world_y += 1.8;
+            } else if step < 20 {
+                // Mid-wall near (2, 1)
+                climb_pose.world_z = tw(1.0);
+                climb_pose.world_y += 3.6;
+            }
+            let map_c = check_map_player_climbing(&gym_map, [climb_pose.world_x, climb_pose.world_y, climb_pose.world_z]);
+            fc.step_pose(&climb_pose, false);
+            let player_climbing = fc.update_climb_state(prev_p, prev_z, &climb_pose, map_c);
+            fc.step_recall_state(
+                RecallEvalContext {
+                    player_climbing,
+                    ..RecallEvalContext::default()
+                },
+                &climb_pose,
+                false,
+            );
+            assert!(fc.recalled, "follower should stay recalled throughout climb step {step}");
+        }
+        assert_eq!(fc.recall_reason, "climbing");
+
+        // Land at top walkable ledge (1, 0) at y = 54.0 and walk horizontally clear of climb wall
+        climb_pose.world_x = tw(1.0);
+        climb_pose.world_z = tw(0.0);
+        climb_pose.world_y = 54.0;
+        let mut saw_reanchor = false;
+        for _ in 0..25 {
+            let prev_p = fc.last_player_pos;
+            let prev_z = fc.last_zone_id;
+            climb_pose.world_x -= 0.6;
+            let map_c = check_map_player_climbing(&gym_map, [climb_pose.world_x, climb_pose.world_y, climb_pose.world_z]);
+            fc.step_pose(&climb_pose, false);
+            let player_climbing = fc.update_climb_state(prev_p, prev_z, &climb_pose, map_c);
+            if fc.step_recall_state(
+                RecallEvalContext {
+                    player_climbing,
+                    ..RecallEvalContext::default()
+                },
+                &climb_pose,
+                false,
+            ) {
+                saw_reanchor = true;
+            }
+        }
+        assert!(saw_reanchor, "follower should re-anchor behind player on upper ledge");
+        assert!(!fc.recalled, "follower should pop back out once clear of climb");
+        assert!((fc.current_pos[1] - 54.0).abs() < 1e-3);
     }
 }
