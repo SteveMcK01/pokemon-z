@@ -283,6 +283,19 @@ fn lerp_angle(cur: f32, target: f32, t: f32) -> f32 {
     cur + diff * t
 }
 
+impl ActiveWild {
+    fn body_radius(&self) -> f32 {
+        let (scale, _) =
+            crate::pokexy_models::overworld_pokemon_scale(&self.model, self.dex_height_cm);
+        (self.model.max_radius * scale).clamp(8.0, 48.0)
+    }
+}
+
+#[inline]
+fn pair_min_sep(r_a: f32, r_b: f32) -> f32 {
+    (r_a + r_b + 8.0).max(26.0)
+}
+
 struct ActiveWild {
     id: u32,
     species: u16,
@@ -1215,7 +1228,13 @@ impl WildOverworldController {
                     if w.is_walking {
                         w.state_timer = 35 + (next_u32(&mut self.rng_state) % 56);
                         let (cur_tx, cur_ty) = world_to_tile(w.world_pos[0], w.world_pos[2]);
-                        let mut picked = w.world_pos;
+                        let w_r = w.body_radius();
+                        let cur_x = w.world_pos[0];
+                        let cur_z = w.world_pos[2];
+                        let my_id = w.id;
+                        let my_hab = w.habitat_tile;
+                        let my_surf_y = w.water_surface_y;
+                        let mut chosen_target = None;
                         for _ in 0..8 {
                             let ox = (next_u32(&mut self.rng_state) % 5) as i32 - 2;
                             let oz = (next_u32(&mut self.rng_state) % 5) as i32 - 2;
@@ -1224,16 +1243,35 @@ impl WildOverworldController {
                             }
                             let ntx = cur_tx + ox;
                             let nty = cur_ty + oz;
-                            let cand_tile = provider.tile_at_elevation(ntx, nty, w.water_surface_y);
-                            if compatible_habitat(w.habitat_tile, cand_tile) {
+                            let cand_tile = provider.tile_at_elevation(ntx, nty, my_surf_y);
+                            if compatible_habitat(my_hab, cand_tile) {
                                 let (wx, wz) = tile_to_world_xz(ntx, nty);
-                                if dist_xz([wx, 0.0, wz], p_pos) >= 24.0 {
-                                    picked = [wx, w.base_y, wz];
+                                let cand_pos = [wx, 0.0, wz];
+                                if dist_xz(cand_pos, p_pos) < 24.0 {
+                                    continue;
+                                }
+                                let mid_pos = [(cur_x + wx) * 0.5, 0.0, (cur_z + wz) * 0.5];
+                                let blocked_by_other = self.wilds.iter().any(|other| {
+                                    if other.id == my_id {
+                                        return false;
+                                    }
+                                    let min_sep = pair_min_sep(w_r, other.body_radius());
+                                    dist_xz(cand_pos, other.world_pos) < min_sep
+                                        || dist_xz(cand_pos, other.target_pos) < min_sep
+                                        || dist_xz(mid_pos, other.world_pos) < min_sep * 0.85
+                                });
+                                if !blocked_by_other {
+                                    chosen_target = Some([wx, self.wilds[i].base_y, wz]);
                                     break;
                                 }
                             }
                         }
-                        w.target_pos = picked;
+                        if let Some(target) = chosen_target {
+                            self.wilds[i].target_pos = target;
+                        } else {
+                            self.wilds[i].is_walking = false;
+                            self.wilds[i].state_timer = 45 + (next_u32(&mut self.rng_state) % 60);
+                        }
                     } else {
                         w.state_timer = 60 + (next_u32(&mut self.rng_state) % 91);
                     }
@@ -1241,27 +1279,86 @@ impl WildOverworldController {
                     w.state_timer -= 1;
                 }
 
-                if w.is_walking {
-                    let dx = w.target_pos[0] - w.world_pos[0];
-                    let dz = w.target_pos[2] - w.world_pos[2];
+                if self.wilds[i].is_walking {
+                    let cur_x = self.wilds[i].world_pos[0];
+                    let cur_z = self.wilds[i].world_pos[2];
+                    let dx = self.wilds[i].target_pos[0] - cur_x;
+                    let dz = self.wilds[i].target_pos[2] - cur_z;
                     let rem = (dx * dx + dz * dz).sqrt();
                     if rem > 1.0 {
                         let step = WANDER_SPEED.min(rem);
-                        let nx = w.world_pos[0] + (dx / rem) * step;
-                        let nz = w.world_pos[2] + (dz / rem) * step;
-                        let (ntx, nty) = world_to_tile(nx, nz);
-                        let ntile = provider.tile_at_elevation(ntx, nty, w.water_surface_y);
-                        if compatible_habitat(w.habitat_tile, ntile) {
-                            w.world_pos[0] = nx;
-                            w.world_pos[2] = nz;
-                            w.yaw_rad = lerp_angle(w.yaw_rad, dx.atan2(dz), 0.18);
+                        let dir_x = dx / rem;
+                        let dir_z = dz / rem;
+                        let nx = cur_x + dir_x * step;
+                        let nz = cur_z + dir_z * step;
+                        let my_id = self.wilds[i].id;
+                        let my_r = self.wilds[i].body_radius();
+                        let my_hab = self.wilds[i].habitat_tile;
+                        let my_surf_y = self.wilds[i].water_surface_y;
+
+                        let collides_with_other = |cand_x: f32, cand_z: f32| -> Option<[f32; 2]> {
+                            for other in &self.wilds {
+                                if other.id == my_id {
+                                    continue;
+                                }
+                                let min_sep = pair_min_sep(my_r, other.body_radius());
+                                let ox = other.world_pos[0];
+                                let oz = other.world_pos[2];
+                                let cur_d = ((cur_x - ox).powi(2) + (cur_z - oz).powi(2)).sqrt();
+                                let next_d = ((cand_x - ox).powi(2) + (cand_z - oz).powi(2)).sqrt();
+                                if next_d < min_sep && next_d < cur_d {
+                                    return Some([ox - cur_x, oz - cur_z]);
+                                }
+                            }
+                            None
+                        };
+
+                        let (mut move_nx, mut move_nz, mut can_step) = (nx, nz, false);
+                        if let Some([bx, bz]) = collides_with_other(nx, nz) {
+                            let blen = (bx * bx + bz * bz).sqrt().max(1e-4);
+                            let perp = [
+                                (-bz / blen, bx / blen),
+                                (bz / blen, -bx / blen),
+                            ];
+                            for (sx_dir, sz_dir) in perp {
+                                let tx = cur_x + sx_dir * step;
+                                let tz = cur_z + sz_dir * step;
+                                let (ttx, tty) = world_to_tile(tx, tz);
+                                let ttile = provider.tile_at_elevation(ttx, tty, my_surf_y);
+                                if compatible_habitat(my_hab, ttile)
+                                    && collides_with_other(tx, tz).is_none()
+                                {
+                                    move_nx = tx;
+                                    move_nz = tz;
+                                    can_step = true;
+                                    break;
+                                }
+                            }
                         } else {
-                            w.is_walking = false;
-                            w.state_timer = 45;
+                            can_step = true;
+                        }
+
+                        if can_step {
+                            let (ntx, nty) = world_to_tile(move_nx, move_nz);
+                            let ntile = provider.tile_at_elevation(ntx, nty, my_surf_y);
+                            if compatible_habitat(my_hab, ntile) {
+                                let sdx = move_nx - cur_x;
+                                let sdz = move_nz - cur_z;
+                                self.wilds[i].world_pos[0] = move_nx;
+                                self.wilds[i].world_pos[2] = move_nz;
+                                self.wilds[i].yaw_rad =
+                                    lerp_angle(self.wilds[i].yaw_rad, sdx.atan2(sdz), 0.18);
+                            } else {
+                                self.wilds[i].is_walking = false;
+                                self.wilds[i].state_timer = 45;
+                            }
+                        } else {
+                            self.wilds[i].is_walking = false;
+                            self.wilds[i].state_timer = 40;
                         }
                     } else {
-                        w.is_walking = false;
-                        w.state_timer = 45 + (next_u32(&mut self.rng_state) % 60);
+                        self.wilds[i].is_walking = false;
+                        self.wilds[i].state_timer = 45 + (next_u32(&mut self.rng_state) % 60);
                     }
                 }
             }
@@ -1324,6 +1421,50 @@ impl WildOverworldController {
                     .then_some((wtx, wtz));
 
             i += 1;
+        }
+
+        // Gentle habitat-safe pairwise separation pass so large/neighboring wilds never merge
+        let nw = self.wilds.len();
+        for a in 0..nw {
+            for b in (a + 1)..nw {
+                if self.engaged_id == Some(self.wilds[a].id)
+                    || self.engaged_id == Some(self.wilds[b].id)
+                {
+                    continue;
+                }
+                let min_sep = pair_min_sep(self.wilds[a].body_radius(), self.wilds[b].body_radius());
+                let dx = self.wilds[a].world_pos[0] - self.wilds[b].world_pos[0];
+                let dz = self.wilds[a].world_pos[2] - self.wilds[b].world_pos[2];
+                let cur_d = (dx * dx + dz * dz).sqrt();
+                if cur_d < min_sep * 0.96 {
+                    let (ux, uz) = if cur_d > 1e-3 {
+                        (dx / cur_d, dz / cur_d)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let push = ((min_sep - cur_d) * 0.25).min(0.8);
+                    let ax = self.wilds[a].world_pos[0] + ux * push;
+                    let az = self.wilds[a].world_pos[2] + uz * push;
+                    let (atx, aty) = world_to_tile(ax, az);
+                    if compatible_habitat(
+                        self.wilds[a].habitat_tile,
+                        provider.tile_at_elevation(atx, aty, self.wilds[a].water_surface_y),
+                    ) {
+                        self.wilds[a].world_pos[0] = ax;
+                        self.wilds[a].world_pos[2] = az;
+                    }
+                    let bx = self.wilds[b].world_pos[0] - ux * push;
+                    let bz = self.wilds[b].world_pos[2] - uz * push;
+                    let (btx, bty) = world_to_tile(bx, bz);
+                    if compatible_habitat(
+                        self.wilds[b].habitat_tile,
+                        provider.tile_at_elevation(btx, bty, self.wilds[b].water_surface_y),
+                    ) {
+                        self.wilds[b].world_pos[0] = bx;
+                        self.wilds[b].world_pos[2] = bz;
+                    }
+                }
+            }
         }
 
         // Exact `DllField.cro:0x49ACC` EffectEncKusa 4-quadrant state machine (skipped when native hook is live).
@@ -1887,11 +2028,11 @@ impl WildOverworldController {
             if dist_xz(cand_pos, p_pos) < MIN_PLAYER_SPAWN_DIST {
                 continue;
             }
-            if self
-                .wilds
-                .iter()
-                .any(|other| dist_xz(other.world_pos, cand_pos) < MIN_WILD_SEPARATION)
-            {
+            if self.wilds.iter().any(|other| {
+                let min_world_sep = MIN_WILD_SEPARATION.max(other.body_radius() + 26.0);
+                dist_xz(other.world_pos, cand_pos) < min_world_sep
+                    || dist_xz(other.target_pos, cand_pos) < other.body_radius() + 18.0
+            }) {
                 continue;
             }
             let (patch_tiles, wilds_in_patch) = count_connected_patch_tiles(
@@ -1928,16 +2069,22 @@ impl WildOverworldController {
         let is_water = tile == 8;
         let is_flying = provider.species_is_flying(slot.sp);
         let dex_height_cm = provider.species_height_cm(slot.sp);
+        let (scale, _) = crate::pokexy_models::overworld_pokemon_scale(&model, dex_height_cm);
+        let cand_radius = (model.max_radius * scale).clamp(8.0, 48.0);
+        let (wx, wz) = tile_to_world_xz(tx, ty);
+        let cand_pos = [wx, ground_y, wz];
+        if self.wilds.iter().any(|other| {
+            dist_xz(other.world_pos, cand_pos) < pair_min_sep(cand_radius, other.body_radius())
+        }) {
+            return None;
+        }
         let is_airborne = wild_is_airborne(animator.as_ref(), is_flying, slot.sp);
         let base_y = ground_y
             + if is_water && !is_airborne {
-                let (scale, _) =
-                    crate::pokexy_models::overworld_pokemon_scale(&model, dex_height_cm);
                 -wild_water_submersion_depth(model.height * scale)
             } else {
                 wild_water_offset(is_water, is_airborne)
             };
-        let (wx, wz) = tile_to_world_xz(tx, ty);
         let yaw = ((next_u32(&mut self.rng_state) % 360) as f32).to_radians();
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -3768,5 +3915,119 @@ mod tests {
             WildEncounterCommand::Vanilla,
             "Glittering Cave must return Vanilla so ceiling shadows and Rock Smash still trigger"
         );
+    }
+
+    #[test]
+    fn large_swimming_wilds_maintain_pairwise_separation_and_avoid_merging() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            encounters: vec![(
+                266,
+                vec![DexZoneSlot {
+                    method: "Surf".to_owned(),
+                    sp: 320, // Wailmer
+                    min: 25,
+                    max: 25,
+                }],
+            )],
+            water_rect: Some((0, 0, 40, 40)),
+            species_heights: vec![(320, 200)],
+            model_dims: (203.4, 178.9), // Real Wailmer bounds
+            ..FakeWildProvider::default()
+        };
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 4;
+
+        let pose = pose_at_tile(266, 20.0, 20.0, 0.0);
+        for _ in 0..260 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+            for a in 0..ctrl.wilds.len() {
+                for b in (a + 1)..ctrl.wilds.len() {
+                    let min_sep =
+                        pair_min_sep(ctrl.wilds[a].body_radius(), ctrl.wilds[b].body_radius());
+                    let d = dist_xz(ctrl.wilds[a].world_pos, ctrl.wilds[b].world_pos);
+                    assert!(
+                        d >= min_sep * 0.90,
+                        "large wilds merged too closely: dist={d:.1} < 0.90*min_sep={:.1}",
+                        min_sep * 0.90
+                    );
+                }
+            }
+        }
+        assert!(ctrl.wilds.len() >= 2, "expected multiple Wailmers in ocean");
+    }
+
+    #[test]
+    fn converging_wilds_steer_clear_or_depenetrate_without_leaving_habitat() {
+        let mut ctrl = WildOverworldController::new();
+        let mut prov = FakeWildProvider {
+            encounters: vec![(
+                266,
+                vec![DexZoneSlot {
+                    method: "Surf".to_owned(),
+                    sp: 320,
+                    min: 25,
+                    max: 25,
+                }],
+            )],
+            water_rect: Some((10, 10, 30, 30)),
+            species_heights: vec![(320, 200)],
+            model_dims: (203.4, 178.9),
+            ..FakeWildProvider::default()
+        };
+        let model = match prov.load_visual(320, 0, false).unwrap() {
+            LoadedWildVisual::Static(m) => m,
+            _ => unreachable!(),
+        };
+        let mk_wild = |id: u32, wx: f32, wz: f32, tx: f32, tz: f32| ActiveWild {
+            id,
+            species: 320,
+            dex_height_cm: 200,
+            form: 0,
+            level: 25,
+            is_shiny: false,
+            habitat_tile: 8,
+            is_water: true,
+            is_flying: false,
+            world_pos: [wx, -5.0, wz],
+            base_y: -5.0,
+            water_surface_y: 0.0,
+            yaw_rad: 0.0,
+            target_pos: [tx, -5.0, tz],
+            state_timer: 90,
+            is_walking: true,
+            offscreen_frames: 0,
+            lifetime_frames: 900,
+            hop_phase: 0.0,
+            last_grass_tile: None,
+            model: Arc::clone(&model),
+            animator: None,
+        };
+        let (x_a, z_mid) = tile_to_world_xz(18, 20);
+        let (x_b, _) = tile_to_world_xz(22, 20);
+        // Aim two large Wailmers straight toward each other across the same center tile
+        ctrl.active_zone = 266;
+        ctrl.has_ground_ref = true;
+        ctrl.wilds = vec![
+            mk_wild(1, x_a, z_mid, x_b, z_mid),
+            mk_wild(2, x_b, z_mid, x_a, z_mid),
+        ];
+        let min_sep = pair_min_sep(ctrl.wilds[0].body_radius(), ctrl.wilds[1].body_radius());
+        let mut cfg = PokeZConfig::default();
+        cfg.overworld_wild_density = 2;
+        let pose = pose_at_tile(266, 12.0, 12.0, 0.0);
+        for _ in 0..80 {
+            ctrl.step_with_provider(&mut prov, Some(pose), &cfg, false, None, "CRO+RAM");
+            let d = dist_xz(ctrl.wilds[0].world_pos, ctrl.wilds[1].world_pos);
+            assert!(
+                d >= min_sep * 0.90,
+                "converging wilds collided: dist={d:.1} < {:.1}",
+                min_sep * 0.90
+            );
+            for w in &ctrl.wilds {
+                let (wt_x, wt_y) = world_to_tile(w.world_pos[0], w.world_pos[2]);
+                assert_eq!(prov.tile_at(wt_x, wt_y), 8, "sidestep stayed in water");
+            }
+        }
     }
 }

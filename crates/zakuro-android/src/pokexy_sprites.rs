@@ -2144,10 +2144,92 @@ pub fn decode_pokemon_icon_argb(species_id: u16) -> Option<(u32, u32, Vec<u32>)>
     decode_archive_entry(&archives.pokemon_icons, entry_idx as usize)
 }
 
+/// Renders a 30×30 Key Item sprite for the custom 3D Skateboard (matching Gen 6 item proportions
+/// and colored using the active `SkateboardStyle` deck and urethane wheel colors).
+pub fn render_skateboard_item_icon_30x30(
+    style: crate::pokexy_bch::SkateboardStyle,
+) -> (u32, u32, Vec<u32>) {
+    const ART: [&[u8; 30]; 30] = [
+        b"..............................",
+        b"..............................",
+        b"..............................",
+        b".....................OOOO.....",
+        b"...................OOHHHHO....",
+        b"..................OHGGGGHHO...",
+        b".................OHGGLGGGBO...",
+        b"................OHGGLGGGBBO...",
+        b"...............OHGGLGGGBBSO...",
+        b"..............OHGGLGGGBBSOO...",
+        b".............OHGGLGGGBBSOWWO..",
+        b"............OHGGLGGGBBSOWAWO..",
+        b"...........OHGGLGGGBBSOOTWO...",
+        b"..........OHGGLGGGBBSOOTMO....",
+        b".........OHGGLGGGBBSOOWWO.....",
+        b"........OHGGLGGGBBSOOWDO......",
+        b".......OHGGLGGGBBSO..OO.......",
+        b"......OHGGLGGGBBSOO...........",
+        b".....OHGGLGGGBBSOWWO..........",
+        b"....OHGGLGGGBBSOWAWO..........",
+        b"....OHGGGGGBBSOOTWO...........",
+        b"....OBBBBGBBSOOTMO............",
+        b".....OBBBBBSOOWWO.............",
+        b"......OSSSSOOWDO..............",
+        b".......OOOO..OO...............",
+        b"..............................",
+        b"..............................",
+        b"..............................",
+        b"..............................",
+        b"..............................",
+    ];
+    let pack = |rgb: [u8; 3]| -> u32 {
+        0xFF00_0000 | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32)
+    };
+    let (board_p, board_s, board_h) = style.board_rgb();
+    let (wheel_p, wheel_s, wheel_h) = style.wheel_rgb();
+    let c_outline = pack([0x1D, 0x22, 0x2A]);
+    let c_grip = pack([0x2B, 0x30, 0x3A]);
+    let c_grip_hi = pack([0x49, 0x51, 0x62]);
+    let c_truck = pack([0xD8, 0xDE, 0xE9]);
+    let c_truck_sh = pack([0x7D, 0x85, 0x90]);
+    let c_board_p = pack(board_p);
+    let c_board_s = pack(board_s);
+    let c_board_h = pack(board_h);
+    let c_wheel_p = pack(wheel_p);
+    let c_wheel_s = pack(wheel_s);
+    let c_wheel_h = pack(wheel_h);
+
+    let mut argb = Vec::with_capacity(30 * 30);
+    for row in ART {
+        for &px in row {
+            let color = match px {
+                b'O' => c_outline,
+                b'G' => c_grip,
+                b'L' => c_grip_hi,
+                b'B' => c_board_p,
+                b'S' => c_board_s,
+                b'H' => c_board_h,
+                b'T' => c_truck,
+                b'M' => c_truck_sh,
+                b'W' => c_wheel_p,
+                b'D' => c_wheel_s,
+                b'A' => c_wheel_h,
+                _ => 0,
+            };
+            argb.push(color);
+        }
+    }
+    (30, 30, argb)
+}
+
 /// Decodes an Item sprite (`30×30`) from `a/0/9/4` by Gen 6 `item_id`.
 pub fn decode_item_icon_argb(item_id: u16) -> Option<(u32, u32, Vec<u32>)> {
     if item_id == 0 {
         return None;
+    }
+    if matches!(item_id, 450 | 713) {
+        if let Some(style) = crate::pokexy_custom_boy::active_skateboard_style() {
+            return Some(render_skateboard_item_icon_30x30(style));
+        }
     }
     let guard = SPRITE_ARCHIVES.read().unwrap_or_else(|e| e.into_inner());
     let archives = guard.as_ref()?;
@@ -2812,5 +2894,39 @@ mod tests {
         for &s in &[1usize, 3, 6, 98, 99, 100, 524, 650, 653, 718, 719, 720, 721] {
             assert_eq!(map[s], base_entries[s], "mismatch for species #{s}");
         }
+    }
+
+    #[test]
+    fn renders_custom_30x30_skateboard_bag_icon_when_enabled() {
+        let style_green = crate::pokexy_bch::SkateboardStyle {
+            board_color: 2,
+            wheel_color: 0,
+        };
+        let style_blue = crate::pokexy_bch::SkateboardStyle {
+            board_color: 1,
+            wheel_color: 3,
+        };
+        crate::pokexy_custom_boy::set_active_skateboard_style_for_test(Some(style_green));
+        let (w, h, px450) = decode_item_icon_argb(450).expect("skateboard icon for item 450");
+        let (w2, h2, px713) = decode_item_icon_argb(713).expect("skateboard icon for item 713");
+        assert_eq!((w, h, px450.len()), (30, 30, 900));
+        assert_eq!((w2, h2), (30, 30));
+        assert_eq!(px450, px713);
+        assert_eq!(px450[0], 0, "corners must remain transparent");
+
+        let pack = |rgb: [u8; 3]| -> u32 {
+            0xFF00_0000 | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32)
+        };
+        assert!(px450.contains(&pack(style_green.board_rgb().0)));
+        assert!(px450.contains(&pack(style_green.wheel_rgb().0)));
+        assert!(px450.contains(&0xFF1D_222A));
+
+        crate::pokexy_custom_boy::set_active_skateboard_style_for_test(Some(style_blue));
+        let (_, _, px_blue) = decode_item_icon_argb(450).expect("custom blue skateboard icon");
+        assert_ne!(px_blue, px450);
+        assert!(px_blue.contains(&pack(style_blue.board_rgb().0)));
+        assert!(px_blue.contains(&pack(style_blue.wheel_rgb().0)));
+
+        crate::pokexy_custom_boy::set_active_skateboard_style_for_test(None);
     }
 }

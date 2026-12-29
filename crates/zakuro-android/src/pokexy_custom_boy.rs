@@ -49,6 +49,20 @@ pub struct CustomAssetsStatus {
 }
 
 static STATUS: RwLock<Option<CustomAssetsStatus>> = RwLock::new(None);
+static ACTIVE_SKATEBOARD_STYLE: RwLock<Option<pokexy_bch::SkateboardStyle>> = RwLock::new(None);
+
+pub fn active_skateboard_style() -> Option<pokexy_bch::SkateboardStyle> {
+    *ACTIVE_SKATEBOARD_STYLE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub fn set_active_skateboard_style_for_test(style: Option<pokexy_bch::SkateboardStyle>) {
+    *ACTIVE_SKATEBOARD_STYLE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = style;
+}
 
 pub fn status_json() -> String {
     let guard = STATUS.read().unwrap_or_else(|e| e.into_inner());
@@ -62,6 +76,12 @@ pub fn status_json() -> String {
 /// Scans XY clothing/overworld GARCs & English GameText/StoryText using zero-copy RomFS slices
 /// and returns `(romfs_path, patched_garc_bytes)` overrides ready for `Title::lay_mods_and_memory`.
 pub fn apply_custom_boy_and_skateboard(title: &Title, cfg: &PokeZConfig) -> Vec<(String, Vec<u8>)> {
+    *ACTIVE_SKATEBOARD_STYLE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = cfg.skateboard_mode.then_some(pokexy_bch::SkateboardStyle {
+        board_color: cfg.skateboard_board_color,
+        wheel_color: cfg.skateboard_wheel_color,
+    });
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut status = CustomAssetsStatus {
         custom_boy_enabled: cfg.grayscale_custom_boy,

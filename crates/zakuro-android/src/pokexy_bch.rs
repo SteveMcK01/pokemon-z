@@ -1509,7 +1509,8 @@ pub fn paint_skateboard_atlas_in_place(
 // BCH Model Inspection & 3D Bicycle -> 3D Skateboard Mesh Replacement
 // ---------------------------------------------------------------------------
 
-/// Checks whether a `BCH\0` buffer belongs to a Bicycle asset (by model or texture names).
+/// Checks whether a `BCH\0` buffer belongs to a standalone Bicycle asset (excluding
+/// human/Cyclist trainer rigs like `a/0/2/1[117]` `tr0150_bike` that ride a bike).
 pub fn is_bicycle_bch(bch: &[u8]) -> bool {
     let Some(hdr) = BchHeader::parse(bch) else {
         return false;
@@ -1517,19 +1518,33 @@ pub fn is_bicycle_bch(bch: &[u8]) -> bool {
     let Some(reloc) = hdr.build_reloc_map(bch) else {
         return false;
     };
-    let check_name = |name: &str| -> bool {
+    let is_human_marker = |name: &str| -> bool {
+        let l = name.to_ascii_lowercase();
+        l.contains("_head")
+            || l.contains("_face")
+            || l.contains("waist")
+            || l.contains("spine")
+            || l.contains("neck")
+            || l.contains("hair")
+            || l.starts_with("tr0")
+            || l.starts_with("tr1")
+            || l.starts_with("npc")
+            || l.starts_with("pc0")
+    };
+    let is_cycle_name = |name: &str| -> bool {
         let l = name.to_ascii_lowercase();
         !l.contains("recycle")
             && !l.contains("tricycle")
             && (l.contains("bicycle") || l.contains("jitensha") || l.contains("cycle") || l.contains("bike"))
     };
 
-    // Inspect Model names (Models dict at ContentsAddress + 0x00, Name at H3DModel + 0x74? wait: walk Models values!)
-    // Actually inspecting Textures AND all null-terminated strings in StringsAddress is safe and catches
-    // Japanese/short model names like `cycle`, `o_cycle`, `pc_cycle`, `bicycle`.
+    let mut found_cycle = false;
     for tex in parse_textures(bch, &hdr, &reloc) {
-        if check_name(&tex.name) {
-            return true;
+        if is_human_marker(&tex.name) {
+            return false;
+        }
+        if is_cycle_name(&tex.name) {
+            found_cycle = true;
         }
     }
     let s_start = hdr.strings_addr as usize;
@@ -1537,13 +1552,16 @@ pub fn is_bicycle_bch(bch: &[u8]) -> bool {
     if let Some(str_sec) = bch.get(s_start..s_end) {
         for raw_str in str_sec.split(|&b| b == 0) {
             if let Ok(s) = std::str::from_utf8(raw_str) {
-                if check_name(s) {
-                    return true;
+                if is_human_marker(s) {
+                    return false;
+                }
+                if is_cycle_name(s) {
+                    found_cycle = true;
                 }
             }
         }
     }
-    false
+    found_cycle
 }
 
 #[derive(Debug, Clone)]
@@ -6697,5 +6715,55 @@ pub(crate) mod tests {
         assert!(skinned.meshes[0].bone_weights[0][1].abs() < 1e-6);
         assert!(skinned.meshes[0].bone_weights[0][2].abs() < 1e-6);
         assert!(skinned.meshes[0].bone_weights[0][3].abs() < 1e-6);
+    }
+
+    #[test]
+    fn cyclist_trainer_bch_is_excluded_from_bicycle_to_skateboard_patching() {
+        let mut cyclist = build_synthetic_bch("tr0150_bike", 12, true);
+        let s_addr = read_u32_le(&cyclist, 0x0C).unwrap() as usize;
+        let s_len = read_u32_le(&cyclist, 0x24).unwrap() as usize;
+        let extra = b"tr0150_head\0Waist\0";
+        if s_len >= extra.len() + 12 {
+            cyclist[s_addr + s_len - extra.len()..s_addr + s_len].copy_from_slice(extra);
+        }
+        assert!(
+            !is_bicycle_bch(&cyclist),
+            "human Cyclist NPC with tr0150_head/Waist must not be detected as a standalone bicycle"
+        );
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let garc = title.romfs_file_slice("a/0/2/1").expect("open a/0/2/1");
+        let idx = crate::garc::GarcIndex::parse(garc).expect("parse a/0/2/1");
+
+        let inspect_entry = |ei: usize| -> bool {
+            let raw = idx.entry_slice(garc, ei).unwrap();
+            let owned;
+            let buf = if raw.first() == Some(&0x11) {
+                owned = crate::pokexy_dex::try_decompress_lz11(raw).unwrap();
+                owned.as_slice()
+            } else {
+                raw
+            };
+            find_bch_ranges(buf)
+                .into_iter()
+                .any(|(s, e)| is_bicycle_bch(&buf[s..e]))
+        };
+
+        assert!(
+            !inspect_entry(117),
+            "a/0/2/1[117] Cyclist trainer model must NOT match is_bicycle_bch"
+        );
+        assert!(
+            inspect_entry(269),
+            "a/0/2/1[269] Green Bicycle object model must match is_bicycle_bch"
+        );
+        assert!(
+            inspect_entry(272),
+            "a/0/2/1[272] Yellow Bicycle object model must match is_bicycle_bch"
+        );
     }
 }
