@@ -16,9 +16,31 @@ const CAVE_SIZE: usize = 0x5B8;
 const MAILBOX_SIZE: usize = 0x48;
 const KUSA_MB_OFFSET: u32 = 0x600;
 const KUSA_MB_SIZE: usize = 0x90;
+const HAVE_WAZA_TRAMP_OFFSET: u32 = KUSA_MB_OFFSET;
+const HAVE_WAZA_TRAMP_SIZE: usize = KUSA_MB_SIZE;
 const PROXY_MM_OFFSET: u32 = 0x690;
 const PROXY_MM_SIZE: usize = 0x8B0;
 const TOTAL_CAVE_BYTES: usize = 0xF40;
+const BSS_TAIL_RESERVE: u32 = 0x180;
+const CODEBIN_CAVE_WORDS: usize = 72; // 288 bytes <= 0x124 trailing cave in Pokémon X code.bin
+
+const FS_MB_CMD: u32 = 0x00;
+const FS_MB_SKILL_ID: u32 = 0x04;
+const FS_MB_PARTY_SLOT: u32 = 0x08;
+const FS_MB_RESULT: u32 = 0x0C;
+const FS_MB_HB_FSYS: u32 = 0x14;
+const FS_MB_FLY_HDR: u32 = 0x18;
+const FS_MB_HM_FREEDOM_EN: u32 = 0x20;
+const FS_MB_HM_TABLE: u32 = 0x24;
+const FS_MB_HM_SLOT: u32 = 0x30;
+const FS_MB_SIZE: usize = 0x80;
+
+const FS_CMD_NONE: u32 = 0;
+const FS_CMD_EXEC: u32 = 1;
+const FS_CMD_FLY: u32 = 2;
+const FS_DISPATCH_DISPLACED_INSN: u32 = 0xE92D_4FF8;
+const HAVE_WAZA_PLT_STUB_INSN: u32 = 0xE51F_F004;
+const OBSTACLE_HM_MOVE_IDS: [u16; 6] = [15, 57, 70, 127, 249, 0];
 const CAM3D_TRAMP_OFFSET: u32 = 0x370;
 const SHOOT_TRAMP_OFFSET: u32 = 0x398;
 const EFF_TRAMP_OFFSET: u32 = 0x3C4;
@@ -375,6 +397,102 @@ pub fn start_menu_choice_patch(choice: u8) -> [u32; 9] {
 
 const START_MENU_PATCH_TAIL: u32 = 0xE12F_FF1E; // bx lr
 
+const HAVE_WAZA_PLT_BL_OFFSET: usize = 0x24;
+const HAVE_WAZA_SIG: [(u32, u32); 12] = [
+    (0xE92D_4070, 0xFFFF_FFFF), // push {r4, r5, r6, lr}
+    (0xE591_0008, 0xFFFF_FFFF), // ldr r0, [r1, #8]
+    (0xE591_4004, 0xFFFF_FFFF), // ldr r4, [r1, #4]
+    (0xE6FF_5070, 0xFFFF_FFFF), // uxth r5, r0
+    (0xEB00_0000, 0xFF00_0000), // bl <any>
+    (0xE590_000C, 0xFFFF_FFFF), // ldr r0, [r0, #0xc]
+    (0xE1A0_2005, 0xFFFF_FFFF), // mov r2, r5
+    (0xE1A0_1004, 0xFFFF_FFFF), // mov r1, r4
+    (0xE590_001C, 0xFFFF_FFFF), // ldr r0, [r0, #0x1c]
+    (0xEB00_0000, 0xFF00_0000), // bl PokeParty::FindWaza PLT (+0x24)
+    (0xE374_0001, 0xFFFF_FFFF), // cmn r4, #1
+    (0x0A00_0002, 0xFFFF_FFFF), // beq <any>
+];
+
+const FS_DISPATCH_SIG: [(u32, u32); 8] = [
+    (FS_DISPATCH_DISPLACED_INSN, 0xFFFF_FFFF), // push {r3..r11, lr}
+    (0xE1A0_4001, 0xFFFF_FFFF),               // mov r4, r1
+    (0xE3A0_5000, 0xFFFF_FFFF),               // mov r5, #0
+    (0xE1B0_8000, 0xFFFF_FFFF),               // movs r8, r0
+    (0xE591_001C, 0xFFFF_FFFF),               // ldr r0, [r1, #0x1c]
+    (0xE590_71D8, 0xFFFF_FFFF),               // ldr r7, [r0, #0x1d8]
+    (0x0A00_0000, 0xFF00_0000),               // beq <any>
+    (0xE3A0_1005, 0xFFFF_FFFF),               // mov r1, #5
+];
+
+const FS_INIT_CHECK_SIG: [(u32, u32); 10] = [
+    (0xE92D_4FF0, 0xFFFF_FFFF),
+    (0xE24D_DF41, 0xFFFF_FFFF),
+    (0xE1A0_4001, 0xFFFF_FFFF),
+    (0xE1A0_9000, 0xFFFF_FFFF),
+    (0xE3A0_0000, 0xFFFF_FFFF),
+    (0xE581_0000, 0xFFFF_FFFF),
+    (0xE581_0004, 0xFFFF_FFFF),
+    (0xE581_0008, 0xFFFF_FFFF),
+    (0xE581_000C, 0xFFFF_FFFF),
+    (0xE1D9_0EB0, 0xFFFF_FFFF),
+];
+
+const FS_CHECK_CAN_USE_SIG: [(u32, u32); 8] = [
+    (0xE351_000A, 0xFFFF_FFFF),
+    (0xE92D_4010, 0xFFFF_FFFF),
+    (0x3A00_0005, 0xFFFF_FFFF),
+    (0xE3A0_2000, 0xFFFF_FFFF),
+    (0xE1A0_1002, 0xFFFF_FFFF),
+    (0xE1A0_0002, 0xFFFF_FFFF),
+    (0xE1A0_0000, 0xFFFF_FFFF),
+    (0xE3A0_0001, 0xFFFF_FFFF),
+];
+
+const FS_EXECUTE_SIG: [(u32, u32); 8] = [
+    (0xE92D_4070, 0xFFFF_FFFF),
+    (0xE1A0_6000, 0xFFFF_FFFF),
+    (0xE590_0004, 0xFFFF_FFFF),
+    (0xE1A0_5001, 0xFFFF_FFFF),
+    (0xE590_416C, 0xFFFF_FFFF),
+    (0xE354_0000, 0xFFFF_FFFF),
+    (0x0A00_000D, 0xFFFF_FFFF),
+    (0xE5D4_0091, 0xFFFF_FFFF),
+];
+
+const FS_LAUNCH_TM_SIG: [(u32, u32); 20] = [
+    (0xE1A0_0005, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE1A0_1000, 0xFFFF_FFFF),
+    (0xE3A0_006C, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE1B0_4000, 0xFFFF_FFFF),
+    (0x0A00_0005, 0xFFFF_FFFF),
+    (0xE1A0_0005, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE1A0_1000, 0xFFFF_FFFF),
+    (0xE1A0_0004, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE1A0_4000, 0xFFFF_FFFF),
+    (0xE1A0_1004, 0xFFFF_FFFF),
+    (0xE1A0_0005, 0xFFFF_FFFF),
+    (0xEB00_0000, 0xFF00_0000),
+    (0xE1A0_0004, 0xFFFF_FFFF),
+    (0xE3A0_3000, 0xFFFF_FFFF),
+    (0xE3A0_2004, 0xFFFF_FFFF),
+    (0xE3A0_1013, 0xFFFF_FFFF), // app_id = 19 (TownMap)
+];
+
+const FS_SORAWOTOBU_SIG: [(u32, u32); 8] = [
+    (0xE92D_47F0, 0xFFFF_FFFF),
+    (0xE1A0_6000, 0xFFFF_FFFF),
+    (0xE1A0_4001, 0xFFFF_FFFF),
+    (0xE3A0_8001, 0xFFFF_FFFF),
+    (0xE590_5004, 0xFFFF_FFFF),
+    (0xE591_001C, 0xFFFF_FFFF),
+    (0xE5D5_1000, 0xFFFF_FFFF),
+    (0xE590_2014, 0xFFFF_FFFF),
+];
+
 const fn align_up(v: usize, align: usize) -> usize {
     (v + (align - 1)) & !(align - 1)
 }
@@ -485,8 +603,39 @@ pub struct FieldHookSites {
     pub kusa_hide_addr: Option<u32>,
     pub kusa_show_addr: Option<u32>,
     pub native_kusa: Option<NativeKusaSites>,
+    pub have_waza_plt_addr: Option<u32>,
     pub cave_addr: u32,
     pub mailbox_addr: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldSkillCodeSites {
+    pub dispatch_hook_addr: u32,
+    pub dispatch_resume_addr: u32,
+    pub init_check_addr: u32,
+    pub check_can_use_addr: u32,
+    pub execute_addr: u32,
+    pub launch_tm_addr: u32,
+    pub sorawotobu_addr: u32,
+    pub cave_addr: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingFieldSkill {
+    skill_id: u8,
+    move_id: u16,
+    move_name: &'static str,
+    pokemon_name: String,
+    frames: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSkillOutcome {
+    pub skill_id: u8,
+    pub move_id: u16,
+    pub move_name: &'static str,
+    pub pokemon_name: String,
+    pub result: u32,
 }
 
 /// Scans a mapped `DllField.cro` prefix starting at `cro_base` for `FieldMenu::UpdateFunc`,
@@ -642,6 +791,20 @@ pub fn scan_dllfield_hook_diag(
         })
     })();
 
+    let have_waza_plt_addr = find_masked_sig(cro_buf, code_rel, text_limit, &HAVE_WAZA_SIG)
+        .and_then(|rel| {
+            let bl_rel = rel + HAVE_WAZA_PLT_BL_OFFSET;
+            let bl_addr = cro_base.wrapping_add(bl_rel as u32);
+            let insn = read_u32_le(cro_buf, bl_rel)?;
+            let plt = decode_arm_bl_target(bl_addr, insn)?;
+            let plt_rel = plt.checked_sub(cro_base)? as usize;
+            if read_u32_le(cro_buf, plt_rel) != Some(HAVE_WAZA_PLT_STUB_INSN) {
+                return None;
+            }
+            encode_arm_branch(plt, cave_addr.wrapping_add(HAVE_WAZA_TRAMP_OFFSET), false)?;
+            Some(plt)
+        });
+
     Ok(FieldHookSites {
         hook_addr,
         resume_addr,
@@ -655,6 +818,7 @@ pub fn scan_dllfield_hook_diag(
         kusa_hide_addr,
         kusa_show_addr,
         native_kusa,
+        have_waza_plt_addr,
         cave_addr,
         mailbox_addr,
     })
@@ -666,6 +830,303 @@ pub fn scan_dllfield_hook(
     seg1_addr: Option<u32>,
 ) -> Option<FieldHookSites> {
     scan_dllfield_hook_diag(cro_base, cro_buf, seg1_addr).ok()
+}
+
+/// Scans mapped `code.bin` `.text` starting at `text_base` for the native FieldSkill helpers,
+/// direct TownMap launcher, Fly callback, and the trailing zero cave at the end of `.text`.
+pub fn scan_codebin_field_skill_sites(
+    text_base: u32,
+    text_buf: &[u8],
+) -> Result<FieldSkillCodeSites, &'static str> {
+    if text_buf.len() < 0x1000 {
+        return Err("short-text");
+    }
+    let disp_rel =
+        find_masked_sig(text_buf, 0, text_buf.len(), &FS_DISPATCH_SIG).ok_or("sig-fs-disp")?;
+    let init_rel =
+        find_masked_sig(text_buf, 0, text_buf.len(), &FS_INIT_CHECK_SIG).ok_or("sig-fs-init")?;
+    let chk_rel = find_masked_sig(text_buf, 0, text_buf.len(), &FS_CHECK_CAN_USE_SIG)
+        .ok_or("sig-fs-chk")?;
+    let exec_rel =
+        find_masked_sig(text_buf, 0, text_buf.len(), &FS_EXECUTE_SIG).ok_or("sig-fs-exec")?;
+    let tm_rel =
+        find_masked_sig(text_buf, 0, text_buf.len(), &FS_LAUNCH_TM_SIG).ok_or("sig-fs-tm")?;
+    let fly_rel =
+        find_masked_sig(text_buf, 0, text_buf.len(), &FS_SORAWOTOBU_SIG).ok_or("sig-fs-fly")?;
+
+    let scan_floor = text_buf.len().saturating_sub(0x2000);
+    let mut last_nz = scan_floor.saturating_sub(1);
+    let mut idx = text_buf.len();
+    while idx > scan_floor {
+        idx -= 1;
+        if text_buf[idx] != 0 {
+            last_nz = idx;
+            break;
+        }
+    }
+    let cave_rel = align_up(last_nz + 1, 8);
+    let cave_bytes = CODEBIN_CAVE_WORDS * 4;
+    if cave_rel + cave_bytes > text_buf.len()
+        || !text_buf[cave_rel..cave_rel + cave_bytes]
+            .iter()
+            .all(|&b| b == 0)
+    {
+        return Err("no-codebin-cave");
+    }
+
+    let dispatch_hook_addr = text_base.wrapping_add(disp_rel as u32);
+    let dispatch_resume_addr = dispatch_hook_addr.wrapping_add(4);
+    let init_check_addr = text_base.wrapping_add(init_rel as u32);
+    let check_can_use_addr = text_base.wrapping_add(chk_rel as u32);
+    let execute_addr = text_base.wrapping_add(exec_rel as u32);
+    let launch_tm_addr = text_base.wrapping_add(tm_rel as u32);
+    let sorawotobu_addr = text_base.wrapping_add(fly_rel as u32);
+    let cave_addr = text_base.wrapping_add(cave_rel as u32);
+
+    encode_arm_branch(dispatch_hook_addr, cave_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, dispatch_resume_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, init_check_addr, true).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, check_can_use_addr, true).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, execute_addr, true).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, launch_tm_addr, false).ok_or("branch-range")?;
+    encode_arm_branch(cave_addr, sorawotobu_addr, true).ok_or("branch-range")?;
+
+    Ok(FieldSkillCodeSites {
+        dispatch_hook_addr,
+        dispatch_resume_addr,
+        init_check_addr,
+        check_can_use_addr,
+        execute_addr,
+        launch_tm_addr,
+        sorawotobu_addr,
+        cave_addr,
+    })
+}
+
+/// Locates permanent RW mailbox tail storage at the top of `code.bin`'s `.bss` segment.
+/// Returns `(field_skill_mb, kusa_bss_mb)`.
+pub fn find_bss_tail_mailboxes(system: &mut System) -> Option<(u32, u32)> {
+    let exheader = &system.title.as_ref()?.exheader;
+    let data_end = exheader.data.address.checked_add(exheader.data.size)?;
+    let bss_end = data_end.checked_add(exheader.bss_size)?;
+    let bss_top = (bss_end.checked_add(0xFFF)?) & !0xFFF;
+    if bss_end.checked_add(BSS_TAIL_RESERVE)? > bss_top {
+        return None;
+    }
+    let kusa_bss_mb = bss_top.checked_sub(BSS_TAIL_RESERVE)?;
+    let field_skill_mb = bss_top.checked_sub(FS_MB_SIZE as u32)?;
+    if !system.memory.is_writable(kusa_bss_mb, BSS_TAIL_RESERVE) {
+        return None;
+    }
+    Some((field_skill_mb, kusa_bss_mb))
+}
+
+#[derive(Clone, Copy)]
+enum FsFixupKind {
+    CondBranch(u32, usize),
+    AbsBranch(u32, bool),
+    Adr(u32, usize),
+    LdrLiteral(u32, usize),
+}
+
+/// Assembles the `code.bin` `EventFieldMenu::DispatchMenuEvent` + direct `Fly` TownMap
+/// trampoline placed at `sites.cave_addr`.
+pub fn build_field_skill_trampoline(sites: &FieldSkillCodeSites, mb_addr: u32) -> Option<Vec<u32>> {
+    const L_DONE: usize = 0;
+    const L_HANDLE_CMD: usize = 1;
+    const L_EXEC_END: usize = 2;
+    const L_DO_FLY: usize = 3;
+    const L_AFTER_TM: usize = 4;
+    const L_FLY_CB2: usize = 5;
+    const L_LIT_MB: usize = 6;
+
+    let mut insns: Vec<u32> = Vec::with_capacity(CODEBIN_CAVE_WORDS);
+    let mut labels = [0usize; 7];
+    let mut fixups: Vec<(usize, FsFixupKind)> = Vec::with_capacity(20);
+
+    // Entry: heartbeat r1 = FieldSystem*, check mailbox FS_MB_CMD
+    fixups.push((insns.len(), FsFixupKind::LdrLiteral(12, L_LIT_MB)));
+    insns.push(0);
+    insns.push(0xE58C_1014); // str r1, [r12, #FS_MB_HB_FSYS]
+    insns.push(0xE59C_2000); // ldr r2, [r12, #FS_MB_CMD]
+    insns.push(0xE352_0000); // cmp r2, #0
+    fixups.push((insns.len(), FsFixupKind::CondBranch(0x1, L_HANDLE_CMD))); // bne L_HANDLE_CMD
+    insns.push(0);
+
+    // L_DONE: displaced push {r3..r11, lr}; b dispatch_resume_addr
+    labels[L_DONE] = insns.len();
+    insns.push(FS_DISPATCH_DISPLACED_INSN);
+    fixups.push((
+        insns.len(),
+        FsFixupKind::AbsBranch(sites.dispatch_resume_addr, false),
+    ));
+    insns.push(0);
+
+    // L_HANDLE_CMD:
+    labels[L_HANDLE_CMD] = insns.len();
+    insns.push(0xE92D_4073); // push {r0, r1, r4, r5, r6, lr}
+    insns.push(0xE1A0_400C); // mov r4, r12 (mb)
+    insns.push(0xE1A0_5001); // mov r5, r1 (fsys)
+    insns.push(0xE24D_D018); // sub sp, sp, #24 (16B CheckParam + 8B ExecParam)
+    insns.push(0xE594_6004); // ldr r6, [r4, #FS_MB_SKILL_ID]
+    insns.push(0xE1A0_0005); // mov r0, r5
+    insns.push(0xE1A0_100D); // mov r1, sp
+    insns.push(0xE1A0_2006); // mov r2, r6
+    fixups.push((
+        insns.len(),
+        FsFixupKind::AbsBranch(sites.init_check_addr, true),
+    ));
+    insns.push(0);
+    insns.push(0xE1A0_000D); // mov r0, sp
+    insns.push(0xE1A0_1006); // mov r1, r6
+    fixups.push((
+        insns.len(),
+        FsFixupKind::AbsBranch(sites.check_can_use_addr, true),
+    ));
+    insns.push(0);
+    insns.push(0xE584_000C); // str r0, [r4, #FS_MB_RESULT]
+    insns.push(0xE350_0000); // cmp r0, #0
+    fixups.push((insns.len(), FsFixupKind::CondBranch(0x1, L_EXEC_END))); // bne L_EXEC_END
+    insns.push(0);
+    insns.push(0xE594_0000); // ldr r0, [r4, #FS_MB_CMD]
+    insns.push(0xE350_0002); // cmp r0, #2 (FS_CMD_FLY)
+    fixups.push((insns.len(), FsFixupKind::CondBranch(0x0, L_DO_FLY))); // beq L_DO_FLY
+    insns.push(0);
+    insns.push(0xE594_2008); // ldr r2, [r4, #FS_MB_PARTY_SLOT]
+    insns.push(0xE1A0_2802); // lsl r2, r2, #16
+    insns.push(0xE595_3048); // ldr r3, [r5, #0x48] (FieldMap*)
+    insns.push(0xE28D_0010); // add r0, sp, #16 (&ExecParam)
+    insns.push(0xE880_000C); // stm r0, {r2, r3}
+    insns.push(0xE1A0_1006); // mov r1, r6
+    fixups.push((insns.len(), FsFixupKind::AbsBranch(sites.execute_addr, true)));
+    insns.push(0);
+    fixups.push((insns.len(), FsFixupKind::CondBranch(0xE, L_EXEC_END))); // b L_EXEC_END
+    insns.push(0);
+
+    // L_DO_FLY:
+    labels[L_DO_FLY] = insns.len();
+    insns.push(0xE595_5018); // ldr r5, [r5, #0x18] (EventManager*)
+    insns.push(0xE355_0000); // cmp r5, #0
+    fixups.push((insns.len(), FsFixupKind::CondBranch(0x0, L_EXEC_END))); // beq L_EXEC_END
+    insns.push(0);
+    insns.push(0xE3A0_6000); // mov r6, #0 (pre_cb = NULL)
+    fixups.push((insns.len(), FsFixupKind::Adr(14, L_AFTER_TM))); // adr lr, L_AFTER_TM
+    insns.push(0);
+    insns.push(0xE92D_4070); // push {r4, r5, r6, lr}
+    insns.push(0xE24D_D010); // sub sp, sp, #16
+    fixups.push((insns.len(), FsFixupKind::AbsBranch(sites.launch_tm_addr, false)));
+    insns.push(0);
+
+    // L_AFTER_TM: (falls through directly into L_EXEC_END)
+    labels[L_AFTER_TM] = insns.len();
+    insns.push(0xE350_0000); // cmp r0, #0
+    insns.push(0x13A0_1001); // movne r1, #1 (Fly mode)
+    insns.push(0x15C0_1000); // strbne r1, [r0]
+    insns.push(0xE595_2000); // ldr r2, [r5] (new Event*)
+    insns.push(0xE352_0000); // cmp r2, #0
+    fixups.push((insns.len(), FsFixupKind::Adr(3, L_FLY_CB2))); // adr r3, L_FLY_CB2
+    insns.push(0);
+    insns.push(0x1582_302C); // strne r3, [r2, #0x2c] (Event.post_cb = fly_cb2)
+
+    // L_EXEC_END:
+    labels[L_EXEC_END] = insns.len();
+    insns.push(0xE28D_D018); // add sp, sp, #24
+    insns.push(0xE3A0_3000); // mov r3, #0
+    insns.push(0xE584_3000); // str r3, [r4, #FS_MB_CMD]
+    insns.push(0xE8BD_4073); // pop {r0, r1, r4, r5, r6, lr}
+    fixups.push((insns.len(), FsFixupKind::CondBranch(0xE, L_DONE))); // b L_DONE
+    insns.push(0);
+
+    // L_FLY_CB2(r0=ctx, r1=fsys):
+    labels[L_FLY_CB2] = insns.len();
+    insns.push(0xE590_3004); // ldr r3, [r0, #0x4] (TownmapParam*)
+    insns.push(0xE5D3_2001); // ldrb r2, [r3, #0x1] (result)
+    insns.push(0xE352_0002); // cmp r2, #2 (confirmed)
+    insns.push(0x112F_FF1E); // bxne lr
+    insns.push(0xE92D_4010); // push {r4, lr}
+    insns.push(0xE1D3_20B2); // ldrh r2, [r3, #0x2] (dest_zone)
+    fixups.push((insns.len(), FsFixupKind::LdrLiteral(12, L_LIT_MB)));
+    insns.push(0);
+    insns.push(0xE59C_3018); // ldr r3, [r12, #FS_MB_FLY_HDR] (3 | (party_slot << 8))
+    insns.push(0xE183_2802); // orr r2, r3, r2, lsl #16
+    insns.push(0xE3A0_3013); // mov r3, #19 (Fly script id)
+    insns.push(0xE92D_000C); // push {r2, r3} (fake_pl_res)
+    insns.push(0xE590_2000); // ldr r2, [r0] (EventApp*)
+    insns.push(0xE1A0_300D); // mov r3, sp (&fake_pl_res)
+    insns.push(0xE92D_000C); // push {r2, r3} (fake_ctx)
+    insns.push(0xE1A0_000D); // mov r0, sp (&fake_ctx)
+    fixups.push((insns.len(), FsFixupKind::AbsBranch(sites.sorawotobu_addr, true)));
+    insns.push(0);
+    insns.push(0xE28D_D010); // add sp, sp, #16
+    insns.push(0xE8BD_8010); // pop {r4, pc}
+
+    labels[L_LIT_MB] = insns.len();
+    insns.push(mb_addr);
+
+    if insns.len() > CODEBIN_CAVE_WORDS {
+        return None;
+    }
+
+    for (idx, kind) in fixups {
+        let src = sites.cave_addr.wrapping_add((idx * 4) as u32);
+        match kind {
+            FsFixupKind::CondBranch(cond, lbl) => {
+                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
+                insns[idx] = encode_arm_cond_branch(cond, src, dst)?;
+            }
+            FsFixupKind::AbsBranch(dst, link) => {
+                insns[idx] = encode_arm_branch(src, dst, link)?;
+            }
+            FsFixupKind::Adr(rd, lbl) => {
+                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
+                let off = dst.checked_sub(src.wrapping_add(8))?;
+                if off > 0xFF || rd > 15 {
+                    return None;
+                }
+                insns[idx] = 0xE28F_0000 | (rd << 12) | off;
+            }
+            FsFixupKind::LdrLiteral(rd, lbl) => {
+                let dst = sites.cave_addr.wrapping_add((labels[lbl] * 4) as u32);
+                let off = dst.checked_sub(src.wrapping_add(8))?;
+                if off >= 4096 || rd > 15 {
+                    return None;
+                }
+                insns[idx] = 0xE59F_0000 | (rd << 12) | off;
+            }
+        }
+    }
+
+    Some(insns)
+}
+
+/// Assembles the `DllField.cro` `PokeParty::FindWaza` PLT interception trampoline (23 words),
+/// placed in the freed `0x600..0x690` region when `kusa_mb` is relocated to `code.bin` `.bss`.
+pub fn build_have_waza_trampoline(mb_addr: u32, orig_target: u32) -> Vec<u32> {
+    vec![
+        0xE59F_C04C, // ldr r12, [pc, #0x4c] -> lit_fs_mb
+        0xE59C_3020, // ldr r3, [r12, #FS_MB_HM_FREEDOM_EN]
+        0xE353_0000, // cmp r3, #0
+        0x0A00_000F, // beq orig_call
+        0xE28C_C024, // add r12, r12, #FS_MB_HM_TABLE
+        0xE0DC_30B2, // ldrh r3, [r12], #2
+        0xE353_0000, // cmp r3, #0
+        0x0A00_000B, // beq orig_call
+        0xE153_0002, // cmp r3, r2
+        0x1AFF_FFFA, // bne loop
+        0xE59F_C024, // ldr r12, [pc, #0x24] -> lit_fs_mb
+        0xE59C_3030, // ldr r3, [r12, #FS_MB_HM_SLOT]
+        0xE353_0000, // cmp r3, #0
+        0xBA00_0005, // blt orig_call
+        0xE371_0001, // cmn r1, #1
+        0x01A0_0003, // moveq r0, r3
+        0x012F_FF1E, // bxeq lr
+        0xE151_0003, // cmp r1, r3
+        0x01A0_0001, // moveq r0, r1
+        0x012F_FF1E, // bxeq lr
+        0xE59F_F000, // ldr pc, [pc, #0] -> lit_target
+        mb_addr,     // lit_fs_mb
+        orig_target, // lit_target
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -1380,6 +1841,14 @@ pub struct FieldHook {
     kusa_last_tile: [Option<(i32, i32)>; MAX_KUSA_ACTORS],
     kusa_recheck_cd: [u8; MAX_KUSA_ACTORS],
     kusa_tile_non_grass: [Option<(i32, i32)>; MAX_KUSA_ACTORS],
+    field_skill_attempted: bool,
+    field_skill_installed: bool,
+    field_skill_sites: Option<FieldSkillCodeSites>,
+    field_skill_mb: Option<u32>,
+    kusa_bss_mb: Option<u32>,
+    have_waza_installed: bool,
+    pending_skill_exec: Option<PendingFieldSkill>,
+    last_hm_sync: Option<(bool, i32)>,
 }
 
 impl Default for FieldHook {
@@ -1418,6 +1887,14 @@ impl Default for FieldHook {
             kusa_last_tile: [None; MAX_KUSA_ACTORS],
             kusa_recheck_cd: [0; MAX_KUSA_ACTORS],
             kusa_tile_non_grass: [None; MAX_KUSA_ACTORS],
+            field_skill_attempted: false,
+            field_skill_installed: false,
+            field_skill_sites: None,
+            field_skill_mb: None,
+            kusa_bss_mb: None,
+            have_waza_installed: false,
+            pending_skill_exec: None,
+            last_hm_sync: None,
         }
     }
 }
@@ -1506,6 +1983,8 @@ impl FieldHook {
         self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
         self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
         self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
+        self.have_waza_installed = false;
+        self.pending_skill_exec = None;
         reset_camera3d_state();
     }
 
@@ -1599,6 +2078,215 @@ impl FieldHook {
         ok
     }
 
+    /// Installs the permanent `code.bin` FieldSkill & direct Fly TownMap trampoline once.
+    /// Returns `true` when code memory changed so AOT invalidates `code.bin`.
+    pub fn sync_codebin_before_frame(&mut self, system: &mut System) -> bool {
+        if self.field_skill_attempted {
+            return false;
+        }
+        let Some((text_base, text_size)) = system.title.as_ref().map(|t| {
+            let ex = &t.exheader;
+            (ex.text.address, ex.text.num_pages.saturating_mul(0x1000))
+        }) else {
+            return false;
+        };
+        if text_size < 0x1000 || !system.memory.is_readable(text_base, 0x1000) {
+            return false;
+        }
+        let Some((fs_mb, kusa_bss_mb)) = find_bss_tail_mailboxes(system) else {
+            return false;
+        };
+        self.field_skill_attempted = true;
+
+        let mut text_buf = vec![0u8; text_size as usize];
+        system.memory.read_bytes(text_base, &mut text_buf);
+        let sites = match scan_codebin_field_skill_sites(text_base, &text_buf) {
+            Ok(s) => s,
+            Err(reason) => {
+                log::info!("PokeZPatcher: code.bin FieldSkill scan failed ({reason})");
+                return false;
+            }
+        };
+        let Some(tramp) = build_field_skill_trampoline(&sites, fs_mb) else {
+            log::info!("PokeZPatcher: code.bin FieldSkill trampoline build failed");
+            return false;
+        };
+        let Some(branch_word) = encode_arm_branch(sites.dispatch_hook_addr, sites.cave_addr, false)
+        else {
+            return false;
+        };
+        if Self::read_u32(&mut system.memory, sites.dispatch_hook_addr)
+            != Some(FS_DISPATCH_DISPLACED_INSN)
+        {
+            return false;
+        }
+
+        let mut ok = true;
+        for off in (0..BSS_TAIL_RESERVE).step_by(4) {
+            ok &= system
+                .memory
+                .write32_privileged(kusa_bss_mb.wrapping_add(off), 0);
+        }
+        for (i, w) in OBSTACLE_HM_MOVE_IDS.chunks_exact(2).enumerate() {
+            let packed = (w[0] as u32) | ((w[1] as u32) << 16);
+            ok &= system
+                .memory
+                .write32_privileged(fs_mb + FS_MB_HM_TABLE + (i as u32) * 4, packed);
+        }
+        ok &= system
+            .memory
+            .write32_privileged(fs_mb + FS_MB_HM_SLOT, -1i32 as u32);
+
+        for (i, &w) in tramp.iter().enumerate() {
+            ok &= system
+                .memory
+                .write32_privileged(sites.cave_addr.wrapping_add((i * 4) as u32), w);
+        }
+        ok &= system
+            .memory
+            .write32_privileged(sites.dispatch_hook_addr, branch_word);
+
+        if !ok {
+            return false;
+        }
+        self.field_skill_sites = Some(sites);
+        self.field_skill_mb = Some(fs_mb);
+        self.kusa_bss_mb = Some(kusa_bss_mb);
+        self.field_skill_installed = true;
+        self.last_hm_sync = None;
+        log::info!(
+            "PokeZPatcher: installed code.bin FieldSkill hook dispatch=0x{:08X} tm=0x{:08X} fly=0x{:08X} cave=0x{:08X} fs_mb=0x{:08X} kusa_mb=0x{:08X}",
+            sites.dispatch_hook_addr,
+            sites.launch_tm_addr,
+            sites.sorawotobu_addr,
+            sites.cave_addr,
+            fs_mb,
+            kusa_bss_mb,
+        );
+        true
+    }
+
+    pub fn is_field_skill_hook_live(&self, mem: &mut Memory) -> bool {
+        let Some(fs_mb) = self.field_skill_mb else {
+            return false;
+        };
+        if !self.field_skill_installed || !mem.is_readable(fs_mb, FS_MB_SIZE as u32) {
+            return false;
+        }
+        Self::read_u32(mem, fs_mb + FS_MB_HB_FSYS)
+            .is_some_and(|p| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0)
+    }
+
+    pub fn is_have_waza_hook_installed(&self) -> bool {
+        self.have_waza_installed
+    }
+
+    pub fn sync_hm_freedom_table(
+        &mut self,
+        mem: &mut Memory,
+        enabled: bool,
+        chosen_slot: Option<u8>,
+    ) {
+        let Some(fs_mb) = self.field_skill_mb else {
+            return;
+        };
+        if !self.field_skill_installed || !mem.is_writable(fs_mb, FS_MB_SIZE as u32) {
+            return;
+        }
+        let slot_i32 = chosen_slot.map_or(-1i32, |s| s as i32);
+        if self.last_hm_sync == Some((enabled, slot_i32)) {
+            return;
+        }
+        let mut ok = true;
+        for (i, w) in OBSTACLE_HM_MOVE_IDS.chunks_exact(2).enumerate() {
+            let packed = (w[0] as u32) | ((w[1] as u32) << 16);
+            ok &= mem.write32_privileged(fs_mb + FS_MB_HM_TABLE + (i as u32) * 4, packed);
+        }
+        ok &= mem.write32_privileged(fs_mb + FS_MB_HM_SLOT, slot_i32 as u32);
+        ok &= mem.write32_privileged(fs_mb + FS_MB_HM_FREEDOM_EN, enabled as u32);
+        if ok {
+            self.last_hm_sync = Some((enabled, slot_i32));
+        }
+    }
+
+    pub fn try_use_field_skill(
+        &mut self,
+        mem: &mut Memory,
+        skill_id: u8,
+        party_slot: u8,
+        move_id: u16,
+        move_name: &'static str,
+        pokemon_name: String,
+    ) -> Result<(), &'static str> {
+        if !self.is_field_skill_hook_live(mem) {
+            return Err("fs-not-live");
+        }
+        let Some(fs_mb) = self.field_skill_mb else {
+            return Err("no-fs-mb");
+        };
+        if !mem.is_writable(fs_mb, FS_MB_SIZE as u32) {
+            return Err("mb-not-writable");
+        }
+        if Self::read_u32(mem, fs_mb + FS_MB_CMD) != Some(FS_CMD_NONE) {
+            return Err("fs-cmd-busy");
+        }
+        let cmd = if skill_id == 5 {
+            FS_CMD_FLY
+        } else {
+            FS_CMD_EXEC
+        };
+        let fly_hdr = 3u32 | ((party_slot as u32) << 8);
+        let ok = mem.write32_privileged(fs_mb + FS_MB_SKILL_ID, skill_id as u32)
+            && mem.write32_privileged(fs_mb + FS_MB_PARTY_SLOT, party_slot as u32)
+            && mem.write32_privileged(fs_mb + FS_MB_RESULT, 0xFFFF_FFFF)
+            && mem.write32_privileged(fs_mb + FS_MB_FLY_HDR, fly_hdr)
+            && mem.write32_privileged(fs_mb + FS_MB_CMD, cmd);
+        if !ok {
+            return Err("mb-write-fail");
+        }
+        self.pending_skill_exec = Some(PendingFieldSkill {
+            skill_id,
+            move_id,
+            move_name,
+            pokemon_name,
+            frames: 0,
+        });
+        Ok(())
+    }
+
+    pub fn poll_field_skill_result(&mut self, mem: &mut Memory) -> Option<FieldSkillOutcome> {
+        let fs_mb = self.field_skill_mb?;
+        let mut pend = self.pending_skill_exec.take()?;
+        if !mem.is_readable(fs_mb, FS_MB_SIZE as u32) {
+            self.pending_skill_exec = Some(pend);
+            return None;
+        }
+        let cmd = Self::read_u32(mem, fs_mb + FS_MB_CMD).unwrap_or(FS_CMD_NONE);
+        if cmd == FS_CMD_NONE {
+            let result = Self::read_u32(mem, fs_mb + FS_MB_RESULT).unwrap_or(1);
+            return Some(FieldSkillOutcome {
+                skill_id: pend.skill_id,
+                move_id: pend.move_id,
+                move_name: pend.move_name,
+                pokemon_name: pend.pokemon_name,
+                result,
+            });
+        }
+        pend.frames = pend.frames.saturating_add(1);
+        if pend.frames >= 90 {
+            let _ = mem.write32_privileged(fs_mb + FS_MB_CMD, FS_CMD_NONE);
+            return Some(FieldSkillOutcome {
+                skill_id: pend.skill_id,
+                move_id: pend.move_id,
+                move_name: pend.move_name,
+                pokemon_name: pend.pokemon_name,
+                result: 1,
+            });
+        }
+        self.pending_skill_exec = Some(pend);
+        None
+    }
+
     /// Installs the `DllField.cro` `FieldMenu` hook once when `DllField` loads.
     /// Returns `Some(("DllField", cro_base))` when code memory changed so AOT can refresh.
     pub fn sync_before_frame(&mut self, system: &mut System) -> Option<(String, u32)> {
@@ -1622,7 +2310,7 @@ impl FieldHook {
         self.dllfield_base = Some(cro_base);
 
         let cro_buf = read_mapped_cro_prefix(&mut system.memory, cro_base, cro_size);
-        let sites = match scan_dllfield_hook_diag(cro_base, &cro_buf, seg1_addr) {
+        let mut sites = match scan_dllfield_hook_diag(cro_base, &cro_buf, seg1_addr) {
             Ok(s) => s,
             Err(reason) => {
                 self.install_status = reason;
@@ -1633,6 +2321,11 @@ impl FieldHook {
                 return None;
             }
         };
+        if let Some(kusa_bss) = self.kusa_bss_mb {
+            if let Some(ref mut k) = sites.native_kusa {
+                k.kusa_mb_addr = kusa_bss;
+            }
+        }
         let Some((trampoline, trigger_entry_addr)) = build_field_trampoline(&sites) else {
             self.install_status = "bad-trampoline";
             return None;
@@ -1768,11 +2461,38 @@ impl FieldHook {
             }
         }
 
+        if let (Some(plt_addr), Some(fs_mb)) = (sites.have_waza_plt_addr, self.field_skill_mb) {
+            if self.kusa_bss_mb.is_some()
+                && Self::read_u32(&mut system.memory, plt_addr) == Some(HAVE_WAZA_PLT_STUB_INSN)
+            {
+                if let Some(orig_target) = Self::read_u32(&mut system.memory, plt_addr.wrapping_add(4))
+                    .filter(|&t| (0x0010_0000..0x0060_0000).contains(&t))
+                {
+                    let tramp_addr = sites.cave_addr.wrapping_add(HAVE_WAZA_TRAMP_OFFSET);
+                    let hw_tramp = build_have_waza_trampoline(fs_mb, orig_target);
+                    if hw_tramp.len() * 4 <= HAVE_WAZA_TRAMP_SIZE {
+                        if let Some(br) = encode_arm_branch(plt_addr, tramp_addr, false) {
+                            let mut hw_ok = true;
+                            for (i, &w) in hw_tramp.iter().enumerate() {
+                                hw_ok &= system
+                                    .memory
+                                    .write32_privileged(tramp_addr.wrapping_add((i * 4) as u32), w);
+                            }
+                            if hw_ok {
+                                hw_ok &= system.memory.write32_privileged(plt_addr, br);
+                            }
+                            self.have_waza_installed = hw_ok;
+                        }
+                    }
+                }
+            }
+        }
+
         self.sites = Some(sites);
         self.installed = true;
         self.install_status = "installed";
         log::info!(
-            "PokeZPatcher: installed DllField FieldMenu hooks upd=0x{:08X} trig=0x{:08X} (cro_base=0x{:08X}, req_tab=0x{:08X}, cave=0x{:08X}, kusa_installed={}, kusa_mb=0x{:08X})",
+            "PokeZPatcher: installed DllField FieldMenu hooks upd=0x{:08X} trig=0x{:08X} (cro_base=0x{:08X}, req_tab=0x{:08X}, cave=0x{:08X}, kusa_installed={}, kusa_mb=0x{:08X}, have_waza_installed={})",
             sites.hook_addr,
             sites.trigger_hook_addr,
             cro_base,
@@ -1780,6 +2500,7 @@ impl FieldHook {
             sites.cave_addr,
             self.kusa_installed,
             sites.native_kusa.map_or(0, |k| k.kusa_mb_addr),
+            self.have_waza_installed,
         );
         Some(("DllField".to_owned(), cro_base))
     }
@@ -3242,6 +3963,7 @@ mod tests {
             kusa_hide_addr: None,
             kusa_show_addr: None,
             native_kusa: None,
+            have_waza_plt_addr: None,
             cave_addr: 0x0800_0100,
             mailbox_addr: 0x0800_05E0,
         });
@@ -3541,6 +4263,7 @@ mod tests {
             kusa_hide_addr: Some(0x08C5_E100),
             kusa_show_addr: Some(0x08C5_E200),
             native_kusa: None,
+            have_waza_plt_addr: None,
             cave_addr: 0x08C5_E500,
             mailbox_addr: mb,
         });
@@ -3669,6 +4392,7 @@ mod tests {
                 kusa_mb_addr: kusa_mb,
                 proxy_mm_addr: proxy,
             }),
+            have_waza_plt_addr: None,
             cave_addr: cave,
             mailbox_addr: cave + CAVE_SIZE as u32,
         });
@@ -3770,5 +4494,144 @@ mod tests {
             scan_dllstartmenu_skip_diag(0x0050_0000, &bad, None),
             Err("bad-cro")
         );
+    }
+
+    #[test]
+    fn field_skill_and_have_waza_trampolines_build_cleanly() {
+        let sites = FieldSkillCodeSites {
+            dispatch_hook_addr: 0x003B_9414,
+            dispatch_resume_addr: 0x003B_9418,
+            init_check_addr: 0x003B_5F54,
+            check_can_use_addr: 0x003B_590C,
+            execute_addr: 0x003B_6860,
+            launch_tm_addr: 0x003B_45F8,
+            sorawotobu_addr: 0x003C_D8E4,
+            cave_addr: 0x0053_BEE0,
+        };
+        let mb_addr = 0x0066_0F80;
+        let words =
+            build_field_skill_trampoline(&sites, mb_addr).expect("FieldSkill trampoline builds");
+        assert!(words.len() <= CODEBIN_CAVE_WORDS);
+        assert_eq!(*words.last().unwrap(), mb_addr);
+        assert!(words.contains(&FS_DISPATCH_DISPLACED_INSN));
+
+        let bl_targets: Vec<u32> = words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEB00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(sites.cave_addr + (i as u32) * 4, w))
+            .collect();
+        assert_eq!(
+            bl_targets,
+            vec![
+                sites.init_check_addr,
+                sites.check_can_use_addr,
+                sites.execute_addr,
+                sites.sorawotobu_addr,
+            ]
+        );
+        let b_targets: Vec<u32> = words
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| (w & 0xFF00_0000) == 0xEA00_0000)
+            .map(|(i, &w)| decode_arm_branch_target(sites.cave_addr + (i as u32) * 4, w))
+            .collect();
+        assert!(b_targets.contains(&sites.dispatch_resume_addr));
+        assert!(b_targets.contains(&sites.launch_tm_addr));
+
+        let hw = build_have_waza_trampoline(mb_addr, 0x003B_5AC0);
+        assert_eq!(hw.len(), 23);
+        assert!(hw.len() * 4 <= HAVE_WAZA_TRAMP_SIZE);
+        assert_eq!(hw[5], 0xE0DC_30B2);
+        assert_eq!(hw[20], 0xE59F_F000);
+        assert_eq!(hw[21], mb_addr);
+        assert_eq!(hw[22], 0x003B_5AC0);
+    }
+
+    #[test]
+    fn field_skill_mailbox_queues_polls_and_syncs_hm_table() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let bss_blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x1000)
+            .unwrap();
+        mem.map(
+            0x0066_0000,
+            bss_blk.addr,
+            0x1000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+        let fs_mb = 0x0066_0F80;
+        mem.write32_privileged(fs_mb + FS_MB_HB_FSYS, 0x08C5_4000);
+
+        let mut hook = FieldHook::default();
+        hook.field_skill_installed = true;
+        hook.field_skill_mb = Some(fs_mb);
+
+        hook.sync_hm_freedom_table(&mut mem, true, Some(2));
+        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_FREEDOM_EN), Some(1));
+        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_SLOT), Some(2));
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_TABLE),
+            Some((15u32) | ((57u32) << 16))
+        );
+
+        hook.try_use_field_skill(&mut mem, 0, 1, 15, "Cut", "Frogadier".to_owned())
+            .expect("queues Cut");
+        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_CMD), Some(FS_CMD_EXEC));
+        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_SKILL_ID), Some(0));
+        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_PARTY_SLOT), Some(1));
+        assert!(hook.poll_field_skill_result(&mut mem).is_none());
+
+        // Simulate ARM handler completing Cut with result = 0
+        mem.write32_privileged(fs_mb + FS_MB_RESULT, 0);
+        mem.write32_privileged(fs_mb + FS_MB_CMD, FS_CMD_NONE);
+        let out = hook.poll_field_skill_result(&mut mem).unwrap();
+        assert_eq!(out.result, 0);
+        assert_eq!(out.skill_id, 0);
+        assert_eq!(out.move_id, 15);
+    }
+
+    #[test]
+    fn real_rom_codebin_and_dllfield_scan_field_skill_sites() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let code = title.code().expect("decompressed .code");
+        let text_len = (title.exheader.text.num_pages * 0x1000) as usize;
+        let text_base = title.exheader.text.address;
+        let sites = scan_codebin_field_skill_sites(text_base, &code[..text_len])
+            .expect("real Pokémon X code.bin FieldSkill scan must succeed");
+        assert_eq!(sites.dispatch_hook_addr, 0x003B_9414);
+        assert_eq!(sites.init_check_addr, 0x003B_5F54);
+        assert_eq!(sites.check_can_use_addr, 0x003B_590C);
+        assert_eq!(sites.execute_addr, 0x003B_6860);
+        assert_eq!(sites.launch_tm_addr, 0x003B_45F8);
+        assert_eq!(sites.sorawotobu_addr, 0x003C_D8E4);
+        let tramp = build_field_skill_trampoline(&sites, 0x0066_0F80)
+            .expect("FieldSkill trampoline fits real cave");
+        assert!(tramp.len() <= CODEBIN_CAVE_WORDS);
+
+        let cro = title
+            .romfs_file_slice("DllField.cro")
+            .or_else(|| title.romfs_file_slice("cro/DllField.cro"))
+            .expect("DllField.cro in RomFS");
+        let base = 0x0070_0000u32;
+        let mut mapped = cro.to_vec();
+        let seg_tbl = u32::from_le_bytes(mapped[0xC8..0xCC].try_into().unwrap()) as usize;
+        let s0_off = u32::from_le_bytes(mapped[seg_tbl..seg_tbl + 4].try_into().unwrap());
+        let s0_sz = u32::from_le_bytes(mapped[seg_tbl + 4..seg_tbl + 8].try_into().unwrap());
+        let s1_off = u32::from_le_bytes(mapped[seg_tbl + 12..seg_tbl + 16].try_into().unwrap());
+        write_u32_le(&mut mapped, 0xB0, base.wrapping_add(s0_off));
+        write_u32_le(&mut mapped, 0xB4, s0_sz);
+        for off in (0xED060usize..0xED0A4usize).step_by(4) {
+            write_u32_le(&mut mapped, off, base.wrapping_add(0x000E_81D4));
+        }
+        let cro_sites = scan_dllfield_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
+            .expect("DllField scans cleanly");
+        assert_eq!(cro_sites.have_waza_plt_addr, Some(base + 0x0000_1D68));
     }
 }

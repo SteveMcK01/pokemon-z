@@ -1,11 +1,12 @@
-//! Kalos HM Freedom / Quick Field Moves & Battle Poké Ball Quick-Throw macro controller.
+//! Direct ARM32 Field Skill launcher & `PokeParty::FindWaza` HM Freedom controller + Poké Ball Quick-Throw.
 //!
-//! Field Moves work cleanly with zero permanent HM moveslots wasted:
-//! - If a party Pokémon already knows the move, obstacle moves trigger an automatic `A` prompt.
-//! - Otherwise, with HM Freedom enabled, `pokexy_field` temporarily borrows Slot 4 (or the first
-//!   empty moveslot) of the best compatible non-Egg party Pokémon in live XY RAM via checksummed
-//!   PK6 patching, keeps an exact `BorrowedMoveBackup`, and auto-restores the original move on
-//!   battle entry, countdown expiry, pause/save-state/restart/exit, PC Anywhere edits, or tap.
+//! Field Moves work directly through native `code.bin` (`FieldSkill` / `LaunchTownmapHelper` /
+//! `EventSorawotobu`) and `DllField.cro` (`PokeParty::FindWaza`) hooks with ZERO party PK6 RAM
+//! mutation:
+//! - X-Menu field moves validate via `FieldSkill::CheckCanUse` and invoke `FieldSkill::Execute`
+//!   (or `LaunchTownmapHelper` in Fly mode directly for Fly).
+//! - Overworld obstacles (`Cut`, `Surf`, `Strength`, `Waterfall`, `Rock Smash`) intercept
+//!   `PokeParty::FindWaza` when `HM Freedom` is enabled, keeping every party Pokémon's moveset untouched.
 
 use crate::one_screen::{live_cro_flags, CRO_FLAG_TOWN_MAP};
 use crate::pokexy_battle_hook::{BattleHook, DirectResult};
@@ -18,13 +19,9 @@ use crate::pokexy_dex::{
 };
 use crate::pokexy_live::{
     addr_with_delta, find_live_item_info_select_addr, key_items_has_item, live_ram_delta,
-    pin_pokeball_in_live_ram, refresh_party_only, BATTLE_PLAYER_PTR_ADDR, PARTY_BASE_ADDR,
-    STRIDE_PARTY_RAM,
+    pin_pokeball_in_live_ram, PARTY_BASE_ADDR, STRIDE_PARTY_RAM,
 };
-use crate::pokexy_save::{
-    parse_live_ram_party_slot, patch_live_party_slot_move, restore_live_party_slot_move,
-    BorrowedMoveBackup, PartyMonSummary, LIVE_PARTY_SLOT_LEN,
-};
+use crate::pokexy_save::{parse_live_ram_party_slot, PartyMonSummary, LIVE_PARTY_SLOT_LEN};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -138,15 +135,6 @@ pub struct MacroStep {
     pub frames: u8,
 }
 
-struct ActiveBorrow {
-    backup: BorrowedMoveBackup,
-    party_slot: usize,
-    move_name: &'static str,
-    pokemon_name: String,
-    frames_remaining: u16,
-    last_seconds_published: u16,
-}
-
 const ITEM_TOWN_MAP: u16 = 442;
 
 static ACTIVE_BORROW_SUMMARY: RwLock<Option<ActiveFieldBorrowSummary>> = RwLock::new(None);
@@ -248,34 +236,52 @@ fn publish_borrow_summary(summary: Option<ActiveFieldBorrowSummary>) {
         .unwrap_or_else(|e| e.into_inner()) = summary;
 }
 
-/// Chooses the best `(party_index, move_slot_index)` for temporarily borrowing `spec`.
-/// Scans from the back of the party so the lead stays untouched when possible, strongly
-/// preferring non-Egg Pokémon whose `PersonalInfoXY` / level-up mask supports `spec`,
-/// and preferring an empty move slot (`0`) before borrowing Slot 4 (`3`).
-pub fn choose_field_borrow_slot(
-    party: &[PartyMonSummary],
-    spec: &FieldMoveSpec,
-) -> Option<(usize, usize)> {
-    let mut chosen_idx: Option<usize> = None;
-    for (idx, mon) in party.iter().enumerate().rev() {
-        if mon.is_egg {
-            continue;
-        }
-        if (species_field_hm_mask(mon.species) & spec.mask_bit) != 0 {
-            chosen_idx = Some(idx);
-            break;
-        }
-        if chosen_idx.is_none() {
-            chosen_idx = Some(idx);
-        }
+/// Maps an XY field move ID (`15=Cut`, etc.) to `code.bin` `FieldSkill` ID (`0..=9`).
+pub const fn move_id_to_field_skill_id(move_id: u16) -> Option<u8> {
+    match move_id {
+        15 => Some(0),  // Cut
+        57 => Some(1),  // Surf
+        127 => Some(2), // Waterfall
+        70 => Some(3),  // Strength
+        249 => Some(4), // Rock Smash
+        19 => Some(5),  // Fly
+        148 => Some(6), // Flash
+        91 => Some(8),  // Dig
+        230 => Some(9), // Sweet Scent
+        _ => None,
     }
-    let idx = chosen_idx?;
-    let move_slot = party[idx]
-        .moves
+}
+
+fn field_skill_cant_use_toast(skill_id: u8, move_name: &str) -> String {
+    match skill_id {
+        0 => "Face a Cut tree to use Cut".to_owned(),
+        1 => "Face the water to use Surf".to_owned(),
+        2 => "Face a waterfall to use Waterfall".to_owned(),
+        3 => "Face a boulder to use Strength".to_owned(),
+        4 => "Face a cracked rock to use Rock Smash".to_owned(),
+        5 | 6 | 8 | 9 => format!("Can't use {move_name} here"),
+        _ => format!("Can't use {move_name} right now"),
+    }
+}
+
+/// Chooses the best 0-indexed `party` index to execute `spec` via the native `FieldSkill` hook:
+/// 1) First non-Egg Pokémon that already knows `spec.move_id`;
+/// 2) First non-Egg Pokémon whose TM/HM compatibility mask allows `spec`;
+/// 3) First non-Egg Pokémon in the party.
+pub fn choose_field_user_slot(party: &[PartyMonSummary], spec: &FieldMoveSpec) -> Option<usize> {
+    if let Some(idx) = party
         .iter()
-        .position(|&m| m == 0)
-        .unwrap_or(3);
-    Some((idx, move_slot))
+        .position(|m| !m.is_egg && m.moves.contains(&spec.move_id))
+    {
+        return Some(idx);
+    }
+    if let Some(idx) = party
+        .iter()
+        .position(|m| !m.is_egg && (species_field_hm_mask(m.species) & spec.mask_bit) != 0)
+    {
+        return Some(idx);
+    }
+    party.iter().position(|m| !m.is_egg)
 }
 
 /// Guest-frame-paced bottom-screen touch + A confirmation sequence after pinning the selected ball
@@ -497,12 +503,13 @@ struct ActiveYItemBorrow {
 
 #[derive(Default)]
 pub struct FieldAndBattleController {
-    active_borrow: Option<ActiveBorrow>,
     active_y_borrow: Option<ActiveYItemBorrow>,
     macro_queue: VecDeque<MacroStep>,
     prev_raw_bottom_in_battle: bool,
     battle_needs_b_reset: bool,
     save_dialog_watch: Option<(bool, u16)>,
+    saw_town_map_open: bool,
+    fly_watch_frames: u16,
 }
 
 impl FieldAndBattleController {
@@ -511,19 +518,17 @@ impl FieldAndBattleController {
     }
 
     pub fn is_fly_mode_active(&self) -> bool {
-        self.active_borrow
-            .as_ref()
-            .is_some_and(|b| b.backup.borrowed_move == 19)
-            || TOWN_MAP_FLY_MODE.load(Ordering::Acquire)
+        TOWN_MAP_FLY_MODE.load(Ordering::Acquire)
     }
 
     pub fn reset(&mut self) {
-        self.active_borrow = None;
         self.active_y_borrow = None;
         self.macro_queue.clear();
         self.prev_raw_bottom_in_battle = false;
         self.battle_needs_b_reset = false;
         self.save_dialog_watch = None;
+        self.saw_town_map_open = false;
+        self.fly_watch_frames = 0;
         crate::one_screen::set_save_dialog_active(false);
         crate::one_screen::set_profile_app_active(false);
         PENDING_UI_ACTION.store(0, Ordering::Release);
@@ -613,56 +618,16 @@ impl FieldAndBattleController {
         })
     }
 
-    /// Restores any temporarily borrowed field move back into live party RAM (and `BtlPoke` if
-    /// combat just started) after verifying Personality Value (`pv`). Safe to call repeatedly.
-    pub fn restore_active_borrow(&mut self, mem: &mut Memory, in_battle: bool) -> Option<String> {
-        TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
-        let borrow = self.active_borrow.take()?;
+    /// Legacy lifecycle hook kept as a safe no-op for external callers: field moves no longer
+    /// mutate party PK6 RAM, so only Fly mode tracking state is cleared when appropriate.
+    pub fn restore_active_borrow(&mut self, _mem: &mut Memory, in_battle: bool) -> Option<String> {
+        if in_battle {
+            TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
+            self.saw_town_map_open = false;
+            self.fly_watch_frames = 0;
+        }
         publish_borrow_summary(None);
-
-        let delta = live_ram_delta();
-        let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
-        let mut buf = [0u8; LIVE_PARTY_SLOT_LEN];
-        let mut restored_party = false;
-        for i in 0..6u32 {
-            let addr = party_base.wrapping_add(i * STRIDE_PARTY_RAM);
-            if !mem.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32)
-                || !mem.is_writable(addr, LIVE_PARTY_SLOT_LEN as u32)
-            {
-                break;
-            }
-            mem.read_bytes(addr, &mut buf);
-            if restore_live_party_slot_move(&mut buf, &borrow.backup) {
-                mem.write_bytes(addr, &buf);
-                restored_party = true;
-                break;
-            }
-        }
-        if restored_party {
-            refresh_party_only(mem);
-        }
-
-        if in_battle && mem.is_readable(BATTLE_PLAYER_PTR_ADDR, 4) {
-            let mut p_bytes = [0u8; 4];
-            mem.read_bytes(BATTLE_PLAYER_PTR_ADDR, &mut p_bytes);
-            let ptr = u32::from_le_bytes(p_bytes);
-            if (0x0800_0000..0x1000_0000).contains(&ptr) {
-                let btl_mv_addr = ptr.wrapping_add((0x11C + borrow.backup.move_idx * 0x0E) as u32);
-                if mem.is_readable(btl_mv_addr, 3) && mem.is_writable(btl_mv_addr, 3) {
-                    let mut mv = [0u8; 3];
-                    mem.read_bytes(btl_mv_addr, &mut mv);
-                    if u16::from_le_bytes([mv[0], mv[1]]) == borrow.backup.borrowed_move {
-                        let orig = borrow.backup.orig_move.to_le_bytes();
-                        mem.write_bytes(btl_mv_addr, &[orig[0], orig[1], borrow.backup.orig_pp]);
-                    }
-                }
-            }
-        }
-
-        Some(format!(
-            "Restored {}'s original move",
-            borrow.pokemon_name
-        ))
+        None
     }
 
     pub fn sync_before_frame(
@@ -686,8 +651,29 @@ impl FieldAndBattleController {
             self.prev_raw_bottom_in_battle = raw_bottom_visible;
         }
 
-        if in_battle && self.active_borrow.is_some() {
-            toast = self.restore_active_borrow(mem, true);
+        if TOWN_MAP_FLY_MODE.load(Ordering::Acquire) {
+            let map_open = (live_cro_flags() & CRO_FLAG_TOWN_MAP) != 0;
+            if in_battle {
+                TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
+                self.saw_town_map_open = false;
+                self.fly_watch_frames = 0;
+            } else if map_open {
+                self.saw_town_map_open = true;
+                self.fly_watch_frames = 0;
+            } else if self.saw_town_map_open {
+                TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
+                self.saw_town_map_open = false;
+                self.fly_watch_frames = 0;
+            } else {
+                self.fly_watch_frames = self.fly_watch_frames.saturating_add(1);
+                if self.fly_watch_frames > 180 {
+                    TOWN_MAP_FLY_MODE.store(false, Ordering::Release);
+                    self.fly_watch_frames = 0;
+                }
+            }
+        } else {
+            self.saw_town_map_open = false;
+            self.fly_watch_frames = 0;
         }
 
         if let Some((mut saw_st52, frames)) = self.save_dialog_watch {
@@ -722,9 +708,55 @@ impl FieldAndBattleController {
             }
         }
 
-        if PENDING_RESTORE_FIELD.swap(false, Ordering::AcqRel) {
-            if let Some(msg) = self.restore_active_borrow(mem, in_battle) {
-                toast = Some(msg);
+        let _ = PENDING_RESTORE_FIELD.swap(false, Ordering::AcqRel);
+
+        let party = if !in_battle {
+            let delta = live_ram_delta();
+            let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
+            let mut raw = [0u8; LIVE_PARTY_SLOT_LEN];
+            let mut list = Vec::with_capacity(6);
+            for i in 0..6usize {
+                let addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
+                if !mem.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32) {
+                    break;
+                }
+                mem.read_bytes(addr, &mut raw);
+                if let Some(mon) = parse_live_ram_party_slot(i + 1, &raw) {
+                    list.push((i, mon));
+                }
+            }
+            let first_non_egg_slot = list.iter().find(|(_, m)| !m.is_egg).map(|(i, _)| *i as u8);
+            field_hook.sync_hm_freedom_table(mem, cfg.hm_freedom, first_non_egg_slot);
+            list
+        } else {
+            Vec::new()
+        };
+
+        if let Some(outcome) = field_hook.poll_field_skill_result(mem) {
+            toast = Some(match outcome.result {
+                0 => {
+                    if outcome.skill_id == 5 {
+                        TOWN_MAP_FLY_MODE.store(true, Ordering::Release);
+                        self.saw_town_map_open = false;
+                        self.fly_watch_frames = 0;
+                        "[HOOK] Direct Fly TownMap".to_owned()
+                    } else {
+                        format!(
+                            "[HOOK] Field Skill: {} ({})",
+                            outcome.move_name, outcome.pokemon_name
+                        )
+                    }
+                }
+                2 => format!(
+                    "{} requires the appropriate Kalos Gym Badge",
+                    outcome.move_name
+                ),
+                3 => "Already surfing!".to_owned(),
+                _ => field_skill_cant_use_toast(outcome.skill_id, outcome.move_name),
+            });
+            if outcome.result != 0 && field_hook.last_cur_state() == 44 {
+                self.macro_queue.clear();
+                self.macro_queue.extend(build_button_tap_macro(PadState::B));
             }
         }
 
@@ -732,137 +764,50 @@ impl FieldAndBattleController {
         if req_move != 0 {
             if in_battle {
                 toast = Some("Field moves can only be used in the overworld".to_owned());
-            } else if let Some(spec) = field_move_spec(req_move) {
-                let _ = self.restore_active_borrow(mem, false);
-                let delta = live_ram_delta();
-                let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
-                let mut raw_slots = [[0u8; LIVE_PARTY_SLOT_LEN]; 6];
-                let mut party = Vec::with_capacity(6);
-                let mut readable_count = 0usize;
-                for i in 0..6usize {
-                    let addr = party_base.wrapping_add((i as u32) * STRIDE_PARTY_RAM);
-                    if !mem.is_readable(addr, LIVE_PARTY_SLOT_LEN as u32)
-                        || !mem.is_writable(addr, LIVE_PARTY_SLOT_LEN as u32)
-                    {
-                        break;
-                    }
-                    mem.read_bytes(addr, &mut raw_slots[i]);
-                    readable_count += 1;
-                    if let Some(mon) = parse_live_ram_party_slot(i + 1, &raw_slots[i]) {
-                        party.push((i, mon));
-                    }
-                }
-
-                if let Some((_, holder)) = party
+            } else if let (Some(spec), Some(skill_id)) =
+                (field_move_spec(req_move), move_id_to_field_skill_id(req_move))
+            {
+                let summaries: Vec<PartyMonSummary> =
+                    party.iter().map(|(_, m)| m.clone()).collect();
+                let knows_move = summaries
                     .iter()
-                    .find(|(_, m)| !m.is_egg && m.moves.contains(&spec.move_id))
-                {
-                    let holder_name = if holder.nickname.is_empty() {
-                        format!("#{}", holder.species)
-                    } else {
-                        holder.nickname.clone()
-                    };
-                    if spec.is_obstacle {
-                        self.macro_queue.clear();
-                        if crate::one_screen::is_x_menu_open_live() {
-                            crate::one_screen::request_x_menu_open(false);
-                            self.macro_queue.push_back(MacroStep {
-                                touch: None,
-                                buttons: PadState::B,
-                                frames: 4,
-                            });
-                            self.macro_queue.push_back(MacroStep {
-                                touch: None,
-                                buttons: PadState::empty(),
-                                frames: 12,
-                            });
-                        }
-                        self.macro_queue.extend(build_interact_macro());
-                        toast = Some(format!(
-                            "{} ready on {} — activating",
-                            spec.name, holder_name
-                        ));
-                    } else {
-                        toast = Some(format!(
-                            "{holder_name} already knows {} (open X → Pokémon)",
-                            spec.name
-                        ));
-                    }
-                    if spec.move_id == 19 {
-                        TOWN_MAP_FLY_MODE.store(true, Ordering::Release);
-                    }
-                } else if !cfg.hm_freedom {
+                    .any(|m| !m.is_egg && m.moves.contains(&spec.move_id));
+                if !knows_move && !cfg.hm_freedom {
                     toast = Some(
-                        "Enable HM Freedom in Pokémon Z Settings to borrow field moves".to_owned(),
+                        "Enable HM Freedom in Pokémon Z Settings to use field moves without teaching them"
+                            .to_owned(),
                     );
-                } else {
-                    let summaries: Vec<PartyMonSummary> =
-                        party.iter().map(|(_, m)| m.clone()).collect();
-                    if let Some((vec_idx, move_slot)) = choose_field_borrow_slot(&summaries, spec)
-                    {
-                        let (ram_idx, mon) = &party[vec_idx];
-                        if *ram_idx < readable_count {
-                            let mut patched = raw_slots[*ram_idx];
-                            if let Some(backup) =
-                                patch_live_party_slot_move(&mut patched, move_slot, spec.move_id, 15)
-                            {
-                                let addr =
-                                    party_base.wrapping_add((*ram_idx as u32) * STRIDE_PARTY_RAM);
-                                mem.write_bytes(addr, &patched);
-                                refresh_party_only(mem);
-                                let pokemon_name = if mon.nickname.is_empty() {
-                                    format!("#{}", mon.species)
-                                } else {
-                                    mon.nickname.clone()
-                                };
-                                let frames_total: u16 = if spec.is_obstacle { 900 } else { 1800 };
-                                let seconds = frames_total.div_ceil(60);
-                                let party_slot = ram_idx + 1;
-                                publish_borrow_summary(Some(ActiveFieldBorrowSummary {
-                                    move_id: spec.move_id,
-                                    move_name: spec.name.to_owned(),
-                                    party_slot,
-                                    pokemon_species: mon.species,
-                                    pokemon_name: pokemon_name.clone(),
-                                    seconds_left: seconds,
-                                }));
-                                self.active_borrow = Some(ActiveBorrow {
-                                    backup,
-                                    party_slot,
-                                    move_name: spec.name,
-                                    pokemon_name: pokemon_name.clone(),
-                                    frames_remaining: frames_total,
-                                    last_seconds_published: seconds,
-                                });
-                                if spec.is_obstacle {
-                                    self.macro_queue.clear();
-                                    if crate::one_screen::is_x_menu_open_live() {
-                                        crate::one_screen::request_x_menu_open(false);
-                                        self.macro_queue.push_back(MacroStep {
-                                            touch: None,
-                                            buttons: PadState::B,
-                                            frames: 4,
-                                        });
-                                        self.macro_queue.push_back(MacroStep {
-                                            touch: None,
-                                            buttons: PadState::empty(),
-                                            frames: 12,
-                                        });
-                                    }
-                                    self.macro_queue.extend(build_interact_macro());
-                                }
-                                if spec.move_id == 19 {
-                                    TOWN_MAP_FLY_MODE.store(true, Ordering::Release);
-                                }
-                                toast = Some(format!(
-                                    "Borrowed {} on {} (auto-restores safely)",
-                                    spec.name, pokemon_name
-                                ));
+                } else if let Some(vec_idx) = choose_field_user_slot(&summaries, spec) {
+                    let (ram_idx, mon) = &party[vec_idx];
+                    let pokemon_name = if mon.nickname.is_empty() {
+                        format!("#{}", mon.species)
+                    } else {
+                        mon.nickname.clone()
+                    };
+                    if crate::one_screen::is_x_menu_open_live() {
+                        crate::one_screen::request_x_menu_open(false);
+                    }
+                    match field_hook.try_use_field_skill(
+                        mem,
+                        skill_id,
+                        *ram_idx as u8,
+                        spec.move_id,
+                        spec.name,
+                        pokemon_name,
+                    ) {
+                        Ok(()) => {
+                            if skill_id == 5 {
+                                TOWN_MAP_FLY_MODE.store(true, Ordering::Release);
+                                self.saw_town_map_open = false;
+                                self.fly_watch_frames = 0;
                             }
                         }
-                    } else {
-                        toast = Some("No eligible party Pokémon for field move".to_owned());
+                        Err(_) => {
+                            toast = Some("Move in the overworld and try again".to_owned());
+                        }
                     }
+                } else {
+                    toast = Some("No eligible party Pokémon for field move".to_owned());
                 }
             }
         }
@@ -873,28 +818,6 @@ impl FieldAndBattleController {
                 toast = Some("Key items can only be used in the overworld".to_owned());
             } else {
                 toast = self.trigger_key_item_via_y(mem, req_key_item);
-            }
-        }
-
-        if let Some(borrow) = self.active_borrow.as_mut() {
-            borrow.frames_remaining = borrow.frames_remaining.saturating_sub(1);
-            if borrow.frames_remaining == 0 {
-                if let Some(msg) = self.restore_active_borrow(mem, in_battle) {
-                    toast = Some(msg);
-                }
-            } else {
-                let sec = borrow.frames_remaining.div_ceil(60);
-                if sec != borrow.last_seconds_published {
-                    borrow.last_seconds_published = sec;
-                    publish_borrow_summary(Some(ActiveFieldBorrowSummary {
-                        move_id: borrow.backup.borrowed_move,
-                        move_name: borrow.move_name.to_owned(),
-                        party_slot: borrow.party_slot,
-                        pokemon_species: borrow.backup.species,
-                        pokemon_name: borrow.pokemon_name.clone(),
-                        seconds_left: sec,
-                    }));
-                }
             }
         }
 
@@ -1764,22 +1687,75 @@ mod tests {
     }
 
     #[test]
-    fn choose_field_borrow_slot_prefers_non_lead_non_egg_and_empty_moveslot() {
+    fn choose_field_user_slot_and_skill_mapping_work() {
+        assert_eq!(move_id_to_field_skill_id(15), Some(0));
+        assert_eq!(move_id_to_field_skill_id(57), Some(1));
+        assert_eq!(move_id_to_field_skill_id(127), Some(2));
+        assert_eq!(move_id_to_field_skill_id(70), Some(3));
+        assert_eq!(move_id_to_field_skill_id(249), Some(4));
+        assert_eq!(move_id_to_field_skill_id(19), Some(5));
+        assert_eq!(move_id_to_field_skill_id(148), Some(6));
+        assert_eq!(move_id_to_field_skill_id(91), Some(8));
+        assert_eq!(move_id_to_field_skill_id(230), Some(9));
+        assert_eq!(move_id_to_field_skill_id(33), None);
+
         let surf = field_move_spec(57).unwrap();
         let party = vec![
-            dummy_mon(1, 653, false, [10, 52, 0, 0]), // Lead Fennekin
-            dummy_mon(2, 661, false, [10, 45, 98, 64]), // Fletchling (full moves)
-            dummy_mon(3, 133, true, [10, 0, 0, 0]),    // Egg (must be skipped)
+            dummy_mon(1, 133, true, [10, 0, 0, 0]),    // Egg (must be skipped)
+            dummy_mon(2, 653, false, [10, 52, 0, 0]),  // Fennekin
+            dummy_mon(3, 656, false, [1, 57, 98, 64]), // Knows Surf directly
         ];
-        // No cached PersonalInfoXY mask in unit test -> picks last non-Egg (Fletchling idx 1, slot 4)
-        assert_eq!(choose_field_borrow_slot(&party, surf), Some((1, 3)));
+        assert_eq!(choose_field_user_slot(&party, surf), Some(2));
 
-        // Non-egg at idx 1 with free moveslot 2 -> picks empty slot 2
         let party2 = vec![
-            dummy_mon(1, 653, false, [10, 52, 0, 0]),
+            dummy_mon(1, 133, true, [10, 0, 0, 0]),
             dummy_mon(2, 656, false, [1, 45, 0, 0]),
         ];
-        assert_eq!(choose_field_borrow_slot(&party2, surf), Some((1, 2)));
+        assert_eq!(choose_field_user_slot(&party2, surf), Some(1));
+    }
+
+    #[test]
+    fn field_moves_never_mutate_live_party_pk6_bytes() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x2000)
+            .unwrap();
+        mem.map(
+            0x08CE_0000,
+            blk.addr,
+            0x2000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+        let party_base = addr_with_delta(PARTY_BASE_ADDR, live_ram_delta());
+        let mut mon_bytes = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        mon_bytes[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // non-zero PV
+        mon_bytes[8..10].copy_from_slice(&656u16.to_le_bytes()); // Froakie
+        mon_bytes[0x5A..0x5C].copy_from_slice(&1u16.to_le_bytes()); // Pound
+        mon_bytes[0x62] = 35;
+        mon_bytes[0xEC..0xF0].copy_from_slice(&32u32.to_le_bytes()); // Lv. 5 cur HP
+        mon_bytes[0xF0..0xF2].copy_from_slice(&20u16.to_le_bytes());
+        mon_bytes[0xF2..0xF4].copy_from_slice(&20u16.to_le_bytes());
+        mem.write_bytes(party_base, &mon_bytes);
+
+        let mut before = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        mem.read_bytes(party_base, &mut before);
+
+        let mut ctrl = FieldAndBattleController::default();
+        let mut bh = BattleHook::default();
+        let mut fh = FieldHook::default();
+        let mut cfg = PokeZConfig::default();
+        cfg.hm_freedom = true;
+
+        request_field_move(15); // Cut
+        let _ = ctrl.sync_before_frame(&mut mem, &mut bh, &mut fh, &cfg, false, false);
+        request_field_move(19); // Fly
+        let _ = ctrl.sync_before_frame(&mut mem, &mut bh, &mut fh, &cfg, false, false);
+
+        let mut after = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        mem.read_bytes(party_base, &mut after);
+        assert_eq!(before, after, "PK6 party bytes must remain untouched");
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const UNTESTED_HOOK_COUNT: usize = 25;
-pub const PRE_TESTED_HOOK_COUNT: usize = 21;
+pub const PRE_TESTED_HOOK_COUNT: usize = 23;
 pub const VERIFY_TIMEOUT_FRAMES: u16 = 180;
 const TRACKER_FILE_NAME: &str = "hook_verify_tracker.json";
 const MAX_STORED_EVENTS: usize = 150;
@@ -450,6 +450,20 @@ const PRE_TESTED_HOOKS: [PreTestedHookSpec; PRE_TESTED_HOOK_COUNT] = [
         category: "3. Overworld Subscreen, PSS & X-Menu",
         cro: "ItemInfo6.SelectItems + PadState::Y",
         toast_prefix: "[HOOK] Registered Item",
+    },
+    PreTestedHookSpec {
+        id: "field_skill_direct",
+        name: "Direct Field Skill Hook",
+        category: "3. Overworld Subscreen, PSS & X-Menu",
+        cro: "code.bin FieldSkill::Execute",
+        toast_prefix: "[HOOK] Field Skill:",
+    },
+    PreTestedHookSpec {
+        id: "field_fly_townmap",
+        name: "Direct Fly TownMap Hook",
+        category: "3. Overworld Subscreen, PSS & X-Menu",
+        cro: "code.bin LaunchTownmapHelper + EventSorawotobu",
+        toast_prefix: "[HOOK] Direct Fly TownMap",
     },
 ];
 
@@ -1354,14 +1368,14 @@ mod tests {
 
         // Check Markdown & JSON export
         let md = render_tracker_markdown(&dir);
-        assert!(md.contains("22/46 Verified"));
+        assert!(md.contains("24/48 Verified"));
         assert!(md.contains("| Direct Battle Move + Mega Evolution | `DllBattle.cro` | [x] | 2 |"));
         assert!(md.contains("| Direct Language Select | `DllLangSelect.cro` | [ ] | 0 |"));
 
         let json: serde_json::Value = serde_json::from_str(&load_tracker_json(&dir)).unwrap();
-        assert_eq!(json["total_hooks"], 46);
+        assert_eq!(json["total_hooks"], 48);
         assert_eq!(json["newly_verified_count"], 1);
-        assert_eq!(json["total_verified_count"], 22);
+        assert_eq!(json["total_verified_count"], 24);
         assert_eq!(json["total_success_hits"], 3);
 
         // Reset clears persisted state & syncs live instance on next frame

@@ -1310,6 +1310,7 @@ impl PokeZPatcher {
                 cro_dirty.push(dirty);
             }
         }
+        text_dirty |= self.field_hook.sync_codebin_before_frame(system);
         if let Some(dirty) = self.field_hook.sync_before_frame(system) {
             if !cro_dirty
                 .iter()

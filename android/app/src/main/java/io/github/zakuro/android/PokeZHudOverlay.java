@@ -3239,7 +3239,6 @@ final class PokeZHudOverlay {
                     TextView b = actionPill(hmNames[idx], 0xff1e3a8a, 0xff60a5fa, () -> {
                         xMenuHmOpen = false;
                         PokeZCompanion.nativeUseFieldMove(hmIds[idx]);
-                        if (hmIds[idx] == 19) PokeZCompanion.nativeUiAction(41);
                     });
                     PokeZTheme.applyFont(activity, b, 10.5f, true);
                     b.setPadding(dp(3), dp(5), dp(3), dp(5));
