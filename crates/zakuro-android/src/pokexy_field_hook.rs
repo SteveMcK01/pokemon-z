@@ -718,12 +718,14 @@ pub fn build_field_trampoline(sites: &FieldHookSites) -> Option<(Vec<u32>, u32)>
     insns.push(0xE282_2001); // add r2, r2, #1
     insns.push(0xE581_2000); // str r2, [r1, #0]
     insns.push(0xE581_4004); // str r4, [r1, #4]
-    // Pack state_pack = cur_tab | (cur_state << 8) | (unlocked << 16)
+    // Pack state_pack = cur_tab | (cur_state << 8) | (unlocked << 16) | (menu_enabled << 24)
     insns.push(0xE5D4_0074); // ldrb r0, [r4, #0x74]
     insns.push(0xE5D4_20BC); // ldrb r2, [r4, #0xbc]
     insns.push(0xE5D4_3075); // ldrb r3, [r4, #0x75]
     insns.push(0xE180_0402); // orr r0, r0, r2, lsl #8
     insns.push(0xE180_0803); // orr r0, r0, r3, lsl #16
+    insns.push(0xE5D4_3091); // ldrb r3, [r4, #0x91]
+    insns.push(0xE180_0C03); // orr r0, r0, r3, lsl #24
     insns.push(0xE581_0008); // str r0, [r1, #8]
 
     if let (Some(kusa_hide_addr), Some(kusa_show_addr)) =
@@ -1360,6 +1362,7 @@ pub struct FieldHook {
     last_cur_tab: u8,
     last_cur_state: u8,
     last_unlocked_tabs: u8,
+    last_menu_enabled: u8,
     last_ack_seq: u32,
     pending_cmd_frames: u16,
     kusa_installed: bool,
@@ -1397,6 +1400,7 @@ impl Default for FieldHook {
             last_cur_tab: 0,
             last_cur_state: 0,
             last_unlocked_tabs: 0,
+            last_menu_enabled: 1,
             last_ack_seq: 0,
             pending_cmd_frames: 0,
             kusa_installed: false,
@@ -1461,6 +1465,10 @@ impl FieldHook {
             && (0x0010_0000..0x4000_0000).contains(&self.last_field_menu_ptr)
     }
 
+    pub fn is_field_event_active(&self) -> bool {
+        self.installed && (!self.is_field_menu_live() || self.last_menu_enabled == 0)
+    }
+
     pub fn last_field_menu_ptr(&self) -> u32 {
         self.last_field_menu_ptr
     }
@@ -1480,6 +1488,7 @@ impl FieldHook {
         self.last_cur_tab = 0;
         self.last_cur_state = 0;
         self.last_unlocked_tabs = 0;
+        self.last_menu_enabled = 1;
         self.last_ack_seq = 0;
         self.pending_cmd_frames = 0;
         self.kusa_installed = false;
@@ -1825,6 +1834,7 @@ impl FieldHook {
             self.last_cur_tab = (state_pack & 0xFF) as u8;
             self.last_cur_state = ((state_pack >> 8) & 0xFF) as u8;
             self.last_unlocked_tabs = ((state_pack >> 16) & 0xFF) as u8;
+            self.last_menu_enabled = ((state_pack >> 24) & 0xFF) as u8;
             if LIVE_FIELD_MAP_ADDR.load(Ordering::Acquire) == 0
                 && (0x0800_0000..0x3800_0000).contains(&fm_ptr)
                 && (fm_ptr & 3) == 0
@@ -2064,8 +2074,8 @@ impl FieldHook {
         allow_pending_resume: bool,
     ) -> DirectResult {
         let (a4_mask, slot_76, label) = match slot {
-            0 => (0x020u32, 0u8, "[HOOK] Direct Pokédex"),
-            1 => (0x040, 1, "[HOOK] Direct Party"),
+            0 => (0x040u32, 1u8, "[HOOK] Direct Pokédex"),
+            1 => (0x020, 0, "[HOOK] Direct Party"),
             2 => (0x080, 2, "[HOOK] Direct Bag"),
             3 => (0x100, 3, "[HOOK] Direct Trainer Card"),
             4 => (0x210, 4, "[HOOK] Direct Save"),
@@ -3272,6 +3282,12 @@ mod tests {
         // Test generalized CMD_FIELD_EVENT entry points (X-Menu slots, Y key-item, ST Regimens, ST Party)
         hook.frames_since_heartbeat = 0;
         hook.last_field_menu_ptr = 0x0810_0000;
+        hook.last_menu_enabled = 1;
+        assert!(!hook.is_field_event_active());
+        hook.last_menu_enabled = 0;
+        assert!(hook.is_field_event_active());
+        hook.last_menu_enabled = 1;
+
         mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(
             hook.try_open_xmenu_submenu(&mut mem, 0, true),
@@ -3280,8 +3296,21 @@ mod tests {
         let mut b = [0u8; 16];
         mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
         assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), CMD_FIELD_EVENT);
-        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x020);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x040);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            pack_field_event_arg2(1, 52, 0xFF)
+        );
+
+        mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
+        assert_eq!(
+            hook.try_open_xmenu_submenu(&mut mem, 1, true),
+            DirectResult::Handled(Some("[HOOK] Direct Party"))
+        );
+        mem.read_bytes(0x0800_05E0 + MB_CMD, &mut b);
+        assert_eq!(u32::from_le_bytes(b[0..4].try_into().unwrap()), CMD_FIELD_EVENT);
+        assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x020);
         assert_eq!(
             u32::from_le_bytes(b[12..16].try_into().unwrap()),
             pack_field_event_arg2(0, 52, 0xFF)

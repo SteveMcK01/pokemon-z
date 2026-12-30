@@ -2014,6 +2014,7 @@ fn populate_rail_grid_from_bch(
     height_grid: &mut [f32],
     gw: usize,
     gh: usize,
+    allow_multi_story: bool,
 ) {
     if bch.len() < 12_000 || !bch.starts_with(b"BCH\0") {
         return;
@@ -2032,11 +2033,16 @@ fn populate_rail_grid_from_bch(
         }
         let tex_l = m.material_tex_name.to_ascii_lowercase();
         let mat_l = m.material_name.to_ascii_lowercase();
-        let non_ground_asset = [
+        let base_skip = [
             "build", "mado", "kanban", "lightbord", "lamp", "plant", "taxi", "chara", "tree",
         ]
         .iter()
         .any(|kw| tex_l.contains(kw) || mat_l.contains(kw));
+        let multi_skip = allow_multi_story
+            && ["leaf", "wall", "tesuri", "shadow", "light"]
+                .iter()
+                .any(|kw| tex_l.contains(kw) || mat_l.contains(kw));
+        let non_ground_asset = base_skip || multi_skip;
         let is_greenery = tex_l.contains("flower") || mat_l.contains("garetto");
 
         for tri in m.indices.chunks_exact(3) {
@@ -2072,8 +2078,12 @@ fn populate_rail_grid_from_bch(
                 continue;
             }
             let avg_y = (p0[1] + p1[1] + p2[1]) / 3.0;
-            let is_floor =
-                !non_ground_asset && (ny / ln) > 0.65 && (-25.0..=65.0).contains(&avg_y);
+            let y_ok = if allow_multi_story {
+                avg_y >= -25.0
+            } else {
+                (-25.0..=65.0).contains(&avg_y)
+            };
+            let is_floor = !non_ground_asset && (ny / ln) > 0.65 && y_ok;
 
             let minx = p0[0].min(p1[0]).min(p2[0]);
             let maxx = p0[0].max(p1[0]).max(p2[0]);
@@ -2114,7 +2124,9 @@ fn populate_rail_grid_from_bch(
                     }
                     let idx = gz * gw + gx;
                     if is_floor {
-                        grid[idx] = if is_greenery { 27 } else { 31 };
+                        if grid[idx] == 0 || (allow_multi_story && avg_y > 30.0 && grid[idx] == 2) {
+                            grid[idx] = if is_greenery { 27 } else { 31 };
+                        }
                         let cur_h = height_grid[idx];
                         if !cur_h.is_finite() || avg_y > cur_h {
                             height_grid[idx] = avg_y;
@@ -2701,7 +2713,9 @@ pub fn extract_zone_map_from_garcs_full(
                 );
             }
             if let Some(bch) = gr.get(1) {
-                if chunk_non_void == 0 && bch.len() >= 12_000 {
+                let is_rail_hybrid = gr.get(4).is_some_and(|s| s.len() > 1000)
+                    && (chunk_non_void < 200 || is_rail_matrix);
+                if bch.len() >= 12_000 && (chunk_non_void == 0 || is_rail_hybrid) {
                     empty_sub0_chunks.push((cx, cy, gr_id));
                 }
                 bch_chunks.push(((cx - cx0) * 40, (cy - cy0) * 40, gr_id));
@@ -2882,6 +2896,7 @@ pub fn extract_zone_map_from_garcs_full(
                 &mut height_grid,
                 gw,
                 gh,
+                cur_is_indoor || !is_rail_matrix,
             );
         }
     }
@@ -5250,5 +5265,53 @@ mod tests {
                 "Route 10 flowers ({fy}) and road ({road_y}) should align within 3 units"
             );
         }
+    }
+
+    #[test]
+    fn real_rom_coumarine_gym_covers_upper_platforms() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let snap = extract_zone_map_from_garcs_centered(191, enc, mm, gr, &[], Some((46.0, 64.0)))
+            .expect("extract Coumarine City Gym (zone 191)");
+
+        assert!(snap.is_indoor);
+        assert!(
+            snap.width >= 20 && snap.height >= 20,
+            "Coumarine Gym too small: {}x{}",
+            snap.width,
+            snap.height
+        );
+        let mut nearby_non_void = 0usize;
+        for ty in 60..=68 {
+            for tx in 42..=50 {
+                if snap.tile_at(tx, ty) != 0 {
+                    nearby_non_void += 1;
+                }
+            }
+        }
+        assert!(
+            nearby_non_void > 0,
+            "Coumarine Gym around (46, 64) must have extracted tiles (origin=({}, {}), size={}x{})",
+            snap.origin_x,
+            snap.origin_y,
+            snap.width,
+            snap.height
+        );
+        let max_y = snap
+            .tile_y
+            .iter()
+            .copied()
+            .filter(|y| y.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y > 65.0,
+            "Coumarine Gym must include upper multi-story platforms (max_y={max_y})"
+        );
     }
 }

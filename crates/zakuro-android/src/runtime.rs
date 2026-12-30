@@ -2047,10 +2047,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             };
             (Vec::new(), cmd, None, None)
         } else {
-            let in_cutscene_or_event = {
-                let fh = patcher.hooks().1;
-                fh.is_installed() && !fh.is_field_menu_live()
-            };
+            let in_cutscene_or_event = patcher.hooks().1.is_field_event_active();
             if let Some(f_inst) = follower.step_frame(
                 system.gpu.scene3d_stats(),
                 &pz_cfg,

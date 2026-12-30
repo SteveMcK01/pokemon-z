@@ -65,6 +65,7 @@ pub struct FollowerController {
     clear_frames: u8,
     climb_hold_frames: u8,
     recall_reason: &'static str,
+    event_anchor: Option<([f32; 3], [f32; 3])>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -138,6 +139,7 @@ impl FollowerController {
             clear_frames: 0,
             climb_hold_frames: 0,
             recall_reason: "",
+            event_anchor: None,
         }
     }
 
@@ -183,6 +185,7 @@ impl FollowerController {
         self.clear_frames = 0;
         self.climb_hold_frames = 0;
         self.recall_reason = "";
+        self.event_anchor = None;
         set_status("Waiting for overworld".to_owned());
     }
 
@@ -350,8 +353,7 @@ impl FollowerController {
         let npc_clipped =
             pokexy_live::any_live_npc_within(zone, self.current_pos[0], self.current_pos[2], npc_thresh);
         let player_overlap = dist_xz(self.current_pos, p_pos) < PLAYER_CLIP_RADIUS;
-        let cutscene_cam_away = in_cutscene_or_event
-            && (!gpu_stats.locked || gpu_stats.mode != 1 || !gpu_stats.player_in_view);
+        let cutscene_cam_away = self.eval_cutscene_cam_away(in_cutscene_or_event, gpu_stats, p_pos);
         let map_climbing = check_player_climbing(zone, p_pos);
         let player_climbing = self.update_climb_state(prev_p_pos, prev_zone, &effective_pose, map_climbing);
         let re_anchored = self.step_recall_state(
@@ -477,6 +479,48 @@ impl FollowerController {
         })
     }
 
+    pub(crate) fn eval_cutscene_cam_away(
+        &mut self,
+        in_cutscene_or_event: bool,
+        gpu_stats: Scene3DCameraStats,
+        p_pos: [f32; 3],
+    ) -> bool {
+        if in_cutscene_or_event {
+            if gpu_stats.locked && gpu_stats.mode == 1 {
+                self.event_anchor
+                    .get_or_insert((p_pos, gpu_stats.cam_world_pos));
+            }
+        } else {
+            self.event_anchor = None;
+            return false;
+        }
+        let cam_panned_away = gpu_stats.locked
+            && gpu_stats.mode == 1
+            && self.event_anchor.is_some_and(|(ap, ac)| {
+                let dp = ((p_pos[0] - ap[0]).powi(2)
+                    + (p_pos[1] - ap[1]).powi(2)
+                    + (p_pos[2] - ap[2]).powi(2))
+                .sqrt();
+                let dc = ((gpu_stats.cam_world_pos[0] - ac[0]).powi(2)
+                    + (gpu_stats.cam_world_pos[1] - ac[1]).powi(2)
+                    + (gpu_stats.cam_world_pos[2] - ac[2]).powi(2))
+                .sqrt();
+                dc > 28.0 && dp < 8.0
+            });
+        let cam_far_from_player = gpu_stats.locked
+            && gpu_stats.mode == 1
+            && ((gpu_stats.cam_world_pos[0] - p_pos[0]).powi(2)
+                + (gpu_stats.cam_world_pos[1] - p_pos[1]).powi(2)
+                + (gpu_stats.cam_world_pos[2] - p_pos[2]).powi(2))
+            .sqrt()
+                > 380.0;
+        !gpu_stats.locked
+            || gpu_stats.mode != 1
+            || !gpu_stats.player_in_view
+            || cam_panned_away
+            || cam_far_from_player
+    }
+
     pub(crate) fn step_recall_state(
         &mut self,
         ctx: RecallEvalContext,
@@ -514,7 +558,11 @@ impl FollowerController {
             }
         }
         if self.recalled {
-            self.recall_blend = (self.recall_blend - 0.16).max(0.0);
+            if self.recall_reason == "cutscene" {
+                self.recall_blend = 0.0;
+            } else {
+                self.recall_blend = (self.recall_blend - 0.16).max(0.0);
+            }
         } else {
             self.recall_blend = (self.recall_blend + 0.14).min(1.0);
         }
@@ -1544,6 +1592,67 @@ mod tests {
         pose.rot = 32768; // facing follower
         let interact_allowed = false;
         assert!(!fc.step_pose(&pose, interact_allowed));
+    }
+
+    #[test]
+    fn follower_immediately_recalls_on_cutscene_camera_pan_even_when_player_in_view() {
+        let mut fc = FollowerController::new();
+        let pose = SituationPose {
+            zone_id: 160,
+            tile_x: 30.0,
+            tile_y: 35.0,
+            world_x: 540.0,
+            world_y: 0.0,
+            world_z: 630.0,
+            rot: 0,
+        };
+        let p_pos = [pose.world_x, pose.world_y, pose.world_z];
+        fc.step_pose(&pose, false);
+
+        // Initial frame of event (Gym intro): camera still near player (`player_in_view = true`)
+        let stats_start = Scene3DCameraStats {
+            locked: true,
+            player_in_view: true,
+            cam_world_pos: [540.0, 120.0, 760.0],
+            mode: 1,
+            ..Scene3DCameraStats::default()
+        };
+        let away_0 = fc.eval_cutscene_cam_away(true, stats_start, p_pos);
+        assert!(!away_0);
+        fc.step_recall_state(
+            RecallEvalContext {
+                cutscene_cam_away: away_0,
+                ..RecallEvalContext::default()
+            },
+            &pose,
+            false,
+        );
+        assert!(!fc.recalled);
+
+        // Camera pans +60 units during Gym intro while player stands still & remains in view
+        let stats_panned = Scene3DCameraStats {
+            locked: true,
+            player_in_view: true,
+            cam_world_pos: [540.0, 180.0, 700.0],
+            mode: 1,
+            ..Scene3DCameraStats::default()
+        };
+        let away_1 = fc.eval_cutscene_cam_away(true, stats_panned, p_pos);
+        assert!(away_1, "camera pan > 28u during event must recall follower");
+        fc.step_recall_state(
+            RecallEvalContext {
+                cutscene_cam_away: away_1,
+                ..RecallEvalContext::default()
+            },
+            &pose,
+            false,
+        );
+        assert!(fc.recalled);
+        assert_eq!(fc.recall_reason, "cutscene");
+        assert_eq!(
+            fc.recall_blend, 0.0,
+            "cutscene recall must snap blend to 0.0 immediately"
+        );
     }
 
     #[test]

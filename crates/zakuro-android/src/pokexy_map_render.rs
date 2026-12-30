@@ -556,6 +556,8 @@ pub fn render_zone_map_orthographic(
             (med, hi)
         }
     };
+    let is_multi_story_interior = is_room_interior
+        && (max_floor_y - indoor_floor_y > 70.0 || matches!(snap.map_matrix, 61 | 64 | 68));
 
     let chunk_margin = if matches!(snap.map_matrix, 128..=131) { 2 } else { 1 };
     let cx0 = ((snap.origin_x as usize) / 40).saturating_sub(chunk_margin);
@@ -861,7 +863,12 @@ pub fn render_zone_map_orthographic(
                                 continue;
                             }
                         } else {
-                            let ref_y = snap.ground_y_at(tile_x, tile_y).unwrap_or(indoor_floor_y);
+                            let fallback = if is_multi_story_interior {
+                                max_floor_y
+                            } else {
+                                indoor_floor_y
+                            };
+                            let ref_y = snap.ground_y_at(tile_x, tile_y).unwrap_or(fallback);
                             if wy > ref_y + 58.0 {
                                 continue;
                             }
@@ -1317,5 +1324,49 @@ mod tests {
                 img.argb.len()
             );
         }
+    }
+
+    #[test]
+    fn renders_real_coumarine_gym_orthographic() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let ad = title.romfs_file_slice("a/0/1/3");
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let bm = title.romfs_file_slice("a/0/2/4");
+
+        let snap =
+            extract_zone_map_from_garcs_full(191, enc, mm, gr, bm, &[], Some((46.0, 64.0)))
+                .expect("extract Coumarine Gym (191)");
+        let img = render_zone_map_orthographic(&snap, enc, mm, gr, ad, bm)
+            .expect("render Coumarine Gym (191)");
+        let non_void = img.argb.iter().filter(|&&p| p != 0xFF0B_1324).count();
+        let cov = non_void as f64 / img.argb.len().max(1) as f64;
+        assert!(
+            cov >= 0.20,
+            "Coumarine Gym too blank: coverage {:.1}% ({non_void}/{})",
+            cov * 100.0,
+            img.argb.len()
+        );
+        // Verify non-background geometry specifically around upper platform coordinate (46, 64)
+        let ppt = (img.px_w / img.tile_w.max(1) as u32).max(1) as i32;
+        let lx = (46 - img.origin_x as i32).clamp(0, img.tile_w as i32 - 1);
+        let ly = (64 - img.origin_y as i32).clamp(0, img.tile_h as i32 - 1);
+        let mut local_non_void = 0usize;
+        for py in ((ly - 3).max(0) * ppt)..(((ly + 4).min(img.tile_h as i32)) * ppt) {
+            for px in ((lx - 3).max(0) * ppt)..(((lx + 4).min(img.tile_w as i32)) * ppt) {
+                if img.argb[py as usize * img.px_w as usize + px as usize] != 0xFF0B_1324 {
+                    local_non_void += 1;
+                }
+            }
+        }
+        assert!(
+            local_non_void > 0,
+            "Coumarine Gym (46, 64) neighborhood rendered blank around player!"
+        );
     }
 }

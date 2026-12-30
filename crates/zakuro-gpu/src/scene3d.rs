@@ -63,6 +63,7 @@ pub struct Scene3DCameraHint {
 pub struct Scene3DCameraStats {
     pub locked: bool,
     pub player_in_view: bool,
+    pub cam_world_pos: [f32; 3],
     pub draws_scanned: u32,
     pub proj_seen: u32,
     pub view_seen: u32,
@@ -571,6 +572,7 @@ impl Scene3DState {
             self.stats = Scene3DCameraStats {
                 locked: true,
                 player_in_view: cap.mode == 1 && cap.score <= 1.65,
+                cam_world_pos: view_camera_world_pos(&cap.view),
                 draws_scanned: self.draws_scanned,
                 proj_seen: self.proj_seen,
                 view_seen: self.view_seen,
@@ -584,6 +586,7 @@ impl Scene3DState {
             self.stats = Scene3DCameraStats {
                 locked: false,
                 player_in_view: false,
+                cam_world_pos: [0.0; 3],
                 draws_scanned: self.draws_scanned,
                 proj_seen: self.proj_seen,
                 view_seen: self.view_seen,

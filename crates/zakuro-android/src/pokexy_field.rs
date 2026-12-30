@@ -174,8 +174,8 @@ static TOWN_MAP_FLY_MODE: AtomicBool = AtomicBool::new(false);
 //   47      : Open raw 3DS Touch Screen (Amie / Super Training / PSS)
 const BATTLE_MOVE_COORDS: [(u16, u16); 4] = [(80, 60), (240, 60), (80, 140), (240, 140)];
 const XMENU_SLOT_COORDS: [(u16, u16); 6] = [
-    (62, 76),
     (160, 76),
+    (62, 76),
     (258, 76),
     (62, 164),
     (160, 164),

@@ -270,37 +270,25 @@ final class KalosTownMapData {
             Set<Integer> caughtSet,
             SparseArray<JSONObject> speciesById,
             SparseArray<JSONObject> zoneById) {
-        int[] counts = new int[]{0, 150, 0, 153, 0, 151};
-        if (caughtSet == null || caughtSet.isEmpty()) return counts;
-
-        @SuppressWarnings("unchecked")
-        Set<Integer>[] seenInBucket = new Set[]{new HashSet<>(), new HashSet<>(), new HashSet<>()};
-        for (int sid : caughtSet) {
-            if (sid <= 0) continue;
-            JSONObject sp = speciesById != null ? speciesById.get(sid) : null;
-            int bucket = -1;
-            if (sp != null) {
-                JSONArray zones = sp.optJSONArray("zones");
-                if (zones != null && zones.length() > 0 && zoneById != null) {
-                    JSONObject z = zoneById.get(zones.optInt(0));
-                    if (z != null) {
-                        bucket = regionBucketForZone(z.optString("loc", ""));
-                    }
-                }
-            }
-            if (bucket < 0) {
-                if (sid >= 650 && sid <= 671) bucket = 0;
-                else if (sid >= 672 && sid <= 699) bucket = 1;
-                else if (sid >= 700 && sid <= 721) bucket = 2;
-                else bucket = sid % 3;
-            }
-            if (seenInBucket[bucket].add(sid)) {
-                int cap = bucket == 0 ? 150 : (bucket == 1 ? 153 : 151);
-                if (counts[bucket * 2] < cap) {
-                    counts[bucket * 2]++;
+        int[] caught = new int[3];
+        int[] totals = new int[3];
+        if (speciesById != null) {
+            for (int i = 0; i < speciesById.size(); i++) {
+                int sid = speciesById.keyAt(i);
+                JSONObject sp = speciesById.valueAt(i);
+                if (sid <= 0 || sp == null) continue;
+                int kReg = sp.optInt("kalos_region", 0);
+                if (kReg < 1 || kReg > 3) continue;
+                int b = kReg - 1;
+                totals[b]++;
+                if (caughtSet != null && caughtSet.contains(sid)) {
+                    caught[b]++;
                 }
             }
         }
-        return counts;
+        if (totals[0] == 0) totals[0] = 150;
+        if (totals[1] == 0) totals[1] = 153;
+        if (totals[2] == 0) totals[2] = 151;
+        return new int[]{caught[0], totals[0], caught[1], totals[1], caught[2], totals[2]};
     }
 }
