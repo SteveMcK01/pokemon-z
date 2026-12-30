@@ -317,6 +317,7 @@ mod tests {
             moves: &moves,
             encdata: None,
             pokedex: None,
+            a007_entry0: None,
         };
         let dex = crate::pokexy_dex::extract_dex_cache_from_buffers(
             title.program_id(),

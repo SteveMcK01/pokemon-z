@@ -7967,7 +7967,7 @@ final class PokeZHudOverlay {
         monCard.setPadding(dp(10), dp(8), dp(10), dp(8));
         monCard.setBackground(PokeZTheme.recessedSlot(activity, 11));
         ImageView monIv = sp > 0
-                ? PokeZSprites.pokemonModelView(activity, sp, form, shiny, 76, -14, monTypeColor)
+                ? PokeZSprites.pokemonModelView(activity, sp, form, gender == 1, shiny, 76, -14, monTypeColor)
                 : PokeZSprites.pokemonIconView(activity, 0, 60, KALOS_BLUE);
         monCard.addView(monIv, new LinearLayout.LayoutParams(dp(76), dp(76)));
 
@@ -8334,7 +8334,7 @@ final class PokeZHudOverlay {
                     heroStage.setGravity(Gravity.CENTER);
                     ImageView heroIv = isEgg
                             ? PokeZSprites.pokemonIconView(activity, 0, 68, typeC)
-                            : PokeZSprites.pokemonModelView(activity, sp, form, shiny, 96, -18, typeC);
+                            : PokeZSprites.pokemonModelView(activity, sp, form, gender == 1, shiny, 96, -18, typeC);
                     heroStage.addView(heroIv, new LinearLayout.LayoutParams(dp(96), dp(96)));
                     card.addView(heroStage, new LinearLayout.LayoutParams(-1, 0, 1f));
 

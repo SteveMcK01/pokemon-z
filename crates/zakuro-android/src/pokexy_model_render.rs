@@ -13,9 +13,80 @@ use zakuro_gpu::scene3d::{Scene3DModel, Scene3DTexture};
 
 const MAX_ANIM_CACHE: usize = 16;
 
+#[derive(Clone, Copy, Debug)]
+pub struct ModelFrameBounds {
+    pub min_p: [f32; 3],
+    pub max_p: [f32; 3],
+}
+
+fn compute_referenced_bounds(model: &Scene3DModel) -> Option<ModelFrameBounds> {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for sm in &model.submeshes {
+        for &idx in &sm.indices {
+            if let Some(&p) = sm.positions.get(idx as usize) {
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    any = true;
+                    for k in 0..3 {
+                        min_p[k] = min_p[k].min(p[k]);
+                        max_p[k] = max_p[k].max(p[k]);
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        for sm in &model.submeshes {
+            for &p in &sm.positions {
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    any = true;
+                    for k in 0..3 {
+                        min_p[k] = min_p[k].min(p[k]);
+                        max_p[k] = max_p[k].max(p[k]);
+                    }
+                }
+            }
+        }
+    }
+    if any && min_p[0].is_finite() && max_p[0].is_finite() {
+        Some(ModelFrameBounds { min_p, max_p })
+    } else {
+        None
+    }
+}
+
+fn compute_animated_idle_bounds(anim: &mut PokemonAnimator) -> Option<ModelFrameBounds> {
+    let total = anim.idle_frames_count();
+    let sample_ticks: [u32; 16] = if total > 1.0 {
+        std::array::from_fn(|i| ((i as f32 * total) / 16.0).floor() as u32)
+    } else {
+        [0; 16]
+    };
+    let count = if total > 1.0 { 16 } else { 1 };
+    let mut union: Option<ModelFrameBounds> = None;
+    for &tick in &sample_ticks[..count] {
+        let model = anim.sample_idle_frame(tick);
+        if let Some(b) = compute_referenced_bounds(&model) {
+            union = Some(match union {
+                None => b,
+                Some(mut cur) => {
+                    for k in 0..3 {
+                        cur.min_p[k] = cur.min_p[k].min(b.min_p[k]);
+                        cur.max_p[k] = cur.max_p[k].max(b.max_p[k]);
+                    }
+                    cur
+                }
+            });
+        }
+    }
+    union
+}
+
 struct UiModelState {
     library: PokemonModelLibrary,
-    animators: HashMap<(u16, u8, bool), Option<PokemonAnimator>>,
+    animators: HashMap<(u16, u8, bool, bool), Option<(PokemonAnimator, Option<ModelFrameBounds>)>>,
+    static_bounds: HashMap<(u16, u8, bool, bool), ModelFrameBounds>,
 }
 
 static UI_MODELS: Mutex<Option<UiModelState>> = Mutex::new(None);
@@ -25,6 +96,7 @@ pub fn attach_title(title: &Title) {
     let mounted = PokemonModelLibrary::open(title).map(|library| UiModelState {
         library,
         animators: HashMap::new(),
+        static_bounds: HashMap::new(),
     });
     let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     *guard = mounted;
@@ -48,30 +120,63 @@ pub fn render_pokemon_model_argb(
     yaw_deg: f32,
     anim_tick: u32,
 ) -> Option<(u32, u32, Vec<u32>)> {
+    render_pokemon_model_argb_with_gender(species, form, false, shiny, size_px, yaw_deg, anim_tick)
+}
+
+/// Evaluates `species` (`1..=721`, `form`, `female`, `shiny`) at idle animation frame `anim_tick`
+/// using precomputed union idle bounds so wing-flaps never cause camera zooming/pulsing.
+pub fn render_pokemon_model_argb_with_gender(
+    species: u16,
+    form: u8,
+    female: bool,
+    shiny: bool,
+    size_px: u32,
+    yaw_deg: f32,
+    anim_tick: u32,
+) -> Option<(u32, u32, Vec<u32>)> {
     if !(1..=721).contains(&species) {
         return None;
     }
     let size = size_px.clamp(32, 320);
 
-    let model: Arc<Scene3DModel> = {
+    let (model, fixed_bounds): (Arc<Scene3DModel>, Option<ModelFrameBounds>) = {
         let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.as_mut()?;
-        let key = (species, form, shiny);
+        let key = (species, form, female, shiny);
         if !state.animators.contains_key(&key) {
             if state.animators.len() >= MAX_ANIM_CACHE {
                 state.animators.clear();
             }
-            let anim = state.library.load_animated(species, form, shiny);
-            state.animators.insert(key, anim);
+            let entry = state
+                .library
+                .load_animated_with_gender(species, form, female, shiny)
+                .map(|mut anim| {
+                    let bounds = compute_animated_idle_bounds(&mut anim);
+                    (anim, bounds)
+                });
+            state.animators.insert(key, entry);
         }
-        if let Some(Some(anim)) = state.animators.get_mut(&key) {
-            anim.sample_idle_frame(anim_tick.wrapping_mul(2))
+        if let Some(Some((anim, bounds))) = state.animators.get_mut(&key) {
+            let model = anim.sample_idle_frame(anim_tick.wrapping_mul(2));
+            (model, *bounds)
         } else {
-            state.library.load(species, form, shiny)?
+            let model = state.library.load_with_gender(species, form, female, shiny)?;
+            let bounds = if let Some(&cached) = state.static_bounds.get(&key) {
+                Some(cached)
+            } else if let Some(b) = compute_referenced_bounds(&model) {
+                if state.static_bounds.len() >= MAX_ANIM_CACHE * 2 {
+                    state.static_bounds.clear();
+                }
+                state.static_bounds.insert(key, b);
+                Some(b)
+            } else {
+                None
+            };
+            (model, bounds)
         }
     };
 
-    let (w, h, pixels) = render_scene3d_model_argb(&model, size, yaw_deg);
+    let (w, h, pixels) = render_scene3d_model_argb_with_bounds(&model, size, yaw_deg, fixed_bounds);
     Some((w, h, pixels))
 }
 
@@ -220,22 +325,23 @@ pub fn render_scene3d_model_argb(
     size: u32,
     yaw_deg: f32,
 ) -> (u32, u32, Vec<u32>) {
+    render_scene3d_model_argb_with_bounds(model, size, yaw_deg, None)
+}
+
+/// Software-rasterizes `model` into a `size x size` straight-RGBA `ARGB_8888` buffer using
+/// optional precomputed `fixed_bounds` so camera framing remains constant across idle animation ticks.
+pub fn render_scene3d_model_argb_with_bounds(
+    model: &Scene3DModel,
+    size: u32,
+    yaw_deg: f32,
+    fixed_bounds: Option<ModelFrameBounds>,
+) -> (u32, u32, Vec<u32>) {
     let sz = size.max(1);
-    let mut min_p = [f32::INFINITY; 3];
-    let mut max_p = [f32::NEG_INFINITY; 3];
-    for sm in &model.submeshes {
-        for &p in &sm.positions {
-            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                for k in 0..3 {
-                    min_p[k] = min_p[k].min(p[k]);
-                    max_p[k] = max_p[k].max(p[k]);
-                }
-            }
-        }
-    }
-    if !min_p[0].is_finite() || !max_p[0].is_finite() {
+    let Some(bounds) = fixed_bounds.or_else(|| compute_referenced_bounds(model)) else {
         return (sz, sz, vec![0u32; (sz * sz) as usize]);
-    }
+    };
+    let min_p = bounds.min_p;
+    let max_p = bounds.max_p;
 
     let center = [
         (min_p[0] + max_p[0]) * 0.5,
@@ -248,9 +354,9 @@ pub fn render_scene3d_model_argb(
 
     let tan_half_y = 16.0f32.to_radians().tan();
     let pitch_rad = 10.0f32.to_radians();
-    let bound_x = (hx * hx + hz * hz).sqrt();
-    let diag = (hx * hx + hy * hy + hz * hz).sqrt();
-    let dist = (hy.max(bound_x * 0.92) / tan_half_y) * 1.24 + diag * 0.45;
+    let horiz_r = (hx * hx + hz * hz).sqrt();
+    let fit_half = hy.max(horiz_r * 0.88);
+    let dist = (fit_half / tan_half_y) * 1.12 + horiz_r * 0.35;
 
     let cam = CameraSpec {
         width: sz,
@@ -261,7 +367,7 @@ pub fn render_scene3d_model_argb(
         eye: [0.0f32, dist * pitch_rad.sin(), dist * pitch_rad.cos()],
         target: [0.0f32, -hy * 0.04, 0.0f32],
         tan_half_y,
-        draw_shadow: Some((min_p[1] - center[1], bound_x)),
+        draw_shadow: Some((min_p[1] - center[1], horiz_r)),
         key_light: norm3([0.36, 0.72, 0.59]),
         ambient_base: 0.72,
         diffuse_gain: 0.30,
@@ -897,5 +1003,59 @@ mod tests {
             (bot & 0xFF) > ((bot >> 16) & 0xFF),
             "bottom masked-out half must preserve blue base: 0x{bot:08X}"
         );
+    }
+
+    #[test]
+    fn real_rom_talonflame_fixed_bounds_and_pyroar_gender_renders() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        attach_title(&title);
+
+        for tick in 0..8u32 {
+            let (w, h, px) = render_pokemon_model_argb_with_gender(663, 0, false, false, 132, -22.0, tick)
+                .expect("render Talonflame");
+            assert_eq!((w, h), (132, 132));
+            assert!(px.iter().any(|&p| (p >> 24) > 20), "empty Talonflame frame {tick}");
+        }
+        {
+            let mut guard = UI_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+            let state = guard.as_mut().unwrap();
+            let entry = state.animators.get_mut(&(663, 0, false, false)).unwrap().as_mut().unwrap();
+            let fixed = entry.1.expect("Talonflame fixed union bounds must be cached");
+            for k in 0..3 {
+                assert!(fixed.min_p[k].is_finite() && fixed.max_p[k].is_finite());
+            }
+            for tick in 0..8u32 {
+                let model = entry.0.sample_idle_frame(tick.wrapping_mul(2));
+                let frame_b = compute_referenced_bounds(&model).unwrap();
+                for k in 0..3 {
+                    assert!(
+                        frame_b.min_p[k] >= fixed.min_p[k] - 1.5
+                            && frame_b.max_p[k] <= fixed.max_p[k] + 1.5,
+                        "tick {tick} axis {k} escaped fixed union bounds: frame=({:.2}..{:.2}) fixed=({:.2}..{:.2}) total_frames={}",
+                        frame_b.min_p[k],
+                        frame_b.max_p[k],
+                        fixed.min_p[k],
+                        fixed.max_p[k],
+                        entry.0.idle_frames_count()
+                    );
+                }
+            }
+        }
+
+        let (_, _, male_px) =
+            render_pokemon_model_argb_with_gender(668, 0, false, false, 132, -22.0, 0)
+                .expect("render Pyroar Male");
+        let (_, _, female_px) =
+            render_pokemon_model_argb_with_gender(668, 0, true, false, 132, -22.0, 0)
+                .expect("render Pyroar Female");
+        assert!(male_px.iter().any(|&p| (p >> 24) > 20));
+        assert!(female_px.iter().any(|&p| (p >> 24) > 20));
+        assert_ne!(male_px, female_px, "Pyroar Male and Female renders must differ");
+
+        clear();
     }
 }

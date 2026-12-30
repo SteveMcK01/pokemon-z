@@ -1561,6 +1561,13 @@ impl PokemonAnimator {
         self.rest_snapshot()
     }
 
+    pub(crate) fn idle_frames_count(&self) -> f32 {
+        self.idle_clip
+            .as_ref()
+            .map(|c| c.frames_count)
+            .unwrap_or(0.0)
+    }
+
     pub fn trigger_cheer(&mut self) {
         if self.cheer_clip.is_some() && !self.cheer_active {
             self.cheer_active = true;

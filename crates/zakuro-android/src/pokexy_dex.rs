@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-pub const DEX_CACHE_SCHEMA_VERSION: u32 = 13;
+pub const DEX_CACHE_SCHEMA_VERSION: u32 = 14;
 const MAX_XY_SPECIES: usize = 721;
 const PERSONAL_SIZE: usize = 0x40;
 
@@ -86,22 +86,108 @@ pub struct DexSpecies {
     pub kalos_region: u8,
     #[serde(default)]
     pub kalos_num: u16,
+    #[serde(default)]
+    pub tm_mask: String,
+    #[serde(default)]
+    pub has_female: bool,
     pub evos: Vec<DexEvo>,
     pub learnset: Vec<[u16; 2]>, // [level, move_id]
     pub zones: Vec<u16>,
+}
+
+/// Verified Gen 6 `PersonalInfoXY` (`a/2/1/8`, bytes `0x28..0x36`) TM/HM compatibility table:
+/// TM01..TM92 (`0..92`), TM93..TM100 (`92..100`), HM01..HM05 (`100..105`).
+pub const XY_TMHM_MOVES: [u16; 105] = [
+    468, 337, 473, 347, 46, 92, 258, 339, 474, 237,  // TM01..TM10
+    241, 269, 58, 59, 63, 113, 182, 240, 355, 219,   // TM11..TM20
+    218, 76, 479, 85, 87, 89, 216, 91, 94, 247,      // TM21..TM30
+    280, 104, 115, 482, 53, 188, 201, 126, 317, 332, // TM31..TM40
+    259, 263, 488, 156, 213, 168, 490, 496, 497, 315,// TM41..TM50
+    211, 411, 412, 206, 503, 374, 451, 507, 510, 511,// TM51..TM60
+    261, 512, 373, 153, 421, 371, 514, 416, 397, 148,// TM61..TM70
+    444, 521, 86, 360, 14, 522, 244, 523, 524, 157,  // TM71..TM80
+    404, 525, 611, 398, 138, 447, 207, 214, 369, 164,// TM81..TM90
+    430, 433,                                         // TM91..TM92
+    528, 249, 555,                                    // TM93..TM95
+    267, 399, 612, 605, 590,                          // TM96..TM100
+    15, 19, 57, 70, 127,                              // HM01..HM05
+];
+
+/// Resolves `(personal_tm_bit, move_id)` for any Gen 6 TM/HM item ID (`328..=424`, `618..=620`, `690..=694`).
+pub fn xy_tmhm_info_for_item(item_id: u16) -> Option<(usize, u16)> {
+    let bit = match item_id {
+        328..=419 => (item_id - 328) as usize,
+        618..=620 => 92 + (item_id - 618) as usize,
+        690..=694 => 95 + (item_id - 690) as usize,
+        420..=424 => 100 + (item_id - 420) as usize,
+        _ => return None,
+    };
+    XY_TMHM_MOVES.get(bit).copied().map(|mv| (bit, mv))
+}
+
+/// Returns all 105 Gen 6 TM/HM tuples as `[item_id, move_id, tm_bit]`.
+pub fn xy_tmhm_table() -> Vec<[u16; 3]> {
+    let mut out = Vec::with_capacity(105);
+    for (item_id, bit) in (328u16..=419)
+        .zip(0usize..92)
+        .chain((618u16..=620).zip(92usize..95))
+        .chain((690u16..=694).zip(95usize..100))
+        .chain((420u16..=424).zip(100usize..105))
+    {
+        out.push([item_id, XY_TMHM_MOVES[bit], bit as u16]);
+    }
+    out
 }
 
 static SPECIES_GROWTH: RwLock<[u8; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static SPECIES_BASE_STATS: RwLock<[[u8; 6]; MAX_XY_SPECIES + 1]> =
     RwLock::new([[50; 6]; MAX_XY_SPECIES + 1]);
 static SPECIES_FIELD_MASK: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
+static SPECIES_TM_MASK: RwLock<[[u8; 14]; MAX_XY_SPECIES + 1]> =
+    RwLock::new([[0u8; 14]; MAX_XY_SPECIES + 1]);
 static SPECIES_TYPES: RwLock<[[u8; 2]; MAX_XY_SPECIES + 1]> = RwLock::new([[0; 2]; MAX_XY_SPECIES + 1]);
 static SPECIES_HEIGHTS_CM: RwLock<[u16; MAX_XY_SPECIES + 1]> = RwLock::new([0; MAX_XY_SPECIES + 1]);
 static SPECIES_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static MOVE_BASE_PP: RwLock<[u8; 622]> = RwLock::new([10; 622]);
+static MOVE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ZONE_ENCOUNTERS: RwLock<BTreeMap<u16, Vec<DexZoneSlot>>> = RwLock::new(BTreeMap::new());
 static ZONE_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static LOC_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 static ITEM_NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+pub fn species_can_learn_tmhm(species: u16, tm_bit: usize) -> bool {
+    let idx = species as usize;
+    if !(1..=MAX_XY_SPECIES).contains(&idx) || tm_bit >= 105 {
+        return false;
+    }
+    SPECIES_TM_MASK
+        .read()
+        .map(|m| (m[idx][tm_bit >> 3] & (1u8 << (tm_bit & 7))) != 0)
+        .unwrap_or(false)
+}
+
+pub fn move_base_pp(move_id: u16) -> u8 {
+    let idx = move_id as usize;
+    if idx == 0 || idx >= 622 {
+        return 10;
+    }
+    MOVE_BASE_PP
+        .read()
+        .map(|pp| pp[idx].max(1))
+        .unwrap_or(10)
+}
+
+pub fn cached_move_name(move_id: u16) -> String {
+    let idx = move_id as usize;
+    if idx > 0 {
+        if let Ok(guard) = MOVE_NAMES.read() {
+            if let Some(n) = guard.get(idx).filter(|s| !s.is_empty()) {
+                return n.clone();
+            }
+        }
+    }
+    format!("Move #{move_id}")
+}
 
 pub fn cached_loc_names() -> Vec<String> {
     LOC_NAMES.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -155,12 +241,12 @@ pub fn extract_field_hm_mask(personal_slice: &[u8], learnset: &[[u16; 2]]) -> u1
     let mut mask = 0u16;
     if let Some(tmhm) = personal_slice.get(0x28..0x38) {
         for (bit_idx, out_bit) in [
-            (92usize, FIELD_BIT_CUT),
-            (93usize, FIELD_BIT_FLY),
-            (94usize, FIELD_BIT_SURF),
-            (95usize, FIELD_BIT_STRENGTH),
-            (96usize, FIELD_BIT_WATERFALL),
-            (98usize, FIELD_BIT_ROCK_SMASH),
+            (100usize, FIELD_BIT_CUT),
+            (101usize, FIELD_BIT_FLY),
+            (102usize, FIELD_BIT_SURF),
+            (103usize, FIELD_BIT_STRENGTH),
+            (104usize, FIELD_BIT_WATERFALL),
+            (93usize, FIELD_BIT_ROCK_SMASH),
             (27usize, FIELD_BIT_DIG),
             (69usize, FIELD_BIT_FLASH),
         ] {
@@ -290,8 +376,28 @@ pub fn min_exp_for_level(growth: u8, level: u8) -> u32 {
     exp.max(0) as u32
 }
 
+fn decode_tm_mask_hex(hex: &str) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    let bytes = hex.as_bytes();
+    for i in 0..14 {
+        let Some(&hi) = bytes.get(i * 2) else { break };
+        let Some(&lo) = bytes.get(i * 2 + 1) else { break };
+        let h = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (h(hi), h(lo)) {
+            out[i] = (a << 4) | b;
+        }
+    }
+    out
+}
+
 fn populate_species_cache(
     species: &[DexSpecies],
+    moves: &[DexMove],
     zone_names: &[String],
     loc_names: &[String],
     zones: &[DexZone],
@@ -318,6 +424,33 @@ fn populate_species_cache(
             let idx = s.id as usize;
             if (1..=MAX_XY_SPECIES).contains(&idx) {
                 guard[idx] = s.field_hm_mask;
+            }
+        }
+    }
+    if let Ok(mut guard) = SPECIES_TM_MASK.write() {
+        for s in species {
+            let idx = s.id as usize;
+            if (1..=MAX_XY_SPECIES).contains(&idx) {
+                guard[idx] = decode_tm_mask_hex(&s.tm_mask);
+            }
+        }
+    }
+    if let Ok(mut guard) = MOVE_BASE_PP.write() {
+        for m in moves {
+            let idx = m.id as usize;
+            if (1..622).contains(&idx) && m.pp > 0 {
+                guard[idx] = m.pp;
+            }
+        }
+    }
+    if let Ok(mut guard) = MOVE_NAMES.write() {
+        if guard.len() < 622 {
+            guard.resize(622, String::new());
+        }
+        for m in moves {
+            let idx = m.id as usize;
+            if (1..622).contains(&idx) && !m.name.is_empty() {
+                guard[idx] = m.name.clone();
             }
         }
     }
@@ -412,6 +545,8 @@ pub struct DexCache {
     #[serde(default)]
     pub loc_names: Vec<String>,
     pub moves: Vec<DexMove>,
+    #[serde(default)]
+    pub tm_moves: Vec<[u16; 3]>,
     pub species: Vec<DexSpecies>,
     pub zones: Vec<DexZone>,
 }
@@ -564,6 +699,16 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         height_cm: u16,
         #[serde(default)]
         stats: [u8; 6],
+        #[serde(default)]
+        tm_mask: String,
+    }
+    #[derive(Deserialize)]
+    struct HydrateMove {
+        id: u16,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        pp: u8,
     }
     #[derive(Deserialize)]
     struct PartialCache {
@@ -577,6 +722,8 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
         loc_names: Vec<String>,
         #[serde(default)]
         items: Vec<String>,
+        #[serde(default)]
+        moves: Vec<HydrateMove>,
         #[serde(default)]
         species: Vec<GrowthEntry>,
         #[serde(default)]
@@ -611,6 +758,33 @@ fn hydrate_growth_from_cache_if_matching(path: &Path, cfg: &PokeZConfig, languag
                 let idx = s.id as usize;
                 if (1..=MAX_XY_SPECIES).contains(&idx) {
                     guard[idx] = s.field_hm_mask;
+                }
+            }
+        }
+        if let Ok(mut guard) = SPECIES_TM_MASK.write() {
+            for s in &c.species {
+                let idx = s.id as usize;
+                if (1..=MAX_XY_SPECIES).contains(&idx) {
+                    guard[idx] = decode_tm_mask_hex(&s.tm_mask);
+                }
+            }
+        }
+        if let Ok(mut guard) = MOVE_BASE_PP.write() {
+            for m in &c.moves {
+                let idx = m.id as usize;
+                if (1..622).contains(&idx) && m.pp > 0 {
+                    guard[idx] = m.pp;
+                }
+            }
+        }
+        if let Ok(mut guard) = MOVE_NAMES.write() {
+            if guard.len() < 622 {
+                guard.resize(622, String::new());
+            }
+            for m in &c.moves {
+                let idx = m.id as usize;
+                if (1..622).contains(&idx) && !m.name.is_empty() {
+                    guard[idx] = m.name.clone();
                 }
             }
         }
@@ -670,6 +844,7 @@ pub struct RawRomGarcs<'a> {
     pub moves: &'a [u8],
     pub encdata: Option<&'a [u8]>,
     pub pokedex: Option<&'a [u8]>,
+    pub a007_entry0: Option<&'a [u8]>,
 }
 
 /// Parses Pokémon X/Y's `a/1/3/9` entry `1` (`"TM"` container) to extract `(kalos_region, kalos_num)`
@@ -1100,6 +1275,21 @@ pub fn extract_dex_cache_from_buffers(
             .as_ref()
             .and_then(|m| m.get(sp).copied())
             .unwrap_or((0, 0));
+        let tm_mask = p_slice
+            .get(0x28..0x36)
+            .map(|bytes| {
+                let mut s = String::with_capacity(28);
+                for &b in bytes {
+                    use std::fmt::Write;
+                    let _ = write!(s, "{b:02x}");
+                }
+                s
+            })
+            .unwrap_or_default();
+        let has_female = rom
+            .a007_entry0
+            .and_then(|e0| e0.get((sp - 1) * 4 + 3))
+            .is_some_and(|&flg| (flg & 0x02) != 0);
 
         species_out.push(DexSpecies {
             id: sp as u16,
@@ -1127,6 +1317,8 @@ pub fn extract_dex_cache_from_buffers(
             gender_ratio,
             kalos_region,
             kalos_num,
+            tm_mask,
+            has_female,
             evos,
             learnset,
             zones: species_zones.remove(&(sp as u16)).unwrap_or_default(),
@@ -1134,7 +1326,7 @@ pub fn extract_dex_cache_from_buffers(
     }
 
     let capped_items: Vec<String> = item_names.into_iter().take(760).collect();
-    populate_species_cache(&species_out, &zone_names, &loc_names, &zones, &capped_items);
+    populate_species_cache(&species_out, &moves_out, &zone_names, &loc_names, &zones, &capped_items);
 
     let _meta = MetaFlags {
         schema_version: DEX_CACHE_SCHEMA_VERSION,
@@ -1155,6 +1347,7 @@ pub fn extract_dex_cache_from_buffers(
         zone_names,
         loc_names,
         moves: moves_out,
+        tm_moves: xy_tmhm_table(),
         species: species_out,
         zones,
     })
@@ -1189,6 +1382,12 @@ pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &Poke
     };
     let encdata = title.read_romfs_file("a/0/1/2");
     let pokedex = title.read_romfs_file("a/1/3/9");
+    let a007_entry0 = title.romfs_file_location("a/0/0/7").and_then(|(img, start, len)| {
+        let garc = img.data().get(start..start + len)?;
+        let idx = GarcIndex::parse(garc).ok()?;
+        let raw0 = idx.entry_slice(garc, 0)?;
+        Some(try_decompress_lz11(raw0).unwrap_or_else(|| raw0.to_vec()))
+    });
     let raw = RawRomGarcs {
         gametext: &gametext,
         personal: &personal,
@@ -1197,6 +1396,7 @@ pub fn build_and_cache_dex(title: &zakuro_fs::Title, data_dir: &Path, cfg: &Poke
         moves: &moves,
         encdata: encdata.as_deref(),
         pokedex: pokedex.as_deref(),
+        a007_entry0: a007_entry0.as_deref(),
     };
 
     let cache = match extract_dex_cache_from_buffers(pid, language, cfg, &raw) {
@@ -1350,6 +1550,7 @@ mod tests {
                 moves: &moves,
                 encdata: Some(&encdata),
                 pokedex: None,
+                a007_entry0: None,
             },
         )
         .expect("extract dex cache");
@@ -1425,7 +1626,7 @@ mod tests {
     #[test]
     fn extracts_all_nine_field_move_bits_from_personal_and_learnset() {
         let mut p = [0u8; PERSONAL_SIZE];
-        for bit in [27usize, 69, 92, 93, 94, 95, 96, 98] {
+        for bit in [27usize, 69, 93, 100, 101, 102, 103, 104] {
             p[0x28 + (bit >> 3)] |= 1u8 << (bit & 7);
         }
         let learnset_with_scent = [[1u16, 15], [14u16, 230]];
@@ -1547,5 +1748,82 @@ mod tests {
         assert_eq!(read_mv(446).0, 11); // Stealth Rock: Foe side
         assert_eq!(read_mv(366).0, 12); // Tailwind: User side
         assert_eq!(read_mv(399), (0, true)); // Dark Pulse: Single + Triple distance flag
+    }
+
+    #[test]
+    fn real_rom_tmhm_table_and_female_model_flags() {
+        let rom_path = Path::new(
+            "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds",
+        );
+        if !rom_path.is_file() {
+            return;
+        }
+        let table = xy_tmhm_table();
+        assert_eq!(table.len(), 105);
+        for &[item_id, move_id, tm_bit] in &table {
+            let (resolved_bit, resolved_move) =
+                xy_tmhm_info_for_item(item_id).expect("item_id must map to TM/HM");
+            assert_eq!(resolved_bit as u16, tm_bit);
+            assert_eq!(resolved_move, move_id);
+            assert_eq!(XY_TMHM_MOVES[resolved_bit], move_id);
+        }
+        assert_eq!(xy_tmhm_info_for_item(328), Some((0, 468))); // TM01 Hone Claws
+        assert_eq!(xy_tmhm_info_for_item(410), Some((82, 611))); // TM83 Infestation
+        assert_eq!(xy_tmhm_info_for_item(618), Some((92, 528))); // TM93 Wild Charge
+        assert_eq!(xy_tmhm_info_for_item(619), Some((93, 249))); // TM94 Rock Smash
+        assert_eq!(xy_tmhm_info_for_item(694), Some((99, 590))); // TM100 Confide
+        assert_eq!(xy_tmhm_info_for_item(420), Some((100, 15))); // HM01 Cut
+        assert_eq!(xy_tmhm_info_for_item(422), Some((102, 57))); // HM03 Surf
+
+        let title = zakuro_fs::Title::load(rom_path).expect("open Pokemon X ROM");
+        let tmp_dir = std::path::PathBuf::from("/tmp/pokexy_dex_tm_female_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        build_and_cache_dex(
+            &title,
+            &tmp_dir,
+            &crate::pokexy_config::PokeZConfig::default(),
+            0,
+        );
+        let out_path = cache_path(&tmp_dir, title.program_id());
+        let cache: DexCache =
+            serde_json::from_slice(&std::fs::read(&out_path).expect("read cached dex json"))
+                .expect("parse dex cache");
+        assert_eq!(cache.tm_moves.len(), 105);
+        assert_eq!(cache.tm_moves, table);
+
+        // Verify PersonalInfoXY TM/HM bits from a/2/1/8 match cached hex masks and move names exist
+        let personal = title.read_romfs_file("a/2/1/8").expect("read a/2/1/8");
+        let p_idx = GarcIndex::parse(&personal).expect("parse a/2/1/8");
+        for sp_id in [3u16, 6, 25, 450, 521, 592, 593, 663, 668, 678] {
+            let sp = cache
+                .species
+                .iter()
+                .find(|s| s.id == sp_id)
+                .expect("species present in dex cache");
+            let pb = entry_decoded(&personal, &p_idx, sp_id as usize).expect("Personal entry");
+            assert!(pb.len() >= PERSONAL_SIZE);
+            let raw_hex: String = pb[0x28..0x28 + 14]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(sp.tm_mask, raw_hex, "tm_mask mismatch for #{sp_id:03}");
+        }
+        // Female model dimorphism flags from a/0/0/7 entry 0
+        for sp_id in [668u16, 521, 592, 593, 450, 3, 25, 678] {
+            let sp = cache.species.iter().find(|s| s.id == sp_id).unwrap();
+            assert!(sp.has_female, "#{sp_id:03} should have has_female=true");
+        }
+        for sp_id in [6u16, 663] {
+            let sp = cache.species.iter().find(|s| s.id == sp_id).unwrap();
+            assert!(!sp.has_female, "#{sp_id:03} should have has_female=false");
+        }
+        // PersonalInfoXY TM/HM bit compatibility verification
+        assert!(species_can_learn_tmhm(6, 100)); // Charizard HM01 Cut
+        assert!(species_can_learn_tmhm(6, 101)); // Charizard HM02 Fly
+        assert!(species_can_learn_tmhm(658, 102)); // Greninja HM03 Surf
+        assert!(!species_can_learn_tmhm(668, 102)); // Pyroar cannot Surf
+        assert!(!species_can_learn_tmhm(129, 99)); // Magikarp cannot Confide
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

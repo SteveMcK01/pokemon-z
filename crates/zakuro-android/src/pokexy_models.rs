@@ -36,8 +36,8 @@ pub struct PokemonModelLibrary {
     backing: GarcBacking,
     index: GarcIndex,
     found_entries: HashMap<(u16, u8), Option<usize>>,
-    cache: HashMap<(u16, u8, bool), Option<Arc<Scene3DModel>>>,
-    anim_cache: HashMap<(u16, u8, bool), Option<PokemonAnimator>>,
+    cache: HashMap<(u16, u8, bool, bool), Option<Arc<Scene3DModel>>>,
+    anim_cache: HashMap<(u16, u8, bool, bool), Option<PokemonAnimator>>,
     sm_pack_path: Option<PathBuf>,
     sm_walk: Option<SmWalkPackLibrary>,
     sm_gen: u32,
@@ -215,7 +215,12 @@ impl PokemonModelLibrary {
     /// Reads Pokémon X/Y's `a/0/0/7` entry `0` species index table (`4B` per species `1..=722`:
     /// `(first_model: u16, model_count: u8, flags: u8)`), returning `(model_entry, norm_tex_entry, shiny_tex_entry)`
     /// via `4 + 8 * m`, `6 + 8 * m`, and `7 + 8 * m`.
-    fn lookup_entry0_model_slot(&self, species: u16, form: u8) -> Option<(usize, usize, usize)> {
+    fn lookup_entry0_model_slot(
+        &self,
+        species: u16,
+        form: u8,
+        female: bool,
+    ) -> Option<(usize, usize, usize)> {
         let count = self.index.entries().len();
         if count < 4 + 8 * 722 || !(1..=721).contains(&species) {
             return None;
@@ -234,10 +239,26 @@ impl PokemonModelLibrary {
         let off = (species as usize - 1) * 4;
         let first_model = u16::from_le_bytes([e0[off], e0[off + 1]]) as usize;
         let model_count = e0[off + 2] as usize;
+        let flags = e0[off + 3];
         if model_count == 0 {
             return None;
         }
-        let m = first_model + (form as usize).min(model_count - 1);
+        // In X/Y `a/0/0/7` entry 0:
+        // - Species with `flags & 0x02 != 0` place the Female form at offset 1 and any alternate
+        //   forms (including the 10 Mega+Female species) starting at offset 2 (`1 + form`).
+        // - Meowstic (#678) encodes gender as form 0/1 directly.
+        let slot_offset = if species == 678 {
+            if form > 0 || female { 1 } else { 0 }
+        } else if (flags & 0x02) != 0 {
+            if form == 0 {
+                if female { 1 } else { 0 }
+            } else {
+                1 + (form as usize)
+            }
+        } else {
+            form as usize
+        };
+        let m = first_model + slot_offset.min(model_count - 1);
         let model_entry = 4 + 8 * m;
         let norm_tex_entry = model_entry + 2;
         let shiny_tex_entry = model_entry + 3;
@@ -247,9 +268,34 @@ impl PokemonModelLibrary {
         Some((model_entry, norm_tex_entry, shiny_tex_entry))
     }
 
+    /// Returns whether `a/0/0/7` entry 0 defines a separate female 3D model for `species`.
+    pub fn species_has_female_model(&self, species: u16) -> bool {
+        if !(1..=721).contains(&species) {
+            return false;
+        }
+        let Some(raw0) = self.entry_bytes(0) else {
+            return false;
+        };
+        let dec0;
+        let e0 = if raw0.first() == Some(&0x11) {
+            let Some(v) = pokexy_bch::decompress_lz11(raw0, 512 * 1024) else {
+                return false;
+            };
+            dec0 = v;
+            dec0.as_slice()
+        } else {
+            raw0
+        };
+        if e0.len() < 722 * 4 {
+            return false;
+        }
+        let off = (species as usize - 1) * 4;
+        e0[off + 2] > 1 && (e0[off + 3] & 0x02) != 0
+    }
+
     /// One-shot diagnostic string explaining why a species failed to load (called only when `active_key` changes).
     pub fn diagnose_species(&mut self, species: u16, form: u8) -> String {
-        if let Some((m_ent, _, _)) = self.lookup_entry0_model_slot(species, form) {
+        if let Some((m_ent, _, _)) = self.lookup_entry0_model_slot(species, form, false) {
             let mut diag = String::new();
             let hdr4 = match self.entry_bytes(m_ent) {
                 Some(b) if b.len() >= 4 => format!("{:02X}{:02X}{:02X}{:02X}", b[0], b[1], b[2], b[3]),
@@ -330,10 +376,21 @@ impl PokemonModelLibrary {
     /// Loads & caches the real 3D `Scene3DModel` (all meshes + normal or shiny textures) for any
     /// Pokémon `#001..=#721` from `a/0/0/7`.
     pub fn load(&mut self, species: u16, form: u8, shiny: bool) -> Option<Arc<Scene3DModel>> {
+        self.load_with_gender(species, form, false, shiny)
+    }
+
+    /// Loads & caches the real 3D `Scene3DModel` for `(species, form, female, shiny)`.
+    pub fn load_with_gender(
+        &mut self,
+        species: u16,
+        form: u8,
+        female: bool,
+        shiny: bool,
+    ) -> Option<Arc<Scene3DModel>> {
         if !(1..=721).contains(&species) {
             return None;
         }
-        let key = (species, form, shiny);
+        let key = (species, form, female, shiny);
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
@@ -341,7 +398,9 @@ impl PokemonModelLibrary {
             self.cache.clear();
         }
 
-        let model = self.load_uncached(species, form, shiny).map(Arc::new);
+        let model = self
+            .load_uncached(species, form, female, shiny)
+            .map(Arc::new);
         self.cache.insert(key, model.clone());
         model
     }
@@ -353,17 +412,28 @@ impl PokemonModelLibrary {
         form: u8,
         shiny: bool,
     ) -> Option<PokemonAnimator> {
+        self.load_animated_with_gender(species, form, false, shiny)
+    }
+
+    /// Loads & caches a skeletal-animated Pokémon instance for `(species, form, female, shiny)`.
+    pub fn load_animated_with_gender(
+        &mut self,
+        species: u16,
+        form: u8,
+        female: bool,
+        shiny: bool,
+    ) -> Option<PokemonAnimator> {
         if !(1..=721).contains(&species) {
             return None;
         }
-        let key = (species, form, shiny);
+        let key = (species, form, female, shiny);
         if let Some(cached) = self.anim_cache.get(&key) {
             return cached.clone();
         }
         if self.anim_cache.len() >= MAX_CACHED_MODELS {
             self.anim_cache.clear();
         }
-        let anim = self.load_animated_uncached(species, form, shiny);
+        let anim = self.load_animated_uncached(species, form, female, shiny);
         self.anim_cache.insert(key, anim.clone());
         anim
     }
@@ -372,14 +442,15 @@ impl PokemonModelLibrary {
         &mut self,
         species: u16,
         form: u8,
+        female: bool,
     ) -> Option<(usize, usize, usize, bool)> {
-        if let Some((m_ent, n_ent, s_ent)) = self.lookup_entry0_model_slot(species, form) {
+        if let Some((m_ent, n_ent, s_ent)) = self.lookup_entry0_model_slot(species, form, female) {
             Some((m_ent, n_ent, s_ent, true))
         } else if let Some(m_ent) = self.find_model_entry(species, form) {
             Some((m_ent, m_ent + 1, m_ent + 2, false))
         } else {
             log::warn!(
-                "3D Follower: no model entry matched species=#{species:03} form={form} in {} entries",
+                "3D Follower: no model entry matched species=#{species:03} form={form} female={female} in {} entries",
                 self.index.entries().len()
             );
             None
@@ -467,10 +538,11 @@ impl PokemonModelLibrary {
         &mut self,
         species: u16,
         form: u8,
+        female: bool,
         shiny: bool,
     ) -> Option<PokemonAnimator> {
         let (model_entry, norm_tex_entry, shiny_tex_entry, used_entry0_table) =
-            self.resolve_model_slots(species, form)?;
+            self.resolve_model_slots(species, form, female)?;
 
         let mut extracted_skinned = None;
         let mut xy_pm_tag = None;
@@ -582,9 +654,15 @@ impl PokemonModelLibrary {
         Some(anim)
     }
 
-    fn load_uncached(&mut self, species: u16, form: u8, shiny: bool) -> Option<Scene3DModel> {
+    fn load_uncached(
+        &mut self,
+        species: u16,
+        form: u8,
+        female: bool,
+        shiny: bool,
+    ) -> Option<Scene3DModel> {
         let (model_entry, norm_tex_entry, shiny_tex_entry, used_entry0_table) =
-            self.resolve_model_slots(species, form)?;
+            self.resolve_model_slots(species, form, female)?;
 
         let mut extracted_meshes = Vec::new();
         let mut tex_map: HashMap<String, Scene3DTexture> = HashMap::new();
@@ -1348,5 +1426,45 @@ mod tests {
         assert!(dims[&23].1 <= 22.0, "Ekans #023 vis_d={}", dims[&23].1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn real_rom_female_and_mega_female_model_slots() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let mut lib = PokemonModelLibrary::open(&title).expect("open a/0/0/7");
+
+        for sp in [668u16, 521, 592, 593] {
+            assert!(
+                lib.species_has_female_model(sp),
+                "#{sp:03} should have female model flag"
+            );
+            let m_slot = lib
+                .lookup_entry0_model_slot(sp, 0, false)
+                .expect("male slot");
+            let f_slot = lib
+                .lookup_entry0_model_slot(sp, 0, true)
+                .expect("female slot");
+            assert_ne!(m_slot.0, f_slot.0, "#{sp:03} male/female must differ");
+            assert!(lib.load_with_gender(sp, 0, false, false).is_some());
+            assert!(lib.load_with_gender(sp, 0, true, false).is_some());
+        }
+
+        // All 10 flags==0x07 Mega+Female species must map Male=0, Female=1, Mega=2+
+        for sp in [3u16, 65, 130, 212, 214, 229, 257, 308, 445, 460] {
+            assert!(lib.species_has_female_model(sp));
+            let s_male = lib.lookup_entry0_model_slot(sp, 0, false).unwrap();
+            let s_fem = lib.lookup_entry0_model_slot(sp, 0, true).unwrap();
+            let s_mega = lib.lookup_entry0_model_slot(sp, 1, false).unwrap();
+            assert_ne!(s_male.0, s_fem.0, "#{sp:03} male vs female");
+            assert_ne!(s_fem.0, s_mega.0, "#{sp:03} female vs mega");
+            assert_ne!(s_male.0, s_mega.0, "#{sp:03} male vs mega");
+            assert!(lib.load_with_gender(sp, 0, false, false).is_some());
+            assert!(lib.load_with_gender(sp, 0, true, false).is_some());
+            assert!(lib.load_with_gender(sp, 1, false, false).is_some());
+        }
     }
 }

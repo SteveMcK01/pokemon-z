@@ -34,7 +34,7 @@ static LIVE_HUD_JSON: RwLock<String> = RwLock::new(String::new());
 static LIVE_POSE: RwLock<Option<SituationPose>> = RwLock::new(None);
 static LIVE_POS_SRC: AtomicU8 = AtomicU8::new(0);
 static LIVE_PLAYER_MM_ROT_ACTIVE: AtomicBool = AtomicBool::new(false);
-static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool)>> = RwLock::new(None);
+static LIVE_FOLLOWER_MON: RwLock<Option<(u16, u8, bool, bool)>> = RwLock::new(None);
 static LIVE_NPCS: RwLock<(i32, Vec<LiveFieldNpc>)> = RwLock::new((-1, Vec::new()));
 static LIVE_POKE_PARTY_ADDR: AtomicU32 = AtomicU32::new(0);
 static POKE_PARTY_MISS_SKIP: AtomicU32 = AtomicU32::new(0);
@@ -211,6 +211,7 @@ enum MenuRamCommand {
     PinBagItem { pouch: u8, item_id: u16 },
     SetRegisteredKeyItem { item_id: u16, register: bool },
     SortBagPouch { pouch: u8 },
+    TeachTmHm { party_slot: usize, item_id: u16, replace_slot: i8 },
     SetGameConfig { raw: u32 },
     SyncPcToPokedex,
 }
@@ -680,7 +681,7 @@ pub fn live_player_pose_fast() -> Option<[f32; 5]> {
     ])
 }
 
-pub fn live_lead_follower_mon() -> Option<(u16, u8, bool)> {
+pub fn live_lead_follower_mon() -> Option<(u16, u8, bool, bool)> {
     *LIVE_FOLLOWER_MON.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1116,6 +1117,14 @@ pub fn request_sort_bag_pouch(pouch: u8) {
         Some(MenuRamCommand::SortBagPouch { pouch });
 }
 
+pub fn request_teach_tmhm(party_slot: usize, item_id: u16, replace_slot: i8) {
+    *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuRamCommand::TeachTmHm {
+        party_slot,
+        item_id,
+        replace_slot,
+    });
+}
+
 pub fn request_set_game_config(raw: u32) {
     *PENDING_MENU_CMD.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(MenuRamCommand::SetGameConfig { raw });
@@ -1489,25 +1498,7 @@ pub fn parse_enemy_btlpoke_slice(
     })
 }
 
-/// Verifies that an authoritative `BtlPoke` `(battler, btl_poke_id)` genuinely belongs to
-/// Player 1 (`btl_poke_id <= 5` -> `client_id = 0` per `DllBattle.cro:0x740DC`) and matches the
-/// player's party at `btl_poke_id` (preserving mid-battle level-up HP growth, Mega Evolution,
-/// Ditto/Mew `Transform`, `Mimic`, `Sketch`, and `Metronome` while unconditionally rejecting any
-/// enemy/wild `BtlPoke` such as `btl_poke_id = 12..=17` Wild Scatterbug / Wild Zigzagoon).
-pub fn is_valid_direct_player_battler(
-    pb: &LivePlayerBattler,
-    orig_slot: u8,
-    party: &[PartyMonSummary],
-) -> bool {
-    if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(orig_slot) != Some(0) {
-        return false;
-    }
-    if party.is_empty() {
-        return true;
-    }
-    let Some(mon) = party.get(orig_slot as usize) else {
-        return false;
-    };
+fn matches_party_mon(pb: &LivePlayerBattler, mon: &PartyMonSummary) -> bool {
     if mon.is_egg {
         return false;
     }
@@ -1526,6 +1517,29 @@ pub fn is_valid_direct_player_battler(
     } else {
         can_replace_moves
     }
+}
+
+/// Verifies that an authoritative `BtlPoke` `(battler, btl_poke_id)` genuinely belongs to
+/// Player 1 (`btl_poke_id <= 5` -> `client_id = 0` per `DllBattle.cro:0x740DC`) and matches the
+/// player's party at `btl_poke_id` or any member of `party` (supporting subset/reordered parties
+/// such as Sky Battles while preserving mid-battle level-up HP growth, Mega Evolution,
+/// Ditto/Mew `Transform`, `Mimic`, `Sketch`, and `Metronome`, and unconditionally rejecting any
+/// enemy/wild `BtlPoke` such as `btl_poke_id = 12..=17` Wild Scatterbug / Wild Zigzagoon).
+pub fn is_valid_direct_player_battler(
+    pb: &LivePlayerBattler,
+    orig_slot: u8,
+    party: &[PartyMonSummary],
+) -> bool {
+    if crate::pokexy_battle_hook::BattleHook::btl_poke_id_to_client(orig_slot) != Some(0) {
+        return false;
+    }
+    if party.is_empty() {
+        return true;
+    }
+    party
+        .get(orig_slot as usize)
+        .is_some_and(|mon| matches_party_mon(pb, mon))
+        || party.iter().any(|mon| matches_party_mon(pb, mon))
 }
 
 /// Selects the active player battler from an authoritative `BtlClient` hook pointer `(battler, btl_poke_id)`
@@ -3368,7 +3382,7 @@ impl LiveZoneTracker {
         active_enemy_bpp: Option<u32>,
         read_battle_party_overlay: impl FnOnce(
             &mut zakuro_core::memory::Memory,
-        ) -> Option<([Option<(u16, u16)>; 6], Option<u8>, u8)>,
+        ) -> Option<([Option<(u16, u16, u16)>; 6], Option<u8>, u8)>,
         read_battle_field_raw: impl FnOnce(
             &mut zakuro_core::memory::Memory,
         ) -> Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)>,
@@ -3615,16 +3629,52 @@ impl LiveZoneTracker {
         let rental_battle = in_battle && is_rental_party(mem, &party);
         let mut active_party_mask: Option<u8> = None;
         let mut active_party_slot = if in_battle && !rental_battle {
-            battle_party_overlay.and_then(|(hp_map, active_slot, mask)| {
-                for mon in &mut party {
-                    let orig_idx = mon.slot.saturating_sub(1) as usize;
-                    if let Some(Some((live_hp, live_hp_max))) = hp_map.get(orig_idx) {
-                        mon.hp = *live_hp;
-                        mon.hp_max = *live_hp_max;
+            battle_party_overlay.and_then(|(hp_map, btl_active_slot, btl_mask)| {
+                let mut ow_matched = [false; 6];
+                let mut btl_to_ow: [Option<usize>; 6] = [None; 6];
+                for (btl_idx, slot_opt) in hp_map.iter().enumerate() {
+                    if let Some((btl_sp, live_hp, live_hp_max)) = *slot_opt {
+                        if let Some(mon) = party.get_mut(btl_idx) {
+                            if !mon.is_egg && (mon.species == btl_sp || btl_sp == 0) {
+                                mon.hp = live_hp;
+                                mon.hp_max = live_hp_max;
+                                ow_matched[btl_idx] = true;
+                                btl_to_ow[btl_idx] = Some(btl_idx);
+                            }
+                        }
                     }
                 }
-                active_party_mask = Some(mask);
-                active_slot
+                for (btl_idx, slot_opt) in hp_map.iter().enumerate() {
+                    if btl_to_ow[btl_idx].is_some() {
+                        continue;
+                    }
+                    if let Some((btl_sp, live_hp, live_hp_max)) = *slot_opt {
+                        if btl_sp != 0 {
+                            if let Some((ow_idx, mon)) = party
+                                .iter_mut()
+                                .enumerate()
+                                .find(|(idx, m)| !ow_matched[*idx] && !m.is_egg && m.species == btl_sp)
+                            {
+                                mon.hp = live_hp;
+                                mon.hp_max = live_hp_max;
+                                ow_matched[ow_idx] = true;
+                                btl_to_ow[btl_idx] = Some(ow_idx);
+                            }
+                        }
+                    }
+                }
+                let mut ow_mask = 0u8;
+                for (btl_idx, ow_opt) in btl_to_ow.iter().enumerate() {
+                    if (btl_mask & (1u8 << btl_idx)) != 0 {
+                        if let Some(ow_idx) = *ow_opt {
+                            ow_mask |= 1u8 << ow_idx;
+                        }
+                    }
+                }
+                active_party_mask = Some(ow_mask);
+                btl_active_slot
+                    .and_then(|s| btl_to_ow.get(s as usize).and_then(|o| *o))
+                    .map(|o| o as u8)
             })
         } else {
             None
@@ -3704,10 +3754,16 @@ impl LiveZoneTracker {
                             if !rental_battle
                                 && active_party_slot.is_none()
                                 && active_party_mask.is_none()
-                                && orig_slot < 6
                                 && pb.hp > 0
                             {
-                                active_party_slot = Some(orig_slot);
+                                let matched_idx = party
+                                    .get(orig_slot as usize)
+                                    .filter(|m| matches_party_mon(&pb, m))
+                                    .map(|_| orig_slot as usize)
+                                    .or_else(|| party.iter().position(|m| matches_party_mon(&pb, m)));
+                                if let Some(idx) = matched_idx.filter(|&i| i < 6) {
+                                    active_party_slot = Some(idx as u8);
+                                }
                             }
                             (pb, orig_slot)
                         })
@@ -3843,7 +3899,7 @@ impl LiveZoneTracker {
         let follower_mon = party
             .iter()
             .find(|m| !m.is_egg && m.hp > 0 && (1..=721).contains(&m.species))
-            .map(|m| (m.species, m.form, m.is_shiny));
+            .map(|m| (m.species, m.form, m.gender == 1, m.is_shiny));
         *LIVE_FOLLOWER_MON.write().unwrap_or_else(|e| e.into_inner()) = follower_mon;
         let ([dc0, dc1], egg_available) = match self.cached_daycare.as_ref() {
             Some(cached) if in_battle => cached.clone(),
@@ -4612,6 +4668,87 @@ pub fn process_menu_commands(
             mem.write_bytes(addr, &raw);
             refresh_bag_snapshot(mem, in_battle);
             Some(format!("Sorted {sorted} items"))
+        }
+        MenuRamCommand::TeachTmHm {
+            party_slot,
+            item_id,
+            replace_slot,
+        } => {
+            if in_battle {
+                return Some("Cannot teach TMs/HMs during battle".to_owned());
+            }
+            if party_slot >= 6 {
+                return Some("Select a party Pokémon first".to_owned());
+            }
+            let Some((tm_bit, move_id)) = crate::pokexy_dex::xy_tmhm_info_for_item(item_id) else {
+                return Some("Selected item is not a Gen 6 TM or HM".to_owned());
+            };
+            let owns_tm = read_pouch_from_ram(mem, TMHM_POUCH_ADDR, delta, TMHM_POUCH_SLOTS)
+                .is_some_and(|items| items.iter().any(|it| it.id == item_id && it.qty > 0));
+            if !owns_tm {
+                return Some("That TM/HM is not in your Bag".to_owned());
+            }
+            let move_name = crate::pokexy_dex::cached_move_name(move_id);
+            let base_pp = crate::pokexy_dex::move_base_pp(move_id);
+
+            let live_core_addr = locate_live_poke_party_in_mem(mem, delta, true)
+                .filter(|layout| party_slot < (layout.member_count as usize).min(6))
+                .map(|layout| layout.slots[party_slot].core_addr);
+            let static_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+            let read_addr = live_core_addr.unwrap_or(static_addr);
+            if !mem.is_readable(read_addr, pokexy_save::SIZE_6STORED as u32)
+                || !mem.is_writable(read_addr, pokexy_save::SIZE_6STORED as u32)
+            {
+                return Some("Party RAM not ready yet".to_owned());
+            }
+            let mut slot_buf = [0u8; pokexy_save::SIZE_6STORED];
+            mem.read_bytes(read_addr, &mut slot_buf);
+            let Some(mon) = pokexy_save::parse_pk6_summary(party_slot + 1, &slot_buf, false)
+            else {
+                return Some("Selected party slot is empty".to_owned());
+            };
+            if mon.is_egg {
+                return Some("Eggs cannot learn TMs or HMs".to_owned());
+            }
+            if !crate::pokexy_dex::species_can_learn_tmhm(mon.species, tm_bit) {
+                return Some(format!("{} cannot learn {move_name}", mon.nickname));
+            }
+            if mon.moves.contains(&move_id) {
+                return Some(format!("{} already knows {move_name}", mon.nickname));
+            }
+            let target_slot = if replace_slot < 0 {
+                let Some(empty) = mon.moves.iter().position(|&m| m == 0) else {
+                    return Some("Choose a move to forget".to_owned());
+                };
+                empty
+            } else if (replace_slot as usize) < 4 {
+                replace_slot as usize
+            } else {
+                return Some("Invalid move slot".to_owned());
+            };
+            let Some(_) = pokexy_save::patch_live_party_slot_move(
+                &mut slot_buf,
+                target_slot,
+                move_id,
+                base_pp,
+            ) else {
+                return Some(format!("Could not teach {move_name} right now"));
+            };
+            mem.write_bytes(read_addr, &slot_buf);
+            if read_addr != static_addr
+                && mem.is_readable(static_addr, pokexy_save::SIZE_6STORED as u32)
+                && mem.is_writable(static_addr, pokexy_save::SIZE_6STORED as u32)
+            {
+                let mut mirror = [0u8; pokexy_save::SIZE_6STORED];
+                mem.read_bytes(static_addr, &mut mirror);
+                if pokexy_save::parse_pk6_summary(party_slot + 1, &mirror, false)
+                    .is_some_and(|m| m.species == mon.species && m.moves == mon.moves)
+                {
+                    mem.write_bytes(static_addr, &slot_buf);
+                }
+            }
+            refresh_party_only(mem);
+            Some(format!("Taught {move_name} to {}!", mon.nickname))
         }
         MenuRamCommand::SetGameConfig { raw } => {
             let Some(cfg_addr) = locate_live_config_save_addr(mem, delta) else {
@@ -6396,5 +6533,75 @@ mod tests {
         assert!((npcs[0].facing_deg - 270.0).abs() < 0.5, "got {}", npcs[0].facing_deg);
         assert_eq!(npcs[1].entity_id, 51);
         assert!((npcs[1].facing_deg - 90.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn select_best_player_battler_accepts_sky_battle_subset_party() {
+        let mk = |slot: usize, species: u16, hp: u16, hp_max: u16, moves: [u16; 4]| PartyMonSummary {
+            slot,
+            species,
+            form: 0,
+            gender: 0,
+            friendship: 70,
+            affection: 0,
+            fullness: 0,
+            enjoyment: 0,
+            tid: 12345,
+            ot_name: "Steve".to_owned(),
+            ribbon_count: 0,
+            nickname: format!("Mon{slot}"),
+            level: 30,
+            exp: 20000,
+            hp,
+            hp_max,
+            held_item: 0,
+            ability: 67,
+            nature: 0,
+            moves,
+            ivs: [15; 6],
+            evs: [0; 6],
+            is_shiny: false,
+            is_egg: false,
+            egg_cycles: 0,
+            egg_steps: 0,
+            egg_steps_flame: 0,
+        };
+        // Party slot 1 = Greninja (#658, grounded); slot 2 = Fletchinder (#662, eligible for Sky Battle)
+        let party = vec![
+            mk(1, 658, 121, 121, [496, 152, 352, 479]),
+            mk(2, 662, 80, 80, [64, 52, 98, 211]),
+        ];
+        // Sky Battle BtlParty compacts eligible mons so Fletchinder is at BtlParty index 0 (`orig_slot=0`)
+        let fletchinder_btl = LivePlayerBattler {
+            species: 662,
+            hp: 80,
+            hp_max: 80,
+            ability: 49,
+            moves: vec![
+                LiveBattleMove { id: 64, pp: 35, pp_max: 35 },
+                LiveBattleMove { id: 52, pp: 25, pp_max: 25 },
+                LiveBattleMove { id: 98, pp: 30, pp_max: 30 },
+                LiveBattleMove { id: 211, pp: 25, pp_max: 25 },
+            ],
+        };
+        let wild_zigzagoon = LivePlayerBattler {
+            species: 263,
+            hp: 18,
+            hp_max: 18,
+            ability: 53,
+            moves: vec![
+                LiveBattleMove { id: 33, pp: 35, pp_max: 35 },
+                LiveBattleMove { id: 45, pp: 40, pp_max: 40 },
+            ],
+        };
+
+        assert!(is_valid_direct_player_battler(&fletchinder_btl, 0, &party));
+        assert!(!is_valid_direct_player_battler(&wild_zigzagoon, 0, &party));
+
+        let selected =
+            select_best_player_battler(Some((fletchinder_btl.clone(), 0)), &[], &party)
+                .expect("must select Sky Battle Fletchinder");
+        assert_eq!(selected.species, 662);
+        assert_eq!(selected.moves[0].id, 64);
     }
 }

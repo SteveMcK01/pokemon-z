@@ -2001,13 +2001,13 @@ impl BattleHook {
         first_valid
     }
 
-    /// Reads live in-battle `(hp, hp_max)` per original 0..5 party slot plus the active battler's
-    /// original party slot and a bitmask of currently conscious on-field slots (`0..active_count`)
-    /// from `BtlParty` (`[BtlClient + 0xB8]`).
-    pub fn live_battle_party_overlay(
+    /// Reads live in-battle `(species, hp, hp_max)` per original `0..5` party slot plus the
+    /// active battler's original party slot and a bitmask of currently conscious on-field slots
+    /// (`0..active_count`) from `BtlParty` (`[BtlClient + 0xB8]`).
+    pub fn live_battle_party_overlay_with_species(
         &self,
         mem: &mut Memory,
-    ) -> Option<([Option<(u16, u16)>; 6], Option<u8>, u8)> {
+    ) -> Option<([Option<(u16, u16, u16)>; 6], Option<u8>, u8)> {
         if !self.installed || !Self::is_player_btl_client(mem, self.last_client_ptr) {
             return None;
         }
@@ -2018,7 +2018,7 @@ impl BattleHook {
             .unwrap_or(1)
             .clamp(1, 3)
             .min(count);
-        let mut hp_map: [Option<(u16, u16)>; 6] = [None; 6];
+        let mut hp_map: [Option<(u16, u16, u16)>; 6] = [None; 6];
         let mut active_mask: u8 = 0;
         for i in 0..(count as u32) {
             let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
@@ -2033,10 +2033,11 @@ impl BattleHook {
             if Self::btl_poke_id_to_client(orig_slot) != Some(my_id) || orig_slot >= 6 {
                 continue;
             }
+            let species = Self::read_u16(mem, bpp_i.wrapping_add(0x0C)).unwrap_or(0);
             let hp_max = Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0);
             let hp = Self::read_u16(mem, bpp_i.wrapping_add(0x10)).unwrap_or(0);
             if hp_max > 0 && hp <= hp_max {
-                hp_map[orig_slot as usize] = Some((hp, hp_max));
+                hp_map[orig_slot as usize] = Some((species, hp, hp_max));
                 if i < (active_count as u32) && hp > 0 {
                     active_mask |= 1u8 << orig_slot;
                 }
@@ -2052,6 +2053,17 @@ impl BattleHook {
             }
         });
         Some((hp_map, active_slot, active_mask))
+    }
+
+    /// Reads live in-battle `(hp, hp_max)` per original 0..5 party slot plus the active battler's
+    /// original party slot and a bitmask of currently conscious on-field slots (`0..active_count`)
+    /// from `BtlParty` (`[BtlClient + 0xB8]`).
+    pub fn live_battle_party_overlay(
+        &self,
+        mem: &mut Memory,
+    ) -> Option<([Option<(u16, u16)>; 6], Option<u8>, u8)> {
+        self.live_battle_party_overlay_with_species(mem)
+            .map(|(hm, slot, mask)| (hm.map(|o| o.map(|(_, hp, max)| (hp, max))), slot, mask))
     }
 
     /// Reads the live active field layout (`BtlMain + 0x7EC pos_to_client[10]`, verified in
@@ -2168,15 +2180,18 @@ impl BattleHook {
             if !(1..=721).contains(&species) || !(1..=999).contains(&hp_max) {
                 return false;
             }
-            if let Some(mon) = overworld_party.get(orig_slot as usize) {
+            if overworld_party.iter().any(|mon| {
+                if mon.is_egg {
+                    return false;
+                }
                 let can_replace = mon.species == 132
                     || mon
                         .moves
                         .iter()
                         .any(|&m| matches!(m, 102 | 118 | 144 | 166));
-                if mon.species == species || can_replace {
-                    return false;
-                }
+                mon.species == species || can_replace
+            }) {
+                return false;
             }
         }
         true

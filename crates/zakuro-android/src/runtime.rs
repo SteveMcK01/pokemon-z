@@ -1965,7 +1965,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             active_enemy_bpp,
             |mem| {
                 if in_battle {
-                    patcher.hooks().0.live_battle_party_overlay(mem)
+                    patcher.hooks().0.live_battle_party_overlay_with_species(mem)
                 } else {
                     None
                 }

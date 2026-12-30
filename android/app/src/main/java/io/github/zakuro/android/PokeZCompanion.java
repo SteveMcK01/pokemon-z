@@ -108,7 +108,7 @@ final class PokeZCompanion {
     static native int[] nativeTownMapState();
     static native void nativeBottomTouchTap(int x, int y);
     static native int[] nativePokemonSpriteArgb(int speciesId);
-    static native int[] nativePokemonModelArgb(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick);
+    static native int[] nativePokemonModelArgb(int speciesId, int form, boolean female, boolean shiny, int sizePx, int yawDeg, int animTick);
     static native int[] nativeTrainerPortraitArgb(String fashionJson, int widthPx, int heightPx, int yawDeg);
     static native byte[] nativePokemonCryWav(int speciesId, int form);
     static native int[] nativeItemSpriteArgb(int itemId);
@@ -122,6 +122,7 @@ final class PokeZCompanion {
     static native void nativeSetKeyItemRegistered(int itemId, boolean register);
     static native void nativeUseKeyItem(int itemId);
     static native void nativeSortBagPouch(int pouchIdx);
+    static native void nativeTeachTmHm(int partySlot, int itemId, int replaceSlot);
     static native void nativeSetLiveGameConfig(int rawBits);
     static native void nativeSetLiveAudioMute(boolean muted);
     static native void nativeGrantMegaStonesLive(int mode);

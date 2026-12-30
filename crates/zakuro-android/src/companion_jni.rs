@@ -481,6 +481,19 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeRestor
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeTeachTmHm(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    party_slot: jint,
+    item_id: jint,
+    replace_slot: jint,
+) {
+    if let (Ok(slot), Ok(id)) = (usize::try_from(party_slot), u16::try_from(item_id)) {
+        pokexy_live::request_teach_tmhm(slot, id, replace_slot as i8);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativeQuickThrowBall(
     _: JNIEnv<'_>,
     _: JObject<'_>,
@@ -618,6 +631,7 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemo
     _: JObject<'_>,
     species_id: jint,
     form: jint,
+    female: jboolean,
     shiny: jboolean,
     size_px: jint,
     yaw_deg: jint,
@@ -627,9 +641,10 @@ pub extern "system" fn Java_io_github_zakuro_android_PokeZCompanion_nativePokemo
         let f = u8::try_from(form.max(0)).unwrap_or(0);
         let sz = u32::try_from(size_px.max(32)).unwrap_or(160);
         let tick = u32::try_from(anim_tick.max(0)).unwrap_or(0);
-        crate::pokexy_model_render::render_pokemon_model_argb(
+        crate::pokexy_model_render::render_pokemon_model_argb_with_gender(
             sp,
             f,
+            female != 0,
             shiny != 0,
             sz,
             yaw_deg as f32,

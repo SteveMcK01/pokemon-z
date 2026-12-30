@@ -119,6 +119,7 @@ final class PokeZDexPanel {
     private int selectedSpeciesId = 653;
     private boolean entrySummaryMode = false;
     private boolean shinyToggle = false;
+    private boolean femaleToggle = false;
     private int formIdx = 0;
     private int yawDeg = -22;
     private String focusedZone = null;
@@ -166,6 +167,7 @@ final class PokeZDexPanel {
         this.selectedSpeciesId = speciesId;
         this.entrySummaryMode = openSummary;
         this.formIdx = 0;
+        this.femaleToggle = false;
         this.focusedZone = null;
     }
 
@@ -443,7 +445,8 @@ final class PokeZDexPanel {
         return sp != null ? sp.optString("name", "#" + id) : ("#" + id);
     }
 
-    private void startModelAnim(ImageView heroView, int species, int form, boolean shiny, int renderPx) {
+    private void startModelAnim(
+            ImageView heroView, int species, int form, boolean female, boolean shiny, int renderPx) {
         stopAnimations();
         if (species <= 0) return;
         animActive = true;
@@ -458,7 +461,7 @@ final class PokeZDexPanel {
                     final int t = tick[0]++;
                     final int yaw = yawDeg;
                     PokeZSprites.postModelTask(() -> {
-                        Bitmap bmp = PokeZSprites.pokemonModelBitmap(species, form, shiny, renderPx, yaw, t);
+                        Bitmap bmp = PokeZSprites.pokemonModelBitmap(species, form, female, shiny, renderPx, yaw, t);
                         handler.post(() -> {
                             animFrameBusy.set(false);
                             if (animActive && gen == animGen) {
@@ -766,6 +769,7 @@ final class PokeZDexPanel {
             if (pos >= 0 && pos < filteredSpecies.size()) {
                 selectedSpeciesId = filteredSpecies.get(pos).optInt("id");
                 formIdx = 0;
+                femaleToggle = false;
                 focusedZone = null;
                 refreshDetail.run();
             }
@@ -917,12 +921,15 @@ final class PokeZDexPanel {
 
         boolean allowShiny = fullUnlocked;
         boolean effectiveShiny = allowShiny && shinyToggle;
+        boolean hasFemale = sp.optBoolean("has_female", false);
+        boolean hasSeparateFemale = hasFemale && sid != 678;
+        boolean effectiveFemale = hasSeparateFemale && activeForm == 0 && femaleToggle;
 
         LinearLayout modelClickWrap = new LinearLayout(activity);
         modelClickWrap.setOrientation(LinearLayout.VERTICAL);
         modelClickWrap.setGravity(Gravity.CENTER);
         final ImageView model3dIv = PokeZSprites.pokemonModelView(
-                activity, sid, activeForm, effectiveShiny, 142, yawDeg, tint);
+                activity, sid, activeForm, effectiveFemale, effectiveShiny, 142, yawDeg, tint);
         modelClickWrap.addView(model3dIv);
         TextView tapHint = txt(fullUnlocked ? "Tap 3D model for Full Entry" : "Tap 3D model for Seen Entry",
                 11f, 0xbb93c5fd, true);
@@ -935,7 +942,7 @@ final class PokeZDexPanel {
             requestRender();
         });
         int renderPx = Math.max(148, Math.min(196, dp(144)));
-        startModelAnim(model3dIv, sid, activeForm, effectiveShiny, renderPx);
+        startModelAnim(model3dIv, sid, activeForm, effectiveFemale, effectiveShiny, renderPx);
         heroStage.addView(modelClickWrap, wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
                 : new LinearLayout.LayoutParams(-1, -2));
@@ -967,14 +974,55 @@ final class PokeZDexPanel {
             btnStrip.addView(shinyBtn, sblp);
         }
 
-        TextView formBtn = glossBtn(
-                formCount > 1 ? ("Forme " + (activeForm + 1) + "/" + formCount) : "Forme",
-                0xff1e293b, 0xff0f172a, STROKE_SUB, () -> {
-                    if (formCount > 1) {
-                        formIdx = (activeForm + 1) % formCount;
-                        populateDetail(host, sid);
-                    }
-                });
+        String formLabel;
+        int formBgTop = 0xff1e293b;
+        int formBgBot = 0xff0f172a;
+        int formStroke = STROKE_SUB;
+        if (formCount > 1 && hasSeparateFemale) {
+            if (activeForm == 0 && femaleToggle) {
+                formLabel = "♀ Base";
+                formBgTop = 0xffbe185d;
+                formBgBot = 0xff831843;
+                formStroke = 0xfff472b6;
+            } else if (activeForm == 0) {
+                formLabel = "♂ Base";
+            } else {
+                formLabel = "Forme " + (activeForm + 1) + "/" + formCount;
+            }
+        } else if (hasSeparateFemale) {
+            formLabel = femaleToggle ? "♀ Female" : "♂ Male";
+            if (femaleToggle) {
+                formBgTop = 0xffbe185d;
+                formBgBot = 0xff831843;
+                formStroke = 0xfff472b6;
+            }
+        } else if (sid == 678 && formCount > 1) {
+            formLabel = activeForm == 0 ? "♂ Male" : "♀ Female";
+            if (activeForm > 0) {
+                formBgTop = 0xffbe185d;
+                formBgBot = 0xff831843;
+                formStroke = 0xfff472b6;
+            }
+        } else {
+            formLabel = formCount > 1 ? ("Forme " + (activeForm + 1) + "/" + formCount) : "Forme";
+        }
+        TextView formBtn = glossBtn(formLabel, formBgTop, formBgBot, formStroke, () -> {
+            if (formCount > 1 && hasSeparateFemale) {
+                if (activeForm == 0 && !femaleToggle) {
+                    femaleToggle = true;
+                } else {
+                    femaleToggle = false;
+                    formIdx = (activeForm + 1) % formCount;
+                }
+                populateDetail(host, sid);
+            } else if (hasSeparateFemale) {
+                femaleToggle = !femaleToggle;
+                populateDetail(host, sid);
+            } else if (formCount > 1) {
+                formIdx = (activeForm + 1) % formCount;
+                populateDetail(host, sid);
+            }
+        });
         formBtn.setPadding(dp(9), dp(7), dp(9), dp(7));
         PokeZTheme.setLeftIcon(activity, formBtn, PokeZTheme.ICON_SWAP, 15, 5);
         LinearLayout.LayoutParams fblp = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -1218,6 +1266,7 @@ final class PokeZDexPanel {
                 KALOS_NAVY, STROKE_SUB, () -> {
             selectedSpeciesId = prevSid;
             formIdx = 0;
+            femaleToggle = false;
             focusedZone = null;
             requestRender();
         });
@@ -1225,6 +1274,7 @@ final class PokeZDexPanel {
                 KALOS_NAVY, STROKE_SUB, () -> {
             selectedSpeciesId = nextSid;
             formIdx = 0;
+            femaleToggle = false;
             focusedZone = null;
             requestRender();
         });
@@ -1250,6 +1300,9 @@ final class PokeZDexPanel {
 
         boolean allowShiny = fullUnlocked;
         boolean effectiveShiny = allowShiny && shinyToggle;
+        boolean hasFemale = sp.optBoolean("has_female", false);
+        boolean hasSeparateFemale = hasFemale && sid != 678;
+        boolean effectiveFemale = hasSeparateFemale && activeForm == 0 && femaleToggle;
 
         LinearLayout showcase = new LinearLayout(activity);
         showcase.setOrientation(LinearLayout.VERTICAL);
@@ -1260,7 +1313,7 @@ final class PokeZDexPanel {
         modelStage.setOrientation(LinearLayout.VERTICAL);
         modelStage.setGravity(Gravity.CENTER);
         final ImageView hero3dIv = PokeZSprites.pokemonModelView(
-                activity, sid, activeForm, effectiveShiny, 118, yawDeg, tint);
+                activity, sid, activeForm, effectiveFemale, effectiveShiny, 132, yawDeg, tint);
         modelStage.addView(hero3dIv);
         TextView rotLbl = txt("↻ Drag horizontally to rotate", 9f, 0xaa93c5fd, false);
         rotLbl.setGravity(Gravity.CENTER);
@@ -1287,8 +1340,8 @@ final class PokeZDexPanel {
             }
             return false;
         });
-        int heroRenderPx = Math.max(128, Math.min(176, dp(118)));
-        startModelAnim(hero3dIv, sid, activeForm, effectiveShiny, heroRenderPx);
+        int heroRenderPx = Math.max(140, Math.min(200, dp(132)));
+        startModelAnim(hero3dIv, sid, activeForm, effectiveFemale, effectiveShiny, heroRenderPx);
         showcase.addView(modelStage, wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
                 : new LinearLayout.LayoutParams(-1, -2));
@@ -1322,16 +1375,58 @@ final class PokeZDexPanel {
         }
 
         int gr = sp.optInt("gender_ratio", 127);
-        String midLabel = formCount > 1
-                ? ("Form " + (activeForm + 1) + "/" + formCount)
-                : (gr == 255 ? "Genderless" : (gr == 0 ? "♂ Only" : (gr == 254 ? "♀ Only" : "♂ / ♀")));
-        TextView midPill = glossBtn(midLabel, 0xff1e293b, 0xff0f172a, STROKE_SUB, () -> {
-            if (formCount > 1) {
+        String midLabel;
+        int midBgTop = 0xff1e293b;
+        int midBgBot = 0xff0f172a;
+        int midStroke = STROKE_SUB;
+        if (formCount > 1 && hasSeparateFemale) {
+            if (activeForm == 0 && femaleToggle) {
+                midLabel = "♀ Base";
+                midBgTop = 0xffbe185d;
+                midBgBot = 0xff831843;
+                midStroke = 0xfff472b6;
+            } else if (activeForm == 0) {
+                midLabel = "♂ Base";
+            } else {
+                midLabel = "Form " + (activeForm + 1) + "/" + formCount;
+            }
+        } else if (hasSeparateFemale) {
+            midLabel = femaleToggle ? "♀ Female" : "♂ Male";
+            if (femaleToggle) {
+                midBgTop = 0xffbe185d;
+                midBgBot = 0xff831843;
+                midStroke = 0xfff472b6;
+            }
+        } else if (sid == 678 && formCount > 1) {
+            midLabel = activeForm == 0 ? "♂ Male" : "♀ Female";
+            if (activeForm > 0) {
+                midBgTop = 0xffbe185d;
+                midBgBot = 0xff831843;
+                midStroke = 0xfff472b6;
+            }
+        } else if (formCount > 1) {
+            midLabel = "Form " + (activeForm + 1) + "/" + formCount;
+        } else {
+            midLabel = gr == 255 ? "Genderless" : (gr == 0 ? "♂ Only" : (gr == 254 ? "♀ Only" : "♂ / ♀"));
+        }
+        TextView midPill = glossBtn(midLabel, midBgTop, midBgBot, midStroke, () -> {
+            if (formCount > 1 && hasSeparateFemale) {
+                if (activeForm == 0 && !femaleToggle) {
+                    femaleToggle = true;
+                } else {
+                    femaleToggle = false;
+                    formIdx = (activeForm + 1) % formCount;
+                }
+                requestRender();
+            } else if (hasSeparateFemale) {
+                femaleToggle = !femaleToggle;
+                requestRender();
+            } else if (formCount > 1) {
                 formIdx = (activeForm + 1) % formCount;
                 requestRender();
             }
         });
-        if (formCount > 1) {
+        if (formCount > 1 || hasSeparateFemale) {
             midPill.setPadding(dp(9), dp(6), dp(9), dp(6));
             PokeZTheme.setLeftIcon(activity, midPill, PokeZTheme.ICON_SWAP, 15, 5);
         }
@@ -1718,6 +1813,7 @@ final class PokeZDexPanel {
             if (selectedSpeciesId != sid) {
                 selectedSpeciesId = sid;
                 formIdx = 0;
+                femaleToggle = false;
                 focusedZone = null;
                 requestRender();
             }

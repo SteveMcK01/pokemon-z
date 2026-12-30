@@ -180,8 +180,13 @@ final class PokeZSprites {
     }
 
     static Bitmap pokemonModelBitmap(int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int animTick) {
+        return pokemonModelBitmap(speciesId, form, false, shiny, sizePx, yawDeg, animTick);
+    }
+
+    static Bitmap pokemonModelBitmap(
+            int speciesId, int form, boolean female, boolean shiny, int sizePx, int yawDeg, int animTick) {
         if (speciesId <= 0) return null;
-        String key = speciesId + ":" + form + ":" + (shiny ? 1 : 0) + ":" + sizePx + ":" + yawDeg;
+        String key = speciesId + ":" + form + ":" + (female ? 1 : 0) + ":" + (shiny ? 1 : 0) + ":" + sizePx + ":" + yawDeg;
         if (animTick == 0) {
             Bitmap cached = MODEL_CACHE.get(key);
             if (cached != null) return cached;
@@ -189,7 +194,7 @@ final class PokeZSprites {
         }
         int[] packed;
         try {
-            packed = PokeZCompanion.nativePokemonModelArgb(speciesId, form, shiny, sizePx, yawDeg, animTick);
+            packed = PokeZCompanion.nativePokemonModelArgb(speciesId, form, female, shiny, sizePx, yawDeg, animTick);
         } catch (UnsatisfiedLinkError e) {
             return null;
         }
@@ -328,17 +333,27 @@ final class PokeZSprites {
 
     static ImageView pokemonModelView(
             Context ctx, int speciesId, int form, boolean shiny, int sizeDp, int yawDeg, int fallbackTint) {
+        return pokemonModelView(ctx, speciesId, form, false, shiny, sizeDp, yawDeg, fallbackTint);
+    }
+
+    static ImageView pokemonModelView(
+            Context ctx, int speciesId, int form, boolean female, boolean shiny, int sizeDp, int yawDeg, int fallbackTint) {
         float d = ctx.getResources().getDisplayMetrics().density;
         ImageView iv = new ImageView(ctx);
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int px = Math.round(sizeDp * d);
         iv.setLayoutParams(new android.widget.LinearLayout.LayoutParams(px, px));
-        bindPokemonModel(iv, speciesId, form, shiny, px, yawDeg, fallbackTint);
+        bindPokemonModel(iv, speciesId, form, female, shiny, px, yawDeg, fallbackTint);
         return iv;
     }
 
     static void bindPokemonModel(
             ImageView iv, int speciesId, int form, boolean shiny, int sizePx, int yawDeg, int fallbackTint) {
+        bindPokemonModel(iv, speciesId, form, false, shiny, sizePx, yawDeg, fallbackTint);
+    }
+
+    static void bindPokemonModel(
+            ImageView iv, int speciesId, int form, boolean female, boolean shiny, int sizePx, int yawDeg, int fallbackTint) {
         int renderPx = Math.max(96, Math.min(224, sizePx));
         if (speciesId <= 0) {
             synchronized (PENDING_MODEL_KEYS) {
@@ -347,7 +362,7 @@ final class PokeZSprites {
             bindPokemonIcon(iv, 0, fallbackTint);
             return;
         }
-        String key = speciesId + ":" + form + ":" + (shiny ? 1 : 0) + ":" + renderPx + ":" + yawDeg;
+        String key = speciesId + ":" + form + ":" + (female ? 1 : 0) + ":" + (shiny ? 1 : 0) + ":" + renderPx + ":" + yawDeg;
         synchronized (PENDING_MODEL_KEYS) {
             PENDING_MODEL_KEYS.put(iv, key);
         }
@@ -361,7 +376,7 @@ final class PokeZSprites {
         bindPokemonIcon(iv, speciesId, fallbackTint);
         if (MISSING_MODELS.contains(key)) return;
         MODEL_LOADER.execute(() -> {
-            Bitmap bmp = pokemonModelBitmap(speciesId, form, shiny, renderPx, yawDeg, 0);
+            Bitmap bmp = pokemonModelBitmap(speciesId, form, female, shiny, renderPx, yawDeg, 0);
             if (bmp == null) return;
             MAIN.post(() -> {
                 String activeKey;

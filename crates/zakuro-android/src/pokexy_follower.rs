@@ -54,7 +54,7 @@ pub struct FollowerController {
     fallback_facing_rot: Option<u16>,
     warp_awaiting_facing: bool,
     warp_init_rot: u16,
-    active_key: Option<(u16, u8, bool)>,
+    active_key: Option<(u16, u8, bool, bool)>,
     active_model: Option<Arc<Scene3DModel>>,
     active_animator: Option<PokemonAnimator>,
     active_fail_status: String,
@@ -242,7 +242,7 @@ impl FollowerController {
             }
             return None;
         };
-        let Some((species, form, is_shiny)) = pokexy_live::live_lead_follower_mon() else {
+        let Some((species, form, is_female, is_shiny)) = pokexy_live::live_lead_follower_mon() else {
             self.prev_a_pressed = a_pressed;
             if update_diag {
                 set_status("No conscious Party mon yet".to_owned());
@@ -251,19 +251,19 @@ impl FollowerController {
         };
 
         // Load/cache the real 3D model + skeletal animator when party lead changes (NEVER per-frame!)
-        let key = (species, form, is_shiny);
+        let key = (species, form, is_female, is_shiny);
         if self.active_key != Some(key) {
             self.active_key = Some(key);
             self.active_animator = self
                 .library
                 .as_mut()
-                .and_then(|lib| lib.load_animated(species, form, is_shiny));
+                .and_then(|lib| lib.load_animated_with_gender(species, form, is_female, is_shiny));
             self.active_model = if let Some(anim) = &self.active_animator {
                 Some(anim.rest_snapshot())
             } else {
                 self.library
                     .as_mut()
-                    .and_then(|lib| lib.load(species, form, is_shiny))
+                    .and_then(|lib| lib.load_with_gender(species, form, is_female, is_shiny))
             };
             if self.active_model.is_none() {
                 let n = self.library.as_ref().map_or(0, |l| l.entry_count());

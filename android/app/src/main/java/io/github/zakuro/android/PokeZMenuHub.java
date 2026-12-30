@@ -15,6 +15,7 @@ import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.view.DragEvent;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -146,6 +147,8 @@ final class PokeZMenuHub {
 
     private final SparseArray<JSONObject> speciesById = new SparseArray<>();
     private final SparseArray<JSONObject> moveById = new SparseArray<>();
+    private final SparseIntArray tmItemToMoveId = new SparseIntArray();
+    private final SparseIntArray tmItemToBit = new SparseIntArray();
     private final SparseArray<JSONObject> zoneById = new SparseArray<>();
     private final SparseArray<List<PokeZDexPanel.PreEvoEdge>> preEvosById = new SparseArray<>();
     private final List<JSONObject> allSpecies = new ArrayList<>();
@@ -166,7 +169,7 @@ final class PokeZMenuHub {
 
     private int bagPocket = 1; // 0=Items, 1=Medicine, 2=Balls, 3=TMs/HMs, 4=Berries, 5=Key Items
     private int bagSelectedItemId = -1;
-    private int bagPartyActionMode = 0; // 0=normal Bag, 1=USE on Party, 2=GIVE held item
+    private int bagPartyActionMode = 0; // 0=normal Bag, 1=USE on Party, 2=GIVE held item, 3=TEACH TM/HM
     private int bagActionItemId = -1;
     private int bagActionPouchCode = 0;
 
@@ -549,7 +552,7 @@ final class PokeZMenuHub {
     }
 
     private void startModelAnim(
-            ImageView heroView, int species, int form, boolean shiny, int renderPx, int mode) {
+            ImageView heroView, int species, int form, boolean female, boolean shiny, int renderPx, int mode) {
         stopInspectorAnim();
         if (destroyed || species <= 0) return;
         final int gen = inspectorAnimGen;
@@ -565,7 +568,7 @@ final class PokeZMenuHub {
                     final int t = tick[0]++;
                     final int yaw = mode == 1 ? summaryYawDeg : (mode == 4 ? pcYawDeg : -22);
                     PokeZSprites.postModelTask(() -> {
-                        Bitmap bmp = PokeZSprites.pokemonModelBitmap(species, form, shiny, renderPx, yaw, t);
+                        Bitmap bmp = PokeZSprites.pokemonModelBitmap(species, form, female, shiny, renderPx, yaw, t);
                         handler.post(() -> {
                             inspectorFrameBusy.set(false);
                             if (!destroyed && gen == inspectorAnimGen && isAnimModeActive(mode)) {
@@ -700,6 +703,8 @@ final class PokeZMenuHub {
 
         speciesById.clear();
         moveById.clear();
+        tmItemToMoveId.clear();
+        tmItemToBit.clear();
         zoneById.clear();
         preEvosById.clear();
         allSpecies.clear();
@@ -721,6 +726,21 @@ final class PokeZMenuHub {
                 for (int i = 0; i < mvArr.length(); i++) {
                     JSONObject m = mvArr.optJSONObject(i);
                     if (m != null) moveById.put(m.optInt("id"), m);
+                }
+            }
+            JSONArray tmArr = dex.optJSONArray("tm_moves");
+            if (tmArr != null) {
+                for (int i = 0; i < tmArr.length(); i++) {
+                    JSONArray row = tmArr.optJSONArray(i);
+                    if (row != null && row.length() >= 3) {
+                        int itemId = row.optInt(0, 0);
+                        int mvId = row.optInt(1, 0);
+                        int tmBit = row.optInt(2, -1);
+                        if (itemId > 0 && mvId > 0 && tmBit >= 0) {
+                            tmItemToMoveId.put(itemId, mvId);
+                            tmItemToBit.put(itemId, tmBit);
+                        }
+                    }
                 }
             }
             JSONArray znArr = dex.optJSONArray("zones");
@@ -901,6 +921,32 @@ final class PokeZMenuHub {
     private String speciesName(int id) {
         JSONObject s = speciesById.get(id);
         return s != null ? s.optString("name", "#" + id) : ("#" + id);
+    }
+
+    private String moveName(int id) {
+        if (id <= 0) return "None";
+        JSONObject m = moveById.get(id);
+        return m != null ? m.optString("name", "Move #" + id) : ("Move #" + id);
+    }
+
+    private String bagItemDisplayName(int id) {
+        int mvId = tmItemToMoveId.get(id, 0);
+        if (mvId > 0) {
+            return itemName(id) + " · " + moveName(mvId);
+        }
+        return itemName(id);
+    }
+
+    private static boolean tmMaskCanLearn(String tmMaskHex, int tmBit) {
+        if (tmMaskHex == null || tmBit < 0 || (tmBit >> 3) * 2 + 1 >= tmMaskHex.length()) {
+            return false;
+        }
+        int byteIdx = tmBit >> 3;
+        int hi = Character.digit(tmMaskHex.charAt(byteIdx * 2), 16);
+        int lo = Character.digit(tmMaskHex.charAt(byteIdx * 2 + 1), 16);
+        if (hi < 0 || lo < 0) return false;
+        int b = (hi << 4) | lo;
+        return (b & (1 << (tmBit & 7))) != 0;
     }
 
     private String itemName(int id) {
@@ -1143,11 +1189,11 @@ final class PokeZMenuHub {
                     // Left: Large 3D Pokémon Idle Model (selected mon gently animates in-card)
                     ImageView modelIv = isEgg
                             ? PokeZSprites.pokemonIconView(activity, 0, 74, tint)
-                            : PokeZSprites.pokemonModelView(activity, sp, form, shiny, 82, -22, tint);
+                            : PokeZSprites.pokemonModelView(activity, sp, form, gender == 1, shiny, 82, -22, tint);
                     card.addView(modelIv);
                     if (sel && !isEgg && sp > 0) {
                         int cardPx = Math.max(128, Math.min(200, dp(82)));
-                        startModelAnim(modelIv, sp, form, shiny, cardPx, 0);
+                        startModelAnim(modelIv, sp, form, gender == 1, shiny, cardPx, 0);
                     }
 
                     // Right: Identity + Level/Types + HP Bar + Blue EXP Bar directly underneath
@@ -1674,7 +1720,7 @@ final class PokeZMenuHub {
 
         ImageView heroModelIv = isEgg
                 ? PokeZSprites.pokemonIconView(activity, 0, 150, tint)
-                : PokeZSprites.pokemonModelView(activity, sp, form, shiny, 200, summaryYawDeg, tint);
+                : PokeZSprites.pokemonModelView(activity, sp, form, gender == 1, shiny, 200, summaryYawDeg, tint);
         stageBox.addView(heroModelIv);
 
         if (!isEgg && sp > 0) {
@@ -1704,7 +1750,7 @@ final class PokeZMenuHub {
                 return false;
             });
             int renderPx = Math.max(180, Math.min(240, dp(200)));
-            startModelAnim(heroModelIv, sp, form, shiny, renderPx, 1);
+            startModelAnim(heroModelIv, sp, form, gender == 1, shiny, renderPx, 1);
         }
         left.addView(stageBox, wide
                 ? new LinearLayout.LayoutParams(-1, 0, 1f)
@@ -2197,6 +2243,17 @@ final class PokeZMenuHub {
                         FrameLayout.LayoutParams qLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
                         qLp.setMargins(0, 0, dp(3), dp(3));
                         cell.addView(qtyBadge, qLp);
+                    } else if (bagPocket == 3) {
+                        TextView tmBadge = txt(itemName(iid), 9.5f, 0xffffffff, true);
+                        tmBadge.setPadding(dp(5), dp(1), dp(5), dp(1));
+                        int mvId = tmItemToMoveId.get(iid, 0);
+                        JSONObject mvMeta = mvId > 0 ? moveById.get(mvId) : null;
+                        int mvType = mvMeta != null ? mvMeta.optInt("t", -1) : -1;
+                        int badgeCol = (mvType >= 0 && mvType < TYPE_COLORS.length) ? TYPE_COLORS[mvType] : 0xff1e293b;
+                        tmBadge.setBackground(boxBg(badgeCol, 0, 0, 5));
+                        FrameLayout.LayoutParams tLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+                        tLp.setMargins(0, 0, dp(3), dp(3));
+                        cell.addView(tmBadge, tLp);
                     }
                     if (isReg) {
                         TextView regMark = txt("★", 9.5f, 0xffffffff, true);
@@ -2266,7 +2323,7 @@ final class PokeZMenuHub {
 
             LinearLayout nameHdr = new LinearLayout(activity);
             nameHdr.setGravity(Gravity.CENTER_VERTICAL);
-            TextView itemNmTv = txt(itemName(selectedId), 21f, 0xff0f172a, true);
+            TextView itemNmTv = txt(bagItemDisplayName(selectedId), 21f, 0xff0f172a, true);
             itemNmTv.setSingleLine(true);
             itemNmTv.setEllipsize(TextUtils.TruncateAt.END);
             nameHdr.addView(itemNmTv, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -2274,10 +2331,33 @@ final class PokeZMenuHub {
                 nameHdr.addView(badge("★ REGISTERED", 0xff2563eb));
             }
             infoCol.addView(nameHdr);
-            TextView subQtyTv = txt(pNames[bagPocket] + (bagPocket == 5 ? " · Key Item" : (" · Owned ×" + qty)),
+            TextView subQtyTv = txt(pNames[bagPocket] + (bagPocket == 5 ? " · Key Item"
+                    : (bagPocket == 3 ? " · Unlimited Use" : (" · Owned ×" + qty))),
                     13.5f, 0xff1d4ed8, true);
             subQtyTv.setPadding(0, dp(2), 0, 0);
             infoCol.addView(subQtyTv);
+
+            if (bagPocket == 3) {
+                int mvId = tmItemToMoveId.get(selectedId, 0);
+                JSONObject mvMeta = mvId > 0 ? moveById.get(mvId) : null;
+                if (mvMeta != null) {
+                    int mvT = mvMeta.optInt("t", 0);
+                    int mvCat = mvMeta.optInt("cat", 1);
+                    int pwr = mvMeta.optInt("pwr", 0);
+                    int acc = mvMeta.optInt("acc", 0);
+                    int pp = mvMeta.optInt("pp", 0);
+                    LinearLayout mvStrip = new LinearLayout(activity);
+                    mvStrip.setGravity(Gravity.CENTER_VERTICAL);
+                    mvStrip.setPadding(0, dp(8), 0, 0);
+                    mvStrip.addView(typeBadge(mvT));
+                    mvStrip.addView(badge(mvCat == 0 ? "STA" : (mvCat == 2 ? "SPC" : "PHY"), 0xff334155));
+                    String statStr = "PWR " + (pwr > 0 ? pwr : "—")
+                            + " · ACC " + (acc > 0 ? (acc + "%") : "—")
+                            + " · PP " + pp;
+                    mvStrip.addView(txt(" " + statStr, 12f, 0xff334155, true));
+                    infoCol.addView(mvStrip);
+                }
+            }
 
             TextView descTv = txt(itemDesc(selectedId), 15f, 0xff334155, false);
             descTv.setLineSpacing(dp(4), 1.0f);
@@ -2294,7 +2374,7 @@ final class PokeZMenuHub {
             actionStack.setOrientation(LinearLayout.VERTICAL);
             actionStack.setPadding(0, dp(8), 0, 0);
 
-            TextView useBtn = txt("USE", 14f, 0xff0f172a, true);
+            TextView useBtn = txt(bagPocket == 3 ? "TEACH" : "USE", 14f, 0xff0f172a, true);
             useBtn.setGravity(Gravity.CENTER);
             useBtn.setMinimumHeight(dp(46));
             useBtn.setBackground(PokeZTheme.lightBevelButton(activity, 0xffffffff, 0xffe2eaf4, 0xff94a3b8, 10));
@@ -2322,15 +2402,18 @@ final class PokeZMenuHub {
                         Toast.makeText(activity, "Throw Poké Balls in wild battles — tap REGISTER to set as default", Toast.LENGTH_SHORT).show();
                     }
                 } else if (bagPocket == 3) {
-                    int hmMoveId = fieldMoveIdForItem(selectedId);
-                    if (hmMoveId > 0) {
+                    if (liveBagObj != null && liveBagObj.optBoolean("in_battle")) {
+                        PokeZSfx.playBeep();
+                        Toast.makeText(activity, "Cannot teach TMs/HMs during battle", Toast.LENGTH_SHORT).show();
+                    } else if (tmItemToMoveId.get(selectedId, 0) > 0) {
                         PokeZSfx.playDecide();
-                        PokeZCompanion.nativeUseFieldMove(hmMoveId);
-                        dismissWithoutCallback();
-                        callbacks.onClassic3dsAction(0);
+                        bagPartyActionMode = 3;
+                        bagActionItemId = selectedId;
+                        bagActionPouchCode = nativePouchCode;
+                        renderTab();
                     } else {
                         PokeZSfx.playBeep();
-                        Toast.makeText(activity, itemName(selectedId) + " — teach TMs from Party Summary", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(activity, itemName(selectedId) + " is not a teachable TM or HM", Toast.LENGTH_SHORT).show();
                     }
                 } else {
                     if (selectedId == 442) {
@@ -2466,7 +2549,11 @@ final class PokeZMenuHub {
 
         String titleStr = bagPartyActionMode == 1
                 ? String.format(Locale.ROOT, "Use %s (×%d) — Tap a Pokémon", itemName(bagActionItemId), curQty)
-                : String.format(Locale.ROOT, "Give %s to hold — Tap a Pokémon", itemName(bagActionItemId));
+                : (bagPartyActionMode == 3
+                ? String.format(Locale.ROOT, "Teach %s — Tap a Pokémon", bagItemDisplayName(bagActionItemId))
+                : String.format(Locale.ROOT, "Give %s to hold — Tap a Pokémon", itemName(bagActionItemId)));
+        final int teachMoveId = bagPartyActionMode == 3 ? tmItemToMoveId.get(bagActionItemId, 0) : 0;
+        final int teachTmBit = bagPartyActionMode == 3 ? tmItemToBit.get(bagActionItemId, -1) : -1;
         TextView hdrTitle = txt(titleStr, 15.5f, 0xffffffff, true);
         hdrTitle.setSingleLine(true);
         hdrTitle.setEllipsize(TextUtils.TruncateAt.END);
@@ -2517,18 +2604,45 @@ final class PokeZMenuHub {
                     int t1 = spObj != null ? spObj.optInt("t1", 0) : 0;
                     int tint = (t1 >= 0 && t1 < TYPE_COLORS.length) ? TYPE_COLORS[t1] : KALOS_BLUE;
 
+                    final JSONArray monMoves = mon != null ? mon.optJSONArray("moves") : null;
+                    boolean monLearned = false;
+                    int validMoveCount = 0;
+                    if (!isEgg && monMoves != null) {
+                        for (int mIdx = 0; mIdx < Math.min(4, monMoves.length()); mIdx++) {
+                            int mid = monMoves.optInt(mIdx, 0);
+                            if (mid > 0) {
+                                validMoveCount++;
+                                if (mid == teachMoveId && teachMoveId > 0) {
+                                    monLearned = true;
+                                }
+                            }
+                        }
+                    }
+                    final boolean monCanLearn = !isEgg
+                            && bagPartyActionMode == 3
+                            && spObj != null
+                            && teachTmBit >= 0
+                            && tmMaskCanLearn(spObj.optString("tm_mask", ""), teachTmBit);
+                    final boolean fLearned = monLearned;
+                    final int fMoveCount = validMoveCount;
+
                     LinearLayout card = new LinearLayout(activity);
                     card.setOrientation(LinearLayout.HORIZONTAL);
                     card.setGravity(Gravity.CENTER_VERTICAL);
                     card.setPadding(dp(10), dp(10), dp(12), dp(10));
                     card.setMinimumHeight(dp(106));
-                    int border = isEgg ? 0xff334155 : (hp == 0 ? 0xffef4444 : KALOS_CYAN);
+                    int border = isEgg ? 0xff334155
+                            : (bagPartyActionMode == 3
+                                    ? (fLearned ? 0xff3b82f6 : (monCanLearn ? 0xff22c55e : 0xff334155))
+                                    : (hp == 0 ? 0xffef4444 : KALOS_CYAN));
+                    boolean dimCard = isEgg || (bagPartyActionMode == 3 && !monCanLearn && !fLearned);
                     card.setBackground(PokeZTheme.glassPanel(activity,
-                            isEgg ? 0xff162640 : 0xff264c80,
-                            isEgg ? 0xff0d182b : 0xff162d52,
-                            border, isEgg ? 1 : 2, 14));
+                            dimCard ? 0xff162640 : 0xff264c80,
+                            dimCard ? 0xff0d182b : 0xff162d52,
+                            border, dimCard ? 1 : 2, 14));
                     card.setOnClickListener(v -> {
                         if (isEgg) {
+                            PokeZSfx.playBeep();
                             Toast.makeText(activity, "Eggs cannot be selected for this action", Toast.LENGTH_SHORT).show();
                             return;
                         }
@@ -2539,6 +2653,44 @@ final class PokeZMenuHub {
                                 bagPartyActionMode = 0;
                             }
                             refreshLiveHudLater(120L);
+                        } else if (bagPartyActionMode == 3) {
+                            if (fLearned) {
+                                PokeZSfx.playBeep();
+                                Toast.makeText(activity, speciesName(sp) + " already knows " + moveName(teachMoveId), Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            if (!monCanLearn) {
+                                PokeZSfx.playBeep();
+                                Toast.makeText(activity, speciesName(sp) + " cannot learn " + moveName(teachMoveId), Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            if (fMoveCount < 4) {
+                                PokeZSfx.playDecide2();
+                                PokeZCompanion.nativeTeachTmHm(fIdx, bagActionItemId, -1);
+                                Toast.makeText(activity, "Teaching " + moveName(teachMoveId) + " to " + speciesName(sp) + "…", Toast.LENGTH_SHORT).show();
+                                refreshLiveHudLater(140L);
+                            } else {
+                                PokeZSfx.playSelect();
+                                String[] labels = new String[4];
+                                for (int slotIdx = 0; slotIdx < 4; slotIdx++) {
+                                    int curMid = (monMoves != null && slotIdx < monMoves.length()) ? monMoves.optInt(slotIdx, 0) : 0;
+                                    JSONObject curMv = curMid > 0 ? moveById.get(curMid) : null;
+                                    int curT = curMv != null ? curMv.optInt("t", 0) : 0;
+                                    String curTStr = (curT >= 0 && curT < TYPE_SHORT.length) ? TYPE_SHORT[curT] : "";
+                                    int curPp = curMv != null ? curMv.optInt("pp", 0) : 0;
+                                    labels[slotIdx] = moveName(curMid) + " (" + curTStr + " · PP " + curPp + ")";
+                                }
+                                new AlertDialog.Builder(activity)
+                                        .setTitle("Teach " + moveName(teachMoveId) + " to " + speciesName(sp) + " — Forget which move?")
+                                        .setItems(labels, (d, which) -> {
+                                            PokeZSfx.playDecide2();
+                                            PokeZCompanion.nativeTeachTmHm(fIdx, bagActionItemId, which);
+                                            Toast.makeText(activity, "Teaching " + moveName(teachMoveId) + " to " + speciesName(sp) + "…", Toast.LENGTH_SHORT).show();
+                                            refreshLiveHudLater(140L);
+                                        })
+                                        .setNegativeButton("Cancel", null)
+                                        .show();
+                            }
                         } else {
                             PokeZCompanion.nativeSetPartyHeldItem(fIdx, bagActionItemId);
                             Toast.makeText(activity, "Gave " + itemName(bagActionItemId) + " to " + speciesName(sp), Toast.LENGTH_SHORT).show();
@@ -2549,7 +2701,7 @@ final class PokeZMenuHub {
 
                     ImageView modelIv = isEgg
                             ? PokeZSprites.pokemonIconView(activity, 0, 74, tint)
-                            : PokeZSprites.pokemonModelView(activity, sp, form, shiny, 82, -22, tint);
+                            : PokeZSprites.pokemonModelView(activity, sp, form, gender == 1, shiny, 82, -22, tint);
                     card.addView(modelIv);
 
                     LinearLayout infoCol = new LinearLayout(activity);
@@ -2569,7 +2721,15 @@ final class PokeZMenuHub {
                         gTv.setPadding(dp(5), 0, 0, 0);
                         nameLine.addView(gTv);
                     }
-                    if (!isEgg && hp == 0) {
+                    if (!isEgg && bagPartyActionMode == 3) {
+                        String stLbl = fLearned ? "LEARNED" : (monCanLearn ? "ABLE" : "NOT ABLE");
+                        int stCol = fLearned ? 0xff2563eb : (monCanLearn ? 0xff16a34a : 0xff475569);
+                        TextView stB = badge(stLbl, stCol);
+                        LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) stB.getLayoutParams();
+                        slp.setMarginStart(dp(5));
+                        slp.setMarginEnd(0);
+                        nameLine.addView(stB, slp);
+                    } else if (!isEgg && hp == 0) {
                         TextView fnt = badge("FNT", 0xffdc2626);
                         LinearLayout.LayoutParams flp = (LinearLayout.LayoutParams) fnt.getLayoutParams();
                         flp.setMarginStart(dp(5));
@@ -3337,7 +3497,7 @@ final class PokeZMenuHub {
                     return false;
                 });
                 int renderPx = Math.max(190, Math.min(260, dp(220)));
-                startModelAnim(heroIv, sp, form, isShiny, renderPx, 4);
+                startModelAnim(heroIv, sp, form, gender == 1, isShiny, renderPx, 4);
             }
             rightPane.addView(stageHost, wide
                     ? new LinearLayout.LayoutParams(-1, 0, 1f)
