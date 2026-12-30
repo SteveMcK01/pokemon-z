@@ -3372,6 +3372,7 @@ impl LiveZoneTracker {
         read_battle_field_raw: impl FnOnce(
             &mut zakuro_core::memory::Memory,
         ) -> Option<(u8, u8, u8, Vec<(u8, bool, bool, u32)>)>,
+        is_rental_party: impl FnOnce(&mut zakuro_core::memory::Memory, &[PartyMonSummary]) -> bool,
         cfg: &PokeZConfig,
         expected_aspect: f32,
     ) -> Option<String> {
@@ -3611,8 +3612,9 @@ impl LiveZoneTracker {
         } else if in_battle && !self.last_valid_party.is_empty() {
             party = self.last_valid_party.clone();
         }
+        let rental_battle = in_battle && is_rental_party(mem, &party);
         let mut active_party_mask: Option<u8> = None;
-        let mut active_party_slot = if in_battle {
+        let mut active_party_slot = if in_battle && !rental_battle {
             battle_party_overlay.and_then(|(hp_map, active_slot, mask)| {
                 for mon in &mut party {
                     let orig_idx = mon.slot.saturating_sub(1) as usize;
@@ -3632,6 +3634,7 @@ impl LiveZoneTracker {
         } else {
             &party
         };
+        let check_party: &[PartyMonSummary] = if rental_battle { &[] } else { battle_party };
         let mut pc_scanned_now = false;
         if !in_battle {
             let pending_pc = PENDING_PC_ZUKAN_REFRESH.swap(false, Ordering::AcqRel);
@@ -3696,9 +3699,10 @@ impl LiveZoneTracker {
                     mem.read_bytes(bpp, &mut buf);
                     let orig_slot = buf[0x19];
                     parse_btlpoke_slice(&buf)
-                        .filter(|pb| is_valid_direct_player_battler(pb, orig_slot, battle_party))
+                        .filter(|pb| is_valid_direct_player_battler(pb, orig_slot, check_party))
                         .map(|pb| {
-                            if active_party_slot.is_none()
+                            if !rental_battle
+                                && active_party_slot.is_none()
                                 && active_party_mask.is_none()
                                 && orig_slot < 6
                                 && pb.hp > 0
@@ -3755,7 +3759,7 @@ impl LiveZoneTracker {
                 }
             }
             player_battler =
-                select_best_player_battler(direct_hook_btl, &candidates, battle_party);
+                select_best_player_battler(direct_hook_btl, &candidates, check_party);
 
             enemy_battler = active_enemy_bpp.and_then(|bpp| read_btlpoke_summary(mem, bpp));
             if enemy_battler.is_none() {

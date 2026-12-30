@@ -62,6 +62,7 @@ fn set_pending_learn_mon(val: Option<LiveLearnMon>) {
 
 const CRO_MAGIC: u32 = 0x304F_5243; // "CRO0"
 const MISC_BADGES_ADDR: u32 = 0x08C6_A6B0;
+const MY_STATUS_MEGA_RING_OFF: u32 = 0x152;
 
 const CAVE_ROOT_OFF: usize = 0x000;
 const CAVE_ROOT_SIZE: usize = 0x2C0;
@@ -438,6 +439,46 @@ pub fn pack_act_change(pos_idx: u8, btl_party_idx: u8) -> u32 {
 /// Returns `true` if `item_id` is one of the Pokémon X/Y Mega Stones (`656..=683`).
 pub fn is_xy_mega_stone(item_id: u16) -> bool {
     (656..=683).contains(&item_id)
+}
+
+/// Returns `true` if base-form `(species, form == 0)` can Mega Evolve holding `held_item` in Gen 6.
+pub fn can_species_mega_evolve_with_item(species: u16, form: u8, held_item: u16) -> bool {
+    if form != 0 {
+        return false;
+    }
+    matches!(
+        (species, held_item),
+        (94, 656)    // Gengar / Gengarite
+            | (282, 657) // Gardevoir / Gardevoirite
+            | (181, 658) // Ampharos / Ampharosite
+            | (3, 659)   // Venusaur / Venusaurite
+            | (6, 660)   // Charizard / Charizardite X
+            | (9, 661)   // Blastoise / Blastoisinite
+            | (150, 662) // Mewtwo / Mewtwonite X
+            | (150, 663) // Mewtwo / Mewtwonite Y
+            | (257, 664) // Blaziken / Blazikenite
+            | (308, 665) // Medicham / Medichamite
+            | (229, 666) // Houndoom / Houndoominite
+            | (306, 667) // Aggron / Aggronite
+            | (354, 668) // Banette / Banettite
+            | (248, 669) // Tyranitar / Tyranitarite
+            | (212, 670) // Scizor / Scizorite
+            | (127, 671) // Pinsir / Pinsirite
+            | (142, 672) // Aerodactyl / Aerodactylite
+            | (448, 673) // Lucario / Lucarionite
+            | (460, 674) // Abomasnow / Abomasite
+            | (115, 675) // Kangaskhan / Kangaskhanite
+            | (130, 676) // Gyarados / Gyaradosite
+            | (359, 677) // Absol / Absolite
+            | (6, 678)   // Charizard / Charizardite Y
+            | (65, 679)  // Alakazam / Alakazite
+            | (214, 680) // Heracross / Heracronite
+            | (303, 681) // Mawile / Mawilite
+            | (310, 682) // Manectric / Manectite
+            | (445, 683) // Garchomp / Garchompite
+            | (380, 684) // Latias / Latiasite
+            | (381, 685) // Latios / Latiosite
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1042,6 +1083,9 @@ pub fn build_battle_trampoline(sites: &BattleHookSites) -> Option<Vec<u32>> {
     insns.push(0xE5D2_0000); // ldrb r0, [r2]
     insns.push(0xE280_0001); // add r0, r0, #1
     insns.push(0xE5C2_0000); // strb r0, [r2]
+    insns.push(0xE5D4_009F); // ldrb r0, [r4, #0x9f]
+    insns.push(0xE380_0040); // orr r0, r0, #0x40 (turn mega queued flag)
+    insns.push(0xE5C4_009F); // strb r0, [r4, #0x9f]
 
     labels[L_SKIP_MEGA] = insns.len();
     insns.push(0xE591_200C); // ldr r2, [r1, #0x0c] (word0)
@@ -1715,6 +1759,7 @@ pub struct BattleHook {
     frames_since_wazasel_hb: u8,
     last_wazasel_uimgr: u32,
     mega_used_in_battle: bool,
+    pending_mega_in_flight: bool,
     last_move_was_multi_target: bool,
     shinka: ShinkaDemoHook,
 }
@@ -1743,6 +1788,7 @@ impl Default for BattleHook {
             frames_since_wazasel_hb: 255,
             last_wazasel_uimgr: 0,
             mega_used_in_battle: false,
+            pending_mega_in_flight: false,
             last_move_was_multi_target: false,
             shinka: ShinkaDemoHook::default(),
         }
@@ -1778,6 +1824,7 @@ impl BattleHook {
     /// Resets per-battle transient state so stale `BtlClient*` pointers never leak across battles.
     pub fn clear_battle_session(&mut self) {
         self.mega_used_in_battle = false;
+        self.pending_mega_in_flight = false;
         self.last_client_ptr = 0;
         self.last_pokelist_out_ptr = 0;
         self.last_pokelist_is_forced = false;
@@ -2077,6 +2124,64 @@ impl BattleHook {
         Some((btl_rule, active_player_pos, active_slot_idx, slots))
     }
 
+    /// Returns `true` when the player's live `BtlClient` holds a valid client-0 rental party
+    /// (such as Korrina's Mega Lucario or Battle Maison rentals) where none of the battlers match
+    /// the player's overworld party.
+    pub fn is_rental_player_party(
+        &self,
+        mem: &mut Memory,
+        overworld_party: &[crate::pokexy_save::PartyMonSummary],
+    ) -> bool {
+        if !self.installed
+            || overworld_party.is_empty()
+            || !Self::is_player_btl_client(mem, self.last_client_ptr)
+        {
+            return false;
+        }
+        let Some(party_ptr) = Self::read_u32(mem, self.last_client_ptr.wrapping_add(0xB8)) else {
+            return false;
+        };
+        if !(0x0010_0000..0x4000_0000).contains(&party_ptr) || !mem.is_readable(party_ptr, 0x1C) {
+            return false;
+        }
+        let Some(count) = Self::read_u8(mem, party_ptr.wrapping_add(0x18)) else {
+            return false;
+        };
+        if !(1..=6).contains(&count) {
+            return false;
+        }
+        for i in 0..(count as u32) {
+            let Some(bpp_i) = Self::read_u32(mem, party_ptr.wrapping_add(i * 4)) else {
+                return false;
+            };
+            if !(0x0010_0000..0x4000_0000).contains(&bpp_i) || !mem.is_readable(bpp_i, 0x160) {
+                return false;
+            }
+            let Some(orig_slot) = Self::read_u8(mem, bpp_i.wrapping_add(0x19)) else {
+                return false;
+            };
+            if Self::btl_poke_id_to_client(orig_slot) != Some(0) {
+                return false;
+            }
+            let species = Self::read_u16(mem, bpp_i.wrapping_add(0x0C)).unwrap_or(0);
+            let hp_max = Self::read_u16(mem, bpp_i.wrapping_add(0x0E)).unwrap_or(0);
+            if !(1..=721).contains(&species) || !(1..=999).contains(&hp_max) {
+                return false;
+            }
+            if let Some(mon) = overworld_party.get(orig_slot as usize) {
+                let can_replace = mon.species == 132
+                    || mon
+                        .moves
+                        .iter()
+                        .any(|&m| matches!(m, 102 | 118 | 144 | 166));
+                if mon.species == species || can_replace {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn is_forced_switch_context(&self, mem: &mut Memory) -> bool {
         let client = self.last_pokelist_out_ptr.wrapping_sub(0x24C);
         if !Self::is_player_btl_client(mem, client) {
@@ -2308,6 +2413,27 @@ impl BattleHook {
         let mut b = [0u8; 1];
         mem.read_bytes(addr, &mut b);
         b[0].count_ones() >= 3
+    }
+
+    fn has_mega_ring_unlocked(mem: &mut Memory) -> bool {
+        let addr = addr_with_delta(crate::pokexy_fashion::MY_STATUS_RAM_V15, live_ram_delta())
+            .wrapping_add(MY_STATUS_MEGA_RING_OFF);
+        Self::read_u16(mem, addr)
+            .map(|val| (val & 1) != 0)
+            .unwrap_or(false)
+    }
+
+    fn btlpoke_can_mega_evolve(mem: &mut Memory, bpp: u32) -> bool {
+        let Some(species) = Self::read_u16(mem, bpp.wrapping_add(0x0C)) else {
+            return false;
+        };
+        let Some(held_item) = Self::read_u16(mem, bpp.wrapping_add(0x12)) else {
+            return false;
+        };
+        let Some(form_byte) = Self::read_u8(mem, bpp.wrapping_add(0x153)) else {
+            return false;
+        };
+        can_species_mega_evolve_with_item(species, form_byte & 0x1F, held_item)
     }
 
     fn read_btlpoke_learn_mon(
@@ -2710,6 +2836,10 @@ impl BattleHook {
 
         if ack_seq != self.last_ack_seq {
             self.last_ack_seq = ack_seq;
+            if last_status == 1 && self.pending_mega_in_flight {
+                self.mega_used_in_battle = true;
+            }
+            self.pending_mega_in_flight = false;
             if last_status == 2 {
                 return Some("That move can't be used right now!".to_owned());
             }
@@ -2779,22 +2909,17 @@ impl BattleHook {
             return DirectResult::Handled(Some("No PP left for that move!"));
         }
 
-        let mut allow_mega = false;
-        if want_mega && !self.mega_used_in_battle && Self::has_at_least_3_badges(mem) {
-            if let Some(orig_slot) = Self::read_u8(mem, bpp.wrapping_add(0x19)) {
-                if let Some(mon) = Self::read_live_party_mon(mem, orig_slot) {
-                    if is_xy_mega_stone(mon.held_item) {
-                        allow_mega = true;
-                        self.mega_used_in_battle = true;
-                    }
-                }
-            }
-        }
+        let allow_mega = want_mega
+            && !self.mega_used_in_battle
+            && !self.pending_mega_in_flight
+            && (Self::has_mega_ring_unlocked(mem) || Self::has_at_least_3_badges(mem))
+            && Self::btlpoke_can_mega_evolve(mem, bpp);
 
         let word0 = pack_act_fight(waza_id, resolved_target);
         let flags = FLAG_CHECK_LEGAL | if allow_mega { FLAG_MEGA_EVO } else { 0 };
         self.last_move_was_multi_target = target_pos.is_some();
         if self.write_mailbox(mem, word0, flags, waza_id as u32, CMD_ACTION) {
+            self.pending_mega_in_flight = allow_mega;
             DirectResult::HandledMsg(format!(
                 "[HOOK] Direct {}Move #{}",
                 if allow_mega { "Mega " } else { "" },
@@ -4529,5 +4654,244 @@ mod tests {
         for k in 0..5 {
             assert_eq!(h_slots[1 + k], (1 + (k as u8) * 2, true, false, foes[k]));
         }
+    }
+
+    #[test]
+    fn mega_evo_pairs_match_real_rom_items() {
+        let pairs: [(u16, u16, &str); 30] = [
+            (94, 656, "Gengarite"),
+            (282, 657, "Gardevoirite"),
+            (181, 658, "Ampharosite"),
+            (3, 659, "Venusaurite"),
+            (6, 660, "Charizardite X"),
+            (9, 661, "Blastoisinite"),
+            (150, 662, "Mewtwonite X"),
+            (150, 663, "Mewtwonite Y"),
+            (257, 664, "Blazikenite"),
+            (308, 665, "Medichamite"),
+            (229, 666, "Houndoominite"),
+            (306, 667, "Aggronite"),
+            (354, 668, "Banettite"),
+            (248, 669, "Tyranitarite"),
+            (212, 670, "Scizorite"),
+            (127, 671, "Pinsirite"),
+            (142, 672, "Aerodactylite"),
+            (448, 673, "Lucarionite"),
+            (460, 674, "Abomasite"),
+            (115, 675, "Kangaskhanite"),
+            (130, 676, "Gyaradosite"),
+            (359, 677, "Absolite"),
+            (6, 678, "Charizardite Y"),
+            (65, 679, "Alakazite"),
+            (214, 680, "Heracronite"),
+            (303, 681, "Mawilite"),
+            (310, 682, "Manectite"),
+            (445, 683, "Garchompite"),
+            (380, 684, "Latiasite"),
+            (381, 685, "Latiosite"),
+        ];
+        for &(sp, item, _) in &pairs {
+            assert!(
+                can_species_mega_evolve_with_item(sp, 0, item),
+                "expected ({sp}, {item}) to allow Mega Evolution"
+            );
+            assert!(
+                !can_species_mega_evolve_with_item(sp, 1, item),
+                "expected form != 0 for ({sp}, {item}) to reject"
+            );
+        }
+        assert!(!can_species_mega_evolve_with_item(6, 0, 673));
+        assert!(!can_species_mega_evolve_with_item(448, 0, 0));
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let gt = title.romfs_file_slice("a/0/7/4").expect("English GameText GARC");
+        let items = crate::pokexy_text::load_xy_text_table(gt, crate::pokexy_text::TEXT_ITEMS)
+            .expect("TEXT_ITEMS");
+        let species =
+            crate::pokexy_text::load_xy_text_table(gt, crate::pokexy_text::TEXT_SPECIES)
+                .expect("TEXT_SPECIES");
+        for &(sp, item_id, expected_stone) in &pairs {
+            let actual_item = items.get(item_id as usize).map(String::as_str).unwrap_or("");
+            let actual_sp = species.get(sp as usize).map(String::as_str).unwrap_or("");
+            assert_eq!(actual_item, expected_stone, "item {item_id} mismatch for {actual_sp}");
+            let prefix = &actual_sp[..actual_sp.len().min(5)];
+            assert!(
+                actual_item.starts_with(prefix),
+                "stone {actual_item} ({item_id}) does not match species {actual_sp} ({sp})"
+            );
+        }
+    }
+
+    #[test]
+    fn mega_evo_rental_lucario_live_bpp_ack_and_rejection() {
+        let _guard = PENDING_LEARN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = 0x0800_0000u32;
+        let info = make_synthetic_cro(base, true);
+        let sites = scan_dllbattle_hook(base, &info.buf, Some(base + 0x000C_E000)).unwrap();
+
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let cro_len = (info.buf.len() as u32 + 0xFFF) & !0xFFF;
+        let b_cro = mem.phys.allocate(MemoryRegion::Application, cro_len).unwrap();
+        mem.map(base, b_cro.addr, cro_len, Permission::RW | Permission::EXECUTE, MemoryState::Code);
+        mem.write_bytes(base, &info.buf);
+
+        let heap_base = 0x08C0_0000u32;
+        let heap_len = 0x0040_0000u32;
+        let b_heap = mem.phys.allocate(MemoryRegion::Application, heap_len).unwrap();
+        mem.map(heap_base, b_heap.addr, heap_len, Permission::RW, MemoryState::Private);
+
+        let btl_main = 0x08E0_0000u32;
+        let setup = 0x08E0_1000u32;
+        let client = 0x08E0_2000u32;
+        let party_mgr = 0x08E0_3000u32;
+        let bpp0 = 0x08E0_4000u32;
+
+        mem.write32_privileged(btl_main + 0x10, setup);
+        mem.write32_privileged(setup, 0x0000_0001); // trainer single battle
+        mem.write32_privileged(client, btl_main);
+        mem.write32_privileged(client + 0x08, party_mgr);
+        mem.write32_privileged(client + 0x0C, bpp0);
+        mem.write32_privileged(client + 0xB8, party_mgr);
+        mem.write32_privileged(client + 0xC8, 0x08E0_7000);
+        mem.write32_privileged(party_mgr + 0x00, bpp0);
+        mem.write32_privileged(party_mgr + 0x18, 1);
+        mem.write32_privileged(client + 0xBC, 1);
+
+        // Rental Lucario in BtlPoke[0]: species=448, max_hp=88, hp=88, held_item=673 (Lucarionite), orig_slot=0
+        mem.write_bytes(bpp0 + 0x0C, &448u16.to_le_bytes());
+        mem.write_bytes(bpp0 + 0x0E, &88u16.to_le_bytes());
+        mem.write_bytes(bpp0 + 0x10, &88u16.to_le_bytes());
+        mem.write_bytes(bpp0 + 0x12, &673u16.to_le_bytes());
+        mem.write_bytes(bpp0 + 0x19, &[0]);
+        mem.write_bytes(bpp0 + 0x152, &[4]);
+        mem.write_bytes(bpp0 + 0x153, &[0]);
+        mem.write_bytes(bpp0 + 0x11C, &[211, 0, 10, 10]); // Power-Up Punch
+
+        let mut hook = BattleHook {
+            dllbattle_base: Some(base),
+            sites: Some(sites),
+            installed: true,
+            install_status: "installed",
+            last_client_ptr: client,
+            frames_since_heartbeat: 0,
+            ..Default::default()
+        };
+
+        let ow_fletchinder = vec![crate::pokexy_save::PartyMonSummary {
+            slot: 1,
+            species: 662, // Fletchinder in overworld party slot 0 (no stone)
+            form: 0,
+            gender: 0,
+            friendship: 70,
+            affection: 0,
+            fullness: 0,
+            enjoyment: 0,
+            tid: 12345,
+            ot_name: "Steve".to_owned(),
+            ribbon_count: 0,
+            nickname: "Fletchinder".to_owned(),
+            level: 31,
+            exp: 0,
+            hp: 90,
+            hp_max: 90,
+            held_item: 0,
+            ability: 49,
+            nature: 0,
+            moves: [52, 13, 45, 64],
+            ivs: [31; 6],
+            evs: [0; 6],
+            is_shiny: false,
+            is_egg: false,
+            egg_cycles: 0,
+            egg_steps: 0,
+            egg_steps_flame: 0,
+        }];
+        assert!(hook.is_rental_player_party(&mut mem, &ow_fletchinder));
+
+        let delta = live_ram_delta();
+        let badges_addr = addr_with_delta(MISC_BADGES_ADDR, delta);
+        let mega_ring_addr =
+            addr_with_delta(crate::pokexy_fashion::MY_STATUS_RAM_V15, delta).wrapping_add(MY_STATUS_MEGA_RING_OFF);
+
+        // Neither Mega Ring nor 3 badges -> FLAG_MEGA_EVO is NOT set
+        mem.write_bytes(badges_addr, &[0x00]);
+        mem.write_bytes(mega_ring_addr, &0u16.to_le_bytes());
+        let res_no_ring = hook.try_battle_move(&mut mem, 0, true, None);
+        assert_eq!(res_no_ring, DirectResult::HandledMsg("[HOOK] Direct Move #1".to_owned()));
+        assert_eq!(BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_FLAGS), Some(FLAG_CHECK_LEGAL));
+
+        // Mega Ring unlocked (even with 0 badges, e.g. Korrina gift fight) -> FLAG_MEGA_EVO IS set
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+        mem.write_bytes(mega_ring_addr, &1u16.to_le_bytes());
+        let res_ring = hook.try_battle_move(&mut mem, 0, true, None);
+        assert_eq!(res_ring, DirectResult::HandledMsg("[HOOK] Direct Mega Move #1".to_owned()));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_FLAGS),
+            Some(FLAG_CHECK_LEGAL | FLAG_MEGA_EVO)
+        );
+
+        // CheckMoveLegal rejected (ack_seq=1, last_status=2) -> must NOT burn Mega for the battle
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+        mem.write32_privileged(sites.mailbox_addr + MB_ACK_SEQ, 1);
+        mem.write32_privileged(sites.mailbox_addr + MB_LAST_STATUS, 2);
+        let toast = hook.sync_after_frame(&mut mem);
+        assert_eq!(toast.as_deref(), Some("That move can't be used right now!"));
+        let res_retry = hook.try_battle_move(&mut mem, 0, true, None);
+        assert_eq!(res_retry, DirectResult::HandledMsg("[HOOK] Direct Mega Move #1".to_owned()));
+        assert_eq!(
+            BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_FLAGS),
+            Some(FLAG_CHECK_LEGAL | FLAG_MEGA_EVO)
+        );
+
+        // Accepted (ack_seq=2, last_status=1) -> marks Mega used for rest of battle
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+        mem.write32_privileged(sites.mailbox_addr + MB_ACK_SEQ, 2);
+        mem.write32_privileged(sites.mailbox_addr + MB_LAST_STATUS, 1);
+        assert_eq!(hook.sync_after_frame(&mut mem), None);
+        let res_second = hook.try_battle_move(&mut mem, 0, true, None);
+        assert_eq!(res_second, DirectResult::HandledMsg("[HOOK] Direct Move #1".to_owned()));
+        assert_eq!(BattleHook::read_u32(&mut mem, sites.mailbox_addr + MB_FLAGS), Some(FLAG_CHECK_LEGAL));
+
+        // Reset session & verify mismatching stone / already Mega Evolved form / 3-badge fallback
+        hook.clear_battle_session();
+        hook.last_client_ptr = client;
+        hook.frames_since_heartbeat = 0;
+
+        // Wrong stone: Charizard (6) holding Lucarionite (673)
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+        mem.write_bytes(bpp0 + 0x0C, &6u16.to_le_bytes());
+        assert_eq!(
+            hook.try_battle_move(&mut mem, 0, true, None),
+            DirectResult::HandledMsg("[HOOK] Direct Move #1".to_owned())
+        );
+
+        // Already Mega Evolved: Lucario (448) with form=1
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+        mem.write_bytes(bpp0 + 0x0C, &448u16.to_le_bytes());
+        mem.write_bytes(bpp0 + 0x153, &[1]);
+        assert_eq!(
+            hook.try_battle_move(&mut mem, 0, true, None),
+            DirectResult::HandledMsg("[HOOK] Direct Move #1".to_owned())
+        );
+
+        // Base form Lucario (448), Mega Ring bit=0, 3 badges (0x07) -> allowed
+        mem.write32_privileged(sites.mailbox_addr + MB_CMD, 0);
+        mem.write_bytes(bpp0 + 0x153, &[0]);
+        mem.write_bytes(mega_ring_addr, &0u16.to_le_bytes());
+        mem.write_bytes(badges_addr, &[0x07]);
+        assert_eq!(
+            hook.try_battle_move(&mut mem, 0, true, None),
+            DirectResult::HandledMsg("[HOOK] Direct Mega Move #1".to_owned())
+        );
+
+        // If BtlPoke[0] matches overworld Fletchinder (662), is_rental_player_party is false
+        mem.write_bytes(bpp0 + 0x0C, &662u16.to_le_bytes());
+        assert!(!hook.is_rental_player_party(&mut mem, &ow_fletchinder));
     }
 }

@@ -1977,6 +1977,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     None
                 }
             },
+            |mem, ow_party| in_battle && patcher.hooks().0.is_rental_player_party(mem, ow_party),
             &pz_cfg,
             active_aspect.unwrap_or(5.0 / 3.0),
         );
