@@ -10,7 +10,7 @@
 
 use crate::one_screen::{live_cro_flags, CRO_FLAG_TOWN_MAP};
 use crate::pokexy_battle_hook::{BattleHook, DirectResult};
-use crate::pokexy_field_hook::FieldHook;
+use crate::pokexy_field_hook::{FieldHook, OBSTACLE_HM_MOVE_IDS};
 use crate::pokexy_config::PokeZConfig;
 use crate::pokexy_dex::{
     species_field_hm_mask, FIELD_BIT_CUT, FIELD_BIT_DIG, FIELD_BIT_FLASH, FIELD_BIT_FLY,
@@ -266,8 +266,8 @@ fn field_skill_cant_use_toast(skill_id: u8, move_name: &str) -> String {
 
 /// Chooses the best 0-indexed `party` index to execute `spec` via the native `FieldSkill` hook:
 /// 1) First non-Egg Pokémon that already knows `spec.move_id`;
-/// 2) First non-Egg Pokémon whose TM/HM compatibility mask allows `spec`;
-/// 3) First non-Egg Pokémon in the party.
+/// 2) First non-Egg Pokémon whose TM/HM compatibility mask allows `spec`.
+/// Returns `None` if no party Pokémon can use `spec`.
 pub fn choose_field_user_slot(party: &[PartyMonSummary], spec: &FieldMoveSpec) -> Option<usize> {
     if let Some(idx) = party
         .iter()
@@ -275,13 +275,9 @@ pub fn choose_field_user_slot(party: &[PartyMonSummary], spec: &FieldMoveSpec) -
     {
         return Some(idx);
     }
-    if let Some(idx) = party
+    party
         .iter()
         .position(|m| !m.is_egg && (species_field_hm_mask(m.species) & spec.mask_bit) != 0)
-    {
-        return Some(idx);
-    }
-    party.iter().position(|m| !m.is_egg)
 }
 
 /// Guest-frame-paced bottom-screen touch + A confirmation sequence after pinning the selected ball
@@ -725,8 +721,19 @@ impl FieldAndBattleController {
                     list.push((i, mon));
                 }
             }
-            let first_non_egg_slot = list.iter().find(|(_, m)| !m.is_egg).map(|(i, _)| *i as u8);
-            field_hook.sync_hm_freedom_table(mem, cfg.hm_freedom, first_non_egg_slot);
+            let mut obstacle_slots = [-1i16; 5];
+            if cfg.hm_freedom {
+                let summaries: Vec<PartyMonSummary> =
+                    list.iter().map(|(_, m)| m.clone()).collect();
+                for (idx, &mv_id) in OBSTACLE_HM_MOVE_IDS.iter().enumerate() {
+                    if let Some(spec) = field_move_spec(mv_id) {
+                        if let Some(vec_idx) = choose_field_user_slot(&summaries, spec) {
+                            obstacle_slots[idx] = list[vec_idx].0 as i16;
+                        }
+                    }
+                }
+            }
+            field_hook.sync_hm_freedom_table(mem, cfg.hm_freedom, obstacle_slots);
             list
         } else {
             Vec::new()
@@ -807,7 +814,7 @@ impl FieldAndBattleController {
                         }
                     }
                 } else {
-                    toast = Some("No eligible party Pokémon for field move".to_owned());
+                    toast = Some(format!("No Pokémon in your party can use {}", spec.name));
                 }
             }
         }
@@ -1711,7 +1718,8 @@ mod tests {
             dummy_mon(1, 133, true, [10, 0, 0, 0]),
             dummy_mon(2, 656, false, [1, 45, 0, 0]),
         ];
-        assert_eq!(choose_field_user_slot(&party2, surf), Some(1));
+        // Without dex cache loaded or Surf known, must NOT fall back to an incompatible slot
+        assert_eq!(choose_field_user_slot(&party2, surf), None);
     }
 
     #[test]

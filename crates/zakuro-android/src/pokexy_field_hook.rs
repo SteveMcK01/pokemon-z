@@ -32,7 +32,6 @@ const FS_MB_HB_FSYS: u32 = 0x14;
 const FS_MB_FLY_HDR: u32 = 0x18;
 const FS_MB_HM_FREEDOM_EN: u32 = 0x20;
 const FS_MB_HM_TABLE: u32 = 0x24;
-const FS_MB_HM_SLOT: u32 = 0x30;
 const FS_MB_SIZE: usize = 0x80;
 
 const FS_CMD_NONE: u32 = 0;
@@ -40,7 +39,7 @@ const FS_CMD_EXEC: u32 = 1;
 const FS_CMD_FLY: u32 = 2;
 const FS_DISPATCH_DISPLACED_INSN: u32 = 0xE92D_4FF8;
 const HAVE_WAZA_PLT_STUB_INSN: u32 = 0xE51F_F004;
-const OBSTACLE_HM_MOVE_IDS: [u16; 6] = [15, 57, 70, 127, 249, 0];
+pub const OBSTACLE_HM_MOVE_IDS: [u16; 5] = [15, 57, 70, 127, 249];
 const CAM3D_TRAMP_OFFSET: u32 = 0x370;
 const SHOOT_TRAMP_OFFSET: u32 = 0x398;
 const EFF_TRAMP_OFFSET: u32 = 0x3C4;
@@ -969,9 +968,9 @@ pub fn build_field_skill_trampoline(sites: &FieldSkillCodeSites, mb_addr: u32) -
     insns.push(0xE1A0_5001); // mov r5, r1 (fsys)
     insns.push(0xE24D_D018); // sub sp, sp, #24 (16B CheckParam + 8B ExecParam)
     insns.push(0xE594_6004); // ldr r6, [r4, #FS_MB_SKILL_ID]
-    insns.push(0xE1A0_0005); // mov r0, r5
+    insns.push(0xE595_0048); // ldr r0, [r5, #0x48] (FieldMap*, required by InitCheckParam)
     insns.push(0xE1A0_100D); // mov r1, sp
-    insns.push(0xE1A0_2006); // mov r2, r6
+    insns.push(0xE3A0_2009); // mov r2, #9 (all-skill bitmask selector)
     fixups.push((
         insns.len(),
         FsFixupKind::AbsBranch(sites.init_check_addr, true),
@@ -1099,22 +1098,22 @@ pub fn build_field_skill_trampoline(sites: &FieldSkillCodeSites, mb_addr: u32) -
     Some(insns)
 }
 
-/// Assembles the `DllField.cro` `PokeParty::FindWaza` PLT interception trampoline (23 words),
+/// Assembles the `DllField.cro` `PokeParty::FindWaza` PLT interception trampoline (22 words),
 /// placed in the freed `0x600..0x690` region when `kusa_mb` is relocated to `code.bin` `.bss`.
+/// Matches per-HM `(u16 move_id, i16 compatible_slot)` pairs at `FS_MB_HM_TABLE`.
 pub fn build_have_waza_trampoline(mb_addr: u32, orig_target: u32) -> Vec<u32> {
     vec![
-        0xE59F_C04C, // ldr r12, [pc, #0x4c] -> lit_fs_mb
+        0xE59F_C048, // ldr r12, [pc, #0x48] -> lit_fs_mb
         0xE59C_3020, // ldr r3, [r12, #FS_MB_HM_FREEDOM_EN]
         0xE353_0000, // cmp r3, #0
-        0x0A00_000F, // beq orig_call
+        0x0A00_000E, // beq orig_call
         0xE28C_C024, // add r12, r12, #FS_MB_HM_TABLE
-        0xE0DC_30B2, // ldrh r3, [r12], #2
+        0xE0DC_30B4, // ldrh r3, [r12], #4
         0xE353_0000, // cmp r3, #0
-        0x0A00_000B, // beq orig_call
+        0x0A00_000A, // beq orig_call
         0xE153_0002, // cmp r3, r2
         0x1AFF_FFFA, // bne loop
-        0xE59F_C024, // ldr r12, [pc, #0x24] -> lit_fs_mb
-        0xE59C_3030, // ldr r3, [r12, #FS_MB_HM_SLOT]
+        0xE15C_30F2, // ldrsh r3, [r12, #-2]
         0xE353_0000, // cmp r3, #0
         0xBA00_0005, // blt orig_call
         0xE371_0001, // cmn r1, #1
@@ -1848,7 +1847,7 @@ pub struct FieldHook {
     kusa_bss_mb: Option<u32>,
     have_waza_installed: bool,
     pending_skill_exec: Option<PendingFieldSkill>,
-    last_hm_sync: Option<(bool, i32)>,
+    last_hm_sync: Option<(bool, [i16; 5])>,
 }
 
 impl Default for FieldHook {
@@ -2127,15 +2126,15 @@ impl FieldHook {
                 .memory
                 .write32_privileged(kusa_bss_mb.wrapping_add(off), 0);
         }
-        for (i, w) in OBSTACLE_HM_MOVE_IDS.chunks_exact(2).enumerate() {
-            let packed = (w[0] as u32) | ((w[1] as u32) << 16);
+        for (i, &mv) in OBSTACLE_HM_MOVE_IDS.iter().enumerate() {
+            let packed = (mv as u32) | 0xFFFF_0000;
             ok &= system
                 .memory
                 .write32_privileged(fs_mb + FS_MB_HM_TABLE + (i as u32) * 4, packed);
         }
         ok &= system
             .memory
-            .write32_privileged(fs_mb + FS_MB_HM_SLOT, -1i32 as u32);
+            .write32_privileged(fs_mb + FS_MB_HM_TABLE + 20, 0);
 
         for (i, &w) in tramp.iter().enumerate() {
             ok &= system
@@ -2185,7 +2184,7 @@ impl FieldHook {
         &mut self,
         mem: &mut Memory,
         enabled: bool,
-        chosen_slot: Option<u8>,
+        slots: [i16; 5],
     ) {
         let Some(fs_mb) = self.field_skill_mb else {
             return;
@@ -2193,19 +2192,18 @@ impl FieldHook {
         if !self.field_skill_installed || !mem.is_writable(fs_mb, FS_MB_SIZE as u32) {
             return;
         }
-        let slot_i32 = chosen_slot.map_or(-1i32, |s| s as i32);
-        if self.last_hm_sync == Some((enabled, slot_i32)) {
+        if self.last_hm_sync == Some((enabled, slots)) {
             return;
         }
         let mut ok = true;
-        for (i, w) in OBSTACLE_HM_MOVE_IDS.chunks_exact(2).enumerate() {
-            let packed = (w[0] as u32) | ((w[1] as u32) << 16);
+        for (i, &mv) in OBSTACLE_HM_MOVE_IDS.iter().enumerate() {
+            let packed = (mv as u32) | (((slots[i] as u16) as u32) << 16);
             ok &= mem.write32_privileged(fs_mb + FS_MB_HM_TABLE + (i as u32) * 4, packed);
         }
-        ok &= mem.write32_privileged(fs_mb + FS_MB_HM_SLOT, slot_i32 as u32);
+        ok &= mem.write32_privileged(fs_mb + FS_MB_HM_TABLE + 20, 0);
         ok &= mem.write32_privileged(fs_mb + FS_MB_HM_FREEDOM_EN, enabled as u32);
         if ok {
-            self.last_hm_sync = Some((enabled, slot_i32));
+            self.last_hm_sync = Some((enabled, slots));
         }
     }
 
@@ -4514,6 +4512,8 @@ mod tests {
         assert!(words.len() <= CODEBIN_CAVE_WORDS);
         assert_eq!(*words.last().unwrap(), mb_addr);
         assert!(words.contains(&FS_DISPATCH_DISPLACED_INSN));
+        assert!(words.contains(&0xE595_0048)); // ldr r0, [r5, #0x48] (FieldMap*)
+        assert!(words.contains(&0xE3A0_2009)); // mov r2, #9 (InitCheckParam selector)
 
         let bl_targets: Vec<u32> = words
             .iter()
@@ -4540,12 +4540,13 @@ mod tests {
         assert!(b_targets.contains(&sites.launch_tm_addr));
 
         let hw = build_have_waza_trampoline(mb_addr, 0x003B_5AC0);
-        assert_eq!(hw.len(), 23);
+        assert_eq!(hw.len(), 22);
         assert!(hw.len() * 4 <= HAVE_WAZA_TRAMP_SIZE);
-        assert_eq!(hw[5], 0xE0DC_30B2);
-        assert_eq!(hw[20], 0xE59F_F000);
-        assert_eq!(hw[21], mb_addr);
-        assert_eq!(hw[22], 0x003B_5AC0);
+        assert_eq!(hw[5], 0xE0DC_30B4);
+        assert_eq!(hw[10], 0xE15C_30F2);
+        assert_eq!(hw[19], 0xE59F_F000);
+        assert_eq!(hw[20], mb_addr);
+        assert_eq!(hw[21], 0x003B_5AC0);
     }
 
     #[test]
@@ -4569,13 +4570,21 @@ mod tests {
         hook.field_skill_installed = true;
         hook.field_skill_mb = Some(fs_mb);
 
-        hook.sync_hm_freedom_table(&mut mem, true, Some(2));
+        hook.sync_hm_freedom_table(&mut mem, true, [1, 2, -1, 3, -1]);
         assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_FREEDOM_EN), Some(1));
-        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_SLOT), Some(2));
         assert_eq!(
             FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_TABLE),
-            Some((15u32) | ((57u32) << 16))
+            Some(15u32 | (1u32 << 16))
         );
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_TABLE + 4),
+            Some(57u32 | (2u32 << 16))
+        );
+        assert_eq!(
+            FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_TABLE + 8),
+            Some(70u32 | 0xFFFF_0000)
+        );
+        assert_eq!(FieldHook::read_u32(&mut mem, fs_mb + FS_MB_HM_TABLE + 20), Some(0));
 
         hook.try_use_field_skill(&mut mem, 0, 1, 15, "Cut", "Frogadier".to_owned())
             .expect("queues Cut");
