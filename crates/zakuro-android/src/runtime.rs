@@ -2416,15 +2416,40 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if game_fps < 0.5 && !menu_soft_paused && !paused && overworld_entered_once {
                 zero_game_secs = zero_game_secs.saturating_add(1);
                 if zero_game_secs == 4 && !stall_reported {
+                    let pc = system.cpu.regs[15];
+                    let lr = system.cpu.regs[14];
+                    let r0 = system.cpu.regs[0];
+                    let r4 = system.cpu.regs[4];
+                    let psr = system.cpu.cpsr;
+                    let cpsr_flags = format!(
+                        "{}{}{}{}",
+                        if psr.n { 'N' } else { '-' },
+                        if psr.z { 'Z' } else { '-' },
+                        if psr.c { 'C' } else { '-' },
+                        if psr.v { 'V' } else { '-' },
+                    );
+                    let aot_exec = system
+                        .recompiled
+                        .as_ref()
+                        .is_some_and(|l| l.has_code(0x0039_391C));
+                    let aot_amx = system
+                        .recompiled
+                        .as_ref()
+                        .is_some_and(|l| l.has_code(0x004C_BBB8));
+                    let pawn_diag = crate::pokexy_field_hook::inspect_pawn_stall(
+                        &mut system.memory,
+                        pc,
+                        r0,
+                        r4,
+                    );
                     let cur_info = system.kernel.current().map_or_else(
                         || "thread=<none>".to_owned(),
                         |t| format!("thread={} ({:?}) {}", t.name, t.status, system.kernel.describe_wait(t.id)),
                     );
                     let cros: Vec<&str> = system.cro.modules.iter().map(|m| m.name.as_str()).collect();
                     let diag = format!(
-                        "0 game FPS stall: zone={live_zone} scene={eff_scene:?} pc=0x{:08X} lr=0x{:08X} {cur_info} threads={} fatal={} cros=[{}]",
-                        system.cpu.regs[15],
-                        system.cpu.regs[14],
+                        "0 game FPS stall: zone={live_zone} scene={eff_scene:?} pc=0x{pc:08X} lr=0x{lr:08X} r0=0x{r0:08X} r4=0x{r4:08X} flags={cpsr_flags} aot={aot_exec}/{aot_amx} {} {cur_info} threads={} fatal={} cros=[{}]",
+                        pawn_diag.as_deref().unwrap_or(""),
                         system.kernel.live_thread_count(),
                         system.fatal_errors.len(),
                         cros.join(","),
@@ -2433,10 +2458,16 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     if let Some(dir) = files_dir.as_deref() {
                         let _ = std::fs::write(dir.join("last_stall.log"), format!("{diag}\n"));
                     }
-                    let short_msg = format!(
-                        "Stall @ zone {live_zone} pc=0x{:08X} lr=0x{:08X} {cur_info}",
-                        system.cpu.regs[15], system.cpu.regs[14]
-                    );
+                    let short_msg = if let Some(p) = pawn_diag {
+                        format!(
+                            "Stall z{live_zone} pc=0x{pc:X} aot={aot_exec}/{aot_amx} [{cros_list}]\n{p}",
+                            cros_list = cros.join(",")
+                        )
+                    } else {
+                        format!(
+                            "Stall @ zone {live_zone} pc=0x{pc:08X} lr=0x{lr:08X} r0=0x{r0:X} fl={cpsr_flags} {cur_info}"
+                        )
+                    };
                     platform::message(app, &short_msg);
                     stall_reported = true;
                 }

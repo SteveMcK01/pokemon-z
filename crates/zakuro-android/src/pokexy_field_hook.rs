@@ -3467,6 +3467,94 @@ pub fn read_kusa_mgr(mem: &mut Memory, delta: i32) -> Option<u32> {
     read_kusa_mgr_with_menu(mem, delta, 0)
 }
 
+/// Decodes `gfl::pawn::PawnBase` (`r4`) and its embedded `AMX` / `AMX_HEADER` state when execution
+/// stalls inside `PawnBase::Execute` (`0x0039391C..=0x00393984`).
+pub fn inspect_pawn_stall(mem: &mut Memory, pc: u32, r0: u32, r4: u32) -> Option<String> {
+    if !(0x0039_391C..=0x0039_3984).contains(&pc) {
+        return None;
+    }
+    if (r4 & 3) != 0 || r4 < 0x0010_0000 || !mem.is_readable(r4, 0x90) {
+        return None;
+    }
+    let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
+        if (addr & 3) != 0 || !m.is_readable(addr, 4) {
+            return None;
+        }
+        let mut b = [0u8; 4];
+        m.read_bytes(addr, &mut b);
+        Some(u32::from_le_bytes(b))
+    };
+    let rd16 = |m: &mut Memory, addr: u32| -> Option<u16> {
+        if (addr & 1) != 0 || !m.is_readable(addr, 2) {
+            return None;
+        }
+        let mut b = [0u8; 2];
+        m.read_bytes(addr, &mut b);
+        Some(u16::from_le_bytes(b))
+    };
+
+    let amx = r4.wrapping_add(4);
+    let halt = rd32(mem, r4.wrapping_add(0x88)).unwrap_or(0);
+    let amx_err = rd16(mem, r4.wrapping_add(0x8C)).unwrap_or(0);
+    let fin = rd16(mem, r4.wrapping_add(0x8E)).unwrap_or(0);
+
+    let base = rd32(mem, amx).unwrap_or(0);
+    let code = rd32(mem, amx.wrapping_add(0x04)).unwrap_or(0);
+    let cb = rd32(mem, amx.wrapping_add(0x0C)).unwrap_or(0);
+    let cip = rd32(mem, amx.wrapping_add(0x18)).unwrap_or(0);
+    let flags = rd32(mem, amx.wrapping_add(0x30)).unwrap_or(0);
+    let err = rd32(mem, amx.wrapping_add(0x54)).unwrap_or(0);
+
+    let mut magic = 0u16;
+    let mut hdr_cip = 0u32;
+    let mut miss_info: Option<(u32, u32)> = None;
+    if base != 0 && (base & 3) == 0 && mem.is_readable(base, 0x30) {
+        magic = rd16(mem, base.wrapping_add(0x04)).unwrap_or(0);
+        let defsize = rd16(mem, base.wrapping_add(0x0A)).unwrap_or(0) as i16;
+        hdr_cip = rd32(mem, base.wrapping_add(0x1C)).unwrap_or(0);
+        let natives = rd32(mem, base.wrapping_add(0x24)).unwrap_or(0);
+        let libraries = rd32(mem, base.wrapping_add(0x28)).unwrap_or(0);
+        if defsize >= 8 && libraries > natives && libraries - natives <= 0x1_0000 {
+            let stride = defsize as u32;
+            let count = ((libraries - natives) / stride).min(256);
+            let mut first_miss = None;
+            let mut miss_cnt = 0u32;
+            for i in 0..count {
+                let entry = base.wrapping_add(natives).wrapping_add(i * stride);
+                if let (Some(fn_ptr), Some(hash)) =
+                    (rd32(mem, entry), rd32(mem, entry.wrapping_add(4)))
+                {
+                    if fn_ptr == 0 {
+                        if first_miss.is_none() {
+                            first_miss = Some(hash);
+                        }
+                        miss_cnt += 1;
+                    }
+                }
+            }
+            if let Some(hash) = first_miss {
+                miss_info = Some((hash, miss_cnt));
+            }
+        }
+    }
+
+    let mut out = format!(
+        "pawn r0={r0} err={err} amx_err={amx_err} fin={fin} halt={halt} fl=0x{flags:X} cip=0x{cip:X} cb=0x{cb:X} magic=0x{magic:X} hcip=0x{hdr_cip:X}"
+    );
+    if let Some((hash, cnt)) = miss_info {
+        out.push_str(&format!(" miss=0x{hash:08X}({cnt})"));
+    }
+    if code != 0 && (code & 3) == 0 && cip >= 8 {
+        if let (Some(op0), Some(op1)) = (
+            rd32(mem, code.wrapping_add(cip - 8)),
+            rd32(mem, code.wrapping_add(cip - 4)),
+        ) {
+            out.push_str(&format!(" op={op0:X}/{op1:X}"));
+        }
+    }
+    Some(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TitleSkipSites {
     pub movie_branch_addr: u32,
@@ -4788,5 +4876,64 @@ mod tests {
         mem.write32_privileged(fmap + 0x16C, base + 0x0300);
         hook.sync_after_frame(&mut mem);
         assert_eq!(hook.event_manager_active, None);
+    }
+
+    #[test]
+    fn inspect_pawn_stall_decodes_amx_error_and_unresolved_native() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x2000)
+            .unwrap();
+        let mem_base = 0x0850_0000u32;
+        mem.map(
+            mem_base,
+            blk.addr,
+            0x2000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let pawn = mem_base + 0x0100;
+        let amx = pawn + 0x04;
+        let amx_hdr = mem_base + 0x0400;
+        let amx_code = amx_hdr + 0x0100;
+
+        // Outside PawnBase::Execute -> None
+        assert!(inspect_pawn_stall(&mut mem, 0x0039_3900, 19, pawn).is_none());
+
+        // Populate AMX_HEADER at amx_hdr:
+        // +0x04: magic=0xF1E0, +0x0A: defsize=8, +0x1C: hdr_cip=0, +0x24: natives=0x40, +0x28: libraries=0x50 (2 natives)
+        mem.write32_privileged(amx_hdr + 0x04, 0x000A_F1E0);
+        mem.write32_privileged(amx_hdr + 0x08, 8u32 << 16);
+        mem.write32_privileged(amx_hdr + 0x1C, 0);
+        mem.write32_privileged(amx_hdr + 0x24, 0x40);
+        mem.write32_privileged(amx_hdr + 0x28, 0x50);
+        // Native 0: resolved, Native 1: unresolved (fn_ptr == 0, hash = 0xABCD_1234)
+        mem.write32_privileged(amx_hdr + 0x40, 0x0012_3456);
+        mem.write32_privileged(amx_hdr + 0x44, 0x1111_2222);
+        mem.write32_privileged(amx_hdr + 0x48, 0);
+        mem.write32_privileged(amx_hdr + 0x4C, 0xABCD_1234);
+
+        // Populate PawnBase + AMX
+        mem.write32_privileged(amx + 0x00, amx_hdr);
+        mem.write32_privileged(amx + 0x04, amx_code);
+        mem.write32_privileged(amx + 0x0C, 0x003D_DA00);
+        mem.write32_privileged(amx + 0x18, 0x20);
+        mem.write32_privileged(amx + 0x30, 0x8000);
+        mem.write32_privileged(amx + 0x54, 19);
+        mem.write32_privileged(pawn + 0x88, 0);
+        mem.write32_privileged(pawn + 0x8C, 19); // m_amxError = 19, m_finished = 0
+
+        // Populate bytecode cells before cip=0x20
+        mem.write32_privileged(amx_code + 0x18, 0x78);
+        mem.write32_privileged(amx_code + 0x1C, 0x01);
+
+        let diag = inspect_pawn_stall(&mut mem, 0x0039_3958, 19, pawn).expect("decoded");
+        assert!(diag.contains("r0=19"), "{diag}");
+        assert!(diag.contains("fl=0x8000"), "{diag}");
+        assert!(diag.contains("cip=0x20"), "{diag}");
+        assert!(diag.contains("miss=0xABCD1234(1)"), "{diag}");
+        assert!(diag.contains("op=78/1"), "{diag}");
     }
 }
