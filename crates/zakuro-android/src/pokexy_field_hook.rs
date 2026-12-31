@@ -1025,7 +1025,7 @@ pub fn build_field_skill_trampoline(sites: &FieldSkillCodeSites, mb_addr: u32) -
     insns.push(0xE352_0000); // cmp r2, #0
     fixups.push((insns.len(), FsFixupKind::Adr(3, L_FLY_CB2))); // adr r3, L_FLY_CB2
     insns.push(0);
-    insns.push(0x1582_302C); // strne r3, [r2, #0x2c] (Event.post_cb = fly_cb2)
+    insns.push(0x1582_3030); // strne r3, [r2, #0x30] (Event.cb1 State 3 = fly_cb2 before FieldMap resumes)
 
     // L_EXEC_END:
     labels[L_EXEC_END] = insns.len();
@@ -4514,6 +4514,8 @@ mod tests {
         assert!(words.contains(&FS_DISPATCH_DISPLACED_INSN));
         assert!(words.contains(&0xE595_0048)); // ldr r0, [r5, #0x48] (FieldMap*)
         assert!(words.contains(&0xE3A0_2009)); // mov r2, #9 (InitCheckParam selector)
+        assert!(words.contains(&0x1582_3030)); // EventApp +0x30 State 3 callback
+        assert!(!words.contains(&0x1582_302C));
 
         let bl_targets: Vec<u32> = words
             .iter()
