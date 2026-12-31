@@ -2,8 +2,10 @@
 //! - Trade Evolution Fixes (`a/2/1/5`, EvolutionSet6)
 //! - Gotta Catch 'Em All! (`a/0/1/2`, version exclusives + starters + fossils + mythicals)
 
-use crate::garc::GarcIndex;
+use crate::garc::{rebuild_garc_with_replacements, GarcIndex};
+use crate::pokexy_bch::{compress_lz11, decompress_lz11};
 use crate::pokexy_config::PokeZConfig;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const TITLE_POKEMON_X: u64 = 0x0004_0000_0005_5D00;
@@ -143,32 +145,77 @@ fn write_enc_slot(ed: &mut [u8], slot: usize, species: u16, form: u16, min_lv: u
     ed[off + 3] = max_lv;
 }
 
+fn find_enc_table_offset(buf: &[u8]) -> Option<usize> {
+    if buf.starts_with(b"ZO") {
+        if buf.len() < 0x18 {
+            return None;
+        }
+        let n_sec = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+        if n_sec < 4 {
+            return None;
+        }
+        let sec3_start = u32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]) as usize;
+        let sec3_end = u32::from_le_bytes([buf[0x14], buf[0x15], buf[0x16], buf[0x17]]) as usize;
+        if sec3_end > buf.len() || sec3_end < sec3_start.checked_add(0x10 + ENC_DATA_BYTES)? {
+            return None;
+        }
+        return Some(sec3_start + 0x10);
+    }
+
+    // Never interpret raw LZ11 compressed bytes as an uncompressed container header.
+    if buf.first() == Some(&0x11) || buf.len() < 0x14 {
+        return None;
+    }
+    let rel = u32::from_le_bytes([buf[0x10], buf[0x11], buf[0x12], buf[0x13]]) as usize;
+    let ed_off = rel.checked_add(0x10)?;
+    if ed_off + ENC_DATA_BYTES > buf.len() {
+        return None;
+    }
+    Some(ed_off)
+}
+
 /// Patches `a/0/1/2` encounter data so all X/Y exclusives, starters, fossils, and Kalos mythicals appear in-game.
-pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<usize, String> {
-    let index = GarcIndex::parse(garc_data)?;
-    let count = index.entries().len();
+pub fn patch_catch_em_all(garc_data: &mut Vec<u8>, is_pokemon_y: bool) -> Result<usize, String> {
+    let mut decoded_entries: BTreeMap<usize, (Vec<u8>, bool, usize, bool)> = BTreeMap::new();
+    {
+        let index = GarcIndex::parse(garc_data)?;
+        let count = index.entries().len();
+        for i in 0..count {
+            let Some(raw) = index.entry_slice(garc_data, i) else {
+                continue;
+            };
+            if raw.first() == Some(&0x11) {
+                let Some(decoded) = decompress_lz11(raw, 4 * 1024 * 1024) else {
+                    continue;
+                };
+                if !decoded.starts_with(b"ZO") {
+                    continue;
+                }
+                let Some(ed_off) = find_enc_table_offset(&decoded) else {
+                    continue;
+                };
+                decoded_entries.insert(i, (decoded, true, ed_off, false));
+            } else {
+                // Skip master ZoneData table (multiple of 56 bytes, not a ZO container).
+                if !raw.starts_with(b"ZO") && raw.len() >= 56 && raw.len() % 56 == 0 {
+                    continue;
+                }
+                let Some(ed_off) = find_enc_table_offset(raw) else {
+                    continue;
+                };
+                decoded_entries.insert(i, (raw.to_vec(), false, ed_off, false));
+            }
+        }
+    }
+
     let mut patched_zones = 0usize;
+    let mut early_zones = Vec::<usize>::new();
+    let mut mid_zones = Vec::<usize>::new();
+    let mut mid_rock_or_cave = Vec::<usize>::new();
+    let mut late_zones = Vec::<usize>::new();
 
-    let mut early_zones = Vec::<(usize, usize)>::new(); // (garc_entry_idx, ed_offset)
-    let mut mid_zones = Vec::<(usize, usize)>::new();
-    let mut mid_rock_or_cave = Vec::<(usize, usize)>::new();
-    let mut late_zones = Vec::<(usize, usize)>::new();
-
-    for i in 1..count {
-        let Some(entry) = index.entry_slice_mut(garc_data, i) else {
-            continue;
-        };
-        if entry.len() < 0x14 {
-            continue;
-        }
-        let rel = u32::from_le_bytes([entry[0x10], entry[0x11], entry[0x12], entry[0x13]]) as usize;
-        let Some(ed_off) = rel.checked_add(0x10) else {
-            continue;
-        };
-        if entry.len() < ed_off + ENC_DATA_BYTES {
-            continue;
-        }
-        let ed = &mut entry[ed_off..ed_off + ENC_DATA_BYTES];
+    for (&i, (buf, _is_lz11, ed_off, modified)) in &mut decoded_entries {
+        let ed = &mut buf[*ed_off..*ed_off + ENC_DATA_BYTES];
         let mut zone_changed = false;
 
         // 1. Mirror version exclusives across all regular habitats
@@ -218,18 +265,19 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
         {
             let _ = sp;
             if lo <= 12 && read_enc_slot(ed, 11).0 != 0 {
-                early_zones.push((i, ed_off));
+                early_zones.push(i);
             } else if (13..=41).contains(&lo) && read_enc_slot(ed, 11).0 != 0 {
-                mid_zones.push((i, ed_off));
+                mid_zones.push(i);
             } else if lo >= 42 && read_enc_slot(ed, 11).0 != 0 {
-                late_zones.push((i, ed_off));
+                late_zones.push(i);
             }
         }
         if (65..70).any(|s| read_enc_slot(ed, s).0 != 0) || read_enc_slot(ed, 59).0 != 0 {
-            mid_rock_or_cave.push((i, ed_off));
+            mid_rock_or_cave.push(i);
         }
 
         if zone_changed {
+            *modified = true;
             patched_zones += 1;
         }
     }
@@ -240,13 +288,14 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
         if early_zones.is_empty() {
             break;
         }
-        let (ei, ed_off) = early_zones[idx % early_zones.len()];
-        if let Some(entry) = index.entry_slice_mut(garc_data, ei) {
-            let ed = &mut entry[ed_off..ed_off + ENC_DATA_BYTES];
+        let ei = early_zones[idx % early_zones.len()];
+        if let Some((buf, _is_lz11, ed_off, modified)) = decoded_entries.get_mut(&ei) {
+            let ed = &mut buf[*ed_off..*ed_off + ENC_DATA_BYTES];
             let slot = (11usize.saturating_sub(idx / early_zones.len())).max(6);
             let (_, lo, hi) = read_enc_slot(ed, slot);
             if lo > 0 {
                 write_enc_slot(ed, slot, species, 0, lo, hi);
+                *modified = true;
                 patched_zones += 1;
             }
         }
@@ -257,13 +306,14 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
         if mid_rock_or_cave.is_empty() {
             break;
         }
-        let (ei, ed_off) = mid_rock_or_cave[idx % mid_rock_or_cave.len()];
-        if let Some(entry) = index.entry_slice_mut(garc_data, ei) {
-            let ed = &mut entry[ed_off..ed_off + ENC_DATA_BYTES];
+        let ei = mid_rock_or_cave[idx % mid_rock_or_cave.len()];
+        if let Some((buf, _is_lz11, ed_off, modified)) = decoded_entries.get_mut(&ei) {
+            let ed = &mut buf[*ed_off..*ed_off + ENC_DATA_BYTES];
             let candidates = [69usize, 68, 59, 58];
             if let Some(&slot) = candidates.iter().find(|&&s| read_enc_slot(ed, s).0 != 0) {
                 let (_, lo, hi) = read_enc_slot(ed, slot);
                 write_enc_slot(ed, slot, species, 0, lo, hi);
+                *modified = true;
                 patched_zones += 1;
             }
         }
@@ -275,13 +325,14 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
         if late_zones.is_empty() {
             break;
         }
-        let (ei, ed_off) = late_zones[idx % late_zones.len()];
-        if let Some(entry) = index.entry_slice_mut(garc_data, ei) {
-            let ed = &mut entry[ed_off..ed_off + ENC_DATA_BYTES];
+        let ei = late_zones[idx % late_zones.len()];
+        if let Some((buf, _is_lz11, ed_off, modified)) = decoded_entries.get_mut(&ei) {
+            let ed = &mut buf[*ed_off..*ed_off + ENC_DATA_BYTES];
             let slot = (11usize.saturating_sub(idx / late_zones.len())).max(7);
             let (_, lo, hi) = read_enc_slot(ed, slot);
             if lo > 0 {
                 write_enc_slot(ed, slot, species, 0, lo, hi);
+                *modified = true;
                 patched_zones += 1;
             }
         }
@@ -293,7 +344,7 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
         204, 231, 236, 273, 285, 322, 331, 355, 357, 361, 363, 374, 403, 422, 436, 442, 506, 517,
         519, 522, 529, 535, 540, 548, 556, 572, 585, 595, 599, 627, 629, 636,
     ];
-    let safari_targets: Vec<(usize, usize)> = mid_zones
+    let safari_targets: Vec<usize> = mid_zones
         .iter()
         .chain(late_zones.iter())
         .chain(mid_rock_or_cave.iter())
@@ -301,17 +352,38 @@ pub fn patch_catch_em_all(garc_data: &mut [u8], is_pokemon_y: bool) -> Result<us
         .collect();
     if !safari_targets.is_empty() {
         for (idx, &species) in safari_seeds.iter().enumerate() {
-            let (ei, ed_off) = safari_targets[idx % safari_targets.len()];
-            if let Some(entry) = index.entry_slice_mut(garc_data, ei) {
-                let ed = &mut entry[ed_off..ed_off + ENC_DATA_BYTES];
+            let ei = safari_targets[idx % safari_targets.len()];
+            if let Some((buf, _is_lz11, ed_off, modified)) = decoded_entries.get_mut(&ei) {
+                let ed = &mut buf[*ed_off..*ed_off + ENC_DATA_BYTES];
                 let slot = 8 + ((idx / safari_targets.len()) % 3); // slots 8..=10, preserving 11 and rare starters/legendaries
                 let (_, lo, hi) = read_enc_slot(ed, slot);
                 if lo > 0 {
                     write_enc_slot(ed, slot, species, 0, lo, hi);
+                    *modified = true;
                     patched_zones += 1;
                 }
             }
         }
+    }
+
+    let mut replacements: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    for (ei, (buf, is_lz11, _ed_off, modified)) in decoded_entries {
+        if !modified {
+            continue;
+        }
+        if is_lz11 {
+            let comp = compress_lz11(&buf);
+            if decompress_lz11(&comp, buf.len() + 64).as_deref() != Some(buf.as_slice()) {
+                return Err(format!("LZ11 round-trip verification failed for a/0/1/2[{ei}]"));
+            }
+            replacements.insert(ei, comp);
+        } else {
+            replacements.insert(ei, buf);
+        }
+    }
+
+    if !replacements.is_empty() {
+        *garc_data = rebuild_garc_with_replacements(garc_data, &replacements)?;
     }
 
     Ok(patched_zones)
@@ -453,5 +525,129 @@ mod tests {
         // At least one Friend Safari species placed into slots 8..=10 without clearing slots 0..7
         assert!((8..=10).any(|s| read_enc_slot(ed, s).0 != 16));
         assert_eq!(read_enc_slot(ed, 0).0, 16);
+    }
+
+    fn build_test_zo(sec0: &[u8], sec1: &[u8], sec2_amx: &[u8], sec3_enc: &[u8]) -> Vec<u8> {
+        let s0 = 0x18usize;
+        let s1 = s0 + sec0.len();
+        let s2 = s1 + sec1.len();
+        let s3 = s2 + sec2_amx.len();
+        let s4 = s3 + sec3_enc.len();
+        let mut out = Vec::with_capacity(s4);
+        out.extend_from_slice(b"ZO");
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&(s0 as u32).to_le_bytes());
+        out.extend_from_slice(&(s1 as u32).to_le_bytes());
+        out.extend_from_slice(&(s2 as u32).to_le_bytes());
+        out.extend_from_slice(&(s3 as u32).to_le_bytes());
+        out.extend_from_slice(&(s4 as u32).to_le_bytes());
+        out.extend_from_slice(sec0);
+        out.extend_from_slice(sec1);
+        out.extend_from_slice(sec2_amx);
+        out.extend_from_slice(sec3_enc);
+        out
+    }
+
+    #[test]
+    fn patch_catch_em_all_handles_lz11_zo_and_never_corrupts_no_encounter_zones() {
+        // 1. LZ11-compressed ZO entry with a real 392-byte encounter section and AMX script bytes in sec[2]
+        let sec0 = vec![0x11u8; 56];
+        let sec1 = vec![0x22u8; 64];
+        let sec2_amx = vec![0xA5u8; 256];
+        let mut sec3_enc = vec![0u8; 0x10 + ENC_DATA_BYTES];
+        {
+            let ed = &mut sec3_enc[0x10..0x10 + ENC_DATA_BYTES];
+            for s in 0..12 {
+                let sp = if s < 3 { 684 } else { 16 };
+                write_enc_slot(ed, s, sp, 0, 5, 6);
+            }
+            for s in 79..84 {
+                write_enc_slot(ed, s, 684, 0, 7, 7);
+            }
+        }
+        let zo_with_enc = compress_lz11(&build_test_zo(&sec0, &sec1, &sec2_amx, &sec3_enc));
+
+        // 2. LZ11-compressed ZO entry with empty sec[3] (modeled after Zone 69 Prism Tower)
+        let zo_no_enc = compress_lz11(&build_test_zo(&sec0, &sec1, &sec2_amx, &[]));
+
+        // 3. Raw 0x11 blob whose bytes at 0x10..0x14 decode as a small u32 offset (0xA03) like compressed Zone 69
+        let mut fake_lz11_trap = vec![0xEEu8; 0x1000];
+        fake_lz11_trap[0] = 0x11;
+        fake_lz11_trap[1..4].copy_from_slice(&[0xC0, 0x1C, 0x00]); // header claims 0x1CC0 out bytes, body invalid LZ11
+        fake_lz11_trap[0x10..0x14].copy_from_slice(&0x0000_0A03u32.to_le_bytes());
+
+        let master_zd = vec![0u8; 56 * 3];
+        let mut garc = build_test_garc(&[&zo_with_enc, &zo_no_enc, &fake_lz11_trap, &master_zd]);
+        let orig_no_enc = zo_no_enc.clone();
+        let orig_trap = fake_lz11_trap.clone();
+
+        let touched = patch_catch_em_all(&mut garc, false).unwrap();
+        assert!(touched >= 1);
+
+        let idx = GarcIndex::parse(&garc).unwrap();
+        // Entry 0: decompressed ZO must have Spritzee (682) & Chespin (650) in sec[3], and untouched sec[2] AMX
+        let dec0 = decompress_lz11(idx.entry_slice(&garc, 0).unwrap(), 4 * 1024 * 1024)
+            .expect("entry 0 valid lz11");
+        assert!(dec0.starts_with(b"ZO"));
+        let s2 = u32::from_le_bytes(dec0[0x0C..0x10].try_into().unwrap()) as usize;
+        let s3 = u32::from_le_bytes(dec0[0x10..0x14].try_into().unwrap()) as usize;
+        assert_eq!(&dec0[s2..s3], sec2_amx.as_slice());
+        let ed0 = &dec0[s3 + 0x10..s3 + 0x10 + ENC_DATA_BYTES];
+        assert!((0..12).any(|s| read_enc_slot(ed0, s).0 == 682));
+        assert_eq!(read_enc_slot(ed0, 11).0, 650);
+
+        // Entry 1 & 2: completely untouched
+        assert_eq!(idx.entry_slice(&garc, 1).unwrap(), orig_no_enc.as_slice());
+        assert_eq!(idx.entry_slice(&garc, 2).unwrap(), orig_trap.as_slice());
+    }
+
+    #[test]
+    fn patch_catch_em_all_real_pokemon_x_preserves_all_zo_scripts_and_zone_69() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let orig_bytes = title.read_romfs_file("a/0/1/2").expect("read a/0/1/2");
+        let mut patched_bytes = orig_bytes.clone();
+
+        let patched = patch_catch_em_all(&mut patched_bytes, false).expect("patch a/0/1/2");
+        assert!(patched > 0, "expected real Pokemon X wild encounter tables to be patched");
+
+        let orig_idx = GarcIndex::parse(&orig_bytes).unwrap();
+        let new_idx = GarcIndex::parse(&patched_bytes).unwrap();
+        assert_eq!(orig_idx.entries().len(), new_idx.entries().len());
+        assert_eq!(orig_idx.entries().len(), 361);
+
+        // Zone 69 (Centrico Plaza / Prism Tower) has no wild encounters and MUST stay byte-for-byte identical.
+        assert_eq!(
+            new_idx.entry_slice(&patched_bytes, 69).unwrap(),
+            orig_idx.entry_slice(&orig_bytes, 69).unwrap(),
+            "a/0/1/2[69] (Zone 69) must remain untouched"
+        );
+
+        // Every single ZO entry (0..360) must decompress cleanly and preserve sec[0..3] (ZoneData, Entities, AMX Script).
+        let mut changed_zones = 0usize;
+        for i in 0..360 {
+            let orig_raw = orig_idx.entry_slice(&orig_bytes, i).unwrap();
+            let new_raw = new_idx.entry_slice(&patched_bytes, i).unwrap();
+            if orig_raw != new_raw {
+                changed_zones += 1;
+            }
+            let orig_dec = decompress_lz11(orig_raw, 4 * 1024 * 1024)
+                .unwrap_or_else(|| panic!("orig a/0/1/2[{i}] decompress"));
+            let new_dec = decompress_lz11(new_raw, 4 * 1024 * 1024)
+                .unwrap_or_else(|| panic!("patched a/0/1/2[{i}] decompress"));
+            assert!(new_dec.starts_with(b"ZO"), "entry {i} missing ZO header");
+            let s3_orig = u32::from_le_bytes(orig_dec[0x10..0x14].try_into().unwrap()) as usize;
+            let s3_new = u32::from_le_bytes(new_dec[0x10..0x14].try_into().unwrap()) as usize;
+            assert_eq!(s3_orig, s3_new, "entry {i} script end / sec3 offset changed");
+            assert_eq!(
+                &new_dec[..s3_new],
+                &orig_dec[..s3_orig],
+                "entry {i} ZoneData/Entities/AMX script corrupted"
+            );
+        }
+        assert!(changed_zones >= 40, "expected >= 40 wild encounter zones updated, got {changed_zones}");
     }
 }
