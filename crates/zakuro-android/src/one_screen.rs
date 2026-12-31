@@ -1645,6 +1645,8 @@ impl CameraAspectPatcher {
 mod tests {
     use super::*;
 
+    static ONE_SCREEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn classifies_xy_cro_scenes() {
         assert_eq!(classify_scene(std::iter::empty()), SceneKind::BootOrTitle);
@@ -1764,6 +1766,7 @@ mod tests {
 
     #[test]
     fn sheet3_layouts_and_modes_configure_top_and_bottom_screens_cleanly() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = Advanced::default();
         let cfg = PokeZConfig::default();
 
@@ -2040,6 +2043,7 @@ mod tests {
 
     #[test]
     fn overworld_x_peek_manual_toggle_and_battle_reset() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = PokeZConfig::default();
         cfg.native_gen6_ui = false;
         let mut st = OneScreenState::default();
@@ -2076,6 +2080,7 @@ mod tests {
 
     #[test]
     fn native_gen6_ui_hides_battle_and_toggles_x_menu_with_raw_override() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = PokeZConfig::default();
         let mut st = OneScreenState::default();
         st.update_cros(["DllField"], true);
@@ -2112,6 +2117,7 @@ mod tests {
 
     #[test]
     fn menu_return_via_b_resyncs_x_menu_while_x_exits_to_overworld() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = PokeZConfig::default();
         let mut st = OneScreenState::default();
         st.update_cros(["DllField"], true);
@@ -2141,6 +2147,7 @@ mod tests {
 
     #[test]
     fn computes_fold_landscape_and_portrait_layouts() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = Advanced::default();
         let mut cfg = PokeZConfig::default();
 
@@ -2411,6 +2418,7 @@ mod tests {
 
     #[test]
     fn capture_register_screen36_overrides_battle_and_hides_pad() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = OneScreenState::default();
         let cfg = PokeZConfig::default();
         st.update_cros(["DllBattle.cro", "DllCaptureRegister.cro"], true);
@@ -2452,6 +2460,7 @@ mod tests {
 
     #[test]
     fn sheet9_creative_studio_layouts_classify_and_stack_cleanly() {
+        let _guard = ONE_SCREEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = Advanced::default();
         let cfg = PokeZConfig::default();
 
