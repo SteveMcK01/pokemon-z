@@ -752,7 +752,11 @@ fn execute_pc_command(
             match swap_party_and_box_slot(&mut party_slots, party_slot, &mut box_buf) {
                 Ok((out_name, in_name)) => {
                     let p_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
-                    mem.write_bytes(p_addr, &party_slots[party_slot]);
+                    mem.write_bytes(p_addr, &party_slots[party_slot][..SIZE_6STORED]);
+                    mem.write_bytes(
+                        p_addr.wrapping_add(LIVE_STATS_OFFSET as u32),
+                        &party_slots[party_slot][LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN],
+                    );
                     mem.write_bytes(box_addr, &box_buf);
                     crate::pokexy_live::mark_pc_boxes_dirty();
                     refresh_party_only(mem);

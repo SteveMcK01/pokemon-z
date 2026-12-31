@@ -160,7 +160,7 @@ pub fn count_invalid_blocks(raw: &[u8]) -> usize {
     bad
 }
 
-fn crypt_array(data: &mut [u8], mut seed: u32) {
+pub(crate) fn crypt_array(data: &mut [u8], mut seed: u32) {
     for chunk in data.chunks_exact_mut(2) {
         seed = seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x0000_6073);
         let xor = (seed >> 16) as u16;
@@ -504,29 +504,27 @@ pub fn clamp_live_ram_party_slot_exp(raw_slot: &mut [u8], max_exp: u32, max_leve
         changed = true;
     }
 
-    for tail_off in [LIVE_STATS_OFFSET, SIZE_6STORED] {
-        let mut tail = raw_slot[tail_off..tail_off + LIVE_STATS_LEN].to_vec();
+    let tail_off = LIVE_STATS_OFFSET;
+    let mut tail = raw_slot[tail_off..tail_off + LIVE_STATS_LEN].to_vec();
+    if was_encrypted {
+        crypt_array(&mut tail, pv);
+    }
+    let lv = tail[4];
+    let hp = u16::from_le_bytes([tail[8], tail[9]]);
+    let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
+    if (1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max && lv > max_level {
+        tail[4] = max_level;
         if was_encrypted {
             crypt_array(&mut tail, pv);
         }
-        let lv = tail[4];
-        let hp = u16::from_le_bytes([tail[8], tail[9]]);
-        let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
-        if (1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max && lv > max_level
-        {
-            tail[4] = max_level;
-            if was_encrypted {
-                crypt_array(&mut tail, pv);
-            }
-            raw_slot[tail_off..tail_off + LIVE_STATS_LEN].copy_from_slice(&tail);
-            changed = true;
-        }
+        raw_slot[tail_off..tail_off + LIVE_STATS_LEN].copy_from_slice(&tail);
+        changed = true;
     }
     changed
 }
 
 /// Safely heals HP / status / fainted state inside a `0x174`-byte live RAM party slot,
-/// updating encrypted stats tails (`+0x158` and `+0xE8` if present) without touching `PK6` checksum.
+/// updating only the encrypted `+0x158..+0x174` stats tail without touching `+0xE8..+0x158` or `PK6` checksum.
 pub fn heal_live_party_slot(
     raw_slot: &mut [u8],
     hp_delta: u16,
@@ -549,22 +547,15 @@ pub fn heal_live_party_slot(
     let pv = u32::from_le_bytes([raw_slot[0], raw_slot[1], raw_slot[2], raw_slot[3]]);
     let mut changed = false;
 
-    for tail_off in [LIVE_STATS_OFFSET, SIZE_6STORED] {
-        let mut tail = raw_slot[tail_off..tail_off + LIVE_STATS_LEN].to_vec();
-        let enc = if tail_off == LIVE_STATS_OFFSET {
-            was_encrypted
-        } else {
-            pk6_is_encrypted_tail_likely(&tail)
-        };
-        if enc {
-            crypt_array(&mut tail, pv);
-        }
-        let lv = tail[4];
-        let hp = u16::from_le_bytes([tail[8], tail[9]]);
-        let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
-        if !(1..=100).contains(&lv) || !(1..=999).contains(&hp_max) || hp > hp_max {
-            continue;
-        }
+    let tail_off = LIVE_STATS_OFFSET;
+    let mut tail = raw_slot[tail_off..tail_off + LIVE_STATS_LEN].to_vec();
+    if was_encrypted {
+        crypt_array(&mut tail, pv);
+    }
+    let lv = tail[4];
+    let hp = u16::from_le_bytes([tail[8], tail[9]]);
+    let hp_max = u16::from_le_bytes([tail[10], tail[11]]);
+    if (1..=100).contains(&lv) && (1..=999).contains(&hp_max) && hp <= hp_max {
         let status = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
         let next_hp = if hp == 0 {
             if revive {
@@ -589,7 +580,7 @@ pub fn heal_live_party_slot(
         if next_hp != hp || next_status != status {
             tail[0..4].copy_from_slice(&next_status.to_le_bytes());
             tail[8..10].copy_from_slice(&next_hp.to_le_bytes());
-            if enc {
+            if was_encrypted {
                 crypt_array(&mut tail, pv);
             }
             raw_slot[tail_off..tail_off + LIVE_STATS_LEN].copy_from_slice(&tail);
@@ -1762,8 +1753,14 @@ mod tests {
         assert_eq!(parsed.level, 50);
         assert_eq!((parsed.hp, parsed.hp_max), (1, 1)); // Shedinja always 1 HP
 
-        // Verify live EXP clamping updates both +0x158 level and checksummed stored block
+        // Verify live EXP clamping updates +0x158 level and checksummed stored block,
+        // and NEVER modifies any bytes inside 0xE8..0x158 even if they resemble a valid tail.
+        let gap_sentinel: Vec<u8> = (0..(LIVE_STATS_OFFSET - SIZE_6STORED))
+            .map(|i| 0x5Au8.wrapping_add(i as u8))
+            .collect();
+        live_slot[SIZE_6STORED..LIVE_STATS_OFFSET].copy_from_slice(&gap_sentinel);
         assert!(clamp_live_ram_party_slot_exp(&mut live_slot, 1728, 12));
+        assert_eq!(&live_slot[SIZE_6STORED..LIVE_STATS_OFFSET], &gap_sentinel[..]);
         let clamped = parse_live_ram_party_slot(2, &live_slot).expect("clamped live slot");
         assert_eq!(clamped.level, 12);
         assert_eq!(clamped.exp, 1728);
@@ -1815,7 +1812,15 @@ mod tests {
         crypt_array(&mut tail, pv);
         live_slot[LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN].copy_from_slice(&tail);
 
+        // Sentinel bytes in 0xE8..0x158 (resembling valid unencrypted +0xE8 stats) must never be modified by heal
+        let mut sentinel_gap = vec![0u8; LIVE_STATS_OFFSET - SIZE_6STORED];
+        sentinel_gap[4] = 50; // lv
+        sentinel_gap[8..10].copy_from_slice(&20u16.to_le_bytes());
+        sentinel_gap[10..12].copy_from_slice(&140u16.to_le_bytes());
+        live_slot[SIZE_6STORED..LIVE_STATS_OFFSET].copy_from_slice(&sentinel_gap);
+
         assert!(heal_live_party_slot(&mut live_slot, 50, false, true, false).unwrap());
+        assert_eq!(&live_slot[SIZE_6STORED..LIVE_STATS_OFFSET], &sentinel_gap[..]);
         let after_partial = parse_live_ram_party_slot(1, &live_slot).unwrap();
         assert_eq!(after_partial.hp, 70);
 

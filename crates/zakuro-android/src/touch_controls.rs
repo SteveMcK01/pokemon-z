@@ -277,6 +277,7 @@ const MAX_FINGERS: usize = 10;
 pub struct TouchController {
     fingers: [TouchFinger; MAX_FINGERS],
     pad_mask: u32,
+    latched_pad_mask: u32,
     circle_vec: Option<[f32; 2]>,
     joy_vis_vec: [f32; 2],
     skates_mode: bool,
@@ -295,6 +296,7 @@ impl Default for TouchController {
         Self {
             fingers: [TouchFinger::default(); MAX_FINGERS],
             pad_mask: 0,
+            latched_pad_mask: 0,
             circle_vec: None,
             joy_vis_vec: [0.0, 0.0],
             skates_mode: false,
@@ -368,6 +370,7 @@ impl TouchController {
     pub fn clear(&mut self) {
         self.fingers = [TouchFinger::default(); MAX_FINGERS];
         self.pad_mask = 0;
+        self.latched_pad_mask = 0;
         self.circle_vec = None;
         self.joy_vis_vec = [0.0, 0.0];
         self.stylus_xy = None;
@@ -375,6 +378,10 @@ impl TouchController {
 
     pub fn pad_bits(&self) -> u32 {
         self.pad_mask
+    }
+
+    pub fn take_pad_bits(&mut self) -> u32 {
+        self.pad_mask | std::mem::take(&mut self.latched_pad_mask)
     }
 
     pub fn circle(&self) -> Option<[f32; 2]> {
@@ -416,6 +423,7 @@ impl TouchController {
                 }
             }
             self.pad_mask = 0;
+            self.latched_pad_mask = 0;
             self.circle_vec = None;
             self.joy_vis_vec = [0.0, 0.0];
         }
@@ -614,9 +622,17 @@ impl TouchController {
             }
         }
 
-        self.pad_mask = if touch_visible { mask } else { 0 };
-        self.circle_vec = if touch_visible { circle } else { None };
-        self.joy_vis_vec = if touch_visible { joy_vis } else { [0.0, 0.0] };
+        if touch_visible {
+            self.pad_mask = mask;
+            self.latched_pad_mask |= mask;
+            self.circle_vec = circle;
+            self.joy_vis_vec = joy_vis;
+        } else {
+            self.pad_mask = 0;
+            self.latched_pad_mask = 0;
+            self.circle_vec = None;
+            self.joy_vis_vec = [0.0, 0.0];
+        }
         self.stylus_xy = stylus;
     }
 
@@ -1731,5 +1747,23 @@ mod tests {
         ctrl.set_dialogue_mode(true);
         ctrl.pointer_down(6, ww * 0.5, wh * 0.5, ww, wh, safe, &cfg, false);
         assert_eq!(ctrl.pad_bits(), 0);
+    }
+
+    #[test]
+    fn take_pad_bits_latches_short_dialogue_tap_released_before_frame() {
+        let mut ctrl = TouchController::default();
+        let cfg = PokeZConfig::default();
+        let (ww, wh) = (2160.0f32, 1848.0f32);
+        let safe = [0.0, 0.0, ww, wh];
+        ctrl.update_layout(ww, wh, safe, &cfg);
+        ctrl.set_dialogue_mode(true);
+
+        // Tap down and up between two frame polls
+        ctrl.pointer_down(1, ww * 0.5, wh * 0.5, ww, wh, safe, &cfg, true);
+        ctrl.pointer_up(1, ww * 0.5, wh * 0.5, true);
+        assert_eq!(ctrl.pad_bits(), 0);
+        assert_eq!(ctrl.take_pad_bits(), bits::A);
+        // Consumed after one frame
+        assert_eq!(ctrl.take_pad_bits(), 0);
     }
 }

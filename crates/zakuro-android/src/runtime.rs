@@ -1676,8 +1676,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             touch_ctrl.set_dialogue_mode(false);
         }
         let mut virtual_input = bridge::input();
+        let touch_pad_bits = touch_ctrl.take_pad_bits();
         if one_screen.effective_touch_visible(&pz_cfg) {
-            virtual_input.buttons |= touch_ctrl.pad_bits();
+            virtual_input.buttons |= touch_pad_bits;
             if virtual_input.sticks[0].is_none() {
                 virtual_input.sticks[0] = touch_ctrl.circle();
             }

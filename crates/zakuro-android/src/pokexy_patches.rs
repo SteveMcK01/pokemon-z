@@ -1423,7 +1423,13 @@ impl PokeZPatcher {
                     let max_exp = min_exp_for_level(species_growth_rate(mon.species), eff_cap);
                     if mon.level > eff_cap || mon.exp > max_exp {
                         if clamp_live_ram_party_slot_exp(&mut buf, max_exp, eff_cap) {
-                            system.memory.write_bytes(addr, &buf);
+                            system
+                                .memory
+                                .write_bytes(addr, &buf[..pokexy_save::SIZE_6STORED]);
+                            system.memory.write_bytes(
+                                addr.wrapping_add(pokexy_save::LIVE_STATS_OFFSET as u32),
+                                &buf[pokexy_save::LIVE_STATS_OFFSET..LIVE_PARTY_SLOT_LEN],
+                            );
                         }
                     }
                 }

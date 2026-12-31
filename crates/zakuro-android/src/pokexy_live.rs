@@ -4368,6 +4368,15 @@ fn read_party_slot_combined_for_edit(
         .filter(|l| party_slot < (l.member_count as usize).min(6))
         .map(|l| l.slots[party_slot]);
     if let Some(lp) = live_ptrs {
+        if !mem.is_readable(lp.acc_addr.wrapping_add(0x0C), 2) {
+            return None;
+        }
+        let mut acc_flags = [0u8; 2];
+        mem.read_bytes(lp.acc_addr.wrapping_add(0x0C), &mut acc_flags);
+        // Refuse editing while the game holds a decrypted fast-mode lock (`is_fast_mode != 0`).
+        if acc_flags[1] != 0 {
+            return None;
+        }
         if mem.is_readable(lp.core_addr, pokexy_save::SIZE_6STORED as u32)
             && mem.is_writable(lp.core_addr, pokexy_save::SIZE_6STORED as u32)
             && mem.is_readable(lp.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
@@ -4383,9 +4392,14 @@ fn read_party_slot_combined_for_edit(
                 return Some((full, mon, Some(lp), static_addr));
             }
         }
+        return None;
     }
     if mem.is_readable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-        && mem.is_writable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+        && mem.is_writable(static_addr, pokexy_save::SIZE_6STORED as u32)
+        && mem.is_writable(
+            static_addr.wrapping_add(pokexy_save::LIVE_STATS_OFFSET as u32),
+            pokexy_save::LIVE_STATS_LEN as u32,
+        )
     {
         let mut full = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
         mem.read_bytes(static_addr, &mut full);
@@ -4398,31 +4412,24 @@ fn read_party_slot_combined_for_edit(
 
 fn write_party_slot_combined_after_edit(
     mem: &mut zakuro_core::memory::Memory,
-    party_slot: usize,
-    orig_mon: &pokexy_save::PartyMonSummary,
     slot_buf: &[u8],
     live_ptrs: Option<LivePokePartySlotPtrs>,
     static_addr: u32,
 ) {
+    // NEVER write bytes `SIZE_6STORED..LIVE_STATS_OFFSET` (`0xE8..0x158`) into live RAM:
+    // that gap holds Game Freak's heap chunk headers and `PokemonAccessor` structs.
     if let Some(lp) = live_ptrs {
         mem.write_bytes(lp.core_addr, &slot_buf[..pokexy_save::SIZE_6STORED]);
         mem.write_bytes(
             lp.calc_addr,
             &slot_buf[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
         );
-        if mem.is_readable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-            && mem.is_writable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-        {
-            let mut mirror = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
-            mem.read_bytes(static_addr, &mut mirror);
-            if pokexy_save::parse_live_ram_party_slot(party_slot + 1, &mirror)
-                .is_some_and(|m| m.species == orig_mon.species && m.exp == orig_mon.exp)
-            {
-                mem.write_bytes(static_addr, slot_buf);
-            }
-        }
     } else {
-        mem.write_bytes(static_addr, slot_buf);
+        mem.write_bytes(static_addr, &slot_buf[..pokexy_save::SIZE_6STORED]);
+        mem.write_bytes(
+            static_addr.wrapping_add(pokexy_save::LIVE_STATS_OFFSET as u32),
+            &slot_buf[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+        );
     }
 }
 
@@ -4586,8 +4593,16 @@ pub fn process_menu_commands(
                     return Some("Keep at least one conscious Pokémon healthy".to_owned());
                 }
             }
-            mem.write_bytes(addr_a, &buf_b);
-            mem.write_bytes(addr_b, &buf_a);
+            mem.write_bytes(addr_a, &buf_b[..pokexy_save::SIZE_6STORED]);
+            mem.write_bytes(
+                addr_a.wrapping_add(pokexy_save::LIVE_STATS_OFFSET as u32),
+                &buf_b[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+            );
+            mem.write_bytes(addr_b, &buf_a[..pokexy_save::SIZE_6STORED]);
+            mem.write_bytes(
+                addr_b.wrapping_add(pokexy_save::LIVE_STATS_OFFSET as u32),
+                &buf_a[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+            );
             refresh_party_only(mem);
             Some(format!("Swapped {} ↔ {}", mon_a.nickname, mon_b.nickname))
         }
@@ -4598,23 +4613,18 @@ pub fn process_menu_commands(
             if party_slot >= 6 {
                 return None;
             }
-            let addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
-            if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-                || !mem.is_writable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-            {
+            let live_layout = locate_live_poke_party_in_mem(mem, delta, true);
+            let Some((mut edit_buf, edit_mon, edit_lp, edit_static)) =
+                read_party_slot_combined_for_edit(mem, party_base, live_layout.as_ref(), party_slot)
+            else {
                 return Some("Party RAM not ready yet".to_owned());
-            }
-            let mut slot_buf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
-            mem.read_bytes(addr, &mut slot_buf);
-            let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &slot_buf) else {
-                return Some("Selected slot is empty".to_owned());
             };
-            if mon.is_egg {
+            if edit_mon.is_egg {
                 return Some("Eggs cannot be healed".to_owned());
             }
             let med = read_pouch_from_ram(mem, MEDICINE_POUCH_ADDR, delta, MEDICINE_POUCH_SLOTS)
                 .unwrap_or_default();
-            let priority = if mon.hp == 0 {
+            let priority = if edit_mon.hp == 0 {
                 &[29u16, 28, 37][..]
             } else {
                 &[17u16, 43, 134, 155, 30, 26, 31, 32, 33, 25, 24, 23, 34, 35][..]
@@ -4623,7 +4633,7 @@ pub fn process_menu_commands(
                 .iter()
                 .find(|&&id| med.iter().any(|i| i.id == id && i.qty > 0))
             else {
-                return Some(if mon.hp == 0 {
+                return Some(if edit_mon.hp == 0 {
                     "No Revive items in Medicine pouch".to_owned()
                 } else {
                     "No HP Potions in Medicine pouch".to_owned()
@@ -4641,15 +4651,9 @@ pub fn process_menu_commands(
                 return None;
             };
             let eff_hp_delta = if hp_pct_den > 0 {
-                (mon.hp_max / hp_pct_den as u16).max(1)
+                (edit_mon.hp_max / hp_pct_den as u16).max(1)
             } else {
                 hp_delta
-            };
-            let live_layout = locate_live_poke_party_in_mem(mem, delta, false);
-            let Some((mut edit_buf, edit_mon, edit_lp, edit_static)) =
-                read_party_slot_combined_for_edit(mem, party_base, live_layout.as_ref(), party_slot)
-            else {
-                return Some("Party RAM not ready yet".to_owned());
             };
             match pokexy_save::heal_live_party_slot(
                 &mut edit_buf,
@@ -4664,8 +4668,6 @@ pub fn process_menu_commands(
                     }
                     write_party_slot_combined_after_edit(
                         mem,
-                        party_slot,
-                        &edit_mon,
                         &edit_buf,
                         edit_lp,
                         edit_static,
@@ -4699,7 +4701,7 @@ pub fn process_menu_commands(
             let Some(effect) = medicine_effect(item_id) else {
                 return Some("Select a usable Medicine, Berry, or Repel to apply directly".to_owned());
             };
-            let live_layout = locate_live_poke_party_in_mem(mem, delta, false);
+            let live_layout = locate_live_poke_party_in_mem(mem, delta, true);
             match effect {
                 MedicineEffect::ReviveAll { label } => {
                     let mut revived = 0usize;
@@ -4721,7 +4723,7 @@ pub fn process_menu_commands(
                         if pokexy_save::heal_live_party_slot(&mut slot_buf, 0, true, true, true)
                             .is_ok_and(|c| c)
                         {
-                            edits.push((slot_i, mon, slot_buf, lp, static_addr));
+                            edits.push((slot_buf, lp, static_addr));
                             revived += 1;
                         }
                     }
@@ -4731,11 +4733,9 @@ pub fn process_menu_commands(
                     if consume_live_pouch_item(mem, delta, pouch, item_id).is_none() {
                         return Some("Item not found in selected pouch".to_owned());
                     }
-                    for (slot_i, mon, slot_buf, lp, static_addr) in edits {
+                    for (slot_buf, lp, static_addr) in edits {
                         write_party_slot_combined_after_edit(
                             mem,
-                            slot_i,
-                            &mon,
                             &slot_buf,
                             lp,
                             static_addr,
@@ -4784,8 +4784,6 @@ pub fn process_menu_commands(
                             }
                             write_party_slot_combined_after_edit(
                                 mem,
-                                party_slot,
-                                &mon,
                                 &slot_buf,
                                 lp,
                                 static_addr,
@@ -4832,8 +4830,6 @@ pub fn process_menu_commands(
                             }
                             write_party_slot_combined_after_edit(
                                 mem,
-                                party_slot,
-                                &mon,
                                 &slot_buf,
                                 lp,
                                 static_addr,
@@ -4860,15 +4856,29 @@ pub fn process_menu_commands(
             if party_slot >= 6 {
                 return None;
             }
-            let addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
-            if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-                || !mem.is_writable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+            let live_slot = locate_live_poke_party_in_mem(mem, delta, true)
+                .filter(|layout| party_slot < (layout.member_count as usize).min(6))
+                .map(|layout| layout.slots[party_slot]);
+            if let Some(lp) = live_slot {
+                if !mem.is_readable(lp.acc_addr.wrapping_add(0x0C), 2) {
+                    return Some("Party RAM not ready yet".to_owned());
+                }
+                let mut acc_flags = [0u8; 2];
+                mem.read_bytes(lp.acc_addr.wrapping_add(0x0C), &mut acc_flags);
+                if acc_flags[1] != 0 {
+                    return Some("Party RAM not ready yet".to_owned());
+                }
+            }
+            let static_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+            let read_addr = live_slot.map_or(static_addr, |lp| lp.core_addr);
+            if !mem.is_readable(read_addr, pokexy_save::SIZE_6STORED as u32)
+                || !mem.is_writable(read_addr, pokexy_save::SIZE_6STORED as u32)
             {
                 return Some("Party RAM not ready yet".to_owned());
             }
-            let mut slot_buf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
-            mem.read_bytes(addr, &mut slot_buf);
-            let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &slot_buf) else {
+            let mut slot_buf = [0u8; pokexy_save::SIZE_6STORED];
+            mem.read_bytes(read_addr, &mut slot_buf);
+            let Some(mon) = pokexy_save::parse_pk6_summary(party_slot + 1, &slot_buf, false) else {
                 return Some("Selected party slot is empty".to_owned());
             };
             if mon.is_egg {
@@ -4891,7 +4901,7 @@ pub fn process_menu_commands(
                 }
                 return Some("Could not update held item".to_owned());
             };
-            mem.write_bytes(addr, &slot_buf);
+            mem.write_bytes(read_addr, &slot_buf);
             if old_item != 0 {
                 add_live_pouch_item(mem, delta, old_item);
             }
@@ -4993,11 +5003,21 @@ pub fn process_menu_commands(
             let move_name = crate::pokexy_dex::cached_move_name(move_id);
             let base_pp = crate::pokexy_dex::move_base_pp(move_id);
 
-            let live_core_addr = locate_live_poke_party_in_mem(mem, delta, true)
+            let live_slot = locate_live_poke_party_in_mem(mem, delta, true)
                 .filter(|layout| party_slot < (layout.member_count as usize).min(6))
-                .map(|layout| layout.slots[party_slot].core_addr);
+                .map(|layout| layout.slots[party_slot]);
+            if let Some(lp) = live_slot {
+                if !mem.is_readable(lp.acc_addr.wrapping_add(0x0C), 2) {
+                    return Some("Party RAM not ready yet".to_owned());
+                }
+                let mut acc_flags = [0u8; 2];
+                mem.read_bytes(lp.acc_addr.wrapping_add(0x0C), &mut acc_flags);
+                if acc_flags[1] != 0 {
+                    return Some("Party RAM not ready yet".to_owned());
+                }
+            }
             let static_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
-            let read_addr = live_core_addr.unwrap_or(static_addr);
+            let read_addr = live_slot.map_or(static_addr, |lp| lp.core_addr);
             if !mem.is_readable(read_addr, pokexy_save::SIZE_6STORED as u32)
                 || !mem.is_writable(read_addr, pokexy_save::SIZE_6STORED as u32)
             {
@@ -5037,18 +5057,6 @@ pub fn process_menu_commands(
                 return Some(format!("Could not teach {move_name} right now"));
             };
             mem.write_bytes(read_addr, &slot_buf);
-            if read_addr != static_addr
-                && mem.is_readable(static_addr, pokexy_save::SIZE_6STORED as u32)
-                && mem.is_writable(static_addr, pokexy_save::SIZE_6STORED as u32)
-            {
-                let mut mirror = [0u8; pokexy_save::SIZE_6STORED];
-                mem.read_bytes(static_addr, &mut mirror);
-                if pokexy_save::parse_pk6_summary(party_slot + 1, &mirror, false)
-                    .is_some_and(|m| m.species == mon.species && m.moves == mon.moves)
-                {
-                    mem.write_bytes(static_addr, &slot_buf);
-                }
-            }
             refresh_party_only(mem);
             Some(format!("Taught {move_name} to {}!", mon.nickname))
         }
@@ -7066,5 +7074,150 @@ mod tests {
             .candidates
             .iter()
             .any(|c| c.is_camera && (c.init[0] - real_pos[0]).abs() < 0.01));
+    }
+
+    #[test]
+    fn party_slot_edits_never_clobber_heap_headers_or_accessor_at_0xe8_to_0x158() {
+        use zakuro_core::memory::{Memory, MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let b_party = mem.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        let b_heap = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        mem.map(
+            0x08CE_1000,
+            b_party.addr,
+            0x2000,
+            Permission::RW,
+            MemoryState::Private,
+        );
+        mem.map(
+            0x0850_0000,
+            b_heap.addr,
+            0x1000,
+            Permission::RW,
+            MemoryState::Private,
+        );
+
+        // Build an encrypted Level 50 Talonflame (#663) PK6 with 1 move (Brave Bird = 413, PP = 5)
+        let mut stored = [0u8; pokexy_save::SIZE_6STORED];
+        let ec: u32 = 0x4242_6630;
+        stored[0..4].copy_from_slice(&ec.to_le_bytes());
+        stored[0x08..0x0A].copy_from_slice(&663u16.to_le_bytes());
+        stored[0x10..0x14].copy_from_slice(&125_000u32.to_le_bytes());
+        stored[0x5A..0x5C].copy_from_slice(&413u16.to_le_bytes());
+        stored[0x62] = 5;
+        let chk = pokexy_save::pk6_checksum(&stored);
+        stored[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pokexy_save::pk6_encrypt(&mut stored);
+
+        let mut live_slot = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+        pokexy_save::build_live_party_slot_from_stored(
+            &stored,
+            [78, 81, 71, 126, 74, 69],
+            3,
+            &mut live_slot,
+        )
+        .unwrap();
+        // Lower HP to 20 so heal_live_party_slot applies a real edit
+        let mut tail = live_slot[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN].to_vec();
+        pokexy_save::crypt_array(&mut tail, ec);
+        tail[8..10].copy_from_slice(&20u16.to_le_bytes());
+        pokexy_save::crypt_array(&mut tail, ec);
+        live_slot[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN].copy_from_slice(&tail);
+
+        let core_addr = PARTY_BASE_ADDR;
+        let calc_addr = core_addr + pokexy_save::LIVE_STATS_OFFSET as u32;
+        let acc_addr = core_addr + 0x100; // PokemonAccessor lives inside 0xE8..0x158 on XY's heap!
+
+        // Populate heap chunk headers + PokemonAccessor across the entire 0xE8..0x158 gap
+        let mut gap_sentinel = [0u8; pokexy_save::LIVE_STATS_OFFSET - pokexy_save::SIZE_6STORED];
+        for (i, b) in gap_sentinel.iter_mut().enumerate() {
+            *b = 0xA0u8.wrapping_add(i as u8);
+        }
+        let acc_off = 0x100 - pokexy_save::SIZE_6STORED;
+        gap_sentinel[acc_off..acc_off + 4].copy_from_slice(&0x0059_8A78u32.to_le_bytes()); // vtable
+        gap_sentinel[acc_off + 4..acc_off + 8].copy_from_slice(&calc_addr.to_le_bytes());
+        gap_sentinel[acc_off + 8..acc_off + 12].copy_from_slice(&core_addr.to_le_bytes());
+        gap_sentinel[acc_off + 12..acc_off + 16].copy_from_slice(&[1, 0, 0, 0]); // encrypted=1, fast_mode=0
+
+        mem.write_bytes(core_addr, &live_slot[..pokexy_save::SIZE_6STORED]);
+        mem.write_bytes(
+            core_addr + pokexy_save::SIZE_6STORED as u32,
+            &gap_sentinel,
+        );
+        mem.write_bytes(
+            calc_addr,
+            &live_slot[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+        );
+
+        let mut layout = LivePokePartyLayout {
+            party_addr: 0x0850_0000,
+            member_count: 1,
+            lead_idx: 0,
+            slots: [LivePokePartySlotPtrs {
+                wrapper_addr: 0,
+                core_addr,
+                calc_addr,
+                acc_addr,
+            }; 6],
+        };
+        layout.slots[0] = LivePokePartySlotPtrs {
+            wrapper_addr: 0x0850_0100,
+            core_addr,
+            calc_addr,
+            acc_addr,
+        };
+
+        // 1. Live-layout edit path (Potion heal + Ether PP restore)
+        let (mut edit_buf, _mon, lp, static_addr) =
+            read_party_slot_combined_for_edit(&mut mem, PARTY_BASE_ADDR, Some(&layout), 0)
+                .expect("read slot 0");
+        assert!(pokexy_save::heal_live_party_slot(&mut edit_buf, 50, false, false, false).unwrap());
+        assert!(pokexy_save::restore_live_party_slot_pp(&mut edit_buf, 10, false, false, |_| 15).unwrap());
+        write_party_slot_combined_after_edit(&mut mem, &edit_buf, lp, static_addr);
+
+        let mut gap_after_live = [0u8; pokexy_save::LIVE_STATS_OFFSET - pokexy_save::SIZE_6STORED];
+        mem.read_bytes(
+            core_addr + pokexy_save::SIZE_6STORED as u32,
+            &mut gap_after_live,
+        );
+        assert_eq!(
+            gap_after_live, gap_sentinel,
+            "live edit must never overwrite 0xE8..0x158 heap headers or PokemonAccessor"
+        );
+
+        // Verify HP & PP actually updated
+        let mut verify_slot = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+        mem.read_bytes(core_addr, &mut verify_slot[..pokexy_save::SIZE_6STORED]);
+        mem.read_bytes(
+            calc_addr,
+            &mut verify_slot[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+        );
+        let parsed = pokexy_save::parse_live_ram_party_slot(1, &verify_slot).unwrap();
+        assert_eq!(parsed.species, 663);
+        assert_eq!(parsed.hp, 70);
+
+        // 2. Fallback (live_layout = None) edit path also preserves 0xE8..0x158 completely
+        let (mut fb_buf, _fb_mon, fb_lp, fb_static) =
+            read_party_slot_combined_for_edit(&mut mem, PARTY_BASE_ADDR, None, 0)
+                .expect("fallback read slot 0");
+        assert!(pokexy_save::heal_live_party_slot(&mut fb_buf, 0, true, false, false).unwrap());
+        write_party_slot_combined_after_edit(&mut mem, &fb_buf, fb_lp, fb_static);
+
+        let mut gap_after_fb = [0u8; pokexy_save::LIVE_STATS_OFFSET - pokexy_save::SIZE_6STORED];
+        mem.read_bytes(
+            core_addr + pokexy_save::SIZE_6STORED as u32,
+            &mut gap_after_fb,
+        );
+        assert_eq!(
+            gap_after_fb, gap_sentinel,
+            "fallback edit must never overwrite 0xE8..0x158 heap headers or PokemonAccessor"
+        );
+
+        // 3. When PokemonAccessor::is_fast_mode (acc+0x0D) == 1, live edit refuses safely
+        mem.write_bytes(acc_addr + 0x0C, &[0, 1]);
+        assert!(
+            read_party_slot_combined_for_edit(&mut mem, PARTY_BASE_ADDR, Some(&layout), 0).is_none()
+        );
     }
 }
