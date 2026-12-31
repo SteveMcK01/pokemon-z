@@ -1826,4 +1826,48 @@ mod tests {
         assert!(!species_can_learn_tmhm(129, 99)); // Magikarp cannot Confide
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn real_rom_kalos_zones_and_encounter_counts() {
+        let rom_path = Path::new(
+            "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds",
+        );
+        if !rom_path.is_file() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("open Pokemon X ROM");
+        let tmp_dir = std::path::PathBuf::from("/tmp/pokexy_dex_zones_audit");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        build_and_cache_dex(
+            &title,
+            &tmp_dir,
+            &crate::pokexy_config::PokeZConfig::default(),
+            1,
+        );
+        let out_path = cache_path(&tmp_dir, title.program_id());
+        let cache: DexCache =
+            serde_json::from_slice(&std::fs::read(&out_path).expect("read cached dex json"))
+                .expect("parse dex cache");
+
+        let mut by_loc: BTreeMap<String, Vec<(u16, usize)>> = BTreeMap::new();
+        for z in &cache.zones {
+            let mut uniq: Vec<u16> = z.slots.iter().map(|s| s.sp).collect();
+            uniq.sort_unstable();
+            uniq.dedup();
+            by_loc.entry(z.loc.clone()).or_default().push((z.id, uniq.len()));
+        }
+        assert!(!by_loc.contains_key("Route 1"), "Route 1 has no wild spawns");
+        for r in 2..=22u8 {
+            let key = format!("Route {r}");
+            let entries = by_loc
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing encounter zone for {key}"));
+            assert_eq!(entries.len(), 1, "expected 1 encounter zone for {key}, got {entries:?}");
+            assert!(entries[0].1 > 0, "expected wild slots for {key}");
+        }
+        assert_eq!(by_loc.get("Santalune Forest").map(Vec::len), Some(1));
+        assert_eq!(by_loc.get("Azure Bay").map(Vec::len), Some(1));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

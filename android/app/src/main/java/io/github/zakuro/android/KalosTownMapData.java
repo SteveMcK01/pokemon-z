@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -223,22 +224,208 @@ final class KalosTownMapData {
         return best;
     }
 
+    static boolean zoneMatchesExact(String loc, String needle) {
+        if (loc == null || needle == null) return false;
+        String a = loc.trim();
+        String b = needle.trim();
+        return !a.isEmpty() && !b.isEmpty() && a.equalsIgnoreCase(b);
+    }
+
+    static boolean zoneMatchesWordBoundary(String loc, String needle) {
+        if (loc == null || needle == null) return false;
+        String hay = loc.trim().toLowerCase(Locale.ROOT);
+        String nd = needle.trim().toLowerCase(Locale.ROOT);
+        if (hay.isEmpty() || nd.isEmpty()) return false;
+        int from = 0;
+        while (from <= hay.length() - nd.length()) {
+            int idx = hay.indexOf(nd, from);
+            if (idx < 0) return false;
+            boolean leftOk = (idx == 0) || !Character.isLetterOrDigit(hay.charAt(idx - 1));
+            int end = idx + nd.length();
+            boolean rightOk = (end == hay.length()) || !Character.isLetterOrDigit(hay.charAt(end));
+            if (leftOk && rightOk) return true;
+            from = idx + 1;
+        }
+        return false;
+    }
+
     static KalosNode findByZoneName(String zoneName) {
         if (zoneName == null || zoneName.trim().isEmpty()) return ALL_NODES.get(2); // Santalune default
-        String low = zoneName.trim().toLowerCase(Locale.ROOT);
         for (KalosNode n : ALL_NODES) {
-            String nl = n.name.toLowerCase(Locale.ROOT);
-            if (low.contains(nl) || nl.contains(low)) {
-                return n;
-            }
+            if (zoneMatchesExact(zoneName, n.name)) return n;
         }
         for (KalosNode n : ALL_NODES) {
-            String rz = n.radarZone.toLowerCase(Locale.ROOT);
-            if (low.contains(rz) || rz.contains(low)) {
-                return n;
+            if (zoneMatchesExact(zoneName, n.radarZone)) return n;
+        }
+        KalosNode bestName = null;
+        int bestNameLen = -1;
+        for (KalosNode n : ALL_NODES) {
+            if ((zoneMatchesWordBoundary(zoneName, n.name) || zoneMatchesWordBoundary(n.name, zoneName))
+                    && n.name.length() > bestNameLen) {
+                bestName = n;
+                bestNameLen = n.name.length();
             }
         }
-        return ALL_NODES.get(3); // Lumiose City
+        if (bestName != null) return bestName;
+
+        KalosNode bestRadar = null;
+        int bestRadarLen = -1;
+        for (KalosNode n : ALL_NODES) {
+            if ((zoneMatchesWordBoundary(zoneName, n.radarZone) || zoneMatchesWordBoundary(n.radarZone, zoneName))
+                    && n.radarZone.length() > bestRadarLen) {
+                bestRadar = n;
+                bestRadarLen = n.radarZone.length();
+            }
+        }
+        return bestRadar != null ? bestRadar : ALL_NODES.get(3); // Lumiose City
+    }
+
+    private static boolean zoneNameMatches(String loc, String radarZone, boolean exactOnly) {
+        return exactOnly ? zoneMatchesExact(loc, radarZone) : zoneMatchesWordBoundary(loc, radarZone);
+    }
+
+    private static void collectMatchingSlotSpecies(
+            String radarZone,
+            Map<Integer, String> zoneNames,
+            Map<Integer, List<Integer>> zoneSlotSpecies,
+            boolean exactOnly,
+            Set<Integer> outSpecies) {
+        for (Map.Entry<Integer, List<Integer>> e : zoneSlotSpecies.entrySet()) {
+            Integer zid = e.getKey();
+            List<Integer> list = e.getValue();
+            if (zid == null || list == null || list.isEmpty()) continue;
+            String loc = zoneNames != null ? zoneNames.get(zid) : null;
+            if (!zoneNameMatches(loc, radarZone, exactOnly)) continue;
+            for (Integer sid : list) {
+                if (sid != null && sid > 0) outSpecies.add(sid);
+            }
+        }
+    }
+
+    /** Host-testable Nearby Radar calculation over plain Maps: returns {caughtCount, totalCount}. */
+    static int[] computeNearbyRadarStatsFromMaps(
+            String radarZone,
+            Map<Integer, String> zoneNames,
+            Map<Integer, List<Integer>> zoneSlotSpecies,
+            Set<Integer> caughtSet) {
+        if (radarZone == null || radarZone.trim().isEmpty()) {
+            return new int[]{0, 0};
+        }
+        Set<Integer> uniqueSpecies = new HashSet<>();
+        if (zoneSlotSpecies != null) {
+            collectMatchingSlotSpecies(radarZone, zoneNames, zoneSlotSpecies, true, uniqueSpecies);
+            if (uniqueSpecies.isEmpty()) {
+                collectMatchingSlotSpecies(radarZone, zoneNames, zoneSlotSpecies, false, uniqueSpecies);
+            }
+        }
+        int caught = 0;
+        if (caughtSet != null) {
+            for (int sid : uniqueSpecies) {
+                if (caughtSet.contains(sid)) caught++;
+            }
+        }
+        return new int[]{caught, uniqueSpecies.size()};
+    }
+
+    private static String resolveZoneName(
+            int zid,
+            JSONObject zo,
+            SparseArray<JSONObject> zoneById,
+            SparseArray<String> zoneNames) {
+        String loc = zoneNames != null ? zoneNames.get(zid) : null;
+        if (loc == null || loc.isEmpty()) {
+            JSONObject zObj = zo != null ? zo : (zoneById != null ? zoneById.get(zid) : null);
+            if (zObj != null) {
+                loc = zObj.optString("loc", "");
+            }
+        }
+        return loc;
+    }
+
+    private static void collectZoneArraySpecies(
+            String radarZone,
+            SparseArray<JSONObject> zoneById,
+            SparseArray<String> zoneNames,
+            boolean exactOnly,
+            Set<Integer> outSpecies) {
+        for (int i = 0; i < zoneById.size(); i++) {
+            int zid = zoneById.keyAt(i);
+            JSONObject zo = zoneById.valueAt(i);
+            String loc = resolveZoneName(zid, zo, zoneById, zoneNames);
+            if (!zoneNameMatches(loc, radarZone, exactOnly) || zo == null) continue;
+            JSONArray slots = zo.optJSONArray("slots");
+            if (slots != null) {
+                for (int k = 0; k < slots.length(); k++) {
+                    JSONObject sl = slots.optJSONObject(k);
+                    int sid = sl != null ? sl.optInt("sp") : 0;
+                    if (sid > 0) outSpecies.add(sid);
+                }
+            } else {
+                JSONArray enc = zo.optJSONArray("sp");
+                if (enc != null) {
+                    for (int k = 0; k < enc.length(); k++) {
+                        int sid = enc.optInt(k);
+                        if (sid > 0) outSpecies.add(sid);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void collectSpeciesZonesFallback(
+            String radarZone,
+            SparseArray<JSONObject> speciesById,
+            SparseArray<JSONObject> zoneById,
+            SparseArray<String> zoneNames,
+            boolean exactOnly,
+            Set<Integer> outSpecies) {
+        for (int i = 0; i < speciesById.size(); i++) {
+            int sid = speciesById.keyAt(i);
+            JSONObject sp = speciesById.valueAt(i);
+            JSONArray zones = sp != null ? sp.optJSONArray("zones") : null;
+            if (sid <= 0 || zones == null) continue;
+            for (int k = 0; k < zones.length(); k++) {
+                int zid = zones.optInt(k);
+                String loc = resolveZoneName(zid, null, zoneById, zoneNames);
+                if (zoneNameMatches(loc, radarZone, exactOnly)) {
+                    outSpecies.add(sid);
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Returns {caughtCount, totalCount} for Nearby Radar on the selected Kalos Town Map node. */
+    static int[] computeNearbyRadarStats(
+            KalosNode node,
+            SparseArray<JSONObject> zoneById,
+            SparseArray<String> zoneNames,
+            SparseArray<JSONObject> speciesById,
+            Set<Integer> caughtSet) {
+        if (node == null || node.radarZone == null || node.radarZone.trim().isEmpty()) {
+            return new int[]{0, 0};
+        }
+        String radarZone = node.radarZone;
+        Set<Integer> zoneSpecies = new HashSet<>();
+        if (zoneById != null) {
+            collectZoneArraySpecies(radarZone, zoneById, zoneNames, true, zoneSpecies);
+            if (zoneSpecies.isEmpty()) {
+                collectZoneArraySpecies(radarZone, zoneById, zoneNames, false, zoneSpecies);
+            }
+        }
+        if (zoneSpecies.isEmpty() && speciesById != null) {
+            collectSpeciesZonesFallback(radarZone, speciesById, zoneById, zoneNames, true, zoneSpecies);
+            if (zoneSpecies.isEmpty()) {
+                collectSpeciesZonesFallback(radarZone, speciesById, zoneById, zoneNames, false, zoneSpecies);
+            }
+        }
+        int caught = 0;
+        if (caughtSet != null) {
+            for (int sid : zoneSpecies) {
+                if (caughtSet.contains(sid)) caught++;
+            }
+        }
+        return new int[]{caught, zoneSpecies.size()};
     }
 
     private static int regionBucketForZone(String loc) {

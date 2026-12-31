@@ -711,6 +711,9 @@ final class PokeZHudOverlay {
             renderBattleDock();
             renderXMenu();
             renderRepelBanner();
+            if (dexGrew && uiSceneCode == 5) {
+                renderTownMapOverlay();
+            }
         } else {
             int zoneId = lastLiveObj != null ? lastLiveObj.optInt("zone_id", -1) : -1;
             if (pipRoot.getVisibility() == View.GONE && cfg.pipEnabled && uiSceneCode == 1 && uiOverworldReady
@@ -834,6 +837,9 @@ final class PokeZHudOverlay {
                     renderBattleTopBar();
                     renderBattleDock();
                     renderXMenu();
+                    if (uiSceneCode >= 5) {
+                        renderTownMapOverlay();
+                    }
                 });
             } catch (Exception ignored) {
             }
@@ -3445,8 +3451,10 @@ final class PokeZHudOverlay {
                 int touchX = st[6];
                 int touchY = st[7];
                 int touchSeq = st[8];
-                touchChanged = (touchSeq != lastTownTouchSeq);
-                if (touchChanged) {
+                if (lastTownTouchSeq < 0) {
+                    lastTownTouchSeq = touchSeq;
+                } else if (touchSeq != lastTownTouchSeq) {
+                    touchChanged = true;
                     lastTownTouchSeq = touchSeq;
                     if (touchSeq > 0 && touchX >= 0 && touchY >= 0) {
                         selectedTownNode = KalosTownMapData.nearestNode(touchX, touchY);
@@ -3467,56 +3475,9 @@ final class PokeZHudOverlay {
         }
     }
 
-    /** Returns {caughtCount, totalCount, displayZoneName} for Nearby Radar on the selected node. */
+    /** Returns {caughtCount, totalCount} for Nearby Radar on the selected node. */
     private int[] findRadarStats(KalosTownMapData.KalosNode node) {
-        if (node == null || node.radarZone == null || node.radarZone.isEmpty()) {
-            return new int[]{0, 0};
-        }
-        String needle = node.radarZone.toLowerCase(Locale.ROOT);
-        Set<Integer> zoneSpecies = new HashSet<>();
-        for (int i = 0; i < zoneById.size(); i++) {
-            int zid = zoneById.keyAt(i);
-            JSONObject zo = zoneById.valueAt(i);
-            String loc = zoneNames.get(zid);
-            if ((loc == null || loc.isEmpty()) && zo != null) {
-                loc = zo.optString("loc", "");
-            }
-            if (loc != null && loc.toLowerCase(Locale.ROOT).contains(needle)) {
-                if (zo != null) {
-                    JSONArray enc = zo.optJSONArray("sp");
-                    if (enc != null) {
-                        for (int k = 0; k < enc.length(); k++) {
-                            int sid = enc.optInt(k);
-                            if (sid > 0) zoneSpecies.add(sid);
-                        }
-                    }
-                }
-            }
-        }
-        if (zoneSpecies.isEmpty()) {
-            for (int i = 0; i < speciesById.size(); i++) {
-                int sid = speciesById.keyAt(i);
-                JSONObject sp = speciesById.valueAt(i);
-                JSONArray zones = sp != null ? sp.optJSONArray("zones") : null;
-                if (zones == null) continue;
-                for (int k = 0; k < zones.length(); k++) {
-                    int zid = zones.optInt(k);
-                    String loc = zoneNames.get(zid);
-                    if (loc == null && zoneById.get(zid) != null) {
-                        loc = zoneById.get(zid).optString("loc", "");
-                    }
-                    if (loc != null && loc.toLowerCase(Locale.ROOT).contains(needle)) {
-                        zoneSpecies.add(sid);
-                        break;
-                    }
-                }
-            }
-        }
-        int caught = 0;
-        for (int sid : zoneSpecies) {
-            if (caughtSet.contains(sid)) caught++;
-        }
-        return new int[]{caught, zoneSpecies.size()};
+        return KalosTownMapData.computeNearbyRadarStats(node, zoneById, zoneNames, speciesById, caughtSet);
     }
 
     private void renderTownMapOverlay() {

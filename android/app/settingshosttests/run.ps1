@@ -20,13 +20,14 @@ $sources += "$repo/android/app/tests/GameImportCheck.java"
 $sources += "$repo/android/app/tests/ImportPlanCheck.java"
 $sources += "$repo/android/app/tests/NativeLibraryCheck.java"
 $sources += "$repo/android/app/tests/UpdaterCheck.java"
-& "$JavaHome/bin/javac$exe" --release 11 -classpath $jar -d $classes @sources "$PSScriptRoot/GameSettingsCheck.java" "$PSScriptRoot/SettingsBridgeCheck.java" "$PSScriptRoot/DriverPackageCheck.java"
+& "$JavaHome/bin/javac$exe" --release 11 -classpath $jar -d $classes @sources "$PSScriptRoot/GameSettingsCheck.java" "$PSScriptRoot/SettingsBridgeCheck.java" "$PSScriptRoot/DriverPackageCheck.java" "$PSScriptRoot/KalosTownMapDataCheck.java"
 if ($LASTEXITCODE -ne 0) { throw 'Java compilation failed' }
 # class name, extra argument, failure text
 $checks = @(
     @('GameSettingsCheck', $null, 'Settings checks failed'),
     @('SettingsBridgeCheck', $repo, 'Java/native contract checks failed'),
     @('DriverPackageCheck', $null, 'Driver package checks failed'),
+    @('KalosTownMapDataCheck', $null, 'KalosTownMapData checks failed'),
     @('FrontendReferenceCheck', $null, 'Frontend reference checks failed'),
     @('DebugSettingsCheck', $null, 'Debug settings checks failed'),
     @('GameImportCheck', $null, 'Game import checks failed'),
