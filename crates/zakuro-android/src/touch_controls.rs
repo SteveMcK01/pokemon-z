@@ -63,6 +63,10 @@ pub struct TouchLayout {
     pub pip_btn: RectGeom,
     pub skates_btn: RectGeom,
     pub stick_mode_btn: RectGeom,
+    pub dialogue_bar_bg: RectGeom,
+    pub dialogue_up_btn: RectGeom,
+    pub dialogue_down_btn: RectGeom,
+    pub dialogue_b_btn: RectGeom,
 }
 
 impl TouchLayout {
@@ -174,6 +178,30 @@ impl TouchLayout {
             hh: slot_hh,
         };
 
+        // Compact far-right dialogue quick bar (▲ / ▼ / B) positioned above bottom dialogue box (y <= sy + sh * 0.68)
+        let db_max_bot = sy + sh * 0.68;
+        let db_gap = u * 0.012;
+        let rail_bot = rail_cy + rail_hh;
+        let avail = (db_max_bot - (rail_bot + db_gap)).max(42.0);
+        let db_hw = rail_hw * 0.92;
+        let d_slot_hh = (rail_hw * 0.72).min((avail - db_hw * 0.56) / 6.48).max(12.0);
+        let d_slot_gap = d_slot_hh * 0.24;
+        let d_step = 2.0 * d_slot_hh + d_slot_gap;
+        let db_hh = d_step + d_slot_hh + db_hw * 0.28;
+        let db_cy = (rail_bot + db_gap + db_hh).min(db_max_bot - db_hh);
+        let dialogue_bar_bg = RectGeom {
+            cx: rail_cx,
+            cy: db_cy,
+            hw: db_hw,
+            hh: db_hh,
+        };
+        let dialogue_slot = |idx: usize| RectGeom {
+            cx: rail_cx,
+            cy: db_cy + ((idx as f32) - 1.0) * d_step,
+            hw: db_hw * 0.86,
+            hh: d_slot_hh,
+        };
+
         Self {
             ww,
             wh,
@@ -191,6 +219,10 @@ impl TouchLayout {
             pip_btn: if pip_btn_visible { rail_slot(2) } else { RectGeom::default() },
             skates_btn: rail_slot(if pip_btn_visible { 3 } else { 2 }),
             stick_mode_btn: rail_slot(if pip_btn_visible { 4 } else { 3 }),
+            dialogue_bar_bg,
+            dialogue_up_btn: dialogue_slot(0),
+            dialogue_down_btn: dialogue_slot(1),
+            dialogue_b_btn: dialogue_slot(2),
         }
     }
 }
@@ -200,6 +232,8 @@ enum FingerRole {
     Stylus,
     Movement,
     FaceOrShoulder,
+    DialogueBtn(u32),
+    DialogueTapA,
     MenuBtn,
     FfBtn,
     PipBtn,
@@ -250,6 +284,7 @@ pub struct TouchController {
     rail_visible: bool,
     pip_btn_visible: bool,
     arena_stick_only: bool,
+    dialogue_mode: bool,
     stylus_xy: Option<(f32, f32)>,
     pending_actions: TouchActions,
     layout: TouchLayout,
@@ -267,6 +302,7 @@ impl Default for TouchController {
             rail_visible: true,
             pip_btn_visible: false,
             arena_stick_only: false,
+            dialogue_mode: false,
             stylus_xy: None,
             pending_actions: TouchActions::default(),
             layout: TouchLayout::default(),
@@ -365,6 +401,26 @@ impl TouchController {
         self.arena_stick_only = only;
     }
 
+    pub fn set_dialogue_mode(&mut self, active: bool) {
+        if self.dialogue_mode != active {
+            self.dialogue_mode = active;
+            for f in &mut self.fingers {
+                if matches!(
+                    f.role,
+                    FingerRole::Movement
+                        | FingerRole::FaceOrShoulder
+                        | FingerRole::DialogueBtn(_)
+                        | FingerRole::DialogueTapA
+                ) {
+                    f.active = false;
+                }
+            }
+            self.pad_mask = 0;
+            self.circle_vec = None;
+            self.joy_vis_vec = [0.0, 0.0];
+        }
+    }
+
     pub fn update_layout(&mut self, ww: f32, wh: f32, safe: [f32; 4], cfg: &PokeZConfig) {
         self.layout = TouchLayout::compute_with_pip(ww, wh, safe, cfg.touch_scale, self.pip_btn_visible);
     }
@@ -389,6 +445,18 @@ impl TouchController {
             }
         }
         if touch_visible {
+            if self.dialogue_mode {
+                if hit_rect(&l.dialogue_up_btn, x, y, 8.0) {
+                    return FingerRole::DialogueBtn(bits::UP);
+                }
+                if hit_rect(&l.dialogue_down_btn, x, y, 8.0) {
+                    return FingerRole::DialogueBtn(bits::DOWN);
+                }
+                if hit_rect(&l.dialogue_b_btn, x, y, 8.0) {
+                    return FingerRole::DialogueBtn(bits::B);
+                }
+                return FingerRole::DialogueTapA;
+            }
             if hit_circle(&l.dpad, x, y, 1.28) {
                 return FingerRole::Movement;
             }
@@ -497,7 +565,7 @@ impl TouchController {
                         stylus = Some((f.x, f.y));
                     }
                 }
-                FingerRole::Movement if touch_visible => {
+                FingerRole::Movement if touch_visible && !self.dialogue_mode => {
                     if self.arena_stick_only {
                         let v = eval_circle_pad(&l.cpad, f.x, f.y);
                         joy_vis = v;
@@ -516,7 +584,7 @@ impl TouchController {
                         }
                     }
                 }
-                FingerRole::FaceOrShoulder if touch_visible => {
+                FingerRole::FaceOrShoulder if touch_visible && !self.dialogue_mode => {
                     const FACE_BITS: [u32; 4] = [bits::A, bits::B, bits::X, bits::Y];
                     for (idx, c) in l.face.iter().enumerate() {
                         if hit_circle(c, f.x, f.y, 1.25) {
@@ -535,6 +603,12 @@ impl TouchController {
                     if hit_rect(&l.start_btn, f.x, f.y, 12.0) {
                         mask |= bits::START;
                     }
+                }
+                FingerRole::DialogueBtn(bit) if touch_visible && self.dialogue_mode => {
+                    mask |= bit;
+                }
+                FingerRole::DialogueTapA if touch_visible && self.dialogue_mode => {
+                    mask |= bits::A;
                 }
                 _ => {}
             }
@@ -727,7 +801,48 @@ impl TouchController {
             }
         }
 
-        if touch_vis {
+        if touch_vis && self.dialogue_mode {
+            // Obscuration-free dialogue quick pill (▲ / ▼ / B) above the dialogue box; tap anywhere else for A.
+            b.push_pill(
+                &l.dialogue_bar_bg,
+                l.dialogue_bar_bg.hw * 0.72,
+                thick * 0.85,
+                [0.07, 0.13, 0.23, 0.82 * op],
+                [0.38, 0.56, 0.80, 0.76 * op],
+            );
+            let d_slots: [(&RectGeom, u32, char, [f32; 3]); 3] = [
+                (&l.dialogue_up_btn, bits::UP, '^', [0.46, 0.82, 1.0]),
+                (&l.dialogue_down_btn, bits::DOWN, 'v', [0.46, 0.82, 1.0]),
+                (&l.dialogue_b_btn, bits::B, 'B', [0.92, 0.34, 0.40]),
+            ];
+            for (idx, (rc, bit, glyph, tint)) in d_slots.iter().enumerate() {
+                if idx > 0 {
+                    let prev_y = d_slots[idx - 1].0.cy;
+                    let div_y = (prev_y + rc.cy) * 0.5;
+                    let hw = l.dialogue_bar_bg.hw * 0.58;
+                    b.push_line(l.dialogue_bar_bg.cx - hw, div_y, l.dialogue_bar_bg.cx + hw, div_y, thick * 0.45, [0.45, 0.62, 0.86, 0.34 * op]);
+                }
+                let down = (m & *bit) != 0;
+                if down {
+                    b.push_pill(
+                        rc,
+                        rc.hh * 0.45,
+                        thick * 0.80,
+                        [tint[0] * 0.32, tint[1] * 0.38, tint[2] * 0.46, 0.82 * op],
+                        [tint[0], tint[1], tint[2], 0.96 * op],
+                    );
+                }
+                let gh = rc.hh.min(rc.hw) * 0.92;
+                let gcol = if *bit == bits::B {
+                    [0.98, 0.74, 0.76, (if down { 1.0 } else { 0.92 }) * op]
+                } else {
+                    [0.94, 0.97, 1.0, (if down { 1.0 } else { 0.88 }) * op]
+                };
+                b.draw_glyph_shadowed(*glyph, rc.cx, rc.cy, gh, thick * 1.15, gcol);
+            }
+        }
+
+        if touch_vis && !self.dialogue_mode {
             let show_dpad = !self.arena_stick_only && self.dpad_mode;
             // 4-way D-Pad (shown only when toggled to D-Pad mode outside Arena; otherwise Poké Ball Joystick renders below)
             if show_dpad {
@@ -898,7 +1013,7 @@ impl TouchController {
         }
 
         // Textured Poké Ball Joystick (Base + sliding white center button out of black socket)
-        if touch_vis && (!self.dpad_mode || self.arena_stick_only) {
+        if touch_vis && !self.dialogue_mode && (!self.dpad_mode || self.arena_stick_only) {
             let tint = premul([1.0, 1.0, 1.0, op]);
             let r = l.dpad.r;
             let (cx, cy) = (l.dpad.cx, l.dpad.cy);
@@ -1538,5 +1653,83 @@ mod tests {
         assert!(c[0] > 0.4);
         assert_eq!(ctrl.pad_bits(), 0);
         assert_eq!(ctrl.stylus_window_pos(), Some((l.face[0].cx, l.face[0].cy)));
+    }
+
+    #[test]
+    fn dialogue_mode_hides_bottom_pad_and_maps_tap_to_a() {
+        let mut ctrl = TouchController::default();
+        let cfg = PokeZConfig::default();
+        let (ww, wh) = (2160.0f32, 1848.0f32);
+        let safe = [0.0, 0.0, ww, wh];
+        ctrl.update_layout(ww, wh, safe, &cfg);
+        let l = ctrl.layout;
+        assert!(
+            l.dialogue_bar_bg.cy + l.dialogue_bar_bg.hh <= wh * 0.70,
+            "dialogue bar must stay above bottom dialogue box: bottom={}",
+            l.dialogue_bar_bg.cy + l.dialogue_bar_bg.hh
+        );
+
+        ctrl.set_dialogue_mode(true);
+        let mut overlay = Overlay::default();
+        ctrl.draw(
+            ww as u32,
+            wh as u32,
+            safe,
+            &cfg,
+            true,
+            false,
+            true,
+            None,
+            true,
+            &mut overlay,
+        );
+        assert!(
+            !overlay.meshes.iter().any(|m| matches!(
+                m.texture,
+                JOY_BASE_TEXTURE_ID | JOY_KNOB_TEXTURE_ID | HUD_BOTTOM_TEXTURE_ID
+            )),
+            "dialogue mode must hide Poké Ball joystick and bottom L/SELECT/START/R bar"
+        );
+        for mesh in &overlay.meshes {
+            for v in &mesh.vertices {
+                assert!(
+                    v.position[1] <= wh * 0.70,
+                    "dialogue mode vertex intruded into bottom dialogue box: y={}",
+                    v.position[1]
+                );
+            }
+        }
+
+        // Center-screen tap emits A with no circle pad
+        ctrl.pointer_down(1, ww * 0.5, wh * 0.5, ww, wh, safe, &cfg, true);
+        assert_eq!(ctrl.pad_bits(), bits::A);
+        assert_eq!(ctrl.circle(), None);
+        assert_eq!(ctrl.stylus_window_pos(), None);
+        ctrl.pointer_up(1, ww * 0.5, wh * 0.5, true);
+        assert_eq!(ctrl.pad_bits(), 0);
+
+        // Quick-pill Up / Down / B buttons
+        ctrl.pointer_down(2, l.dialogue_up_btn.cx, l.dialogue_up_btn.cy, ww, wh, safe, &cfg, true);
+        assert_eq!(ctrl.pad_bits(), bits::UP);
+        ctrl.pointer_up(2, l.dialogue_up_btn.cx, l.dialogue_up_btn.cy, true);
+
+        ctrl.pointer_down(3, l.dialogue_down_btn.cx, l.dialogue_down_btn.cy, ww, wh, safe, &cfg, true);
+        assert_eq!(ctrl.pad_bits(), bits::DOWN);
+        ctrl.pointer_up(3, l.dialogue_down_btn.cx, l.dialogue_down_btn.cy, true);
+
+        ctrl.pointer_down(4, l.dialogue_b_btn.cx, l.dialogue_b_btn.cy, ww, wh, safe, &cfg, true);
+        assert_eq!(ctrl.pad_bits(), bits::B);
+
+        // Exiting dialogue mode clears active dialogue finger and restores normal joystick
+        ctrl.set_dialogue_mode(false);
+        assert_eq!(ctrl.pad_bits(), 0);
+        ctrl.pointer_down(5, l.dpad.cx + l.dpad.r * 0.65, l.dpad.cy, ww, wh, safe, &cfg, true);
+        assert_ne!(ctrl.pad_bits() & bits::RIGHT, 0);
+        ctrl.pointer_up(5, l.dpad.cx, l.dpad.cy, true);
+
+        // With touch_vis == false (physical controller), dialogue_mode tap never emits A
+        ctrl.set_dialogue_mode(true);
+        ctrl.pointer_down(6, ww * 0.5, wh * 0.5, ww, wh, safe, &cfg, false);
+        assert_eq!(ctrl.pad_bits(), 0);
     }
 }

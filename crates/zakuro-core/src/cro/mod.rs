@@ -660,8 +660,15 @@ impl CroManager {
     }
 
     /// resolves imports in modules already loaded that this module satisfies.
-    fn apply_exports_to_loaded(&mut self, memory: &mut Memory, new_index: usize) {
+    /// returns the name and base of each previously loaded module whose memory changed.
+    fn apply_exports_to_loaded(&mut self, memory: &mut Memory, new_index: usize) -> Vec<(String, VAddr)> {
         let new_module = self.modules[new_index].clone();
+        let mut relinked: Vec<(String, VAddr)> = Vec::new();
+        let mut mark_dirty = |name: &str, base: VAddr| {
+            if !relinked.iter().any(|(n, b)| *b == base && n == name) {
+                relinked.push((name.to_owned(), base));
+            }
+        };
 
         for (index, module) in self.modules.clone().iter().enumerate() {
             if index == new_index {
@@ -680,6 +687,7 @@ impl CroManager {
             let name = read_string(memory, name_address);
                 if let Some(&address) = new_module.exports.get(&name) {
                     apply_relocation_batch(memory, base, batch, address, true);
+                    mark_dirty(&module.name, base);
                 }
             }
 
@@ -707,6 +715,7 @@ impl CroManager {
                     }
                     if let Some(&address) = new_module.indexed_exports.get(symbol_index) {
                         apply_relocation_batch(memory, base, batch, address, true);
+                        mark_dirty(&module.name, base);
                     }
                 }
 
@@ -727,10 +736,12 @@ impl CroManager {
                             segment_address + tag.offset(),
                             true,
                         );
+                        mark_dirty(&module.name, base);
                     }
                 }
             }
         }
+        relinked
     }
 
     // -- public API ---------------------------------------------------------
@@ -768,6 +779,8 @@ impl CroManager {
     }
 
     /// ldr:ro LoadCRO, rebases, relocates and links a module.
+    /// returns `(fix_size, relinked_modules)` where `relinked_modules` lists previously loaded
+    /// modules whose import stubs were resolved by the new module.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         &mut self,
@@ -780,7 +793,7 @@ impl CroManager {
         bss_segment_size: u32,
         auto_link: bool,
         fix_level: u32,
-    ) -> Result<u32> {
+    ) -> Result<(u32, Vec<(String, VAddr)>)> {
         self.rebase(
             memory,
             base,
@@ -816,7 +829,7 @@ impl CroManager {
         // there link against it.
         self.apply_import_named_symbols(memory, base);
         self.apply_module_imports(memory, base);
-        self.apply_exports_to_loaded(memory, index);
+        let relinked = self.apply_exports_to_loaded(memory, index);
 
         log::debug!(
             "ldr:ro: loaded '{name}' at 0x{base:08X} ({} exports, {} modules linked)",
@@ -826,13 +839,14 @@ impl CroManager {
 
         // the guest learns from the fixed size how much of its buffer it may
         // take back.
-        Ok(self.fix(memory, base, size, fix_level))
+        Ok((self.fix(memory, base, size, fix_level), relinked))
     }
 
-    /// ldr:ro UnloadCRO.
-    pub fn unload(&mut self, memory: &mut Memory, base: VAddr) {
+    /// ldr:ro UnloadCRO. returns previously loaded modules whose import stubs were reset.
+    pub fn unload(&mut self, memory: &mut Memory, base: VAddr) -> Vec<(String, VAddr)> {
+        let mut relinked: Vec<(String, VAddr)> = Vec::new();
         let Some(index) = self.modules.iter().position(|m| m.base == base) else {
-            return;
+            return relinked;
         };
         let module = self.modules.remove(index);
         log::debug!("ldr:ro: unloaded '{}'", module.name);
@@ -844,11 +858,7 @@ impl CroManager {
         for other in self.modules.clone().iter().filter(|other| other.auto_link) {
             let other_base = other.base;
             let unresolved = unresolved_symbol(memory, other_base);
-            let reset = |memory: &mut Memory, batch: VAddr| {
-                if batch != 0 && batch_is_resolved(memory, batch) {
-                    apply_relocation_batch(memory, other_base, batch, unresolved, false);
-                }
-            };
+            let mut changed = false;
 
             let table = field(memory, other_base, header::IMPORT_NAMED_SYMBOL_TABLE_OFFSET);
             let count = field(memory, other_base, header::IMPORT_NAMED_SYMBOL_NUM);
@@ -858,7 +868,10 @@ impl CroManager {
                 let name = read_string(memory, name_address);
                 if module.exports.contains_key(&name) {
                     let batch = memory.read32(entry + 4);
-                    reset(memory, batch);
+                    if batch != 0 && batch_is_resolved(memory, batch) {
+                        apply_relocation_batch(memory, other_base, batch, unresolved, false);
+                        changed = true;
+                    }
                 }
             }
 
@@ -877,9 +890,15 @@ impl CroManager {
                 for (table, count, entry_size) in tables {
                     for j in 0..count {
                         let batch = memory.read32(table + j * entry_size + 4);
-                        reset(memory, batch);
+                        if batch != 0 && batch_is_resolved(memory, batch) {
+                            apply_relocation_batch(memory, other_base, batch, unresolved, false);
+                            changed = true;
+                        }
                     }
                 }
+            }
+            if changed && !relinked.iter().any(|(n, b)| *b == other_base && n == &other.name) {
+                relinked.push((other.name.clone(), other_base));
             }
         }
 
@@ -887,6 +906,7 @@ impl CroManager {
             unregister(memory, crs, base);
         }
         unrebase(memory, base);
+        relinked
     }
 
     /// number of modules currently linked, for the diagnostics overlay.
@@ -1030,5 +1050,108 @@ mod tests {
         register(memory, crs, a, true);
         unregister(memory, crs, c);
         assert_eq!((links(memory, crs), links(memory, a)), ((a, 0), (0, a)), "in none");
+    }
+
+    fn write_u32(memory: &mut Memory, addr: VAddr, v: u32) {
+        memory.write32(addr, v);
+    }
+
+    fn make_test_cro(
+        memory: &mut Memory,
+        base: VAddr,
+        name: &str,
+        export_sym: Option<&str>,
+        import_sym: Option<&str>,
+    ) -> u32 {
+        let size = 0x400u32;
+        for off in (0..size).step_by(4) {
+            write_u32(memory, base + off, 0);
+        }
+        write_u32(memory, base + header::MAGIC, u32::from_le_bytes(*b"CRO0"));
+        write_u32(memory, base + header::FILE_SIZE, size);
+        // segment table at 0x140: 1 Code segment at offset 0x200, size 0x40
+        let seg_off = 0x140u32;
+        write_u32(memory, base + header::SEGMENT_TABLE_OFFSET, seg_off);
+        write_u32(memory, base + header::SEGMENT_NUM, 1);
+        write_u32(memory, base + seg_off, 0x200);
+        write_u32(memory, base + seg_off + 4, 0x40);
+        write_u32(memory, base + seg_off + 8, 0); // Code
+
+        // ON_UNRESOLVED -> segment 0 + 0x20
+        write_u32(memory, base + header::ON_UNRESOLVED_SEGMENT_TAG, 0x20 << 4);
+        write_u32(memory, base + header::CODE_OFFSET, 0x200);
+        write_u32(memory, base + header::CODE_SIZE, 0x40);
+        write_u32(memory, base + header::DATA_OFFSET, 0x240);
+
+        // module name at 0x160
+        let name_off = 0x160u32;
+        let nb = name.as_bytes();
+        memory.write_bytes(base + name_off, nb);
+        memory.write8(base + name_off + nb.len() as u32, 0);
+        write_u32(memory, base + header::MODULE_NAME_OFFSET, name_off);
+        write_u32(memory, base + header::MODULE_NAME_SIZE, nb.len() as u32);
+        write_u32(memory, base + header::NAME_OFFSET, name_off);
+
+        if let Some(sym) = export_sym {
+            // export string at 0x180, export named table at 0x1A0 -> segment 0 + 0x10
+            let str_off = 0x180u32;
+            memory.write_bytes(base + str_off, sym.as_bytes());
+            memory.write8(base + str_off + sym.len() as u32, 0);
+            let exp_off = 0x1A0u32;
+            write_u32(memory, base + header::EXPORT_NAMED_SYMBOL_TABLE_OFFSET, exp_off);
+            write_u32(memory, base + header::EXPORT_NAMED_SYMBOL_NUM, 1);
+            write_u32(memory, base + header::EXPORT_STRINGS_OFFSET, str_off);
+            write_u32(memory, base + header::EXPORT_STRINGS_SIZE, sym.len() as u32 + 1);
+            write_u32(memory, base + exp_off, str_off);
+            write_u32(memory, base + exp_off + 4, 0x10 << 4);
+        }
+
+        if let Some(sym) = import_sym {
+            // import string at 0x180, import named table at 0x1A0, reloc batch at 0x1C0 -> target seg0+0
+            let str_off = 0x180u32;
+            memory.write_bytes(base + str_off, sym.as_bytes());
+            memory.write8(base + str_off + sym.len() as u32, 0);
+            let imp_off = 0x1A0u32;
+            let batch_off = 0x1C0u32;
+            write_u32(memory, base + header::IMPORT_NAMED_SYMBOL_TABLE_OFFSET, imp_off);
+            write_u32(memory, base + header::IMPORT_NAMED_SYMBOL_NUM, 1);
+            write_u32(memory, base + header::IMPORT_STRINGS_OFFSET, str_off);
+            write_u32(memory, base + header::IMPORT_STRINGS_SIZE, sym.len() as u32 + 1);
+            write_u32(memory, base + imp_off, str_off);
+            write_u32(memory, base + imp_off + 4, batch_off);
+            write_u32(memory, base + batch_off, 0); // seg 0 + 0
+            write_u32(memory, base + batch_off + 4, 2 | (1 << 8)); // kind=Abs32(2), end=1, resolved=0
+            write_u32(memory, base + batch_off + 8, 0);
+        }
+        size
+    }
+
+    #[test]
+    fn load_and_unload_report_relinked_loaded_modules() {
+        let mut system = crate::System::new(crate::Config::default());
+        let block = system.memory.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        system.memory.map(0x0080_0000, block.addr, 0x2000, Permission::RW | Permission::EXECUTE, MemoryState::Code);
+
+        let imp_base = 0x0080_0000;
+        let exp_base = 0x0080_1000;
+        let imp_sz = make_test_cro(&mut system.memory, imp_base, "ImpMod", None, Some("FooSym"));
+        let exp_sz = make_test_cro(&mut system.memory, exp_base, "ExpMod", Some("FooSym"), None);
+
+        let (_, rel1) = system
+            .cro
+            .load(&mut system.memory, imp_base, imp_sz, 0, 0, 0, 0, true, 0)
+            .expect("load ImpMod");
+        assert!(rel1.is_empty());
+
+        let (_, rel2) = system
+            .cro
+            .load(&mut system.memory, exp_base, exp_sz, 0, 0, 0, 0, true, 0)
+            .expect("load ExpMod");
+        assert_eq!(rel2, vec![("ImpMod".to_owned(), imp_base)]);
+        assert_eq!(system.memory.read32(imp_base + 0x200), exp_base + 0x210);
+
+        let rel3 = system.cro.unload(&mut system.memory, exp_base);
+        assert_eq!(rel3, vec![("ImpMod".to_owned(), imp_base)]);
+        assert_eq!(system.memory.read32(imp_base + 0x200), imp_base + 0x220);
     }
 }

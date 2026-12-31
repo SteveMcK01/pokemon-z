@@ -78,11 +78,24 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                 fix_level,
             );
             match result {
-                Ok(fix_size) => {
+                Ok((fix_size, relinked)) => {
                     copy_back(system, base, size);
                     shrink(system, base, if fix_size == 0 { size } else { fix_size });
-                    if let (Some(library), Some(module)) = (&mut system.recompiled, system.cro.modules.last()) {
-                        library.place(&module.name, module.base, &mut system.memory);
+                    if let Some(library) = &mut system.recompiled {
+                        if let Some(module) = system.cro.modules.last() {
+                            library.place(&module.name, module.base, &mut system.memory);
+                        }
+                        let mut static_checked = false;
+                        for (name, mod_base) in relinked {
+                            if system.cro.crs == Some(mod_base) {
+                                if !static_checked && library.checks_itself() {
+                                    library.check(&mut system.memory);
+                                    static_checked = true;
+                                }
+                            } else {
+                                library.place(&name, mod_base, &mut system.memory);
+                            }
+                        }
                     }
                     buffer.reply(&mut system.memory, id, &[fix_size])
                 }
@@ -104,7 +117,20 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             if let (Some(library), Some(module)) = (&mut system.recompiled, module) {
                 library.place(&module.name, 0, &mut system.memory);
             }
-            system.cro.unload(&mut system.memory, address);
+            let relinked = system.cro.unload(&mut system.memory, address);
+            if let Some(library) = &mut system.recompiled {
+                let mut static_checked = false;
+                for (name, mod_base) in relinked {
+                    if system.cro.crs == Some(mod_base) {
+                        if !static_checked && library.checks_itself() {
+                            library.check(&mut system.memory);
+                            static_checked = true;
+                        }
+                    } else {
+                        library.place(&name, mod_base, &mut system.memory);
+                    }
+                }
+            }
             copy_out(system, address);
             buffer.reply(&mut system.memory, id, &[]);
             true

@@ -1822,6 +1822,7 @@ pub struct FieldHook {
     last_cur_state: u8,
     last_unlocked_tabs: u8,
     last_menu_enabled: u8,
+    event_manager_active: Option<bool>,
     last_ack_seq: u32,
     pending_cmd_frames: u16,
     kusa_installed: bool,
@@ -1868,6 +1869,7 @@ impl Default for FieldHook {
             last_cur_state: 0,
             last_unlocked_tabs: 0,
             last_menu_enabled: 1,
+            event_manager_active: None,
             last_ack_seq: 0,
             pending_cmd_frames: 0,
             kusa_installed: false,
@@ -1944,6 +1946,15 @@ impl FieldHook {
         self.installed && (!self.is_field_menu_live() || self.last_menu_enabled == 0)
     }
 
+    /// Returns `true` when `EventManager::m_currentEvent` (`[[FieldSystem + 0x18]]`) is non-null,
+    /// falling back to `is_field_event_active()` if `EventManager` is unavailable.
+    pub fn is_event_manager_active(&self) -> bool {
+        self.installed
+            && self
+                .event_manager_active
+                .unwrap_or_else(|| self.is_field_event_active())
+    }
+
     pub fn last_field_menu_ptr(&self) -> u32 {
         self.last_field_menu_ptr
     }
@@ -1964,6 +1975,7 @@ impl FieldHook {
         self.last_cur_state = 0;
         self.last_unlocked_tabs = 0;
         self.last_menu_enabled = 1;
+        self.event_manager_active = None;
         self.last_ack_seq = 0;
         self.pending_cmd_frames = 0;
         self.kusa_installed = false;
@@ -2569,6 +2581,22 @@ impl FieldHook {
             self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
         }
 
+        let is_heap_ptr = |p: u32| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0;
+        let fsys_ptr = is_heap_ptr(self.last_field_menu_ptr)
+            .then(|| self.last_field_menu_ptr.wrapping_add(0x3C))
+            .and_then(|addr| Self::read_u32(mem, addr))
+            .filter(|&p| is_heap_ptr(p))
+            .or_else(|| {
+                self.field_skill_mb
+                    .and_then(|mb| Self::read_u32(mem, mb + FS_MB_HB_FSYS))
+                    .filter(|&p| is_heap_ptr(p))
+            });
+        self.event_manager_active = fsys_ptr
+            .and_then(|fsys| Self::read_u32(mem, fsys.wrapping_add(0x18)))
+            .filter(|&ev_mgr| is_heap_ptr(ev_mgr))
+            .and_then(|ev_mgr| Self::read_u32(mem, ev_mgr))
+            .map(|cur_ev| cur_ev != 0);
+
         if ack_seq != self.last_ack_seq {
             self.last_ack_seq = ack_seq;
         }
@@ -2904,25 +2932,25 @@ impl FieldHook {
     pub fn sync_native_kusa_actors(
         &mut self,
         mem: &mut Memory,
-        in_battle: bool,
+        suppress: bool,
         overworld_ready: bool,
         follower: Option<([f32; 3], bool)>,
         wilds: &[(u32, [f32; 3], bool)],
     ) -> bool {
         let Some(sites) = self.sites else {
-            self.note_kusa_fail("no-sites", in_battle, overworld_ready);
+            self.note_kusa_fail("no-sites", suppress, overworld_ready);
             return false;
         };
         let Some(kusa) = sites.native_kusa else {
-            self.note_kusa_fail("no-kusa-sig", in_battle, overworld_ready);
+            self.note_kusa_fail("no-kusa-sig", suppress, overworld_ready);
             return false;
         };
         if !self.kusa_installed {
-            self.note_kusa_fail("not-inst", in_battle, overworld_ready);
+            self.note_kusa_fail("not-inst", suppress, overworld_ready);
             return false;
         }
         if !mem.is_writable(kusa.kusa_mb_addr, KUSA_MB_SIZE as u32) {
-            self.note_kusa_fail("mb-ro", in_battle, overworld_ready);
+            self.note_kusa_fail("mb-ro", suppress, overworld_ready);
             return false;
         }
 
@@ -2949,7 +2977,7 @@ impl FieldHook {
         let eff_mgr = Self::read_u32(mem, mb + KMB_EFF_MGR).unwrap_or(0);
         self.kusa_eff_hb = eff_hb;
 
-        if in_battle || !overworld_ready || !is_heap_ptr(eff_mgr) {
+        if suppress || !overworld_ready || !is_heap_ptr(eff_mgr) {
             clear_live_field_map_addr();
             let _ = mem.write32_privileged(mb + KMB_READY, 0);
             for i in 0..MAX_KUSA_ACTORS {
@@ -2960,10 +2988,10 @@ impl FieldHook {
             self.kusa_last_tile = [None; MAX_KUSA_ACTORS];
             self.kusa_tile_non_grass = [None; MAX_KUSA_ACTORS];
             self.kusa_recheck_cd = [0; MAX_KUSA_ACTORS];
-            if in_battle || !overworld_ready {
+            if suppress || !overworld_ready {
                 self.set_kusa_stage("paused");
             } else {
-                self.note_kusa_fail("no-eff-mgr", in_battle, overworld_ready);
+                self.note_kusa_fail("no-eff-mgr", suppress, overworld_ready);
             }
             return false;
         }
@@ -3106,7 +3134,7 @@ impl FieldHook {
             if !initialized {
                 let _ = mem.write32_privileged(mb + KMB_READY, 0);
                 self.kusa_ready = false;
-                self.note_kusa_fail(fail_stage, in_battle, overworld_ready);
+                self.note_kusa_fail(fail_stage, suppress, overworld_ready);
                 return false;
             }
         }
@@ -3292,7 +3320,7 @@ impl FieldHook {
                 log::info!("PokeZPatcher: {msg}");
             }
         } else {
-            self.note_kusa_fail("no-hb", in_battle, overworld_ready);
+            self.note_kusa_fail("no-hb", suppress, overworld_ready);
         }
         live
     }
@@ -4005,7 +4033,14 @@ mod tests {
         assert!(!hook.is_field_event_active());
         hook.last_menu_enabled = 0;
         assert!(hook.is_field_event_active());
+        // With EventManager available, riding Rhyhorn (menu_enabled == 0, current_event == 0) is NOT an event;
+        // non-null EventManager::m_currentEvent IS an event.
+        hook.event_manager_active = Some(false);
+        assert!(!hook.is_event_manager_active());
         hook.last_menu_enabled = 1;
+        hook.event_manager_active = Some(true);
+        assert!(hook.is_event_manager_active());
+        hook.event_manager_active = None;
 
         mem.write32_privileged(0x0800_05E0 + MB_CMD, CMD_NONE);
         assert_eq!(
@@ -4468,6 +4503,8 @@ mod tests {
             Some(([315.0, 0.0, 315.0], true)),
             &[(42, [351.0, 0.0, 333.0], false)],
         ));
+        assert!(!hook.sync_native_kusa_actors(&mut mem, true, true, None, &[]));
+        assert_eq!(FieldHook::read_u32(&mut mem, kusa_mb + KMB_READY), Some(0));
         assert!(
             hook.kusa_tile_non_grass[0].is_none(),
             "extra tall grass attr 0x2700_0000 must be treated as live grass"

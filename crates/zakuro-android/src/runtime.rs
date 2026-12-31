@@ -765,6 +765,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut one_screen = OneScreenState::default();
     one_screen.reset();
     let mut overworld_entered_once = false;
+    let mut dialogue_enter_streak: u8 = 0;
+    let mut seen_fatal_errors: usize = 0;
+    let mut zero_game_secs: u32 = 0;
+    let mut stall_reported = false;
     let mut aspect_patcher = one_screen::CameraAspectPatcher::default();
     let mut zone_tracker = pokexy_live::LiveZoneTracker::default();
     let mut patcher = PokeZPatcher::default();
@@ -1243,6 +1247,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     menu_soft_paused = false;
                     one_screen.reset();
                     overworld_entered_once = false;
+                    dialogue_enter_streak = 0;
+                    seen_fatal_errors = 0;
+                    zero_game_secs = 0;
+                    stall_reported = false;
+                    touch_ctrl.set_dialogue_mode(false);
                     aspect_patcher.reset();
                     zone_tracker.reset();
                     patcher.reset();
@@ -1640,6 +1649,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             && pz_cfg.one_screen_mode
             && pz_cfg.native_gen6_ui;
         touch_ctrl.set_arena_stick_only(arena_mode);
+        touch_ctrl.set_dialogue_mode(dialogue_enter_streak >= 4);
         let eff_touch_vis = one_screen.effective_touch_visible(&pz_cfg);
         input.read(app, Some(s), &settings, &mut touch_ctrl, &pz_cfg, eff_touch_vis, arena_mode);
         apply_touch_actions(app, &mut touch_ctrl, &mut pz_cfg, files_dir.as_deref(), &mut ff_active, &mut one_screen);
@@ -1654,6 +1664,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             system.cro.modules.iter().map(|m| m.name.as_str()),
             pz_cfg.one_screen_mode && pz_cfg.native_gen6_ui,
         );
+        let early_eff = one_screen.effective_scene();
+        if !pz_cfg.one_screen_mode
+            || !pz_cfg.native_gen6_ui
+            || one_screen.bottom_visible(&pz_cfg)
+            || early_eff == one_screen::SceneKind::Battle
+            || one_screen.x_menu_open()
+            || one_screen::is_save_dialog_active()
+        {
+            dialogue_enter_streak = 0;
+            touch_ctrl.set_dialogue_mode(false);
+        }
         let mut virtual_input = bridge::input();
         if one_screen.effective_touch_visible(&pz_cfg) {
             virtual_input.buttons |= touch_ctrl.pad_bits();
@@ -2047,7 +2068,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             };
             (Vec::new(), cmd, None, None)
         } else {
-            let in_cutscene_or_event = patcher.hooks().1.is_field_event_active();
+            let in_cutscene_or_event = patcher.hooks().1.is_event_manager_active()
+                || eff_scene == one_screen::SceneKind::Cutscene;
             if let Some(f_inst) = follower.step_frame(
                 system.gpu.scene3d_stats(),
                 &pz_cfg,
@@ -2084,15 +2106,19 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 );
             }
         }
+        let kusa_suppressed = in_battle
+            || patcher.hooks().1.is_event_manager_active()
+            || eff_scene == one_screen::SceneKind::Cutscene
+            || matches!(live_zone, 63..=70);
         let native_kusa_live = patcher.hooks_mut().1.sync_native_kusa_actors(
             &mut system.memory,
-            in_battle,
+            kusa_suppressed,
             overworld_ready && !suppress_overworld_3d,
             follower_actor,
             &wild_grass_actors,
         );
         wild_ctrl.set_native_kusa_active(native_kusa_live);
-        if !in_battle
+        if !kusa_suppressed
             && overworld_ready
             && (!native_kusa_live || wild_ctrl.has_pending_kusa_op())
             && wild_ctrl.has_pending_kusa_op()
@@ -2171,6 +2197,24 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         while let Some(msg) = patcher.take_hook_toast() {
             platform::message(app, &msg);
         }
+        let event_mgr_active = patcher.hooks().1.is_event_manager_active();
+        let dialogue_eligible = pz_cfg.one_screen_mode
+            && pz_cfg.native_gen6_ui
+            && !one_screen.bottom_visible(&pz_cfg)
+            && !in_battle
+            && !one_screen.x_menu_open()
+            && !one_screen::is_save_dialog_active();
+        if dialogue_eligible && eff_scene == one_screen::SceneKind::Cutscene {
+            dialogue_enter_streak = 4;
+        } else if dialogue_eligible
+            && eff_scene == one_screen::SceneKind::Overworld
+            && event_mgr_active
+        {
+            dialogue_enter_streak = dialogue_enter_streak.saturating_add(1).min(4);
+        } else {
+            dialogue_enter_streak = 0;
+        }
+        touch_ctrl.set_dialogue_mode(dialogue_enter_streak >= 4);
         let cycles = system.cpu.cycles.saturating_sub(cycles_before);
         stats_cycles += cycles;
         benchmark_cycles += cycles;
@@ -2356,6 +2400,50 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let distinct = pictures_shown();
             let distinct_fps = distinct.wrapping_sub(hud_distinct) as f64 / elapsed.as_secs_f64();
             hud_distinct = distinct;
+            if system.fatal_errors.len() > seen_fatal_errors {
+                for err in &system.fatal_errors[seen_fatal_errors..] {
+                    log::error!("3DS fatal error reported: {err}");
+                    if let Some(dir) = files_dir.as_deref() {
+                        let _ = std::fs::write(
+                            dir.join("last_stall.log"),
+                            format!("fatal_error: {err}\nzone={live_zone} scene={eff_scene:?}\n"),
+                        );
+                    }
+                    platform::message(app, &format!("3DS Error: {err}"));
+                }
+                seen_fatal_errors = system.fatal_errors.len();
+            }
+            if game_fps < 0.5 && !menu_soft_paused && !paused && overworld_entered_once {
+                zero_game_secs = zero_game_secs.saturating_add(1);
+                if zero_game_secs == 4 && !stall_reported {
+                    let cur_info = system.kernel.current().map_or_else(
+                        || "thread=<none>".to_owned(),
+                        |t| format!("thread={} ({:?}) {}", t.name, t.status, system.kernel.describe_wait(t.id)),
+                    );
+                    let cros: Vec<&str> = system.cro.modules.iter().map(|m| m.name.as_str()).collect();
+                    let diag = format!(
+                        "0 game FPS stall: zone={live_zone} scene={eff_scene:?} pc=0x{:08X} lr=0x{:08X} {cur_info} threads={} fatal={} cros=[{}]",
+                        system.cpu.regs[15],
+                        system.cpu.regs[14],
+                        system.kernel.live_thread_count(),
+                        system.fatal_errors.len(),
+                        cros.join(","),
+                    );
+                    log::error!("{diag}");
+                    if let Some(dir) = files_dir.as_deref() {
+                        let _ = std::fs::write(dir.join("last_stall.log"), format!("{diag}\n"));
+                    }
+                    let short_msg = format!(
+                        "Stall @ zone {live_zone} pc=0x{:08X} lr=0x{:08X} {cur_info}",
+                        system.cpu.regs[15], system.cpu.regs[14]
+                    );
+                    platform::message(app, &short_msg);
+                    stall_reported = true;
+                }
+            } else {
+                zero_game_secs = 0;
+                stall_reported = false;
+            }
             if settings.show_fps {
                 let now = compiles();
                 let new = now.0.wrapping_sub(hud_compiles.0) + now.1.wrapping_sub(hud_compiles.1);

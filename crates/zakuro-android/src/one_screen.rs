@@ -698,10 +698,10 @@ fn inspect_cros<'a, I: IntoIterator<Item = &'a str>>(modules: I) -> (SceneKind, 
         SceneKind::ShopSell
     } else if has_menu {
         SceneKind::Menu
-    } else if has_field {
-        SceneKind::Overworld
     } else if has_cutscene {
         SceneKind::Cutscene
+    } else if has_field {
+        SceneKind::Overworld
     } else {
         SceneKind::BootOrTitle
     };
@@ -2537,6 +2537,10 @@ mod tests {
         assert_eq!(
             classify_scene(["DllPoke3Select.cro", "DllBattle.cro"]),
             SceneKind::StarterSelect
+        );
+        assert_eq!(
+            classify_scene(["DllField.cro", "DllFieldDemo.cro", "DllSequence.cro"]),
+            SceneKind::Cutscene
         );
         assert!(!SceneKind::BootOrTitle.allows_battle_flag());
         assert!(!SceneKind::LangSelect.allows_battle_flag());
