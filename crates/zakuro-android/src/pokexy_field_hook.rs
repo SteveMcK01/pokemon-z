@@ -963,7 +963,7 @@ pub fn build_field_skill_trampoline(sites: &FieldSkillCodeSites, mb_addr: u32) -
 
     // L_HANDLE_CMD:
     labels[L_HANDLE_CMD] = insns.len();
-    insns.push(0xE92D_4073); // push {r0, r1, r4, r5, r6, lr}
+    insns.push(0xE92D_4070); // push {r4, r5, r6, lr}
     insns.push(0xE1A0_400C); // mov r4, r12 (mb)
     insns.push(0xE1A0_5001); // mov r5, r1 (fsys)
     insns.push(0xE24D_D018); // sub sp, sp, #24 (16B CheckParam + 8B ExecParam)
@@ -1030,11 +1030,10 @@ pub fn build_field_skill_trampoline(sites: &FieldSkillCodeSites, mb_addr: u32) -
     // L_EXEC_END:
     labels[L_EXEC_END] = insns.len();
     insns.push(0xE28D_D018); // add sp, sp, #24
-    insns.push(0xE3A0_3000); // mov r3, #0
-    insns.push(0xE584_3000); // str r3, [r4, #FS_MB_CMD]
-    insns.push(0xE8BD_4073); // pop {r0, r1, r4, r5, r6, lr}
-    fixups.push((insns.len(), FsFixupKind::CondBranch(0xE, L_DONE))); // b L_DONE
-    insns.push(0);
+    insns.push(0xE3A0_0000); // mov r0, #0
+    insns.push(0xE584_0000); // str r0, [r4, #FS_MB_CMD]
+    insns.push(0xE3A0_0001); // mov r0, #1 (advance EventFieldMenu to State 2 so overworld unlocks on return)
+    insns.push(0xE8BD_8070); // pop {r4, r5, r6, pc}
 
     // L_FLY_CB2(r0=ctx, r1=fsys):
     labels[L_FLY_CB2] = insns.len();
@@ -4516,6 +4515,8 @@ mod tests {
         assert!(words.contains(&0xE3A0_2009)); // mov r2, #9 (InitCheckParam selector)
         assert!(words.contains(&0x1582_3030)); // EventApp +0x30 State 3 callback
         assert!(!words.contains(&0x1582_302C));
+        assert!(words.contains(&0xE3A0_0001)); // returns 1 from DispatchMenuEvent
+        assert!(words.contains(&0xE8BD_8070)); // pop {r4, r5, r6, pc}
 
         let bl_targets: Vec<u32> = words
             .iter()
