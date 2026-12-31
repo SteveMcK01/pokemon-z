@@ -2534,6 +2534,7 @@ pub fn extract_zone_map_from_garcs_full(
                 && *px < max_tile_x
                 && *py >= -20.0
                 && *py < max_tile_y
+                && !(is_rail_matrix && *px < 20.0 && *py < 20.0)
         });
         let focus = if let Some((px, py)) = valid_player {
             (px, py)
@@ -4707,6 +4708,7 @@ mod tests {
             // Vertical stone wall at x=78 (inside tile x=4 centered at x=81, dist=3.0 <= 7.0; far from tile x=3 dist=15.0)
             ExtractedBchMesh {
                 material_tex_name: "c01_jouheki01".to_owned(),
+                is_fx_overlay: false,
                 positions: vec![
                     [78.0, 0.0, 90.0],
                     [78.0, 20.0, 90.0],
@@ -4726,6 +4728,7 @@ mod tests {
             // Full grass tile covering (5,5) and all 5 sample points
             ExtractedBchMesh {
                 material_tex_name: "kusa01".to_owned(),
+                is_fx_overlay: false,
                 positions: vec![
                     [90.0, 0.0, 90.0],
                     [108.0, 0.0, 90.0],
@@ -4746,6 +4749,7 @@ mod tests {
             // Small brick sliver touching only the NE sub-sample (103.5, 94.5) of (5,5)
             ExtractedBchMesh {
                 material_tex_name: "c01_isidatami01".to_owned(),
+                is_fx_overlay: false,
                 positions: vec![
                     [102.0, 0.0, 92.0],
                     [107.0, 0.0, 92.0],
@@ -4765,6 +4769,7 @@ mod tests {
             // Dirt path tiles around (6,6): cover (6,5), (7,6), (6,7), leaving (6,6) missed for neighbor fill
             ExtractedBchMesh {
                 material_tex_name: "r02_michi01".to_owned(),
+                is_fx_overlay: false,
                 positions: vec![
                     [108.0, 0.0, 90.0],
                     [126.0, 0.0, 90.0],
@@ -5313,5 +5318,25 @@ mod tests {
             max_y > 65.0,
             "Coumarine Gym must include upper multi-story platforms (max_y={max_y})"
         );
+    }
+
+    #[test]
+    fn real_rom_lumiose_avenues_ignores_bogus_near_origin_rail_coords() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X");
+        let enc = title.romfs_file_slice("a/0/1/2").unwrap();
+        let mm = title.romfs_file_slice("a/0/4/2").unwrap();
+        let gr = title.romfs_file_slice("a/0/4/1").unwrap();
+        let bm = title.romfs_file_slice("a/0/2/4");
+
+        let snap = extract_zone_map_from_garcs_full(67, enc, mm, gr, bm, &[], Some((0.0, 7.0)))
+            .expect("extract Lumiose Avenues with bogus rail coords");
+        assert_eq!((snap.origin_x, snap.origin_y), (40, 40));
+        assert!(snap.width >= 160 && snap.height >= 160);
+        let non_void = snap.tiles_hex.as_bytes().iter().filter(|&&b| b != b'0').count();
+        assert!(non_void > 2000, "expected real Lumiose Avenues tiles, got {non_void}");
     }
 }

@@ -1863,12 +1863,23 @@ fn resolve_fmap_from_root<R: RamRead>(ram: &mut R, root: u32) -> Option<u32> {
     ];
     for fsys in fsys_candidates.into_iter().flatten() {
         let fm = ram
-            .read_u32_checked(fsys.wrapping_add(0x50))
+            .read_u32_checked(fsys.wrapping_add(0x48))
             .filter(|&p| is_3ds_ram_ptr(p))
-            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
-            .filter(|&p| is_3ds_ram_ptr(p))
-            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
-            .filter(|&p| is_3ds_ram_ptr(p))
+            .filter(|&fmap| {
+                ram.read_u32_checked(fmap.wrapping_add(0x1490))
+                    .is_some_and(is_3ds_ram_ptr)
+                    && ram
+                        .read_u16_checked(fmap.wrapping_add(0x1494))
+                        .is_some_and(|c| (1..=256).contains(&c))
+            })
+            .or_else(|| {
+                ram.read_u32_checked(fsys.wrapping_add(0x50))
+                    .filter(|&p| is_3ds_ram_ptr(p))
+                    .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
+                    .filter(|&p| is_3ds_ram_ptr(p))
+                    .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
+                    .filter(|&p| is_3ds_ram_ptr(p))
+            })
             .or_else(|| {
                 ram.read_u32_checked(fsys.wrapping_add(0x8AC))
                     .filter(|&p| is_3ds_ram_ptr(p))
@@ -2524,6 +2535,7 @@ impl FieldPosTracker {
     ) {
         self.last_discover_frame = frame;
         self.candidates.clear();
+        let is_rail_zone = matches!(self.last_zone_id, 63..=69);
 
         let field = mem
             .read_u32_checked(FIELD_ROOT_ADDR)
@@ -2578,7 +2590,6 @@ impl FieldPosTracker {
                 }
                 if let Some(cam_target_va) = scan_drawn_camera_in_buf(caddr, &cam_buf, expected_aspect) {
                     if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
-                        let is_rail_zone = matches!(self.last_zone_id, 63..=69);
                         let far_stale = !is_rail_zone
                             && sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
                                 ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt() > 250.0
@@ -2629,38 +2640,40 @@ impl FieldPosTracker {
                         continue;
                     }
                 }
-                if let Some(sref) = sit_ref.filter(|&p| is_valid_world_pos(p)) {
-                    if buf.len() >= 12 {
-                        for off in (0..=buf.len() - 12).step_by(4) {
-                            let va = obj.wrapping_add(off as u32);
-                            if in_cam_region(va) {
-                                continue;
-                            }
-                            let p = read_buf_vec3(&buf, off);
-                            if !is_valid_world_pos(p) {
-                                continue;
-                            }
-                            if (p[0] - sref[0]).abs() <= 20.0
-                                && (p[1] - sref[1]).abs() <= 30.0
-                                && (p[2] - sref[2]).abs() <= 20.0
-                            {
-                                let xz = ((p[0] - sref[0]).powi(2) + (p[2] - sref[2]).powi(2)).sqrt();
-                                let map_gy = crate::pokexy_map::with_live_zone_map(|m| {
-                                    m.ground_y_at_world(p[0], p[2])
-                                })
-                                .flatten();
-                                let (y_err, y_bias) =
-                                    ground_adjusted_y_bias(p[1], sref[1], map_gy, false);
-                                let d = xz + y_err * 4.0;
-                                if !self.candidates.iter().any(|c| c.addr == va) {
-                                    self.candidates.push(PosCandidate {
-                                        addr: va,
-                                        init: p,
-                                        is_camera: false,
-                                        exact_dist: d,
-                                        y_err,
-                                        y_bias,
-                                    });
+                if !is_rail_zone || self.locked_is_camera {
+                    if let Some(sref) = sit_ref.filter(|&p| is_valid_world_pos(p)) {
+                        if buf.len() >= 12 {
+                            for off in (0..=buf.len() - 12).step_by(4) {
+                                let va = obj.wrapping_add(off as u32);
+                                if in_cam_region(va) {
+                                    continue;
+                                }
+                                let p = read_buf_vec3(&buf, off);
+                                if !is_valid_world_pos(p) {
+                                    continue;
+                                }
+                                if (p[0] - sref[0]).abs() <= 20.0
+                                    && (p[1] - sref[1]).abs() <= 30.0
+                                    && (p[2] - sref[2]).abs() <= 20.0
+                                {
+                                    let xz = ((p[0] - sref[0]).powi(2) + (p[2] - sref[2]).powi(2)).sqrt();
+                                    let map_gy = crate::pokexy_map::with_live_zone_map(|m| {
+                                        m.ground_y_at_world(p[0], p[2])
+                                    })
+                                    .flatten();
+                                    let (y_err, y_bias) =
+                                        ground_adjusted_y_bias(p[1], sref[1], map_gy, false);
+                                    let d = xz + y_err * 4.0;
+                                    if !self.candidates.iter().any(|c| c.addr == va) {
+                                        self.candidates.push(PosCandidate {
+                                            addr: va,
+                                            init: p,
+                                            is_camera: false,
+                                            exact_dist: d,
+                                            y_err,
+                                            y_bias,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2690,7 +2703,8 @@ impl FieldPosTracker {
                 if mem.read_bytes_checked(base, &mut chunk) {
                     if let Some(cam_target_va) = scan_drawn_camera_in_buf(base, &chunk, expected_aspect) {
                         if let Some(init) = mem.read_vec3_checked(cam_target_va).filter(|&p| is_valid_world_pos(p)) {
-                            let far_stale = sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
+                            let far_stale = !is_rail_zone
+                                && sit_ref.filter(|&p| is_valid_world_pos(p)).is_some_and(|sref| {
                                 ((init[0] - sref[0]).powi(2) + (init[2] - sref[2]).powi(2)).sqrt() > 250.0
                             });
                             if !far_stale {
@@ -4229,42 +4243,171 @@ fn add_live_pouch_item(
     false
 }
 
-/// Returns `(hp_delta, full_hp, cure_status, revive, label)` for usable healing/status/berry items.
-fn medicine_effect(item_id: u16) -> Option<(u16, bool, bool, bool, &'static str)> {
-    Some(match item_id {
-        17 => (20, false, false, false, "Potion"),
-        18 => (0, false, true, false, "Antidote"),
-        19 => (0, false, true, false, "Burn Heal"),
-        20 => (0, false, true, false, "Ice Heal"),
-        21 => (0, false, true, false, "Awakening"),
-        22 => (0, false, true, false, "Paralyze Heal"),
-        23 => (0, true, true, false, "Full Restore"),
-        24 => (0, true, false, false, "Max Potion"),
-        25 => (200, false, false, false, "Hyper Potion"),
-        26 => (50, false, false, false, "Super Potion"),
-        27 => (0, false, true, false, "Full Heal"),
-        28 => (0, false, true, true, "Revive"),
-        29 => (0, true, true, true, "Max Revive"),
-        30 => (50, false, false, false, "Fresh Water"),
-        31 => (60, false, false, false, "Soda Pop"),
-        32 => (80, false, false, false, "Lemonade"),
-        33 => (100, false, false, false, "Moomoo Milk"),
-        34 => (50, false, false, false, "Energy Powder"),
-        35 => (200, false, false, false, "Energy Root"),
-        36 => (0, false, true, false, "Heal Powder"),
-        37 => (0, true, true, true, "Revival Herb"),
-        149 => (0, false, true, false, "Cheri Berry"),
-        150 => (0, false, true, false, "Chesto Berry"),
-        151 => (0, false, true, false, "Pecha Berry"),
-        152 => (0, false, true, false, "Rawst Berry"),
-        153 => (0, false, true, false, "Aspear Berry"),
-        155 => (10, false, false, false, "Oran Berry"),
-        156 => (0, false, true, false, "Persim Berry"),
-        157 => (0, false, true, false, "Lum Berry"),
-        158 => (50, false, false, false, "Sitrus Berry"),
-        504 => (20, false, false, false, "Sweet Heart"),
-        _ => return None,
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MedicineEffect {
+    Heal {
+        hp_delta: u16,
+        hp_pct_den: u8,
+        full_hp: bool,
+        cure_status: bool,
+        revive: bool,
+        label: &'static str,
+    },
+    ReviveAll {
+        label: &'static str,
+    },
+    RestorePp {
+        pp_delta: u8,
+        full_pp: bool,
+        all_moves: bool,
+        label: &'static str,
+    },
+}
+
+/// Returns usable healing/status/berry/PP effect matching Pokémon X/Y's real `TEXT_ITEMS` IDs.
+fn medicine_effect(item_id: u16) -> Option<MedicineEffect> {
+    use MedicineEffect::{Heal, RestorePp, ReviveAll};
+    let heal = |hp_delta, hp_pct_den, full_hp, cure_status, revive, label| {
+        Some(Heal {
+            hp_delta,
+            hp_pct_den,
+            full_hp,
+            cure_status,
+            revive,
+            label,
+        })
+    };
+    let pp = |pp_delta, full_pp, all_moves, label| {
+        Some(RestorePp {
+            pp_delta,
+            full_pp,
+            all_moves,
+            label,
+        })
+    };
+    match item_id {
+        17 => heal(20, 0, false, false, false, "Potion"),
+        18 => heal(0, 0, false, true, false, "Antidote"),
+        19 => heal(0, 0, false, true, false, "Burn Heal"),
+        20 => heal(0, 0, false, true, false, "Ice Heal"),
+        21 => heal(0, 0, false, true, false, "Awakening"),
+        22 => heal(0, 0, false, true, false, "Paralyze Heal"),
+        23 => heal(0, 0, true, true, false, "Full Restore"),
+        24 => heal(0, 0, true, false, false, "Max Potion"),
+        25 => heal(200, 0, false, false, false, "Hyper Potion"),
+        26 => heal(50, 0, false, false, false, "Super Potion"),
+        27 => heal(0, 0, false, true, false, "Full Heal"),
+        28 => heal(0, 0, false, true, true, "Revive"),
+        29 => heal(0, 0, true, true, true, "Max Revive"),
+        30 => heal(50, 0, false, false, false, "Fresh Water"),
+        31 => heal(60, 0, false, false, false, "Soda Pop"),
+        32 => heal(80, 0, false, false, false, "Lemonade"),
+        33 => heal(100, 0, false, false, false, "Moomoo Milk"),
+        34 => heal(50, 0, false, false, false, "Energy Powder"),
+        35 => heal(200, 0, false, false, false, "Energy Root"),
+        36 => heal(0, 0, false, true, false, "Heal Powder"),
+        37 => heal(0, 0, true, true, true, "Revival Herb"),
+        38 => pp(10, false, false, "Ether"),
+        39 => pp(0, true, false, "Max Ether"),
+        40 => pp(10, false, true, "Elixir"),
+        41 => pp(0, true, true, "Max Elixir"),
+        42 => heal(0, 0, false, true, false, "Lava Cookie"),
+        43 => heal(20, 0, false, false, false, "Berry Juice"),
+        44 => Some(ReviveAll {
+            label: "Sacred Ash",
+        }),
+        54 => heal(0, 0, false, true, false, "Old Gateau"),
+        134 => heal(20, 0, false, false, false, "Sweet Heart"),
+        149 => heal(0, 0, false, true, false, "Cheri Berry"),
+        150 => heal(0, 0, false, true, false, "Chesto Berry"),
+        151 => heal(0, 0, false, true, false, "Pecha Berry"),
+        152 => heal(0, 0, false, true, false, "Rawst Berry"),
+        153 => heal(0, 0, false, true, false, "Aspear Berry"),
+        154 => pp(10, false, false, "Leppa Berry"),
+        155 => heal(10, 0, false, false, false, "Oran Berry"),
+        156 => heal(0, 0, false, true, false, "Persim Berry"),
+        157 => heal(0, 0, false, true, false, "Lum Berry"),
+        158 => heal(0, 4, false, false, false, "Sitrus Berry"),
+        159 => heal(0, 8, false, false, false, "Figy Berry"),
+        160 => heal(0, 8, false, false, false, "Wiki Berry"),
+        161 => heal(0, 8, false, false, false, "Mago Berry"),
+        162 => heal(0, 8, false, false, false, "Aguav Berry"),
+        163 => heal(0, 8, false, false, false, "Iapapa Berry"),
+        504 => heal(0, 0, false, true, false, "Rage Candy Bar"),
+        591 => heal(0, 0, false, true, false, "Casteliacone"),
+        708 => heal(0, 0, false, true, false, "Lumiose Galette"),
+        709 => heal(0, 0, false, true, false, "Shalour Sable"),
+        _ => None,
+    }
+}
+
+fn read_party_slot_combined_for_edit(
+    mem: &mut zakuro_core::memory::Memory,
+    party_base: u32,
+    live_layout: Option<&LivePokePartyLayout>,
+    party_slot: usize,
+) -> Option<(Vec<u8>, pokexy_save::PartyMonSummary, Option<LivePokePartySlotPtrs>, u32)> {
+    let static_addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
+    let live_ptrs = live_layout
+        .filter(|l| party_slot < (l.member_count as usize).min(6))
+        .map(|l| l.slots[party_slot]);
+    if let Some(lp) = live_ptrs {
+        if mem.is_readable(lp.core_addr, pokexy_save::SIZE_6STORED as u32)
+            && mem.is_writable(lp.core_addr, pokexy_save::SIZE_6STORED as u32)
+            && mem.is_readable(lp.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+            && mem.is_writable(lp.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+        {
+            let mut full = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(lp.core_addr, &mut full[..pokexy_save::SIZE_6STORED]);
+            mem.read_bytes(
+                lp.calc_addr,
+                &mut full[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+            );
+            if let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &full) {
+                return Some((full, mon, Some(lp), static_addr));
+            }
+        }
+    }
+    if mem.is_readable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+        && mem.is_writable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+    {
+        let mut full = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+        mem.read_bytes(static_addr, &mut full);
+        if let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &full) {
+            return Some((full, mon, None, static_addr));
+        }
+    }
+    None
+}
+
+fn write_party_slot_combined_after_edit(
+    mem: &mut zakuro_core::memory::Memory,
+    party_slot: usize,
+    orig_mon: &pokexy_save::PartyMonSummary,
+    slot_buf: &[u8],
+    live_ptrs: Option<LivePokePartySlotPtrs>,
+    static_addr: u32,
+) {
+    if let Some(lp) = live_ptrs {
+        mem.write_bytes(lp.core_addr, &slot_buf[..pokexy_save::SIZE_6STORED]);
+        mem.write_bytes(
+            lp.calc_addr,
+            &slot_buf[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+        );
+        if mem.is_readable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+            && mem.is_writable(static_addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
+        {
+            let mut mirror = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(static_addr, &mut mirror);
+            if pokexy_save::parse_live_ram_party_slot(party_slot + 1, &mirror)
+                .is_some_and(|m| m.species == orig_mon.species && m.exp == orig_mon.exp)
+            {
+                mem.write_bytes(static_addr, slot_buf);
+            }
+        }
+    } else {
+        mem.write_bytes(static_addr, slot_buf);
+    }
 }
 
 /// Processes queued native Menu Hub commands (Bag refresh, Party swap, Quick Heal, Use Item, Give/Take Held Item).
@@ -4458,7 +4601,7 @@ pub fn process_menu_commands(
             let priority = if mon.hp == 0 {
                 &[29u16, 28, 37][..]
             } else {
-                &[17u16, 155, 30, 26, 31, 32, 33, 25, 24, 23, 34, 35][..]
+                &[17u16, 43, 134, 155, 30, 26, 31, 32, 33, 25, 24, 23, 34, 35][..]
             };
             let Some(&chosen_id) = priority
                 .iter()
@@ -4470,12 +4613,31 @@ pub fn process_menu_commands(
                     "No HP Potions in Medicine pouch".to_owned()
                 });
             };
-            let Some((hp_delta, full_hp, cure_status, revive, label)) = medicine_effect(chosen_id) else {
+            let Some(MedicineEffect::Heal {
+                hp_delta,
+                hp_pct_den,
+                full_hp,
+                cure_status,
+                revive,
+                label,
+            }) = medicine_effect(chosen_id)
+            else {
                 return None;
             };
+            let eff_hp_delta = if hp_pct_den > 0 {
+                (mon.hp_max / hp_pct_den as u16).max(1)
+            } else {
+                hp_delta
+            };
+            let live_layout = locate_live_poke_party_in_mem(mem, delta, false);
+            let Some((mut edit_buf, edit_mon, edit_lp, edit_static)) =
+                read_party_slot_combined_for_edit(mem, party_base, live_layout.as_ref(), party_slot)
+            else {
+                return Some("Party RAM not ready yet".to_owned());
+            };
             match pokexy_save::heal_live_party_slot(
-                &mut slot_buf,
-                hp_delta,
+                &mut edit_buf,
+                eff_hp_delta,
                 full_hp,
                 cure_status,
                 revive,
@@ -4484,12 +4646,19 @@ pub fn process_menu_commands(
                     if consume_live_pouch_item(mem, delta, 1, chosen_id).is_none() {
                         return Some("Failed to consume medicine item".to_owned());
                     }
-                    mem.write_bytes(addr, &slot_buf);
+                    write_party_slot_combined_after_edit(
+                        mem,
+                        party_slot,
+                        &edit_mon,
+                        &edit_buf,
+                        edit_lp,
+                        edit_static,
+                    );
                     refresh_party_only(mem);
                     refresh_bag_snapshot(mem, in_battle);
-                    Some(format!("Used {label} on {}", mon.nickname))
+                    Some(format!("Used {label} on {}", edit_mon.nickname))
                 }
-                Ok(false) => Some(format!("{} is already at full health", mon.nickname)),
+                Ok(false) => Some(format!("{} is already at full health", edit_mon.nickname)),
                 Err(e) => Some(e),
             }
         }
@@ -4511,41 +4680,158 @@ pub fn process_menu_commands(
                 }
                 return Some("Repel could not be applied right now".to_owned());
             }
-            let Some((hp_delta, full_hp, cure_status, revive, label)) = medicine_effect(item_id) else {
+            let Some(effect) = medicine_effect(item_id) else {
                 return Some("Select a usable Medicine, Berry, or Repel to apply directly".to_owned());
             };
-            if party_slot >= 6 {
-                return Some("Select a party Pokémon first".to_owned());
-            }
-            let addr = party_base.wrapping_add((party_slot as u32) * STRIDE_PARTY_RAM);
-            if !mem.is_readable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-                || !mem.is_writable(addr, pokexy_save::LIVE_PARTY_SLOT_LEN as u32)
-            {
-                return Some("Party RAM not ready yet".to_owned());
-            }
-            let mut slot_buf = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
-            mem.read_bytes(addr, &mut slot_buf);
-            let Some(mon) = pokexy_save::parse_live_ram_party_slot(party_slot + 1, &slot_buf) else {
-                return Some("Selected party slot is empty".to_owned());
-            };
-            match pokexy_save::heal_live_party_slot(
-                &mut slot_buf,
-                hp_delta,
-                full_hp,
-                cure_status,
-                revive,
-            ) {
-                Ok(true) => {
+            let live_layout = locate_live_poke_party_in_mem(mem, delta, false);
+            match effect {
+                MedicineEffect::ReviveAll { label } => {
+                    let mut revived = 0usize;
+                    let mut edits = Vec::new();
+                    for slot_i in 0..6usize {
+                        let Some((mut slot_buf, mon, lp, static_addr)) =
+                            read_party_slot_combined_for_edit(
+                                mem,
+                                party_base,
+                                live_layout.as_ref(),
+                                slot_i,
+                            )
+                        else {
+                            continue;
+                        };
+                        if mon.is_egg || mon.hp > 0 {
+                            continue;
+                        }
+                        if pokexy_save::heal_live_party_slot(&mut slot_buf, 0, true, true, true)
+                            .is_ok_and(|c| c)
+                        {
+                            edits.push((slot_i, mon, slot_buf, lp, static_addr));
+                            revived += 1;
+                        }
+                    }
+                    if revived == 0 {
+                        return Some(format!("{label} would have no effect on your party"));
+                    }
                     if consume_live_pouch_item(mem, delta, pouch, item_id).is_none() {
                         return Some("Item not found in selected pouch".to_owned());
                     }
-                    mem.write_bytes(addr, &slot_buf);
+                    for (slot_i, mon, slot_buf, lp, static_addr) in edits {
+                        write_party_slot_combined_after_edit(
+                            mem,
+                            slot_i,
+                            &mon,
+                            &slot_buf,
+                            lp,
+                            static_addr,
+                        );
+                    }
                     refresh_party_only(mem);
                     refresh_bag_snapshot(mem, in_battle);
-                    Some(format!("Used {label} on {}", mon.nickname))
+                    Some(format!("Used {label} (revived {revived})"))
                 }
-                Ok(false) => Some(format!("{label} would have no effect on {}", mon.nickname)),
-                Err(e) => Some(e),
+                MedicineEffect::Heal {
+                    hp_delta,
+                    hp_pct_den,
+                    full_hp,
+                    cure_status,
+                    revive,
+                    label,
+                } => {
+                    if party_slot >= 6 {
+                        return Some("Select a party Pokémon first".to_owned());
+                    }
+                    let Some((mut slot_buf, mon, lp, static_addr)) =
+                        read_party_slot_combined_for_edit(
+                            mem,
+                            party_base,
+                            live_layout.as_ref(),
+                            party_slot,
+                        )
+                    else {
+                        return Some("Selected party slot is empty or RAM not ready".to_owned());
+                    };
+                    let eff_hp_delta = if hp_pct_den > 0 {
+                        (mon.hp_max / hp_pct_den as u16).max(1)
+                    } else {
+                        hp_delta
+                    };
+                    match pokexy_save::heal_live_party_slot(
+                        &mut slot_buf,
+                        eff_hp_delta,
+                        full_hp,
+                        cure_status,
+                        revive,
+                    ) {
+                        Ok(true) => {
+                            if consume_live_pouch_item(mem, delta, pouch, item_id).is_none() {
+                                return Some("Item not found in selected pouch".to_owned());
+                            }
+                            write_party_slot_combined_after_edit(
+                                mem,
+                                party_slot,
+                                &mon,
+                                &slot_buf,
+                                lp,
+                                static_addr,
+                            );
+                            refresh_party_only(mem);
+                            refresh_bag_snapshot(mem, in_battle);
+                            Some(format!("Used {label} on {}", mon.nickname))
+                        }
+                        Ok(false) => {
+                            Some(format!("{label} would have no effect on {}", mon.nickname))
+                        }
+                        Err(e) => Some(e),
+                    }
+                }
+                MedicineEffect::RestorePp {
+                    pp_delta,
+                    full_pp,
+                    all_moves,
+                    label,
+                } => {
+                    if party_slot >= 6 {
+                        return Some("Select a party Pokémon first".to_owned());
+                    }
+                    let Some((mut slot_buf, mon, lp, static_addr)) =
+                        read_party_slot_combined_for_edit(
+                            mem,
+                            party_base,
+                            live_layout.as_ref(),
+                            party_slot,
+                        )
+                    else {
+                        return Some("Selected party slot is empty or RAM not ready".to_owned());
+                    };
+                    match pokexy_save::restore_live_party_slot_pp(
+                        &mut slot_buf,
+                        pp_delta,
+                        full_pp,
+                        all_moves,
+                        crate::pokexy_dex::move_base_pp,
+                    ) {
+                        Ok(true) => {
+                            if consume_live_pouch_item(mem, delta, pouch, item_id).is_none() {
+                                return Some("Item not found in selected pouch".to_owned());
+                            }
+                            write_party_slot_combined_after_edit(
+                                mem,
+                                party_slot,
+                                &mon,
+                                &slot_buf,
+                                lp,
+                                static_addr,
+                            );
+                            refresh_party_only(mem);
+                            refresh_bag_snapshot(mem, in_battle);
+                            Some(format!("Used {label} on {}", mon.nickname))
+                        }
+                        Ok(false) => {
+                            Some(format!("{label} would have no effect on {}", mon.nickname))
+                        }
+                        Err(e) => Some(e),
+                    }
+                }
             }
         }
         MenuRamCommand::SetPartyHeldItem {
@@ -6603,5 +6889,153 @@ mod tests {
                 .expect("must select Sky Battle Fletchinder");
         assert_eq!(selected.species, 662);
         assert_eq!(selected.moves[0].id, 64);
+    }
+
+    #[test]
+    fn medicine_effect_maps_berry_juice_sweet_heart_rage_candy_bar_and_pp_items() {
+        assert_eq!(
+            medicine_effect(43),
+            Some(MedicineEffect::Heal {
+                hp_delta: 20,
+                hp_pct_den: 0,
+                full_hp: false,
+                cure_status: false,
+                revive: false,
+                label: "Berry Juice",
+            })
+        );
+        assert_eq!(
+            medicine_effect(134),
+            Some(MedicineEffect::Heal {
+                hp_delta: 20,
+                hp_pct_den: 0,
+                full_hp: false,
+                cure_status: false,
+                revive: false,
+                label: "Sweet Heart",
+            })
+        );
+        assert_eq!(
+            medicine_effect(504),
+            Some(MedicineEffect::Heal {
+                hp_delta: 0,
+                hp_pct_den: 0,
+                full_hp: false,
+                cure_status: true,
+                revive: false,
+                label: "Rage Candy Bar",
+            })
+        );
+        assert!(matches!(medicine_effect(44), Some(MedicineEffect::ReviveAll { label: "Sacred Ash" })));
+        assert!(matches!(
+            medicine_effect(38),
+            Some(MedicineEffect::RestorePp { pp_delta: 10, full_pp: false, all_moves: false, label: "Ether" })
+        ));
+        assert!(matches!(
+            medicine_effect(41),
+            Some(MedicineEffect::RestorePp { pp_delta: 0, full_pp: true, all_moves: true, label: "Max Elixir" })
+        ));
+        assert!(matches!(
+            medicine_effect(154),
+            Some(MedicineEffect::RestorePp { pp_delta: 10, full_pp: false, all_moves: false, label: "Leppa Berry" })
+        ));
+        assert!(matches!(
+            medicine_effect(158),
+            Some(MedicineEffect::Heal { hp_pct_den: 4, label: "Sitrus Berry", .. })
+        ));
+        assert!(matches!(
+            medicine_effect(159),
+            Some(MedicineEffect::Heal { hp_pct_den: 8, label: "Figy Berry", .. })
+        ));
+
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if std::path::Path::new(rom_path).exists() {
+            let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+            let gt = title.romfs_file_slice("a/0/7/4").expect("English GameText");
+            let idx = crate::garc::GarcIndex::parse(gt).expect("parse a/0/7/4");
+            let raw = idx.entry_slice(gt, crate::pokexy_text::TEXT_ITEMS).expect("TEXT_ITEMS");
+            let item_names = crate::pokexy_text::parse_text_file(raw).expect("parse TEXT_ITEMS");
+            for iid in 0..800u16 {
+                if let Some(eff) = medicine_effect(iid) {
+                    let label = match eff {
+                        MedicineEffect::Heal { label, .. }
+                        | MedicineEffect::ReviveAll { label }
+                        | MedicineEffect::RestorePp { label, .. } => label,
+                    };
+                    let rom_name = item_names
+                        .get(iid as usize)
+                        .map(|s| s.replace('\u{E08F}', "é"))
+                        .unwrap_or_default();
+                    assert_eq!(
+                        rom_name, label,
+                        "item #{iid} label mismatch: ROM={rom_name:?} vs table={label:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_fmap_via_fsys48_and_rail_zone67_ignores_bogus_near_sit6() {
+        let write_u16 = |r: &mut MockRam, addr: u32, v: u16| {
+            for (base, buf) in &mut r.0 {
+                if addr >= *base && (addr - *base) as usize + 2 <= buf.len() {
+                    let off = (addr - *base) as usize;
+                    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+                    return;
+                }
+            }
+        };
+        let mut cam_sys = vec![0u8; 0xC00];
+        let write_f = |b: &mut [u8], off: usize, f: f32| {
+            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        };
+        let real_pos = [2250.0f32, 0.0, 3600.0];
+        let dc = 0x800usize;
+        write_f(&mut cam_sys, dc, real_pos[0]);
+        write_f(&mut cam_sys, dc + 4, 30.0);
+        write_f(&mut cam_sys, dc + 8, real_pos[2] + 90.0);
+        write_f(&mut cam_sys, dc + 0x0C, real_pos[0]);
+        write_f(&mut cam_sys, dc + 0x10, 12.0);
+        write_f(&mut cam_sys, dc + 0x14, real_pos[2]);
+        write_f(&mut cam_sys, dc + 0x30, 95.0);
+        write_f(&mut cam_sys, dc + 0x58, 30.0);
+        write_f(&mut cam_sys, dc + 0x5C, 1.17);
+
+        let mut ram = MockRam(vec![
+            (FIELD_ROOT_ADDR, vec![0u8; 0x20]),
+            (0x0848_0000, vec![0u8; 0x200]),  // FieldRoot + bogus rail vec3 near Sit6 (9, 0, 135)
+            (0x0849_0000, vec![0u8; 0x900]),  // FieldSystem (+0x48 -> FieldMap)
+            (0x0850_0000, cam_sys),           // CameraSystem
+            (0x1480_0000, vec![0u8; 0x2000]), // FieldMap
+            (0x1490_0000, vec![0u8; 0x100]),  // MoveModels
+        ]);
+        ram.write_u32(FIELD_ROOT_ADDR, 0x0848_0000);
+        ram.write_u32(0x0848_0000 + 0xD8, 0x0849_0000);
+        // Bogus rail-local vector near Situation6 (9, 0, 135) inside FieldSystem buffer
+        ram.write_vec3(0x0849_0000 + 0x100, [9.0, 0.0, 135.0]);
+        // Only fsys + 0x48 points to FieldMap (both +0x50->+0x1C->+0x20 and +0x8AC are 0)
+        ram.write_u32(0x0849_0000 + 0x48, 0x1480_0000);
+        ram.write_u32(0x0849_0000 + 0x21C, 0x0850_0000);
+        ram.write_u32(0x1480_1490, 0x1490_0000);
+        write_u16(&mut ram, 0x1480_1494, 1);
+
+        assert_eq!(
+            resolve_fmap_from_root(&mut ram, 0x0848_0000),
+            Some(0x1480_0000)
+        );
+
+        let mut fpt = FieldPosTracker::default();
+        fpt.last_zone_id = 67;
+        fpt.discover_candidates(&mut ram, 0, Some([9.0, 0.0, 135.0]), 1, 1.17);
+        assert!(
+            fpt.candidates.iter().all(|c| c.is_camera),
+            "Lumiose rail zone 67 must NOT lock onto bogus near-Sit6 floats: {:?}",
+            fpt.candidates.iter().map(|c| c.init).collect::<Vec<_>>()
+        );
+        assert!(fpt
+            .candidates
+            .iter()
+            .any(|c| c.is_camera && (c.init[0] - real_pos[0]).abs() < 0.01));
     }
 }

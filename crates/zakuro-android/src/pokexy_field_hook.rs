@@ -91,8 +91,24 @@ fn resolve_field_map_from_fsys(mem: &mut Memory, fsys: u32) -> Option<u32> {
         m.read_bytes(addr, &mut b);
         Some(u32::from_le_bytes(b))
     };
+    let rd16 = |m: &mut Memory, addr: u32| -> Option<u16> {
+        if !is_heap_ptr(addr) || !m.is_readable(addr, 2) {
+            return None;
+        }
+        let mut b = [0u8; 2];
+        m.read_bytes(addr, &mut b);
+        Some(u16::from_le_bytes(b))
+    };
     if !is_heap_ptr(fsys) {
         return None;
+    }
+    if let Some(fmap) = rd32(mem, fsys.wrapping_add(0x48)).filter(|&p| is_heap_ptr(p)) {
+        let back_ok = rd32(mem, fmap.wrapping_add(0x50)) == Some(fsys);
+        let mm_ok = rd32(mem, fmap.wrapping_add(0x1490)).is_some_and(is_heap_ptr)
+            && rd16(mem, fmap.wrapping_add(0x1494)).is_some_and(|c| (1..=256).contains(&c));
+        if back_ok || mm_ok {
+            return Some(fmap);
+        }
     }
     rd32(mem, fsys.wrapping_add(0x50))
         .filter(|&p| is_heap_ptr(p))
@@ -2565,50 +2581,44 @@ impl FieldHook {
             self.last_cur_state = ((state_pack >> 8) & 0xFF) as u8;
             self.last_unlocked_tabs = ((state_pack >> 16) & 0xFF) as u8;
             self.last_menu_enabled = ((state_pack >> 24) & 0xFF) as u8;
-            if LIVE_FIELD_MAP_ADDR.load(Ordering::Acquire) == 0
-                && (0x0800_0000..0x3800_0000).contains(&fm_ptr)
-                && (fm_ptr & 3) == 0
-                && mem.is_readable(fm_ptr.wrapping_add(0x3C), 4)
-            {
-                if let Some(fmap) =
-                    Self::read_u32(mem, fm_ptr.wrapping_add(0x3C))
-                        .and_then(|fsys| resolve_field_map_from_fsys(mem, fsys))
-                {
-                    LIVE_FIELD_MAP_ADDR.store(fmap, Ordering::Release);
-                }
-            }
         } else {
             self.frames_since_heartbeat = self.frames_since_heartbeat.saturating_add(1);
         }
 
         let is_heap_ptr = |p: u32| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0;
         let fm_ptr = self.last_field_menu_ptr;
-        let fsys_from_menu = is_heap_ptr(fm_ptr)
+        let fmap_from_menu = is_heap_ptr(fm_ptr)
             .then(|| Self::read_u32(mem, fm_ptr.wrapping_add(0x1C)))
             .flatten()
             .filter(|&fmap| {
                 is_heap_ptr(fmap)
                     && Self::read_u32(mem, fmap.wrapping_add(0x16C)) == Some(fm_ptr)
-            })
+            });
+        let fsys_ptr = fmap_from_menu
             .and_then(|fmap| {
                 Self::read_u32(mem, fmap.wrapping_add(0x50)).filter(|&fsys| {
                     is_heap_ptr(fsys)
                         && Self::read_u32(mem, fsys.wrapping_add(0x48)) == Some(fmap)
                 })
+            })
+            .or_else(|| {
+                self.field_skill_mb
+                    .and_then(|mb| Self::read_u32(mem, mb + FS_MB_HB_FSYS))
+                    .filter(|&fsys| {
+                        is_heap_ptr(fsys)
+                            && Self::read_u32(mem, fsys.wrapping_add(0x48)).is_some_and(|fmap| {
+                                is_heap_ptr(fmap)
+                                    && (!is_heap_ptr(fm_ptr)
+                                        || Self::read_u32(mem, fmap.wrapping_add(0x16C))
+                                            == Some(fm_ptr))
+                            })
+                    })
             });
-        let fsys_ptr = fsys_from_menu.or_else(|| {
-            self.field_skill_mb
-                .and_then(|mb| Self::read_u32(mem, mb + FS_MB_HB_FSYS))
-                .filter(|&fsys| {
-                    is_heap_ptr(fsys)
-                        && Self::read_u32(mem, fsys.wrapping_add(0x48)).is_some_and(|fmap| {
-                            is_heap_ptr(fmap)
-                                && (!is_heap_ptr(fm_ptr)
-                                    || Self::read_u32(mem, fmap.wrapping_add(0x16C))
-                                        == Some(fm_ptr))
-                        })
-                })
-        });
+        if let Some(live_fmap) = fmap_from_menu.or_else(|| {
+            fsys_ptr.and_then(|fsys| resolve_field_map_from_fsys(mem, fsys))
+        }) {
+            LIVE_FIELD_MAP_ADDR.store(live_fmap, Ordering::Release);
+        }
         self.event_manager_active = fsys_ptr
             .and_then(|fsys| Self::read_u32(mem, fsys.wrapping_add(0x18)))
             .filter(|&ev_mgr| is_heap_ptr(ev_mgr))
@@ -2997,7 +3007,9 @@ impl FieldHook {
         self.kusa_eff_hb = eff_hb;
 
         if suppress || !overworld_ready || !is_heap_ptr(eff_mgr) {
-            clear_live_field_map_addr();
+            if suppress || !overworld_ready {
+                clear_live_field_map_addr();
+            }
             let _ = mem.write32_privileged(mb + KMB_READY, 0);
             for i in 0..MAX_KUSA_ACTORS {
                 let a_off = mb + KMB_ACTORS_BASE + (i as u32) * KMB_ACTOR_STRIDE;
@@ -4935,5 +4947,78 @@ mod tests {
         assert!(diag.contains("cip=0x20"), "{diag}");
         assert!(diag.contains("miss=0xABCD1234(1)"), "{diag}");
         assert!(diag.contains("op=78/1"), "{diag}");
+    }
+
+    #[test]
+    fn poll_updates_live_field_map_addr_and_step_kusa_preserves_it_in_lumiose() {
+        clear_live_field_map_addr();
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x3000)
+            .unwrap();
+        let base = 0x0850_0000u32;
+        mem.map(
+            base,
+            blk.addr,
+            0x3000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let mb_addr = base + 0x0000;
+        let kusa_mb = base + 0x0100;
+        let fm_ptr = base + 0x0200;
+        let fmap = base + 0x0800;
+        let fsys = base + 0x0C00;
+
+        mem.write32_privileged(mb_addr + MB_HEARTBEAT, 5);
+        mem.write32_privileged(mb_addr + MB_FIELD_MENU_PTR, fm_ptr);
+        mem.write32_privileged(fm_ptr + 0x1C, fmap);
+        mem.write32_privileged(fmap + 0x16C, fm_ptr);
+        mem.write32_privileged(fmap + 0x50, fsys);
+        mem.write32_privileged(fsys + 0x48, fmap);
+
+        let mut hook = FieldHook::default();
+        hook.installed = true;
+        hook.kusa_installed = true;
+        hook.sites = Some(FieldHookSites {
+            hook_addr: 0,
+            resume_addr: 0,
+            trigger_hook_addr: 0,
+            trigger_resume_addr: 0,
+            trigger_ret1_addr: 0,
+            req_change_tab_addr: 0,
+            pss_config_menu_addr: None,
+            cam3d_hook_addr: None,
+            shoot_hook_addr: None,
+            kusa_hide_addr: None,
+            kusa_show_addr: None,
+            native_kusa: Some(NativeKusaSites {
+                eff_entry_hook_addr: 0,
+                eff_slot_hook_addr: 0,
+                add_effect_addr: 0,
+                remove_effect_addr: 0,
+                get_map_attr_addr: 0,
+                is_enc_grass_addr: 0,
+                kusa_mb_addr: kusa_mb,
+                proxy_mm_addr: 0,
+            }),
+            have_waza_plt_addr: None,
+            cave_addr: 0,
+            mailbox_addr: mb_addr,
+        });
+
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(live_field_map_addr(), fmap);
+
+        // Even when EffectEncKusa manager pointer is null (Lumiose City), sync_native_kusa_actors must NOT clear LIVE_FIELD_MAP_ADDR
+        mem.write32_privileged(kusa_mb + KMB_EFF_MGR, 0);
+        let _ = hook.sync_native_kusa_actors(&mut mem, false, true, None, &[]);
+        assert_eq!(live_field_map_addr(), fmap);
+
+        // Only when leaving overworld / suppressed is LIVE_FIELD_MAP_ADDR cleared
+        let _ = hook.sync_native_kusa_actors(&mut mem, true, true, None, &[]);
+        assert_eq!(live_field_map_addr(), 0);
     }
 }

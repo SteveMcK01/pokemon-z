@@ -599,6 +599,74 @@ pub fn heal_live_party_slot(
     Ok(changed)
 }
 
+/// Restores PP in-place on `raw_slot` (`>= SIZE_6STORED`) for either a single move (`all_moves == false`,
+/// targeting the first move with `cur_pp < max_pp`) or all moves (`all_moves == true`).
+/// Returns `Ok(true)` if at least one move gained PP, `Ok(false)` if all known moves are already full.
+pub fn restore_live_party_slot_pp(
+    raw_slot: &mut [u8],
+    pp_delta: u8,
+    full_pp: bool,
+    all_moves: bool,
+    base_pp_lookup: impl Fn(u16) -> u8,
+) -> Result<bool, String> {
+    if raw_slot.len() < SIZE_6STORED || raw_slot[..SIZE_6STORED].iter().all(|&b| b == 0) {
+        return Err("Selected party slot is empty or invalid".to_owned());
+    }
+    let was_encrypted = pk6_is_encrypted(&raw_slot[..SIZE_6STORED]);
+    let mut stored = raw_slot[..SIZE_6STORED].to_vec();
+    if was_encrypted {
+        pk6_decrypt_if_needed(&mut stored);
+    }
+    let sanity = u16::from_le_bytes([stored[0x04], stored[0x05]]);
+    let species = u16::from_le_bytes([stored[0x08], stored[0x09]]);
+    let chk = u16::from_le_bytes([stored[0x06], stored[0x07]]);
+    if sanity != 0 || species == 0 || species > 721 || chk != pk6_checksum(&stored) {
+        return Err("Selected party slot is empty or invalid".to_owned());
+    }
+    let iv32 = u32::from_le_bytes([stored[0x74], stored[0x75], stored[0x76], stored[0x77]]);
+    if ((iv32 >> 30) & 1) == 1 {
+        return Err("Eggs cannot use PP items".to_owned());
+    }
+
+    let mut changed = false;
+    for mi in 0..4usize {
+        let move_id = u16::from_le_bytes([stored[0x5A + mi * 2], stored[0x5A + mi * 2 + 1]]);
+        if move_id == 0 || move_id > 621 {
+            continue;
+        }
+        let base_pp = base_pp_lookup(move_id);
+        if base_pp == 0 {
+            continue;
+        }
+        let cur_pp = stored[0x62 + mi];
+        let pp_up = stored[0x66 + mi].min(3);
+        let max_pp = base_pp.saturating_add((base_pp / 5).saturating_mul(pp_up));
+        if cur_pp < max_pp {
+            let next_pp = if full_pp {
+                max_pp
+            } else {
+                cur_pp.saturating_add(pp_delta).min(max_pp)
+            };
+            if next_pp != cur_pp {
+                stored[0x62 + mi] = next_pp;
+                changed = true;
+                if !all_moves {
+                    break;
+                }
+            }
+        }
+    }
+    if changed {
+        let new_chk = pk6_checksum(&stored);
+        stored[0x06..0x08].copy_from_slice(&new_chk.to_le_bytes());
+        if was_encrypted {
+            pk6_encrypt(&mut stored);
+        }
+        raw_slot[..SIZE_6STORED].copy_from_slice(&stored);
+    }
+    Ok(changed)
+}
+
 /// Replaces the held item (`0x0A..0x0C`) inside an active party `PK6` slot with valid encryption & checksum.
 /// Returns `Some(previous_item_id)` on success, refusing Eggs or invalid slots.
 pub fn patch_live_party_slot_held_item(raw_slot: &mut [u8], new_item: u16) -> Option<u16> {
@@ -1903,5 +1971,53 @@ mod tests {
         let mut dec_calc = calc;
         crypt_array(&mut dec_calc, 0);
         assert!(dec_calc.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn restore_live_party_slot_pp_handles_single_all_full_and_noop() {
+        // Make a PK6 with Tackle (id=33, base PP=35) and Ember (id=52, base PP=25)
+        let mut slot = vec![0u8; LIVE_PARTY_SLOT_LEN];
+        let mut pk = make_pk6(4, 1_000, 0x1111, 0x2222_0000, None);
+        pk6_decrypt_if_needed(&mut pk);
+        pk[0x5A..0x5C].copy_from_slice(&33u16.to_le_bytes());
+        pk[0x5C..0x5E].copy_from_slice(&52u16.to_le_bytes());
+        pk[0x62] = 20; // Tackle 20/35
+        pk[0x63] = 5;  // Ember 5/30 (1 PP Up -> 25 + 5 = 30)
+        pk[0x66] = 0;
+        pk[0x67] = 1;
+        let chk = pk6_checksum(&pk);
+        pk[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+        pk6_encrypt(&mut pk);
+        slot[..SIZE_6STORED].copy_from_slice(&pk);
+
+        let base_pp = |id: u16| match id {
+            33 => 35,
+            52 => 25,
+            _ => 0,
+        };
+
+        // 1. Single-move Ether (+10 PP) restores Tackle 20 -> 30 without touching Ember
+        assert!(restore_live_party_slot_pp(&mut slot, 10, false, false, base_pp).unwrap());
+        let mut dec = slot[..SIZE_6STORED].to_vec();
+        pk6_decrypt_if_needed(&mut dec);
+        assert_eq!(dec[0x62], 30);
+        assert_eq!(dec[0x63], 5);
+
+        // 2. Elixir (+10 PP all) restores Tackle 30 -> 35 AND Ember 5 -> 15
+        assert!(restore_live_party_slot_pp(&mut slot, 10, false, true, base_pp).unwrap());
+        let mut dec = slot[..SIZE_6STORED].to_vec();
+        pk6_decrypt_if_needed(&mut dec);
+        assert_eq!(dec[0x62], 35);
+        assert_eq!(dec[0x63], 15);
+
+        // 3. Max Ether (full single) fills Ember 15 -> 30 (respecting PP Up)
+        assert!(restore_live_party_slot_pp(&mut slot, 0, true, false, base_pp).unwrap());
+        let mut dec = slot[..SIZE_6STORED].to_vec();
+        pk6_decrypt_if_needed(&mut dec);
+        assert_eq!(dec[0x62], 35);
+        assert_eq!(dec[0x63], 30);
+
+        // 4. Already full -> Ok(false)
+        assert!(!restore_live_party_slot_pp(&mut slot, 0, true, true, base_pp).unwrap());
     }
 }

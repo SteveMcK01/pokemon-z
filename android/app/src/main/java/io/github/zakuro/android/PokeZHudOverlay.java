@@ -8671,7 +8671,10 @@ final class PokeZHudOverlay {
         if (pLen <= 0) return -1;
         int slot = liveObj.optInt("active_party_slot", -1);
         if (slot >= 0 && slot < pLen) {
-            return slot;
+            JSONObject slotMon = party.optJSONObject(slot);
+            if (slotMon != null && !slotMon.optBoolean("is_egg") && slotMon.optInt("hp") > 0) {
+                return slot;
+            }
         }
         int mask = getActiveBattlePartyMask(liveObj);
         for (int i = 0; i < Math.min(6, pLen); i++) {
@@ -8679,7 +8682,33 @@ final class PokeZHudOverlay {
                 return i;
             }
         }
-        return -1;
+        JSONObject pBtl = liveObj.optJSONObject("player_battler");
+        int pSp = pBtl != null ? pBtl.optInt("species", 0) : 0;
+        if (pSp > 0) {
+            int btlHp = pBtl.optInt("hp", -1);
+            int fallbackMatch = -1;
+            for (int i = 0; i < pLen; i++) {
+                JSONObject mon = party.optJSONObject(i);
+                if (mon == null || mon.optBoolean("is_egg") || mon.optInt("hp") <= 0) continue;
+                if (mon.optInt("species") == pSp) {
+                    if (btlHp >= 0 && mon.optInt("hp") == btlHp) {
+                        return i;
+                    }
+                    if (fallbackMatch < 0) fallbackMatch = i;
+                }
+            }
+            if (fallbackMatch >= 0) return fallbackMatch;
+        }
+        if (slot >= 0 && slot < pLen) {
+            return slot;
+        }
+        for (int i = 0; i < pLen; i++) {
+            JSONObject mon = party.optJSONObject(i);
+            if (mon != null && !mon.optBoolean("is_egg") && mon.optInt("hp") > 0) {
+                return i;
+            }
+        }
+        return 0;
     }
 
     private int pickFirstConsciousBenchIdx(JSONObject liveObj) {
@@ -8713,8 +8742,9 @@ final class PokeZHudOverlay {
             case 17: case 23: case 24: case 25: case 26:
             case 28: case 29: case 30: case 31: case 32:
             case 33: case 34: case 35: case 37: case 38:
-            case 39: case 40: case 41: case 44: case 154:
-            case 155: case 158: case 504:
+            case 39: case 40: case 41: case 43: case 44:
+            case 134: case 154: case 155: case 158: case 159:
+            case 160: case 161: case 162: case 163:
                 return true;
             default:
                 return false;
@@ -8726,7 +8756,8 @@ final class PokeZHudOverlay {
             case 18: case 19: case 20: case 21: case 22:
             case 23: case 27: case 36: case 42: case 54:
             case 149: case 150: case 151: case 152: case 153:
-            case 156: case 157: case 591: case 708: case 709:
+            case 156: case 157: case 504: case 591: case 708:
+            case 709:
                 return true;
             default:
                 return false;
@@ -9068,13 +9099,21 @@ final class PokeZHudOverlay {
 
         // Active Pokémon Banner
         JSONArray party = lastLiveObj != null ? lastLiveObj.optJSONArray("party") : null;
-        JSONObject activeMon = (party != null && party.length() > 0) ? party.optJSONObject(0) : null;
+        int activeIdx = getActiveBattlePartyIdx(lastLiveObj);
+        JSONObject activeMon = (party != null && activeIdx >= 0 && activeIdx < party.length())
+                ? party.optJSONObject(activeIdx)
+                : ((party != null && party.length() > 0) ? party.optJSONObject(0) : null);
         if (activeMon != null) {
             int sp = activeMon.optInt("species");
             JSONObject spObj = speciesById.get(sp);
             String mNm = spObj != null ? spObj.optString("name", "#" + sp) : ("#" + sp);
             int hp = activeMon.optInt("hp");
             int hpMax = Math.max(1, activeMon.optInt("hp_max", 1));
+            JSONObject pBtl = lastLiveObj != null ? lastLiveObj.optJSONObject("player_battler") : null;
+            if (pBtl != null && pBtl.optInt("species") == sp && pBtl.optInt("hp_max") > 0) {
+                hp = Math.max(0, pBtl.optInt("hp"));
+                hpMax = Math.max(1, pBtl.optInt("hp_max", 1));
+            }
             int lv = activeMon.optInt("level", 1);
             int at1 = spObj != null ? spObj.optInt("t1", 0) : 0;
             int at2 = spObj != null ? spObj.optInt("t2", 255) : 255;

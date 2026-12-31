@@ -574,6 +574,9 @@ impl PokemonModelLibrary {
         );
 
         skinned.meshes.retain(|m| !is_helper_mesh(&m.material_tex_name));
+        if skinned.meshes.iter().any(|m| !m.is_fx_overlay) {
+            skinned.meshes.retain(|m| !m.is_fx_overlay);
+        }
         if skinned.meshes.is_empty() {
             return None;
         }
@@ -704,8 +707,11 @@ impl PokemonModelLibrary {
         let mut valid_indices = Vec::new();
         let mut ref_ys: Vec<f32> = Vec::new();
 
+        let has_non_fx = extracted_meshes
+            .iter()
+            .any(|m| !is_helper_mesh(&m.material_tex_name) && !m.is_fx_overlay);
         for (i, m) in extracted_meshes.iter().enumerate() {
-            if is_helper_mesh(&m.material_tex_name) {
+            if is_helper_mesh(&m.material_tex_name) || (has_non_fx && m.is_fx_overlay) {
                 continue;
             }
             valid_indices.push(i);
@@ -1466,5 +1472,36 @@ mod tests {
             assert!(lib.load_with_gender(sp, 0, true, false).is_some());
             assert!(lib.load_with_gender(sp, 1, false, false).is_some());
         }
+    }
+
+    #[test]
+    fn real_rom_drops_additive_fx_overlay_shells_on_marill_and_azumarill() {
+        let rom_path = "/mnt/d/Error Logs & Screen Grabs/Pokemon X (USA) (En,Ja,Fr,De,Es,It,Ko).3ds";
+        if !std::path::Path::new(rom_path).exists() {
+            return;
+        }
+        let title = zakuro_fs::Title::load(rom_path).expect("load Pokemon X ROM");
+        let mut lib = PokemonModelLibrary::open(&title).expect("open a/0/0/7");
+
+        for sp in [183u16, 184] {
+            let static_m = lib.load(sp, 0, false).expect("static model");
+            assert_eq!(
+                static_m.submeshes.len(),
+                4,
+                "#{sp:03} static model must keep 4 clean meshes (Mouth, Body, Eye, BodyInc) without additive Pokabu_Tail FX shells"
+            );
+            let anim = lib.load_animated(sp, 0, false).expect("animated model");
+            let snap = anim.rest_snapshot();
+            assert_eq!(
+                snap.submeshes.len(),
+                4,
+                "#{sp:03} animated model must keep 4 clean meshes without additive Pokabu_Tail FX shells"
+            );
+        }
+
+        // Charmander (#004) uses opaque non-additive tail flame meshes (3x FireCoreA + FireStenA + Body/Eye)
+        // and must retain all 7 submeshes
+        let charmander = lib.load(4, 0, false).expect("Charmander #004 static");
+        assert_eq!(charmander.submeshes.len(), 7);
     }
 }

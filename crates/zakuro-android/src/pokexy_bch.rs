@@ -3817,6 +3817,7 @@ fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
 #[derive(Debug, Clone)]
 pub struct ExtractedBchMesh {
     pub material_tex_name: String,
+    pub is_fx_overlay: bool,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -3851,6 +3852,7 @@ pub struct ExtractedSkinnedSubMesh {
 #[derive(Debug, Clone)]
 pub struct ExtractedSkinnedMesh {
     pub material_tex_name: String,
+    pub is_fx_overlay: bool,
     pub bind_positions: Vec<[f32; 3]>,
     pub bind_normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -4627,6 +4629,12 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             continue;
         }
         let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
+        let is_fx_overlay = mat_info.is_some_and(|m| {
+            m.is_additive
+                || m.is_subtractive
+                || (!m.depth_write
+                    && (m.tex_name.is_empty() || is_mask_or_helper_texture(&m.tex_name)))
+        });
         let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
         let alpha_blend = mat_info.is_some_and(|m| m.alpha_blend);
         let alpha_mask_tex_name = mat_info
@@ -4636,6 +4644,7 @@ pub fn extract_bch_meshes(bch: &[u8]) -> Vec<ExtractedBchMesh> {
             mat_info.map_or((2, 2), |m| (m.alpha_mask_wrap_s, m.alpha_mask_wrap_t));
         out.push(ExtractedBchMesh {
             material_tex_name,
+            is_fx_overlay,
             positions,
             normals,
             uvs,
@@ -5011,6 +5020,12 @@ fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<Extra
             continue;
         }
         let material_tex_name = mat_info.map(|m| m.tex_name.clone()).unwrap_or_default();
+        let is_fx_overlay = mat_info.is_some_and(|m| {
+            m.is_additive
+                || m.is_subtractive
+                || (!m.depth_write
+                    && (m.tex_name.is_empty() || is_mask_or_helper_texture(&m.tex_name)))
+        });
         let (wrap_s, wrap_t) = mat_info.map_or((2, 2), |m| (m.wrap_s, m.wrap_t));
         let alpha_blend = mat_info.is_some_and(|m| m.alpha_blend);
         let alpha_mask_tex_name = mat_info
@@ -5021,6 +5036,7 @@ fn extract_skinned_parts_inner(bch: &[u8], include_hidden: bool) -> Option<Extra
         parts.push(ExtractedSkinnedPartMesh {
             mesh: ExtractedSkinnedMesh {
                 material_tex_name,
+                is_fx_overlay,
                 bind_positions,
                 bind_normals,
                 uvs,

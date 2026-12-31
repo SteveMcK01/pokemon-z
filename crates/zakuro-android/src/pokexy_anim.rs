@@ -2598,6 +2598,7 @@ mod tests {
             bones,
             meshes: vec![ExtractedSkinnedMesh {
                 material_tex_name: String::new(),
+                is_fx_overlay: false,
                 bind_positions: vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 3.0, 0.0]],
                 bind_normals: vec![[0.0, 1.0, 0.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
@@ -2697,6 +2698,7 @@ mod tests {
             bones,
             meshes: vec![ExtractedSkinnedMesh {
                 material_tex_name: String::new(),
+                is_fx_overlay: false,
                 bind_positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 bind_normals: vec![[0.0, 1.0, 0.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
@@ -2894,6 +2896,7 @@ mod tests {
             bones,
             meshes: vec![ExtractedSkinnedMesh {
                 material_tex_name: String::new(),
+                is_fx_overlay: false,
                 bind_positions: vec![[0.0, 5.0, 1.0], [0.5, 5.0, 1.0], [0.0, 5.5, 1.0]],
                 bind_normals: vec![[0.0, 0.0, 1.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
@@ -2942,6 +2945,7 @@ mod tests {
             bones,
             meshes: vec![ExtractedSkinnedMesh {
                 material_tex_name: String::new(),
+                is_fx_overlay: false,
                 bind_positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 bind_normals: vec![[0.0, 1.0, 0.0]; 3],
                 uvs: vec![[0.0, 0.0]; 3],
