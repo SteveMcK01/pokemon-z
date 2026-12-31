@@ -2582,19 +2582,38 @@ impl FieldHook {
         }
 
         let is_heap_ptr = |p: u32| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0;
-        let fsys_ptr = is_heap_ptr(self.last_field_menu_ptr)
-            .then(|| self.last_field_menu_ptr.wrapping_add(0x3C))
-            .and_then(|addr| Self::read_u32(mem, addr))
-            .filter(|&p| is_heap_ptr(p))
-            .or_else(|| {
-                self.field_skill_mb
-                    .and_then(|mb| Self::read_u32(mem, mb + FS_MB_HB_FSYS))
-                    .filter(|&p| is_heap_ptr(p))
+        let fm_ptr = self.last_field_menu_ptr;
+        let fsys_from_menu = is_heap_ptr(fm_ptr)
+            .then(|| Self::read_u32(mem, fm_ptr.wrapping_add(0x1C)))
+            .flatten()
+            .filter(|&fmap| {
+                is_heap_ptr(fmap)
+                    && Self::read_u32(mem, fmap.wrapping_add(0x16C)) == Some(fm_ptr)
+            })
+            .and_then(|fmap| {
+                Self::read_u32(mem, fmap.wrapping_add(0x50)).filter(|&fsys| {
+                    is_heap_ptr(fsys)
+                        && Self::read_u32(mem, fsys.wrapping_add(0x48)) == Some(fmap)
+                })
             });
+        let fsys_ptr = fsys_from_menu.or_else(|| {
+            self.field_skill_mb
+                .and_then(|mb| Self::read_u32(mem, mb + FS_MB_HB_FSYS))
+                .filter(|&fsys| {
+                    is_heap_ptr(fsys)
+                        && Self::read_u32(mem, fsys.wrapping_add(0x48)).is_some_and(|fmap| {
+                            is_heap_ptr(fmap)
+                                && (!is_heap_ptr(fm_ptr)
+                                    || Self::read_u32(mem, fmap.wrapping_add(0x16C))
+                                        == Some(fm_ptr))
+                        })
+                })
+        });
         self.event_manager_active = fsys_ptr
             .and_then(|fsys| Self::read_u32(mem, fsys.wrapping_add(0x18)))
             .filter(|&ev_mgr| is_heap_ptr(ev_mgr))
             .and_then(|ev_mgr| Self::read_u32(mem, ev_mgr))
+            .filter(|&cur_ev| cur_ev == 0 || is_heap_ptr(cur_ev))
             .map(|cur_ev| cur_ev != 0);
 
         if ack_seq != self.last_ack_seq {
@@ -4682,5 +4701,92 @@ mod tests {
         let cro_sites = scan_dllfield_hook_diag(base, &mapped, Some(base.wrapping_add(s1_off)))
             .expect("DllField scans cleanly");
         assert_eq!(cro_sites.have_waza_plt_addr, Some(base + 0x0000_1D68));
+    }
+
+    #[test]
+    fn sync_after_frame_reads_verified_event_manager_from_field_menu_chain() {
+        let mut mem = Memory::new(false, 0x0400_0000);
+        let blk = mem
+            .phys
+            .allocate(zakuro_core::memory::MemoryRegion::Application, 0x3000)
+            .unwrap();
+        let base = 0x0850_0000u32;
+        mem.map(
+            base,
+            blk.addr,
+            0x3000,
+            zakuro_core::memory::Permission::RW,
+            zakuro_core::memory::MemoryState::Private,
+        );
+
+        let mb_addr = base + 0x0000;
+        let fm_ptr = base + 0x0200;
+        let decoy_alloc = base + 0x0400;
+        let decoy_ev = base + 0x0500;
+        let fmap = base + 0x0800;
+        let fsys = base + 0x0C00;
+        let ev_mgr = base + 0x0F00;
+        let active_ev = base + 0x1000;
+
+        // Mailbox heartbeat + fm_ptr + state_pack (menu_enabled = 0, e.g. riding Rhyhorn)
+        mem.write32_privileged(mb_addr + 0, 1);
+        mem.write32_privileged(mb_addr + 4, fm_ptr);
+        mem.write32_privileged(mb_addr + 8, 0);
+
+        // Decoy NwAllocator* at [fm_ptr + 0x3C] whose +0x18 -> +0 is non-zero heap garbage: must be ignored
+        mem.write32_privileged(fm_ptr + 0x3C, decoy_alloc);
+        mem.write32_privileged(decoy_alloc + 0x18, decoy_ev);
+        mem.write32_privileged(decoy_ev, 0xDEAD_BEEF);
+
+        // Verified chain: FieldMenu+0x1C -> FieldMap (+0x16C == fm_ptr), FieldMap+0x50 -> FieldSystem (+0x48 == fmap),
+        // FieldSystem+0x18 -> EventManager.
+        mem.write32_privileged(fm_ptr + 0x1C, fmap);
+        mem.write32_privileged(fmap + 0x16C, fm_ptr);
+        mem.write32_privileged(fmap + 0x50, fsys);
+        mem.write32_privileged(fsys + 0x48, fmap);
+        mem.write32_privileged(fsys + 0x18, ev_mgr);
+        mem.write32_privileged(ev_mgr, 0);
+
+        let mut hook = FieldHook::default();
+        hook.installed = true;
+        hook.sites = Some(FieldHookSites {
+            hook_addr: 0,
+            resume_addr: 0,
+            trigger_hook_addr: 0,
+            trigger_resume_addr: 0,
+            trigger_ret1_addr: 0,
+            req_change_tab_addr: 0,
+            pss_config_menu_addr: None,
+            cam3d_hook_addr: None,
+            shoot_hook_addr: None,
+            kusa_hide_addr: None,
+            kusa_show_addr: None,
+            native_kusa: None,
+            have_waza_plt_addr: None,
+            cave_addr: 0,
+            mailbox_addr: mb_addr,
+        });
+
+        // 1. m_currentEvent == 0 -> Some(false), and is_event_manager_active() == false even with menu_enabled == 0
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.event_manager_active, Some(false));
+        assert!(!hook.is_event_manager_active());
+
+        // 2. m_currentEvent == active_ev (valid heap Event*) -> Some(true)
+        mem.write32_privileged(ev_mgr, active_ev);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.event_manager_active, Some(true));
+        assert!(hook.is_event_manager_active());
+
+        // 3. m_currentEvent == 0x0058_EA24 (code/vtable address, not heap) -> rejected (None)
+        mem.write32_privileged(ev_mgr, 0x0058_EA24);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.event_manager_active, None);
+
+        // 4. Broken back-pointer [fmap + 0x16C] != fm_ptr -> rejected (None), even with valid Event*
+        mem.write32_privileged(ev_mgr, active_ev);
+        mem.write32_privileged(fmap + 0x16C, base + 0x0300);
+        hook.sync_after_frame(&mut mem);
+        assert_eq!(hook.event_manager_active, None);
     }
 }
