@@ -1673,12 +1673,11 @@ fn detect_ram_delta(mem: &mut zakuro_core::memory::Memory) -> i32 {
 
 pub(crate) fn read_live_overworld_party(mem: &mut zakuro_core::memory::Memory, delta: i32) -> Vec<PartyMonSummary> {
     if let Some(layout) = locate_live_poke_party_in_mem(mem, delta, false) {
-        let count = (layout.member_count as usize).min(6);
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(6);
         let mut combined = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
         let mut core_buf = [0u8; pokexy_save::SIZE_6STORED];
         let mut calc_buf = [0u8; pokexy_save::LIVE_STATS_LEN];
-        for (i, slot_ptrs) in layout.slots.iter().take(count).enumerate() {
+        for (i, slot_ptrs) in layout.slots.iter().enumerate() {
             if !mem.read_bytes_checked(slot_ptrs.core_addr, &mut core_buf)
                 || !mem.read_bytes_checked(slot_ptrs.calc_addr, &mut calc_buf)
             {
@@ -3650,6 +3649,9 @@ impl LiveZoneTracker {
         let in_battle = in_battle_scene || flag_in_battle;
         LIVE_IN_BATTLE.store(in_battle, Ordering::Release);
 
+        if !in_battle && live_zone_id() >= 0 {
+            let _ = compact_live_poke_party_holes(mem, delta, false);
+        }
         let mut party = read_live_overworld_party(mem, delta);
         if !party.is_empty() {
             self.last_valid_party = party.clone();
@@ -4357,6 +4359,89 @@ fn medicine_effect(item_id: u16) -> Option<MedicineEffect> {
     }
 }
 
+pub(crate) fn compact_live_poke_party_holes(
+    mem: &mut zakuro_core::memory::Memory,
+    delta: i32,
+    allow_full_heap_scan: bool,
+) -> bool {
+    let Some(layout) = locate_live_poke_party_in_mem(mem, delta, allow_full_heap_scan) else {
+        return false;
+    };
+    if !mem.is_writable(layout.party_addr.wrapping_add(0x18), 2) {
+        return false;
+    }
+
+    let mut occupied: Vec<([u8; pokexy_save::SIZE_6STORED], [u8; pokexy_save::LIVE_STATS_LEN], bool)> =
+        Vec::with_capacity(6);
+    let mut saw_empty = false;
+    let mut has_hole = false;
+    let mut combined = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+
+    for (i, sp) in layout.slots.iter().enumerate() {
+        if !mem.is_readable(sp.core_addr, pokexy_save::SIZE_6STORED as u32)
+            || !mem.is_writable(sp.core_addr, pokexy_save::SIZE_6STORED as u32)
+            || !mem.is_readable(sp.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+            || !mem.is_writable(sp.calc_addr, pokexy_save::LIVE_STATS_LEN as u32)
+            || !mem.is_readable(sp.acc_addr.wrapping_add(0x0C), 2)
+            || !mem.is_writable(sp.acc_addr.wrapping_add(0x0C), 2)
+        {
+            return false;
+        }
+        let mut acc_flags = [0u8; 2];
+        mem.read_bytes(sp.acc_addr.wrapping_add(0x0C), &mut acc_flags);
+        if acc_flags[1] != 0 {
+            return false;
+        }
+        let mut core = [0u8; pokexy_save::SIZE_6STORED];
+        let mut calc = [0u8; pokexy_save::LIVE_STATS_LEN];
+        mem.read_bytes(sp.core_addr, &mut core);
+        mem.read_bytes(sp.calc_addr, &mut calc);
+        combined[..pokexy_save::SIZE_6STORED].copy_from_slice(&core);
+        combined[pokexy_save::SIZE_6STORED..pokexy_save::LIVE_STATS_OFFSET].fill(0);
+        combined[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN]
+            .copy_from_slice(&calc);
+        if let Some(mon) = pokexy_save::parse_live_ram_party_slot(i + 1, &combined) {
+            if saw_empty {
+                has_hole = true;
+            }
+            occupied.push((core, calc, mon.is_egg));
+        } else {
+            saw_empty = true;
+        }
+    }
+
+    if occupied.is_empty() {
+        return false;
+    }
+    let count_mismatch = occupied.len() != layout.member_count as usize;
+    if !has_hole && !count_mismatch {
+        return false;
+    }
+
+    let (empty_core, empty_calc) = pokexy_save::build_empty_live_party_buffers();
+    for (i, sp) in layout.slots.iter().enumerate() {
+        if let Some((core, calc, _)) = occupied.get(i) {
+            mem.write_bytes(sp.core_addr, core);
+            mem.write_bytes(sp.calc_addr, calc);
+        } else {
+            mem.write_bytes(sp.core_addr, &empty_core);
+            mem.write_bytes(sp.calc_addr, &empty_calc);
+        }
+        mem.write_bytes(sp.acc_addr.wrapping_add(0x0C), &[1, 0]);
+    }
+    let lead = occupied.iter().position(|e| !e.2).unwrap_or(0) as u8;
+    mem.write_bytes(
+        layout.party_addr.wrapping_add(0x18),
+        &[occupied.len() as u8, lead],
+    );
+    log::info!(
+        "PokeZ: compacted live PokeParty holes (members={}, lead={lead}, prev_count={})",
+        occupied.len(),
+        layout.member_count
+    );
+    true
+}
+
 fn read_party_slot_combined_for_edit(
     mem: &mut zakuro_core::memory::Memory,
     party_base: u32,
@@ -4445,6 +4530,18 @@ pub fn process_menu_commands(
         .take()?;
     let delta = live_ram_delta();
     let party_base = addr_with_delta(PARTY_BASE_ADDR, delta);
+    if !in_battle
+        && matches!(
+            cmd,
+            MenuRamCommand::SwapParty { .. }
+                | MenuRamCommand::QuickHealParty { .. }
+                | MenuRamCommand::UseBagItem { .. }
+                | MenuRamCommand::SetPartyHeldItem { .. }
+                | MenuRamCommand::TeachTmHm { .. }
+        )
+    {
+        let _ = compact_live_poke_party_holes(mem, delta, true);
+    }
 
     match cmd {
         MenuRamCommand::RefreshBag => {
@@ -7219,5 +7316,111 @@ mod tests {
         assert!(
             read_party_slot_combined_for_edit(&mut mem, PARTY_BASE_ADDR, Some(&layout), 0).is_none()
         );
+    }
+
+    #[test]
+    fn compacts_party_hole_and_updates_member_count_without_touching_0xe8_gap() {
+        use zakuro_core::memory::{Memory, MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let b_party = mem.phys.allocate(MemoryRegion::Application, 0x2000).unwrap();
+        let b_heap = mem.phys.allocate(MemoryRegion::Application, 0x1000).unwrap();
+        mem.map(
+            0x08CE_1000,
+            b_party.addr,
+            0x2000,
+            Permission::RW,
+            MemoryState::Private,
+        );
+        mem.map(
+            0x0850_0000,
+            b_heap.addr,
+            0x1000,
+            Permission::RW,
+            MemoryState::Private,
+        );
+
+        let party_addr = 0x08CE_2900u32;
+        let species_per_slot = [Some(658u16), Some(673), None, Some(694), Some(696), Some(688)];
+        let (empty_core, empty_calc) = pokexy_save::build_empty_live_party_buffers();
+        let mut expected_gaps = [[0u8; pokexy_save::LIVE_STATS_OFFSET - pokexy_save::SIZE_6STORED]; 6];
+
+        for (i, sp_opt) in species_per_slot.iter().enumerate() {
+            let core_addr = PARTY_BASE_ADDR + (i as u32) * STRIDE_PARTY_RAM;
+            let calc_addr = core_addr + pokexy_save::LIVE_STATS_OFFSET as u32;
+            let acc_addr = core_addr + 0x100;
+            let wrapper_addr = 0x0850_0100 + (i as u32) * 0x20;
+            mem.write_bytes(party_addr + (i as u32) * 4, &wrapper_addr.to_le_bytes());
+            mem.write_bytes(wrapper_addr, &0x0059_8A50u32.to_le_bytes());
+            mem.write_bytes(wrapper_addr + 4, &core_addr.to_le_bytes());
+            mem.write_bytes(wrapper_addr + 8, &calc_addr.to_le_bytes());
+            mem.write_bytes(wrapper_addr + 12, &acc_addr.to_le_bytes());
+
+            let gap_off = 0x100 - pokexy_save::SIZE_6STORED;
+            for (j, b) in expected_gaps[i].iter_mut().enumerate() {
+                *b = ((i as u8) << 4) | (j as u8 & 0x0F);
+            }
+            expected_gaps[i][gap_off..gap_off + 4].copy_from_slice(&0x0059_8A78u32.to_le_bytes());
+            expected_gaps[i][gap_off + 4..gap_off + 8].copy_from_slice(&calc_addr.to_le_bytes());
+            expected_gaps[i][gap_off + 8..gap_off + 12].copy_from_slice(&core_addr.to_le_bytes());
+            expected_gaps[i][gap_off + 12..gap_off + 16].copy_from_slice(&[1, 0, 0, 0]);
+            mem.write_bytes(
+                core_addr + pokexy_save::SIZE_6STORED as u32,
+                &expected_gaps[i],
+            );
+
+            if let Some(sp) = sp_opt {
+                let mut stored = [0u8; pokexy_save::SIZE_6STORED];
+                let ec = 0x1111_0000u32 + (*sp as u32);
+                stored[0..4].copy_from_slice(&ec.to_le_bytes());
+                stored[0x08..0x0A].copy_from_slice(&sp.to_le_bytes());
+                stored[0x10..0x14].copy_from_slice(&50_000u32.to_le_bytes());
+                let chk = pokexy_save::pk6_checksum(&stored);
+                stored[0x06..0x08].copy_from_slice(&chk.to_le_bytes());
+                pokexy_save::pk6_encrypt(&mut stored);
+                let mut live = vec![0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+                pokexy_save::build_live_party_slot_from_stored(&stored, [60; 6], 3, &mut live)
+                    .unwrap();
+                mem.write_bytes(core_addr, &live[..pokexy_save::SIZE_6STORED]);
+                mem.write_bytes(
+                    calc_addr,
+                    &live[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+                );
+            } else {
+                mem.write_bytes(core_addr, &empty_core);
+                mem.write_bytes(calc_addr, &empty_calc);
+            }
+        }
+        mem.write_bytes(party_addr + 0x18, &[5, 0]);
+
+        LIVE_POKE_PARTY_ADDR.store(0, Ordering::Release);
+        assert!(compact_live_poke_party_holes(&mut mem, 0, false));
+
+        // Verify contiguous slots [658, 673, 694, 696, 688] and empty slot 5
+        let mut hdr = [0u8; 2];
+        mem.read_bytes(party_addr + 0x18, &mut hdr);
+        assert_eq!(hdr, [5, 0]);
+
+        let expected_after = [Some(658u16), Some(673), Some(694), Some(696), Some(688), None];
+        for (i, exp_sp) in expected_after.iter().enumerate() {
+            let core_addr = PARTY_BASE_ADDR + (i as u32) * STRIDE_PARTY_RAM;
+            let calc_addr = core_addr + pokexy_save::LIVE_STATS_OFFSET as u32;
+            let mut combined = [0u8; pokexy_save::LIVE_PARTY_SLOT_LEN];
+            mem.read_bytes(core_addr, &mut combined[..pokexy_save::SIZE_6STORED]);
+            mem.read_bytes(
+                calc_addr,
+                &mut combined[pokexy_save::LIVE_STATS_OFFSET..pokexy_save::LIVE_PARTY_SLOT_LEN],
+            );
+            let parsed = pokexy_save::parse_live_ram_party_slot(i + 1, &combined);
+            assert_eq!(parsed.map(|m| m.species), *exp_sp);
+
+            let mut gap_now = [0u8; pokexy_save::LIVE_STATS_OFFSET - pokexy_save::SIZE_6STORED];
+            mem.read_bytes(core_addr + pokexy_save::SIZE_6STORED as u32, &mut gap_now);
+            assert_eq!(gap_now, expected_gaps[i]);
+        }
+
+        // Second compaction is a clean no-op
+        assert!(!compact_live_poke_party_holes(&mut mem, 0, false));
+        clear_live_zone();
     }
 }

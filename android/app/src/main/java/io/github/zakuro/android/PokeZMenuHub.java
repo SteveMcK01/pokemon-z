@@ -1118,6 +1118,12 @@ final class PokeZMenuHub {
         return (a << 24) | (r << 16) | (g << 8) | b;
     }
 
+    private static int realPartySlot(JSONObject mon, int fallbackIdx) {
+        if (mon == null) return Math.max(0, Math.min(5, fallbackIdx));
+        int s = mon.optInt("slot", fallbackIdx + 1) - 1;
+        return Math.max(0, Math.min(5, s));
+    }
+
     // =========================================================================
     // SCREEN 03: POKÉMON PARTY (Large 2x3 6-Pill Grid + Clean Inspector — Sheet 1 #04)
     // =========================================================================
@@ -1178,13 +1184,15 @@ final class PokeZMenuHub {
                             sel ? 0xff386ca4 : 0xff203c66,
                             sel ? 0xff214674 : 0xff142848,
                             border, (sel || isSwapSrc) ? 2 : 1, 14));
+                    final int realSlot = realPartySlot(mon, fIdx);
                     card.setOnClickListener(v -> {
                         if (partySwapSourceIdx >= 0 && partySwapSourceIdx != fIdx) {
                             PokeZSfx.playDecide2();
                             int src = partySwapSourceIdx;
+                            int srcSlot = realPartySlot(party.optJSONObject(src), src);
                             partySwapSourceIdx = -1;
                             selectedPartyIdx = fIdx;
-                            PokeZCompanion.nativeSwapPartySlots(src, fIdx);
+                            PokeZCompanion.nativeSwapPartySlots(srcSlot, realSlot);
                             Toast.makeText(activity, "Swapping party slots…", Toast.LENGTH_SHORT).show();
                             refreshLiveHudLater(110L);
                         } else {
@@ -1435,7 +1443,7 @@ final class PokeZMenuHub {
                 heldCard.setPadding(dp(12), dp(11), dp(12), dp(11));
                 heldCard.setBackground(PokeZTheme.glassPanel(activity, 0xff162744, 0xff0d182d,
                         heldId > 0 ? KALOS_GOLD : PokeZTheme.STROKE_SUBTLE, 1, 10));
-                heldCard.setOnClickListener(v -> showGiveItemPicker(selectedPartyIdx, heldId));
+                heldCard.setOnClickListener(v -> showGiveItemPicker(realPartySlot(selMon, selectedPartyIdx), heldId));
                 if (heldId > 0) {
                     ImageView hiIv = PokeZSprites.itemIconView(activity, heldId, 26);
                     LinearLayout.LayoutParams hilp = (LinearLayout.LayoutParams) hiIv.getLayoutParams();
@@ -1483,7 +1491,7 @@ final class PokeZMenuHub {
                 LinearLayout aRow2 = new LinearLayout(activity);
                 aRow2.setPadding(0, dp(8), 0, 0);
                 TextView itemBtn = glossBtn("GIVE ITEM", 0xfff59e0b, 0xffb45309, KALOS_GOLD,
-                        () -> showGiveItemPicker(selectedPartyIdx, heldId));
+                        () -> showGiveItemPicker(realPartySlot(selMon, selectedPartyIdx), heldId));
                 itemBtn.setTextSize(13.5f);
                 itemBtn.setPadding(dp(10), dp(13), dp(10), dp(13));
                 itemBtn.setMinHeight(dp(48));
@@ -2969,6 +2977,7 @@ final class PokeZMenuHub {
                             dimCard ? 0xff162640 : 0xff264c80,
                             dimCard ? 0xff0d182b : 0xff162d52,
                             border, dimCard ? 1 : 2, 14));
+                    final int realBagSlot = realPartySlot(mon, fIdx);
                     card.setOnClickListener(v -> {
                         if (isEgg) {
                             PokeZSfx.playBeep();
@@ -2976,7 +2985,7 @@ final class PokeZMenuHub {
                             return;
                         }
                         if (bagPartyActionMode == 1) {
-                            PokeZCompanion.nativeUseBagItem(bagActionPouchCode, bagActionItemId, fIdx);
+                            PokeZCompanion.nativeUseBagItem(bagActionPouchCode, bagActionItemId, realBagSlot);
                             Toast.makeText(activity, "Using " + itemName(bagActionItemId) + " on " + speciesName(sp), Toast.LENGTH_SHORT).show();
                             if (curQty <= 1) {
                                 bagPartyActionMode = 0;
@@ -2995,15 +3004,15 @@ final class PokeZMenuHub {
                             }
                             if (fMoveCount < 4) {
                                 PokeZSfx.playDecide2();
-                                PokeZCompanion.nativeTeachTmHm(fIdx, bagActionItemId, -1);
+                                PokeZCompanion.nativeTeachTmHm(realBagSlot, bagActionItemId, -1);
                                 Toast.makeText(activity, "Teaching " + moveName(teachMoveId) + " to " + speciesName(sp) + "…", Toast.LENGTH_SHORT).show();
                                 refreshLiveHudLater(140L);
                             } else {
                                 PokeZSfx.playSelect();
-                                showTmMoveForgetOverlay(fMon, fIdx, bagActionItemId, teachMoveId, 0);
+                                showTmMoveForgetOverlay(fMon, realBagSlot, bagActionItemId, teachMoveId, 0);
                             }
                         } else {
-                            PokeZCompanion.nativeSetPartyHeldItem(fIdx, bagActionItemId);
+                            PokeZCompanion.nativeSetPartyHeldItem(realBagSlot, bagActionItemId);
                             Toast.makeText(activity, "Gave " + itemName(bagActionItemId) + " to " + speciesName(sp), Toast.LENGTH_SHORT).show();
                             bagPartyActionMode = 0;
                             refreshLiveHudLater(120L);
