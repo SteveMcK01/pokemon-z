@@ -81,7 +81,7 @@ pub fn clear_live_field_map_addr() {
     LIVE_FIELD_MAP_ADDR.store(0, Ordering::Release);
 }
 
-fn resolve_field_map_from_fsys(mem: &mut Memory, fsys: u32) -> Option<u32> {
+fn resolve_field_map_from_fsys(mem: &mut Memory, ptr: u32) -> Option<u32> {
     let is_heap_ptr = |p: u32| (0x0800_0000..0x3800_0000).contains(&p) && (p & 3) == 0;
     let rd32 = |m: &mut Memory, addr: u32| -> Option<u32> {
         if !is_heap_ptr(addr) || !m.is_readable(addr, 4) {
@@ -99,24 +99,46 @@ fn resolve_field_map_from_fsys(mem: &mut Memory, fsys: u32) -> Option<u32> {
         m.read_bytes(addr, &mut b);
         Some(u16::from_le_bytes(b))
     };
-    if !is_heap_ptr(fsys) {
+    let is_valid_mm_fmap = |m: &mut Memory, cand: u32| -> bool {
+        is_heap_ptr(cand)
+            && rd32(m, cand.wrapping_add(0x1490)).is_some_and(is_heap_ptr)
+            && rd16(m, cand.wrapping_add(0x1494)).is_some_and(|c| (1..=256).contains(&c))
+    };
+    if !is_heap_ptr(ptr) {
         return None;
     }
-    if let Some(fmap) = rd32(mem, fsys.wrapping_add(0x48)).filter(|&p| is_heap_ptr(p)) {
-        let back_ok = rd32(mem, fmap.wrapping_add(0x50)) == Some(fsys);
-        let mm_ok = rd32(mem, fmap.wrapping_add(0x1490)).is_some_and(is_heap_ptr)
-            && rd16(mem, fmap.wrapping_add(0x1494)).is_some_and(|c| (1..=256).contains(&c));
-        if back_ok || mm_ok {
-            return Some(fmap);
-        }
-    }
-    rd32(mem, fsys.wrapping_add(0x50))
+    // 1. ptr is fmap_A -> +0x50 -> FieldSystem -> +0x1C -> +0x20 -> fmap_B (DllField.cro:0x08644C)
+    if let Some(fmap_b) = rd32(mem, ptr.wrapping_add(0x50))
         .filter(|&p| is_heap_ptr(p))
-        .and_then(|p| rd32(mem, p.wrapping_add(0x1C)))
+        .and_then(|fsys| rd32(mem, fsys.wrapping_add(0x1C)))
         .filter(|&p| is_heap_ptr(p))
         .and_then(|p| rd32(mem, p.wrapping_add(0x20)))
+        .filter(|&cand| is_valid_mm_fmap(mem, cand))
+    {
+        return Some(fmap_b);
+    }
+    // 2. ptr is FieldSystem -> +0x1C -> +0x20 -> fmap_B (DllField.cro:0x086450)
+    if let Some(fmap_b) = rd32(mem, ptr.wrapping_add(0x1C))
         .filter(|&p| is_heap_ptr(p))
-        .or_else(|| rd32(mem, fsys.wrapping_add(0x8AC)).filter(|&p| is_heap_ptr(p)))
+        .and_then(|p| rd32(mem, p.wrapping_add(0x20)))
+        .filter(|&cand| is_valid_mm_fmap(mem, cand))
+    {
+        return Some(fmap_b);
+    }
+    // 3. Direct / legacy fallbacks validated to carry MoveModel array (+0x1490/+0x1494)
+    for cand in [
+        rd32(mem, ptr.wrapping_add(0x8AC)),
+        rd32(mem, ptr.wrapping_add(0x48)),
+        Some(ptr),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_valid_mm_fmap(mem, cand) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 // Mailbox offsets (bytes relative to `mailbox_addr`):
@@ -2614,9 +2636,10 @@ impl FieldHook {
                             })
                     })
             });
-        if let Some(live_fmap) = fmap_from_menu.or_else(|| {
-            fsys_ptr.and_then(|fsys| resolve_field_map_from_fsys(mem, fsys))
-        }) {
+        if let Some(live_fmap) = fmap_from_menu
+            .and_then(|fa| resolve_field_map_from_fsys(mem, fa))
+            .or_else(|| fsys_ptr.and_then(|fsys| resolve_field_map_from_fsys(mem, fsys)))
+        {
             LIVE_FIELD_MAP_ADDR.store(live_fmap, Ordering::Release);
         }
         self.event_manager_active = fsys_ptr
@@ -3006,8 +3029,16 @@ impl FieldHook {
         let eff_mgr = Self::read_u32(mem, mb + KMB_EFF_MGR).unwrap_or(0);
         self.kusa_eff_hb = eff_hb;
 
+        if overworld_ready && is_heap_ptr(eff_mgr) {
+            if let Some(fsys) = rd32_heap(mem, eff_mgr.wrapping_add(0x10)).filter(|&p| is_heap_ptr(p)) {
+                if let Some(fmap) = resolve_field_map_from_fsys(mem, fsys) {
+                    LIVE_FIELD_MAP_ADDR.store(fmap, Ordering::Release);
+                }
+            }
+        }
+
         if suppress || !overworld_ready || !is_heap_ptr(eff_mgr) {
-            if suppress || !overworld_ready {
+            if !overworld_ready {
                 clear_live_field_map_addr();
             }
             let _ = mem.write32_privileged(mb + KMB_READY, 0);
@@ -4969,15 +5000,28 @@ mod tests {
         let mb_addr = base + 0x0000;
         let kusa_mb = base + 0x0100;
         let fm_ptr = base + 0x0200;
-        let fmap = base + 0x0800;
+        let fmap_a = base + 0x0800;
         let fsys = base + 0x0C00;
+        let map_ctrl = base + 0x0E00;
+        let fmap_b = base + 0x1000;
+        let eff_mgr = base + 0x0600;
+        let mm_arr = base + 0x2600;
 
+        // Real XY chain:
+        // FieldMenu + 0x1C -> fmap_A (has back-ptrs +0x16C=fm_ptr, +0x50=fsys, NO mm_arr!)
+        // FieldSystem + 0x48 -> fmap_A; FieldSystem + 0x1C -> map_ctrl (+0x20 -> fmap_B)
+        // fmap_B holds mm_arr at +0x1490 and mm_cnt at +0x1494!
         mem.write32_privileged(mb_addr + MB_HEARTBEAT, 5);
         mem.write32_privileged(mb_addr + MB_FIELD_MENU_PTR, fm_ptr);
-        mem.write32_privileged(fm_ptr + 0x1C, fmap);
-        mem.write32_privileged(fmap + 0x16C, fm_ptr);
-        mem.write32_privileged(fmap + 0x50, fsys);
-        mem.write32_privileged(fsys + 0x48, fmap);
+        mem.write32_privileged(fm_ptr + 0x1C, fmap_a);
+        mem.write32_privileged(fmap_a + 0x16C, fm_ptr);
+        mem.write32_privileged(fmap_a + 0x50, fsys);
+        mem.write32_privileged(fsys + 0x48, fmap_a);
+        mem.write32_privileged(fsys + 0x1C, map_ctrl);
+        mem.write32_privileged(map_ctrl + 0x20, fmap_b);
+        mem.write32_privileged(fmap_b + 0x1490, mm_arr);
+        mem.write32_privileged(fmap_b + 0x1494, 4);
+        mem.write32_privileged(eff_mgr + 0x10, fsys);
 
         let mut hook = FieldHook::default();
         hook.installed = true;
@@ -5010,15 +5054,21 @@ mod tests {
         });
 
         hook.sync_after_frame(&mut mem);
-        assert_eq!(live_field_map_addr(), fmap);
+        assert_eq!(live_field_map_addr(), fmap_b);
 
-        // Even when EffectEncKusa manager pointer is null (Lumiose City), sync_native_kusa_actors must NOT clear LIVE_FIELD_MAP_ADDR
+        // Even when EffectEncKusa manager pointer is null AND suppress=true (Lumiose City), sync_native_kusa_actors must preserve fmap_b
         mem.write32_privileged(kusa_mb + KMB_EFF_MGR, 0);
-        let _ = hook.sync_native_kusa_actors(&mut mem, false, true, None, &[]);
-        assert_eq!(live_field_map_addr(), fmap);
-
-        // Only when leaving overworld / suppressed is LIVE_FIELD_MAP_ADDR cleared
         let _ = hook.sync_native_kusa_actors(&mut mem, true, true, None, &[]);
+        assert_eq!(live_field_map_addr(), fmap_b);
+
+        // If eff_mgr IS valid while suppress=true (e.g. Lumiose zones 63..=70), it still refreshes fmap_b
+        clear_live_field_map_addr();
+        mem.write32_privileged(kusa_mb + KMB_EFF_MGR, eff_mgr);
+        let _ = hook.sync_native_kusa_actors(&mut mem, true, true, None, &[]);
+        assert_eq!(live_field_map_addr(), fmap_b);
+
+        // Only when overworld_ready=false (leaving overworld) is LIVE_FIELD_MAP_ADDR cleared
+        let _ = hook.sync_native_kusa_actors(&mut mem, true, false, None, &[]);
         assert_eq!(live_field_map_addr(), 0);
     }
 }

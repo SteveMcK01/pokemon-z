@@ -1857,42 +1857,50 @@ fn resolve_fmap_from_root<R: RamRead>(ram: &mut R, root: u32) -> Option<u32> {
     if !is_3ds_ram_ptr(root) {
         return None;
     }
+    let is_valid_mm_fmap = |ram: &mut R, cand: u32| -> bool {
+        is_3ds_ram_ptr(cand)
+            && ram
+                .read_u32_checked(cand.wrapping_add(0x1490))
+                .is_some_and(is_3ds_ram_ptr)
+            && ram
+                .read_u16_checked(cand.wrapping_add(0x1494))
+                .is_some_and(|c| (1..=256).contains(&c))
+    };
     let fsys_candidates = [
         ram.read_u32_checked(root.wrapping_add(0xD8)).filter(|&p| is_3ds_ram_ptr(p)),
         Some(root),
     ];
     for fsys in fsys_candidates.into_iter().flatten() {
-        let fm = ram
-            .read_u32_checked(fsys.wrapping_add(0x48))
+        // 1. Direct FieldSystem + 0x1C -> map_ctrl + 0x20 -> fmap_B (DllField.cro:0x086450)
+        if let Some(fmap_b) = ram
+            .read_u32_checked(fsys.wrapping_add(0x1C))
             .filter(|&p| is_3ds_ram_ptr(p))
-            .filter(|&fmap| {
-                ram.read_u32_checked(fmap.wrapping_add(0x1490))
-                    .is_some_and(is_3ds_ram_ptr)
-                    && ram
-                        .read_u16_checked(fmap.wrapping_add(0x1494))
-                        .is_some_and(|c| (1..=256).contains(&c))
-            })
-            .or_else(|| {
-                ram.read_u32_checked(fsys.wrapping_add(0x50))
-                    .filter(|&p| is_3ds_ram_ptr(p))
-                    .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
-                    .filter(|&p| is_3ds_ram_ptr(p))
-                    .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
-                    .filter(|&p| is_3ds_ram_ptr(p))
-            })
-            .or_else(|| {
-                ram.read_u32_checked(fsys.wrapping_add(0x8AC))
-                    .filter(|&p| is_3ds_ram_ptr(p))
-            });
-        if let Some(field_map) = fm {
-            if let (Some(mm_arr), Some(mm_cnt)) = (
-                ram.read_u32_checked(field_map.wrapping_add(0x1490))
-                    .filter(|&p| is_3ds_ram_ptr(p)),
-                ram.read_u16_checked(field_map.wrapping_add(0x1494)),
-            ) {
-                if mm_arr != 0 && (1..=256).contains(&mm_cnt) {
-                    return Some(field_map);
-                }
+            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
+            .filter(|&cand| is_valid_mm_fmap(ram, cand))
+        {
+            return Some(fmap_b);
+        }
+        // 2. fmap_A + 0x50 -> FieldSystem + 0x1C -> +0x20 -> fmap_B (DllField.cro:0x08644C)
+        if let Some(fmap_b) = ram
+            .read_u32_checked(fsys.wrapping_add(0x50))
+            .filter(|&p| is_3ds_ram_ptr(p))
+            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x1C)))
+            .filter(|&p| is_3ds_ram_ptr(p))
+            .and_then(|p| ram.read_u32_checked(p.wrapping_add(0x20)))
+            .filter(|&cand| is_valid_mm_fmap(ram, cand))
+        {
+            return Some(fmap_b);
+        }
+        // 3. +0x8AC or +0x48 fallbacks validated to carry MoveModel array
+        for cand in [
+            ram.read_u32_checked(fsys.wrapping_add(0x8AC)),
+            ram.read_u32_checked(fsys.wrapping_add(0x48)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if is_valid_mm_fmap(ram, cand) {
+                return Some(cand);
             }
         }
     }
@@ -1973,7 +1981,7 @@ fn read_player_move_model_rot<R: RamRead>(
     hook_field_map: u32,
     cached_mm: &mut Option<u32>,
 ) -> Option<u16> {
-    read_player_move_model_state(ram, delta, hook_field_map, cached_mm).map(|(_, rot)| rot)
+    read_player_move_model_state(ram, delta, hook_field_map, cached_mm).and_then(|(_, rot)| rot)
 }
 
 const RAIL_DIR_XZ: [[f32; 2]; 8] = [
@@ -2051,9 +2059,9 @@ fn read_player_move_model_state<R: RamRead>(
     delta: i32,
     hook_field_map: u32,
     cached_mm: &mut Option<u32>,
-) -> Option<(Option<[f32; 3]>, u16)> {
+) -> Option<(Option<[f32; 3]>, Option<u16>)> {
     let field_map = resolve_live_field_map(ram, delta, hook_field_map)?;
-    let try_read_player_mm = |ram: &mut R, mm: u32| -> Option<(Option<[f32; 3]>, u16)> {
+    let try_read_player_mm = |ram: &mut R, mm: u32| -> Option<(Option<[f32; 3]>, Option<u16>)> {
         if ram.read_u32_checked(mm.wrapping_add(0x8AC)) != Some(field_map) {
             return None;
         }
@@ -2065,9 +2073,10 @@ fn read_player_move_model_state<R: RamRead>(
             return None;
         }
         let pos_mode = ram.read_u16_checked(mm.wrapping_add(0xE8)).unwrap_or(0xFFFF);
-        let dir_vec = read_move_model_world_dir(ram, mm, flags0, pos_mode)?;
-        let rad = dir_vec[0].atan2(dir_vec[2]).rem_euclid(std::f32::consts::TAU);
-        let rot = (rad * 65536.0 / std::f32::consts::TAU).round() as u16;
+        let rot = read_move_model_world_dir(ram, mm, flags0, pos_mode).map(|dir_vec| {
+            let rad = dir_vec[0].atan2(dir_vec[2]).rem_euclid(std::f32::consts::TAU);
+            (rad * 65536.0 / std::f32::consts::TAU).round() as u16
+        });
         let pos_e8 = if pos_mode == 0 {
             ram.read_vec3_checked(mm.wrapping_add(0xEC))
                 .filter(|&p| is_valid_world_pos(p))
@@ -2090,6 +2099,9 @@ fn read_player_move_model_state<R: RamRead>(
             (None, Some(p1)) => Some(p1),
             (None, None) => None,
         };
+        if pos.is_none() && rot.is_none() {
+            return None;
+        }
         Some((pos, rot))
     };
     if let Some(mm) = *cached_mm {
@@ -3344,12 +3356,16 @@ impl LiveZoneTracker {
                 pos_src = src;
             }
             let hook_fm = crate::pokexy_field_hook::live_field_map_addr();
-            if let Some((mm_pos_opt, mm_rot)) =
+            if let Some((mm_pos_opt, mm_rot_opt)) =
                 read_player_move_model_state(mem, delta, hook_fm, &mut self.player_mm_addr)
             {
-                pose.rot = mm_rot;
-                self.field_pos.last_rot = mm_rot;
-                LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
+                if let Some(mm_rot) = mm_rot_opt {
+                    pose.rot = mm_rot;
+                    self.field_pos.last_rot = mm_rot;
+                    LIVE_PLAYER_MM_ROT_ACTIVE.store(true, Ordering::Release);
+                } else {
+                    LIVE_PLAYER_MM_ROT_ACTIVE.store(false, Ordering::Release);
+                }
                 if let Some(mm_pos) = mm_pos_opt {
                     pose.world_x = mm_pos[0];
                     pose.world_y = mm_pos[1];
@@ -6598,21 +6614,21 @@ mod tests {
         ram.write_vec3(s2 + 0x114, [1719.0, 44.0, 2889.0]);
         assert_eq!(
             read_player_move_model_state(&mut ram, 0, 0x1480_0000, &mut cached),
-            Some((Some([1719.0, 44.0, 2889.0]), 32768))
+            Some((Some([1719.0, 44.0, 2889.0]), Some(32768)))
         );
 
         // If +0xEC has zero Y while +0x114 carries true step/stair elevation, keep +0x114.y
         ram.write_vec3(s2 + 0xEC, [1719.0, 0.0, 2889.0]);
         assert_eq!(
             read_player_move_model_state(&mut ram, 0, 0x1480_0000, &mut cached),
-            Some((Some([1719.0, 44.0, 2889.0]), 32768))
+            Some((Some([1719.0, 44.0, 2889.0]), Some(32768)))
         );
 
         // If pos_mode != 0, fall back to +0x114 directly
         write_u16_local(&mut ram, s2 + 0xE8, 1);
         assert_eq!(
             read_player_move_model_state(&mut ram, 0, 0x1480_0000, &mut cached),
-            Some((Some([1719.0, 44.0, 2889.0]), 32768))
+            Some((Some([1719.0, 44.0, 2889.0]), Some(32768)))
         );
     }
 
@@ -6768,15 +6784,17 @@ mod tests {
         ram.write_vec3(p + 0x114, [2250.0, 0.0, 3600.0]);
 
         let mut cached = None;
-        let (pos_opt, rot) =
+        let (pos_opt, rot_opt) =
             read_player_move_model_state(&mut ram, 0, 0x084A_0000, &mut cached).expect("player state");
         assert_eq!(pos_opt, Some([2250.0, 0.0, 3600.0]));
+        let rot = rot_opt.expect("rot");
         assert!((rot as i32 - 49152).abs() <= 2, "expected West (49152), got {rot}");
 
         // rail_dir_code=0 (N=[0,0,-1]), rail_fwd=[1,0,0] (East): local -Z maps directly to world +X (East = 16384)
         ram.write_u32(p + 0xF0, 0);
-        let (_, rot_e) =
+        let (_, rot_e_opt) =
             read_player_move_model_state(&mut ram, 0, 0x084A_0000, &mut cached).expect("player state 2");
+        let rot_e = rot_e_opt.expect("rot_e");
         assert!((rot_e as i32 - 16384).abs() <= 2, "expected East (16384), got {rot_e}");
 
         // Slot 1: Dynamic Lumiose pedestrian with npc_zone=0xFFFF, pos_mode=1, rail_dir_code=1, fwd=[1,0,0], local=[0,0,-1] -> West (270 deg)
@@ -7020,6 +7038,17 @@ mod tests {
         ram.write_u32(0x1480_1490, 0x1490_0000);
         write_u16(&mut ram, 0x1480_1494, 1);
 
+        assert_eq!(
+            resolve_fmap_from_root(&mut ram, 0x0848_0000),
+            Some(0x1480_0000)
+        );
+
+        // Also verify real XY [[fsys + 0x1C] + 0x20] -> fmap_B even when +0x48 points to fmap_A (without mm_arr)
+        ram.write_u32(0x0849_0000 + 0x48, 0x084A_0000); // fmap_A without +0x1490
+        ram.write_u32(0x0849_0000 + 0x1C, 0x084B_0000); // map_ctrl
+        ram.0.push((0x084A_0000, vec![0u8; 0x200]));
+        ram.0.push((0x084B_0000, vec![0u8; 0x100]));
+        ram.write_u32(0x084B_0000 + 0x20, 0x1480_0000); // fmap_B
         assert_eq!(
             resolve_fmap_from_root(&mut ram, 0x0848_0000),
             Some(0x1480_0000)
